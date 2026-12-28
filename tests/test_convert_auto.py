@@ -757,6 +757,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 ("flash_next_dflash2", dummy_dir, ["--format", "nvfp4", "--name", "FN-DF2", "--device", "cpu"]),
                 ("ple_df11", dummy_st, []),
                 ("vision_section", dummy_dir, ["--format", "bf16"]),
+                ("mxfp4_ue8m0", dummy_dir, []),
             ]
 
             for fam, inp, extra_cli in cases:
@@ -798,6 +799,22 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
             for flg in ("--hc-dtype", "--skip-mul1-check"):
                 self.assertIn(flg, real_flags)
 
+            # Dry-run assertion for `--family mxfp4` alias -> `mxfp4_ue8m0` / `pack_mxfp4_jane.py`
+            rc_mx, out_mx, err_mx = _run_cli([
+                "--auto", str(d), "--out", str(root / "nano_mxfp4.jane"),
+                "--family", "mxfp4", "--dry-run", "--json",
+                "--", "--h2-protect", "--h2-dtype", "bf16",
+            ])
+            self.assertEqual(rc_mx, 0, msg=err_mx)
+            plan_mx = json.loads(out_mx)
+            self.assertEqual(plan_mx["family"], "mxfp4_ue8m0")
+            self.assertEqual(plan_mx["packer"], "pack_mxfp4_jane.py")
+            self.assertIn("--verify", plan_mx["argv"])
+            self.assertIn("--h2-protect", plan_mx["argv"])
+            mx_real_flags = _extract_packer_help_flags("pack_mxfp4_jane.py")
+            for flg in _extract_argv_flags(plan_mx["argv"]):
+                self.assertIn(flg, mx_real_flags)
+
         rc_lf, out_lf, err_lf = _run_cli(["--list-families", "--json"])
         self.assertEqual(rc_lf, 0, msg=err_lf)
         fams = {r["family"] for r in json.loads(out_lf)["families"]}
@@ -815,6 +832,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "ple_df11",
                 "vocab_block_v1",
                 "vision_section",
+                "mxfp4_ue8m0",
             },
         )
 

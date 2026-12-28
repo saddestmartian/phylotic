@@ -279,6 +279,89 @@ inline bool optc_nemo_dflash_l4_sparse() noexcept {
     return enabled;
 }
 
+// ============================================================================
+// Wave N7 Cold Prefill + Cold-KV Row-Major `layer_prefill` Env Toggles
+// (Every lever independently toggleable for paired A/B benchmarking on 5090!)
+// ============================================================================
+// N7-1a: Fused Block-128 INT8 MoE W1 -> W2 prefill (0 B extra VRAM, 2x less W1->W2 HBM traffic,
+// 32x finer INT8 quant precision than Wave N6, 0 atomicMax, 0 quant_tile_win, single W2 launch!)
+inline bool optc_nemo_n7_moe_blk128_i8() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_BLK128_I8", false);
+    return enabled;
+}
+
+// N7-1b: Optional BM=128 hot-expert W1 dedup inside N7-1 (default OFF -> paired A/B toggle!)
+inline bool optc_nemo_n7_moe_w1_bm128() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_W1_BM128", false);
+    return enabled;
+}
+
+// N7-2: 2-Stage cp.async BK=32 K8V8 Flash-MQA prefill (VRAM & Cold-KV layer_prefill; exact FP16-TC math!)
+inline bool optc_nemo_n7_mqa_prefill_v2() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MQA_PREFILL_V2", false);
+    return enabled;
+}
+
+// N7-3a: 2-Stage cp.async BQ=64, BK=32 FP8 DSA scorer (opt-in; paired 5090 A/B showed -0.6% & eq=False)
+inline bool optc_nemo_n7_dsa_score_bq64() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_DSA_SCORE_BQ64", false);
+    return enabled;
+}
+
+// N7-3b: Optional FP16 DSA prefill score buffer + 16-bit 3-CTA/SM radix top-k (2x less score HBM & 2x batch_pf;
+// default OFF for strict 0-bit FP32 parity -> toggle =1 for paired A/B!)
+inline bool optc_nemo_n7_dsa_fp16_scores() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_DSA_FP16_SCORES", false);
+    return enabled;
+}
+
+// N7-4: 3-Stage cp.async FP16-TC prefill GEMMs for Router (64x64), GDP beta+decay (16x96), DSA triple (64x64)!
+inline bool optc_nemo_n7_small_proj_pf() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_SMALL_PROJ_PF", false);
+    return enabled;
+}
+
+// N7-5a: 0-bit exact DFlash-2 dead-ring-overwrite pruning during multi-chunk prefill!
+inline bool optc_nemo_n7_dflash_prune_prefill() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_DFLASH_PRUNE_PREFILL", true);
+    return enabled;
+}
+
+// N7-5b: 0-bit exact narrow-N (N<=1536, e.g. latent_down) BM=64 dense EXL3 prefill (192 CTAs vs 96!)
+inline bool optc_nemo_n7_exl3_narrow_bm64() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_EXL3_NARROW_BM64", true);
+    return enabled;
+}
+
+// N7-6a: Tri-state Cold-KV Row-Major `layer_prefill` override (`-1`=auto default, `0`=OFF, `1`=ON)
+inline int optc_nemo_layer_prefill_mode() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_LAYER_PREFILL");
+        if (!v || !*v) return -1;
+        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
+            std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+            return 0;
+        }
+        return 1;
+    }();
+    return val;
+}
+
+// N7-6b: Opt-in Cold-KV `layer_prefill` BF16 host residual staging (`0`=strict FP32 default,
+// `1`=explicit opt-in BF16 for 2x less host RAM & 2x less PCIe D2H/H2D!)
+inline int optc_nemo_layer_prefill_res_bf16_mode() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_LAYER_PREFILL_RES_BF16");
+        if (!v || !*v) return 0;
+        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
+            std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+            return 0;
+        }
+        return 1;
+    }();
+    return val;
+}
+
 inline int optc_nemo_kv_retrieve_stride() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_KV_RETRIEVE_STRIDE");
@@ -1445,6 +1528,7 @@ public:
         }
 
         // 3) Finish tokenizer loading (already overlapped on background CPU thread!)
+        nemo_launch::launch_n7_warmup_prefill_maxshared();
         auto t_tok0 = std::chrono::steady_clock::now();
         if (finish_tok_load) finish_tok_load();
         if (!tok_) throw std::runtime_error("NemoChonkRunner requires a valid ITokenizer");
@@ -1712,6 +1796,7 @@ public:
             "\"bayesian_spec_decisions\":%llu,\"bayesian_sam_short_rounds\":%llu,\"bayesian_sam_burst_rounds\":%llu,"
             "\"disk_kv_enabled\":%s,\"disk_kv_hits\":%llu,\"disk_kv_writes\":%llu,"
             "\"radix_prefix_nodes\":%zu,\"radix_prefix_ram_mib\":%.1f,\"cold_kv_tier3\":%s,"
+            "\"layer_prefill_passes\":%d,\"layer_prefill_width\":%d,\"layer_prefill_readbacks\":%llu,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d,\"batch_slab_vmm_mib\":%.1f,"
             "\"batch_kv_vmm_mib\":%.1f,\"batch_cow_gdp_mib\":%.1f",
             json_escape(info_.gpu_label).c_str(),
@@ -1730,6 +1815,9 @@ public:
             prefix_pool_.node_count(),
             static_cast<double>(prefix_pool_.total_ram_bytes()) / 1048576.0,
             cold_kv_tier3_active() ? "true" : "false",
+            last_layer_prefill_passes_,
+            last_layer_prefill_width_,
+            static_cast<unsigned long long>(last_layer_prefill_readbacks_),
             batch_ready_ ? "true" : "false",
             batch_max_slots_configured_,
             static_cast<double>(batch_slab_com_b) / 1048576.0,
@@ -3604,9 +3692,10 @@ private:
         bool force_decode_t64 = false
     ) {
         uint32_t* fsk_done = (ws == d_exl3_ws_moe_) ? d_fsk_done_moe_ : d_fsk_done_main_;
+        const bool narrow_bm64 = !force_decode_t64 && (T > 64) && (W.N <= 1536) && optc_nemo_n7_exl3_narrow_bm64();
         cudaError_t err = nemo_launch::exl3_mul1_gemm_f16_f16(
             X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
-            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done);
+            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64);
         OPTC_CK(err);
     }
 
@@ -3647,30 +3736,49 @@ private:
 
         const int  rtr_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
         const bool use_async_router = ((optc_nemo_async_router_mask() & rtr_bit) != 0);
+        const bool use_n7_router_pf = (T > 16) && optc_nemo_n7_small_proj_pf();
 
         if (use_async_router) {
             // Wave N5 Async #3: Overlap router_topk_csr (st_rtr_) || latent_down (moe_stream)
             // Both read ONLY d_alt_resid_ with completely disjoint scratch!
             OPTC_CK(cudaEventRecord(ev_rtr_fork_, moe_stream));
             OPTC_CK(cudaStreamWaitEvent(st_rtr_, ev_rtr_fork_, 0));
-            nemochonk_router_topk_csr(
-                d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
-                d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
-                d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
-                d_moe_tok_w_, d_moe_tok_slot_map_,
-                T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
+            if (use_n7_router_pf) {
+                launch_n7_nemochonk_router_topk_csr_pf(
+                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
+                    d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
+                    d_moe_tok_w_, d_moe_tok_slot_map_,
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
+            } else {
+                nemochonk_router_topk_csr(
+                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
+                    d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
+                    d_moe_tok_w_, d_moe_tok_slot_map_,
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
+            }
             OPTC_CK(cudaEventRecord(ev_rtr_join_, st_rtr_));
 
             run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
             OPTC_CK(cudaStreamWaitEvent(moe_stream, ev_rtr_join_, 0));
         } else {
-            nemochonk_router_topk_csr(
-                d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
-                d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
-                d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
-                d_moe_tok_w_, d_moe_tok_slot_map_,
-                T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
+            if (use_n7_router_pf) {
+                launch_n7_nemochonk_router_topk_csr_pf(
+                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
+                    d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
+                    d_moe_tok_w_, d_moe_tok_slot_map_,
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
+            } else {
+                nemochonk_router_topk_csr(
+                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
+                    d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
+                    d_moe_tok_w_, d_moe_tok_slot_map_,
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
+            }
 
             run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
@@ -3703,6 +3811,29 @@ private:
         const bool use_fused_w1_w2_had = (T >= optc_nemo_moe_fused_w2_had_t_min());
         const Exl3ExpertWeights* w1_next_suh = use_fused_w1_w2_had ? &w2_desc : nullptr;
 
+        // Wave N7-1: Fused Block-128 INT8 MoE W1 -> W2 Prefill (0 B extra VRAM, 2x less W1->W2 HBM traffic,
+        // 32x finer INT8 quant precision, 0 atomicMax, 0 quant_tile_win, single continuous W2 launch!)
+        bool n7_moe_ran = false;
+        if ((T > 16) && use_fused_w1_w2_had && optc_nemo_n7_moe_blk128_i8() &&
+            (max_slots_cur >= 2048) && (L.experts_w1.bits_x2 <= 10) && (L.experts_w2.bits_x2 <= 10)) {
+            const size_t blk128_cap = static_cast<size_t>(T_max_) * static_cast<size_t>(top_k_) *
+                                      static_cast<size_t>(moe_inter_) * sizeof(__half);
+            cudaError_t e_n7 = exl3_mul1_moe_csr_w1_w2_blk128_i8_f16(
+                d_moe_lat_in_, w1_desc, w2_desc, csr_w1,
+                d_moe_w1_out_, blk128_cap, d_moe_w2_out_,
+                max_slots_cur, latent_dim_, moe_inter_,
+                L.experts_w1.bits_x2, L.experts_w2.bits_x2,
+                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_,
+                optc_nemo_n7_moe_w1_bm128());
+            if (e_n7 == cudaSuccess) {
+                n7_moe_ran = true;
+            } else if (e_n7 != cudaErrorInvalidValue) {
+                OPTC_CK(e_n7);
+            }
+        }
+
+        if (!n7_moe_ran) {
         // Wave N5 Zero-VRAM / 1-Pass MoE W2 row_amax handoff (prefill T > 16 when W1 fits i8tc_bm64 PREQUANT_A):
         const size_t w1_pq_need =
             align256(static_cast<size_t>(max_slots_cur) * static_cast<size_t>(latent_dim_)) +
@@ -3760,6 +3891,7 @@ private:
                 }
             }
         }
+        } // !n7_moe_ran
 
         latent_moe_reduce_rmsnorm(
             d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
@@ -3950,12 +4082,20 @@ private:
                     run_exl3_linear(d_x_norm_, L.o_gate_proj, d_gdp_z_,     T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
                 }
 
-                // Lever #5: Fused dual small_proj (`beta + decay` in 1 launch!)
-                small_fp16_proj_dual(
-                    d_x_norm_,
-                    L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
-                    L.decay_proj, d_gdp_a_, gdp_h_,
-                    T, H_, stream);
+                // Lever #5 / Wave N7-4b: Fused dual small_proj (`beta + decay` in 1 launch!)
+                if (T > 16 && optc_nemo_n7_small_proj_pf()) {
+                    launch_n7_small_fp16_proj_dual_pf(
+                        d_x_norm_,
+                        L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                        L.decay_proj, d_gdp_a_, gdp_h_,
+                        T, H_, stream);
+                } else {
+                    small_fp16_proj_dual(
+                        d_x_norm_,
+                        L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                        L.decay_proj, d_gdp_a_, gdp_h_,
+                        T, H_, stream);
+                }
 
                 if (is_tree_verify) {
                     gdp_causal_conv1d_silu_tree_plan(
@@ -4058,12 +4198,21 @@ private:
                 // DSA Lightning Indexer: LayerNorm -> fused triple (`wq_b + wk + weights`) -> K_idx scatter (UNCONDITIONAL!)
                 dsa_layernorm(
                     d_x_norm_, L.idx_q_in_norm_w, L.idx_q_in_norm_b, d_idx_x_, T, H_, dsa_norm_eps_, dsa_st);
-                small_fp16_proj_triple(
-                    d_idx_x_,
-                    L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
-                    L.idx_wk,        d_idx_k_raw_, idx_d_,
-                    L.idx_weights_w, d_idx_w_,     idx_h_,
-                    T, H_, dsa_st);
+                if (T > 16 && optc_nemo_n7_small_proj_pf()) {
+                    launch_n7_small_fp16_proj_triple_pf(
+                        d_idx_x_,
+                        L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
+                        L.idx_wk,        d_idx_k_raw_, idx_d_,
+                        L.idx_weights_w, d_idx_w_,     idx_h_,
+                        T, H_, dsa_st);
+                } else {
+                    small_fp16_proj_triple(
+                        d_idx_x_,
+                        L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
+                        L.idx_wk,        d_idx_k_raw_, idx_d_,
+                        L.idx_weights_w, d_idx_w_,     idx_h_,
+                        T, H_, dsa_st);
+                }
                 if (use_cold_prefetch && d_idx_q_prev_ != nullptr && T <= cold_early_cap_) {
                     __half* q_prev_l = d_idx_q_prev_ +
                         static_cast<size_t>(L.qsa_idx) * static_cast<size_t>(cold_early_cap_) * idx_h_ * idx_d_;
@@ -4087,21 +4236,36 @@ private:
                 if (use_fp8_dsa_) {
                     if (prefill_kv_len > 0) {
                         if (prefill_kv_len > idx_budget_) {
+                            const bool use_n7_dsa_pf = optc_nemo_n7_dsa_score_bq64();
+                            const bool use_fp16_sc   = use_n7_dsa_pf && optc_nemo_n7_dsa_fp16_scores();
+                            const size_t cap_elems   = use_fp16_sc ? (dsa_score_buf_floats_ * 2ULL) : dsa_score_buf_floats_;
                             const int stride_even = (prefill_kv_len + 1) & ~1;
                             const int score_stride_pf =
-                                (static_cast<size_t>(stride_even) <= dsa_score_buf_floats_) ? stride_even : prefill_kv_len;
-                            int batch_pf = static_cast<int>(dsa_score_buf_floats_ / static_cast<size_t>(score_stride_pf));
-                            if (batch_pf >= 32) batch_pf &= ~31;
+                                (static_cast<size_t>(stride_even) <= cap_elems) ? stride_even : prefill_kv_len;
+                            int batch_pf = static_cast<int>(cap_elems / static_cast<size_t>(score_stride_pf));
+                            if (use_n7_dsa_pf && batch_pf >= 64) batch_pf &= ~63;
+                            else if (batch_pf >= 32) batch_pf &= ~31;
                             batch_pf = std::max(1, std::min(T, batch_pf));
                             for (int t0 = 0; t0 < T; t0 += batch_pf) {
                                 const int nt = std::min(batch_pf, T - t0);
-                                dsa_indexer_score_and_topk_fp8(
-                                    d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
-                                    d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
-                                    kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
-                                    d_page_table_, d_pos_ids_ + t0,
-                                    d_dsa_scores_, d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
-                                    nt, prefill_kv_len, score_stride_pf, idx_budget_, idx_scale, dsa_st);
+                                if (use_n7_dsa_pf) {
+                                    launch_n7_dsa_score_and_topk_fp8(
+                                        d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
+                                        d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
+                                        kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
+                                        d_page_table_, d_pos_ids_ + t0,
+                                        d_dsa_scores_, d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
+                                        nt, prefill_kv_len, score_stride_pf, idx_budget_, idx_scale,
+                                        use_fp16_sc, dsa_st);
+                                } else {
+                                    dsa_indexer_score_and_topk_fp8(
+                                        d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
+                                        d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
+                                        kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
+                                        d_page_table_, d_pos_ids_ + t0,
+                                        d_dsa_scores_, d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
+                                        nt, prefill_kv_len, score_stride_pf, idx_budget_, idx_scale, dsa_st);
+                                }
                             }
                         }
                         // else prefill_kv_len <= idx_budget_: skip dead dsa_identity_topk (-128 MiB)!
@@ -4367,13 +4531,22 @@ private:
                     ? kNopeMqaDecodeSplits
                     : std::max(8, std::min(64, 1024 / T));
                 if (use_cold_kv) {
+                    const bool use_n7_cold_k8v8 = (kv_mode_ == KvMode::K8V8) && optc_nemo_n7_mqa_prefill_v2();
                     if (cold_linear_pool_blks > 0) {
                         // Row-Major `layer_prefill`: 100% GPU-resident linear pool TC prefill (`0` UVA readbacks!)
-                        launch_cold_kv_v2_prefill_linear(
-                            cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
-                            (prefill_kv_len > idx_budget_) ? d_topk_dst : nullptr,
-                            idx_budget_, d_qsa_o_,
-                            T, qsa_hq_, cold_linear_pool_blks, attn_scale, stream);
+                        if (use_n7_cold_k8v8) {
+                            launch_n7_cold_kv_v2_prefill_k8v8(
+                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                (prefill_kv_len > idx_budget_) ? d_topk_dst : nullptr,
+                                idx_budget_, d_qsa_o_,
+                                T, qsa_hq_, cold_linear_pool_blks, attn_scale, stream);
+                        } else {
+                            launch_cold_kv_v2_prefill_linear(
+                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                (prefill_kv_len > idx_budget_) ? d_topk_dst : nullptr,
+                                idx_budget_, d_qsa_o_,
+                                T, qsa_hq_, cold_linear_pool_blks, attn_scale, stream);
+                        }
                     } else if (prefill_kv_len > 0) {
                         if (prefill_kv_len <= idx_budget_) {
                             if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
@@ -4386,10 +4559,17 @@ private:
                                 }
                             }
                             launch_cold_kv_v2_ensure_dense_resident(cold_kv_.get(), L.qsa_idx, prefill_kv_len, stream);
-                            launch_cold_kv_v2_prefill(
-                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
-                                /*sparse_idx=*/nullptr, idx_budget_, d_qsa_o_,
-                                T, qsa_hq_, attn_scale, stream);
+                            if (use_n7_cold_k8v8) {
+                                launch_n7_cold_kv_v2_prefill_k8v8(
+                                    cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                    /*sparse_idx=*/nullptr, idx_budget_, d_qsa_o_,
+                                    T, qsa_hq_, /*linear_group_blks=*/0, attn_scale, stream);
+                            } else {
+                                launch_cold_kv_v2_prefill(
+                                    cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                    /*sparse_idx=*/nullptr, idx_budget_, d_qsa_o_,
+                                    T, qsa_hq_, attn_scale, stream);
+                            }
                         } else {
                             if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
                                 if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
@@ -4402,10 +4582,17 @@ private:
                             // Reads resident micro-pages from fast VRAM Hot-LRU (100% hit <= 131K!) and
                             // falls back directly to L2-cached Host-RAM UVA on evicted blocks — 1 launch per
                             // full T=2048 chunk, ZERO tile_bs=8 CLOCK eviction thrashing!
-                            launch_cold_kv_v2_prefill(
-                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
-                                d_topk_dst, idx_budget_, d_qsa_o_,
-                                T, qsa_hq_, attn_scale, stream);
+                            if (use_n7_cold_k8v8) {
+                                launch_n7_cold_kv_v2_prefill_k8v8(
+                                    cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                    d_topk_dst, idx_budget_, d_qsa_o_,
+                                    T, qsa_hq_, /*linear_group_blks=*/0, attn_scale, stream);
+                            } else {
+                                launch_cold_kv_v2_prefill(
+                                    cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                    d_topk_dst, idx_budget_, d_qsa_o_,
+                                    T, qsa_hq_, attn_scale, stream);
+                            }
                         }
                     } else {
                         if (is_tree_verify) {
@@ -4418,6 +4605,11 @@ private:
                                 cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
                                 d_topk_dst, idx_budget_, d_qsa_dec_scratch_, d_qsa_o_,
                                 T, qsa_hq_, mqa_dec_splits, attn_scale, stream);
+                        } else if (use_n7_cold_k8v8) {
+                            launch_n7_cold_kv_v2_prefill_k8v8(
+                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                d_topk_dst, idx_budget_, d_qsa_o_,
+                                T, qsa_hq_, /*linear_group_blks=*/0, attn_scale, stream);
                         } else {
                             launch_cold_kv_v2_prefill(
                                 cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
@@ -4503,6 +4695,14 @@ private:
                             d_page_table_, d_pos_ids_, d_topk_dst, idx_budget_,
                             d_qsa_o_, T, qsa_hq_, attn_scale, stream);
                     }
+                } else if (!is_tree_verify && !use_mqa_decode_path &&
+                           kv_mode_ == KvMode::K8V8 && optc_nemo_n7_mqa_prefill_v2()) {
+                    // Wave N7-2: 2-Stage cp.async BK=32 K8V8 Flash-MQA Prefill (supports 1<=Hq<=16 directly!)
+                    launch_n7_nope_mqa_prefill_k8v8(
+                        d_qsa_q_, kv.K_pages_i8, kv.V_pages_i8, kv.K_scales, kv.V_scales,
+                        d_page_table_, d_pos_ids_,
+                        (prefill_kv_len > 0 && prefill_kv_len <= idx_budget_) ? nullptr : d_topk_dst,
+                        idx_budget_, d_qsa_o_, T, qsa_hq_, attn_scale, stream);
                 } else {
                     const __half* q_use = d_qsa_q_;
                     __half*       o_use = d_qsa_o_;
@@ -4806,8 +5006,26 @@ private:
 
     // Ingest `T` target tap rows (already in `d_tap_buf_[0..T-1]`) at positions `pos_ids_dev[0..T-1]`
     // into all DFlash-2 drafter KV rings (`4x SWA` + `1x FULL NoPE`)!
-    void dflash2_ingest_ctx_kv(int T, const int32_t* pos_ids_dev, cudaStream_t stream) {
+    // Wave N7-5a: When `final_prefill_pos > chunk_end_pos > 0`, skip any layer whose `ring_cap`
+    // is <= `final_prefill_pos - chunk_end_pos` (100% overwritten by later chunks -> 0-bit exact!).
+    void dflash2_ingest_ctx_kv(
+        int T, const int32_t* pos_ids_dev, cudaStream_t stream,
+        int chunk_end_pos = -1, int final_prefill_pos = -1
+    ) {
         if (!drafter_enabled_ || T <= 0) return;
+        const bool prune_dead = optc_nemo_n7_dflash_prune_prefill() &&
+                                (chunk_end_pos > 0) && (final_prefill_pos > chunk_end_pos);
+        const int tail_after  = prune_dead ? (final_prefill_pos - chunk_end_pos) : 0;
+        if (prune_dead) {
+            bool any_live = false;
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                if (tail_after < dflash_layers_[static_cast<size_t>(l)].ring_cap) {
+                    any_live = true;
+                    break;
+                }
+            }
+            if (!any_live) return;
+        }
         const int H_d   = dflash_cfg_.H;
         const int Hkv_d = dflash_cfg_.Hkv;
         const int c_q   = dflash_cfg_.Hq * dflash_cfg_.D;
@@ -4818,7 +5036,8 @@ private:
             d_ctx_proj_, dflash_hidden_norm_, d_ctx_proj_,
             T, H_d, dflash_cfg_.rms_norm_eps, stream);
 
-        const bool can_batch = (T <= dflash_cfg_.block_size) &&
+        const bool can_batch = !prune_dead &&
+                               (T <= dflash_cfg_.block_size) &&
                                (dflash_cfg_.n_layers > 0) &&
                                (dflash_cfg_.n_layers <= nemo_launch::kDFlash2MaxLayers);
         if (can_batch) {
@@ -4865,6 +5084,7 @@ private:
         } else {
             for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
                 const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                if (prune_dead && tail_after >= DL.ring_cap) continue;
                 run_dflash2_linear_kv_slice(d_ctx_proj_, DL.qkv, d_ctx_kv_, T, stream);
                 nemo_launch::launch_dflash2_ctx_kv_prep_ring(
                     d_ctx_kv_, DL.k_norm_w, pos_ids_dev,
@@ -7194,32 +7414,54 @@ private:
         return 0ULL;
     }
 
-    bool should_use_layer_prefill(int seq_len) const noexcept {
-        if (n_qsa_layers_ < 2) return false;
-        const int w = compute_layer_prefill_width(seq_len);
-        if (w >= n_qsa_layers_) return false;
-        const size_t res_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hc_count_) *
-                                 static_cast<size_t>(H_) * sizeof(float);
+    bool layer_prefill_res_fits_ram(size_t bytes) const noexcept {
         const char* env_gb = std::getenv("OPTC_LAYER_PREFILL_MAX_HOST_GB");
         if (env_gb && env_gb[0]) {
             const int max_gb = std::atoi(env_gb);
-            if (max_gb > 0 && res_bytes > static_cast<size_t>(max_gb) * (1ULL << 30)) return false;
-        } else {
-            const size_t avail = query_avail_host_ram_bytes();
-            if (avail > 0 && res_bytes > (avail / 10ULL) * 7ULL) return false;
+            if (max_gb > 0 && bytes > static_cast<size_t>(max_gb) * (1ULL << 30)) return false;
+            return true;
         }
+        const size_t avail = query_avail_host_ram_bytes();
+        if (avail > 0 && bytes > (avail / 10ULL) * 7ULL) return false;
         return true;
+    }
+
+    bool should_use_layer_prefill(int seq_len, bool* out_use_bf16 = nullptr) const noexcept {
+        if (out_use_bf16) *out_use_bf16 = false;
+        if (optc_nemo_layer_prefill_mode() == 0) return false;
+        if (n_qsa_layers_ < 2) return false;
+        const int w = compute_layer_prefill_width(seq_len);
+        if (w >= n_qsa_layers_) return false;
+        const size_t res_elems = static_cast<size_t>(seq_len) * static_cast<size_t>(hc_count_) *
+                                 static_cast<size_t>(H_);
+        const size_t f32_bytes  = res_elems * sizeof(float);
+        const size_t bf16_bytes = res_elems * sizeof(__nv_bfloat16);
+        const int bf16_mode     = optc_nemo_layer_prefill_res_bf16_mode();
+        const bool can_bf16     = (d_exl3_ws_ != nullptr) &&
+                                  (exl3_ws_bytes_ >= static_cast<size_t>(prefill_chunk_) *
+                                                     static_cast<size_t>(hc_count_) * static_cast<size_t>(H_) *
+                                                     sizeof(__nv_bfloat16));
+        if (bf16_mode == 1 && can_bf16) {
+            if (!layer_prefill_res_fits_ram(bf16_bytes)) return false;
+            if (out_use_bf16) *out_use_bf16 = true;
+            return true;
+        }
+        if (layer_prefill_res_fits_ram(f32_bytes)) {
+            return true;
+        }
+        return false;
     }
 
     // Row-Major Layer-Grouped Prefill (`layer_prefill`) for Mistral 5 Nano Cold-KV (`K8V8` & `K4V4`):
     //   Executes prefill in `ceil(n_qsa / width)` row-major passes using dynamic QSA group boundaries
     //   (`qsa_layer_indices_`), giving 100% of the contiguous GPU Hot-LRU pool to the active `width` QSA layers,
     //   flushing completed 8-tok blocks asynchronously to Host-RAM UVA on `st_io_`, and saving group-exit
-    //   WideResidual streams `[total, hc_count_ * H_]` FP32 in pinned host RAM -> `0` PCIe readbacks up to 1M!
+    //   WideResidual streams `[total, hc_count_ * H_]` (FP32 exact default, or opt-in BF16) in pinned host RAM -> `0` PCIe readbacks!
     int32_t prefill_tokens_layer_grouped_locked(
         const int32_t* ids_ptr,
         int total,
-        bool greedy
+        bool greedy,
+        bool use_res_bf16 = false
     ) {
         const int hot_cap        = nemo_launch::cold_kv_v2_hot_cap(cold_kv_.get());
         const int prompt_blks    = (total + 7) / 8;
@@ -7229,24 +7471,26 @@ private:
         const int group_blks     = total_hot_blks / width;
 
         std::fprintf(stderr,
-            "[nemochonk] Row-Major layer_prefill ACTIVE (L=%d, blks=%d, width=%d/%d, passes=%d, group_blks=%d, readbacks=0)\n",
-            total, prompt_blks, width, n_qsa_layers_, n_passes, group_blks);
+            "[nemochonk] Row-Major layer_prefill ACTIVE (L=%d, blks=%d, width=%d/%d, passes=%d, group_blks=%d, res=%s, readbacks=0)\n",
+            total, prompt_blks, width, n_qsa_layers_, n_passes, group_blks,
+            use_res_bf16 ? "BF16" : "FP32");
 
-        // Allocate 1 pinned host FP32 WideResidual buffer `[total, hc_count_ * H_]` (fallback aligned host alloc)
+        // Allocate 1 pinned host WideResidual buffer `[total, hc_count_ * H_]` (FP32 exact or BF16)
         const size_t stream_row_elems = static_cast<size_t>(hc_count_) * static_cast<size_t>(H_);
-        const size_t res_bytes        = static_cast<size_t>(total) * stream_row_elems * sizeof(float);
-        float* h_res = nullptr;
+        const size_t res_elem_bytes   = use_res_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+        const size_t res_bytes        = static_cast<size_t>(total) * stream_row_elems * res_elem_bytes;
+        void* h_res = nullptr;
         bool h_res_pinned = false;
         if (n_passes > 1) {
             if (cudaHostAlloc(&h_res, res_bytes, cudaHostAllocDefault) == cudaSuccess) {
                 h_res_pinned = true;
             } else {
                 (void)cudaGetLastError();
-                h_res = static_cast<float*>(nemo_alloc_aligned(res_bytes));
+                h_res = nemo_alloc_aligned(res_bytes);
             }
         }
         struct HostResGuard {
-            float* ptr;
+            void* ptr;
             bool pinned;
             ~HostResGuard() noexcept {
                 if (!ptr) return;
@@ -7306,12 +7550,18 @@ private:
         } ev_guard{ev_pass_flush};
 
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
-        cudaStream_t st_io = nemo_launch::cold_kv_v2_io_stream(cold_kv_.get());
-        struct IoStreamGuard {
-            cudaStream_t st = nullptr;
-            ~IoStreamGuard() noexcept { if (st) (void)cudaStreamSynchronize(st); }
-        } io_stream_guard{st_io};
         int32_t last_tok = 0;
+
+        // Declared AFTER all resource guards/buffers so reverse-destruction order syncs BOTH streams first!
+        cudaStream_t st_io = nemo_launch::cold_kv_v2_io_stream(cold_kv_.get());
+        struct StreamSyncGuard {
+            cudaStream_t main_st = nullptr;
+            cudaStream_t io_st   = nullptr;
+            ~StreamSyncGuard() noexcept {
+                if (main_st) (void)cudaStreamSynchronize(main_st);
+                if (io_st && io_st != main_st) (void)cudaStreamSynchronize(io_st);
+            }
+        } stream_sync_guard{st_main_, st_io};
 
         for (int p = 0; p < n_passes; ++p) {
             const int q_beg = p * width;
@@ -7347,9 +7597,16 @@ private:
                 if (is_first_pass) {
                     OPTC_CK(cudaMemcpyAsync(d_tok_in_, ids_ptr + off,
                                             static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                } else if (use_res_bf16) {
+                    const size_t chunk_elems = static_cast<size_t>(len) * stream_row_elems;
+                    auto* d_stage_bf16 = reinterpret_cast<__nv_bfloat16*>(d_exl3_ws_);
+                    const auto* h_src  = reinterpret_cast<const __nv_bfloat16*>(h_res) + static_cast<size_t>(off) * stream_row_elems;
+                    OPTC_CK(cudaMemcpyAsync(d_stage_bf16, h_src, chunk_elems * sizeof(__nv_bfloat16),
+                                            cudaMemcpyHostToDevice, st_main_));
+                    nemo_launch::launch_n7_cast_bf16_to_f32(d_stage_bf16, d_streams_, chunk_elems, st_main_);
                 } else {
                     OPTC_CK(cudaMemcpyAsync(
-                        d_streams_, h_res + static_cast<size_t>(off) * stream_row_elems,
+                        d_streams_, reinterpret_cast<const float*>(h_res) + static_cast<size_t>(off) * stream_row_elems,
                         static_cast<size_t>(len) * stream_row_elems * sizeof(float),
                         cudaMemcpyHostToDevice, st_main_));
                 }
@@ -7365,10 +7622,19 @@ private:
                     /*cold_linear_pool_blks=*/group_blks, /*skip_embed=*/!is_first_pass);
 
                 if (!is_last_pass) {
-                    OPTC_CK(cudaMemcpyAsync(
-                        h_res + static_cast<size_t>(off) * stream_row_elems, d_streams_,
-                        static_cast<size_t>(len) * stream_row_elems * sizeof(float),
-                        cudaMemcpyDeviceToHost, st_main_));
+                    if (use_res_bf16) {
+                        const size_t chunk_elems = static_cast<size_t>(len) * stream_row_elems;
+                        auto* d_stage_bf16 = reinterpret_cast<__nv_bfloat16*>(d_exl3_ws_);
+                        auto* h_dst        = reinterpret_cast<__nv_bfloat16*>(h_res) + static_cast<size_t>(off) * stream_row_elems;
+                        nemo_launch::launch_n7_cast_f32_to_bf16(d_streams_, d_stage_bf16, chunk_elems, st_main_);
+                        OPTC_CK(cudaMemcpyAsync(h_dst, d_stage_bf16, chunk_elems * sizeof(__nv_bfloat16),
+                                                cudaMemcpyDeviceToHost, st_main_));
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(
+                            reinterpret_cast<float*>(h_res) + static_cast<size_t>(off) * stream_row_elems, d_streams_,
+                            static_cast<size_t>(len) * stream_row_elems * sizeof(float),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
                 }
 
                 if (h_taps != nullptr && !pass_tap_slots.empty() && (off + len > tap_start_pos)) {
@@ -7435,7 +7701,7 @@ private:
                     d_tap_buf_, h_taps + static_cast<size_t>(off - tap_start_pos) * tap_row_elems,
                     static_cast<size_t>(len) * tap_row_elems * sizeof(__nv_bfloat16),
                     cudaMemcpyHostToDevice, st_main_));
-                dflash2_ingest_ctx_kv(len, d_pos_ids_, st_main_);
+                dflash2_ingest_ctx_kv(len, d_pos_ids_, st_main_, /*chunk_end_pos=*/off + len, /*final_prefill_pos=*/total);
             }
         }
 
@@ -7478,8 +7744,9 @@ private:
         }
 
         // Row-Major `layer_prefill` auto-route for Cold-KV (`hot_cap < prompt_blks <= n_qsa * hot_cap`, 0 PCIe readbacks!)
-        if (should_use_layer_prefill(total)) {
-            return prefill_tokens_layer_grouped_locked(ids_ptr, total, greedy);
+        bool lp_use_bf16 = false;
+        if (should_use_layer_prefill(total, &lp_use_bf16)) {
+            return prefill_tokens_layer_grouped_locked(ids_ptr, total, greedy, lp_use_bf16);
         }
         last_layer_prefill_passes_    = 1;
         last_layer_prefill_width_     = n_qsa_layers_;
@@ -7538,9 +7805,17 @@ private:
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
         int32_t last_tok = 0;
 
+        const int final_prefill_pos = cur_pos_ + total;
+        int max_dflash_rcap = 0;
+        if (drafter_enabled_) {
+            for (const auto& dl : dflash_layers_) max_dflash_rcap = std::max(max_dflash_rcap, dl.ring_cap);
+        }
+        const bool prune_dflash = drafter_enabled_ && optc_nemo_n7_dflash_prune_prefill() && (max_dflash_rcap > 0);
+
         for (int off = 0; off < total; off += prefill_chunk_) {
             const int len = std::min(prefill_chunk_, total - off);
             const bool is_last_chunk = (off + len >= total);
+            const int chunk_end_pos = cur_pos_ + len;
             for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = cur_pos_ + i;
 
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, ids_ptr + off,
@@ -7548,12 +7823,16 @@ private:
             OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
                                     static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
 
+            // Wave N7-5a: Skip dead tap capture & DFlash-2 ingestion for chunks 100% overwritten before prefill end!
+            const bool need_dflash_chunk = drafter_enabled_ &&
+                                           (!prune_dflash || (final_prefill_pos - chunk_end_pos < max_dflash_rcap));
+
             // Lever #8c: skip wasted intermediate `lm_head` GEMM on non-final prefill chunks!
             forward_target(len, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
-                           /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/cur_pos_ + len,
+                           /*capture_taps=*/need_dflash_chunk, st_main_, /*prefill_kv_len=*/chunk_end_pos,
                            /*compute_logits=*/is_last_chunk);
-            if (drafter_enabled_) {
-                dflash2_ingest_ctx_kv(len, d_pos_ids_, st_main_);
+            if (need_dflash_chunk) {
+                dflash2_ingest_ctx_kv(len, d_pos_ids_, st_main_, chunk_end_pos, final_prefill_pos);
             }
             cur_pos_ += len;
 

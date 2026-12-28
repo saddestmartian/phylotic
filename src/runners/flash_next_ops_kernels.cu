@@ -1094,20 +1094,74 @@ void fn_moe_csr_reduce_kernel(
     int T, int H, int K
 ) {
     const int d2 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 2;
-    const int t  = static_cast<int>(blockIdx.y);
-    if (t >= T || d2 >= H) return;
+    if (d2 >= H) return;
 
-    float a0 = 0.0f, a1 = 0.0f;
-    const int32_t* sm = tok_slot_map + static_cast<size_t>(t) * K;
-    const float*   rw = raw_w        + static_cast<size_t>(t) * K;
-    for (int k = 0; k < K; ++k) {
-        const int slot = sm[k];
-        const float w  = rw[k];
-        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(Y_down + static_cast<size_t>(slot) * H + d2));
-        a0 = fmaf(w, v.x, a0);
-        a1 = fmaf(w, v.y, a1);
+    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+        float a0 = 0.0f, a1 = 0.0f;
+        const int32_t* sm = tok_slot_map + static_cast<size_t>(t) * K;
+        const float*   rw = raw_w        + static_cast<size_t>(t) * K;
+        for (int k = 0; k < K; ++k) {
+            const int slot = sm[k];
+            const float w  = rw[k];
+            const float2 v = __half22float2(*reinterpret_cast<const __half2*>(Y_down + static_cast<size_t>(slot) * H + d2));
+            a0 = fmaf(w, v.x, a0);
+            a1 = fmaf(w, v.y, a1);
+        }
+        *reinterpret_cast<__half2*>(Y_moe + static_cast<size_t>(t) * H + d2) = __floats2half2_rn(a0, a1);
     }
-    *reinterpret_cast<__half2*>(Y_moe + static_cast<size_t>(t) * H + d2) = __floats2half2_rn(a0, a1);
+}
+
+// Wave F4: 128-bit `uint4` (8 halves/thread) + SMEM-cached `slot[k]/w[k]` MoE CSR Reduce (0-bit exact!)
+static __global__ __launch_bounds__(256)
+void fn_moe_csr_reduce_vec8_kernel(
+    const __half*  __restrict__ Y_down,
+    const int32_t* __restrict__ tok_slot_map,
+    const float*   __restrict__ raw_w,
+    __half*        __restrict__ Y_moe,
+    int T, int H, int K
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int d8  = (static_cast<int>(blockIdx.x) * 256 + tid) * 8;
+
+    __shared__ int32_t sh_slot[16];
+    __shared__ float   sh_w[16];
+
+    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+        if (tid < K) {
+            sh_slot[tid] = __ldg(tok_slot_map + static_cast<size_t>(t) * K + tid);
+            sh_w[tid]    = __ldg(raw_w        + static_cast<size_t>(t) * K + tid);
+        }
+        __syncthreads();
+
+        if (d8 < H) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            #pragma unroll 1
+            for (int k = 0; k < K; ++k) {
+                const int slot = sh_slot[k];
+                const float w  = sh_w[k];
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+                    Y_down + static_cast<size_t>(slot) * H + d8));
+                const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                const float2 f2 = __half22float2(h2[2]);
+                const float2 f3 = __half22float2(h2[3]);
+                a0 = fmaf(w, f0.x, a0); a1 = fmaf(w, f0.y, a1);
+                a2 = fmaf(w, f1.x, a2); a3 = fmaf(w, f1.y, a3);
+                a4 = fmaf(w, f2.x, a4); a5 = fmaf(w, f2.y, a5);
+                a6 = fmaf(w, f3.x, a6); a7 = fmaf(w, f3.y, a7);
+            }
+            uint4 out_v;
+            __half2* oh = reinterpret_cast<__half2*>(&out_v);
+            oh[0] = __floats2half2_rn(a0, a1);
+            oh[1] = __floats2half2_rn(a2, a3);
+            oh[2] = __floats2half2_rn(a4, a5);
+            oh[3] = __floats2half2_rn(a6, a7);
+            *reinterpret_cast<uint4*>(Y_moe + static_cast<size_t>(t) * H + d8) = out_v;
+        }
+        __syncthreads();
+    }
 }
 
 static __global__ __launch_bounds__(256)
@@ -3096,7 +3150,16 @@ void moe_csr_reduce(
     const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
     __half* Y_moe, int T, int H, int K, cudaStream_t stream
 ) {
-    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, T), 256, 0, stream>>>(
+    if (T <= 0 || H <= 0 || K <= 0) return;
+    const int grid_y = (T < 65535) ? T : 65535;
+    if ((H & 7) == 0 && K <= 16 &&
+        ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
+        fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
+        return;
+    }
+    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
         Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
 }
 

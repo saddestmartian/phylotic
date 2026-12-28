@@ -153,7 +153,17 @@ static inline int fn_tail_pages_default() noexcept {
 
 static inline int fn_prefill_chunk_default() noexcept {
     const int v = fn_env_int("OPTC_FLASH_NEXT_PREFILL_CHUNK", 2048);
-    return (std::max)(64, (std::min)(v, 2048));
+    return (std::max)(64, (std::min)(v, 4096));
+}
+
+static inline bool fn_layer_prefill_transient_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_LAYER_PREFILL_TRANSIENT", true);
+    return enabled;
+}
+
+static inline size_t fn_layer_prefill_vram_headroom_bytes() noexcept {
+    const int mb = fn_env_int("OPTC_LAYER_PREFILL_VRAM_HEADROOM_MB", 512);
+    return static_cast<size_t>((std::max)(64, mb)) << 20;
 }
 
 static inline int fn_while_chunk_steps() noexcept {
@@ -907,13 +917,12 @@ public:
         num_kv_pages_   = (max_ctx_ + 511) / 512;
         tail_pages_     = fn_tail_pages_default();
         max_idx_blocks_ = (max_ctx_ + 3) / 4;
-        raw_ring_cap_   = 4096; // Power of 2 >= prefill_chunk_ + 64 (saves 1.5 GiB VRAM!)
-        raw_ring_mask_  = raw_ring_cap_ - 1;
-
         prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
-            ? (std::max)(32, (std::min)(cfg_.prefill_chunk_override, 2048))
+            ? (std::max)(32, (std::min)(cfg_.prefill_chunk_override, 4096))
             : fn_prefill_chunk_default();
         if (prefill_chunk_ > max_ctx_) prefill_chunk_ = max_ctx_;
+        raw_ring_cap_   = (prefill_chunk_ > 2048) ? 8192 : 4096; // Power of 2 >= prefill_chunk_ + 64
+        raw_ring_mask_  = raw_ring_cap_ - 1;
 
         sam_enabled_   = !cfg_.no_sam && fn_env_bool("OPTC_FLASH_NEXT_SAM", true);
         const int env_sam_k = fn_env_int("OPTC_FLASH_NEXT_SAM_MAX_K", 63);
@@ -6091,11 +6100,17 @@ private:
         return tok;
     }
 
-    // Row-Major Layer-Grouped Prefill (`layer_prefill`) width calculator for Cold-KV:
-    //   width = clamp(total_hot_pages / prompt_pages, 1, n_qsa_layers_).
-    //   Strictly engages ONLY when `eff_kv_pages_ < prompt_pages <= total_hot_pages` so `linear_fits_pool`
-    //   is GUARANTEED true (100% GPU-resident pooled K4V4 Tensor Core prefill, 0 Cold-KV readbacks!).
-    int compute_layer_prefill_width(int seq_len) const noexcept {
+    // Row-Major Layer-Grouped Prefill (`layer_prefill`) plan calculator for Cold-KV:
+    //   1) Pooled Hot-LRU mode (`prompt_pages <= total_hot_pages`):
+    //      width = clamp(total_hot_pages / prompt_pages, 1, n_qsa_layers_), 0 B extra VRAM!
+    //   2) Wave F4 Transient-VRAM mode (`prompt_pages > total_hot_pages`, e.g. 1M Cold-KV where
+    //      prompt_pages = 2048 > total_hot_pages = 384):
+    //      Temporarily allocates `width` active QSA layers' linear K4V4 pages (~528 MiB/layer @ 1M)
+    //      within free VRAM (preserving `OPTC_LAYER_PREFILL_VRAM_HEADROOM_MB`), runs 100% GPU-resident
+    //      K4V4 Tensor Core sparse prefill with 0 PCIe readbacks + async UVA flush on `st_io_`, and
+    //      frees the transient pool immediately on exit (0 B persistent VRAM overhead!).
+    int compute_layer_prefill_plan(int seq_len, bool& out_use_transient) const noexcept {
+        out_use_transient = false;
         if (!cold_kv_enabled_ || !cold_kv_v2_ || qsa_KV_k4v4_pool_ == nullptr ||
             n_qsa_layers_ < 2 || eff_kv_pages_ <= 0 || seq_len <= 0) {
             return n_qsa_layers_;
@@ -6110,12 +6125,46 @@ private:
             if (!QL.is_qsa || QL.qsa_idx != q) return n_qsa_layers_;
         }
         const int prompt_pages    = (seq_len + 511) / 512;
+        const int prompt_blks     = (seq_len + 3) / 4;
+        if (prompt_pages > num_kv_pages_) return n_qsa_layers_;
+        // UVA capacity safety: if UVA slab cannot hold all prompt blocks, do not use layer_prefill
+        // (prevents clamping flush range and resetting unflushed blocks regardless of Tier-3 mode)
+        const int max_uva_blks = fn_launch::cold_kv_v2_max_blocks(cold_kv_v2_.get());
+        if (max_uva_blks > 0 && prompt_blks > max_uva_blks) {
+            return n_qsa_layers_;
+        }
+
         const int total_hot_pages = n_qsa_layers_ * eff_kv_pages_;
-        if (prompt_pages <= eff_kv_pages_ || prompt_pages > total_hot_pages) return n_qsa_layers_;
-        int w = total_hot_pages / (std::max)(1, prompt_pages);
-        if (w < 1) w = 1;
-        if (w > n_qsa_layers_) w = n_qsa_layers_;
+        if (prompt_pages <= eff_kv_pages_) return n_qsa_layers_;
+        if (prompt_pages <= total_hot_pages) {
+            int w = total_hot_pages / (std::max)(1, prompt_pages);
+            if (w < 1) w = 1;
+            if (w > n_qsa_layers_) w = n_qsa_layers_;
+            return w;
+        }
+        if (!fn_layer_prefill_transient_enabled()) return n_qsa_layers_;
+
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return n_qsa_layers_;
+        }
+        const size_t page_k4_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
+        const size_t page_sc_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float);
+        const size_t one_layer_b    = static_cast<size_t>(prompt_pages) * (page_k4_bytes + page_sc_bytes);
+        const size_t headroom_b     = fn_layer_prefill_vram_headroom_bytes();
+        if (one_layer_b == 0ULL || free_b <= headroom_b + one_layer_b) {
+            return n_qsa_layers_;
+        }
+        const int max_w = static_cast<int>((free_b - headroom_b) / one_layer_b);
+        int w = (std::max)(1, (std::min)(max_w, n_qsa_layers_ - 1));
+        out_use_transient = true;
         return w;
+    }
+
+    int compute_layer_prefill_width(int seq_len) const noexcept {
+        bool transient = false;
+        return compute_layer_prefill_plan(seq_len, transient);
     }
 
     static size_t query_avail_host_ram_bytes() noexcept {
@@ -6177,12 +6226,52 @@ private:
         const int prompt_pages    = (total + 511) / 512;
         const int prompt_blks     = (total + 3) / 4;
         const int total_hot_pages = n_qsa_layers_ * eff_kv_pages_;
-        const int width           = compute_layer_prefill_width(total);
-        const int n_passes        = (n_qsa_layers_ + width - 1) / width;
-        const int group_pages     = total_hot_pages / width;
-        (void)prompt_pages;
+        bool use_transient        = false;
+        int width                 = compute_layer_prefill_plan(total, use_transient);
+        const size_t page_k4_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
+        const size_t page_sc_floats = static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL;
 
-        // 1) Allocate 1 pinned host residual buffer `[total, hc_count_ * H_]` BF16 (fallback aligned host alloc)
+        // Wave F4: Optional transient GPU K4V4 pool when `prompt_pages > total_hot_pages` (e.g. 1M Cold-KV!).
+        // Freed immediately on exit/throw via RAII -> 0 B persistent VRAM overhead, 0 Cold-KV PCIe readbacks!
+        struct TransientPoolGuard {
+            uint8_t* k4 = nullptr;
+            float*   sc = nullptr;
+            ~TransientPoolGuard() noexcept {
+                if (k4) (void)cudaFree(k4);
+                if (sc) (void)cudaFree(sc);
+            }
+        } transient_pool{};
+        if (use_transient) {
+            bool alloc_ok = false;
+            while (width >= 1) {
+                const size_t need_k4 = static_cast<size_t>(width) * static_cast<size_t>(prompt_pages) * page_k4_bytes;
+                const size_t need_sc = static_cast<size_t>(width) * static_cast<size_t>(prompt_pages) * page_sc_floats * sizeof(float);
+                if (cudaMalloc(&transient_pool.k4, need_k4) == cudaSuccess) {
+                    if (need_sc == 0ULL || cudaMalloc(&transient_pool.sc, need_sc) == cudaSuccess) {
+                        alloc_ok = true;
+                        break;
+                    }
+                    (void)cudaGetLastError();
+                    (void)cudaFree(transient_pool.k4);
+                    transient_pool.k4 = nullptr;
+                } else {
+                    (void)cudaGetLastError();
+                }
+                if (width == 1) break;
+                width = (std::max)(1, width / 2);
+            }
+            if (!alloc_ok) {
+                // Graceful fallback to direct UVA sparse prefill if WDDM fragmented free VRAM
+                return -2147483647;
+            }
+        }
+
+        const int n_passes        = (n_qsa_layers_ + width - 1) / width;
+        const int group_pages     = use_transient ? prompt_pages : (total_hot_pages / width);
+        uint8_t*  active_k4_pool  = use_transient ? transient_pool.k4 : qsa_KV_k4v4_pool_;
+        float*    active_sc_pool  = use_transient ? transient_pool.sc : qsa_KV_sc_pool_;
+
+        // 1) Allocate 1 pinned host residual buffer `[total, hc_count_ * H_]` BF16 (fallback aligned host alloc + pinned chunk bounce)
         struct HostBufGuard {
             __nv_bfloat16* ptr    = nullptr;
             bool           pinned = false;
@@ -6195,14 +6284,29 @@ private:
         const size_t res_row_elems = static_cast<size_t>(hc_count_) * static_cast<size_t>(H_);
         const size_t res_bytes     = static_cast<size_t>(total) * res_row_elems * sizeof(__nv_bfloat16);
         HostBufGuard res_guard{};
+        HostBufGuard bounce_guard{};
         if (n_passes > 1) {
             if (cudaHostAlloc(&res_guard.ptr, res_bytes, cudaHostAllocDefault) == cudaSuccess) {
                 res_guard.pinned = true;
             } else {
                 (void)cudaGetLastError();
                 res_guard.ptr = static_cast<__nv_bfloat16*>(fn_aligned_host_alloc(res_bytes, 4096));
+                const size_t bounce_b = static_cast<size_t>(prefill_chunk_) * res_row_elems * sizeof(__nv_bfloat16);
+                if (cudaHostAlloc(&bounce_guard.ptr, bounce_b, cudaHostAllocDefault) == cudaSuccess) {
+                    bounce_guard.pinned = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
             }
         }
+        std::printf("[FLASH-NEXT] Row-Major layer_prefill ACTIVE: total=%d tok (%d pages), width=%d (%d passes), "
+                    "pool=%s (%.1f MiB), res=%.2f GiB (%s)\n",
+                    total, prompt_pages, width, n_passes,
+                    use_transient ? "transient-VRAM" : "hot-LRU",
+                    static_cast<double>(static_cast<size_t>(width) * static_cast<size_t>(group_pages) *
+                                        (page_k4_bytes + page_sc_floats * sizeof(float))) / (1024.0 * 1024.0),
+                    static_cast<double>(res_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    res_guard.pinned ? "pinned" : (bounce_guard.pinned ? "pageable+pinned-bounce" : "pageable"));
 
         // 2) Optional lossless DFlash-2 tap staging across passes (0 B when !drafter_enabled_)
         const int n_taps = drafter_enabled_ ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
@@ -6255,16 +6359,19 @@ private:
             ~EventGuard() noexcept { if (ev) (void)cudaEventDestroy(ev); }
         } ev_guard{ev_pass_flush};
 
-        const size_t page_k4_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
-        const size_t page_sc_floats = static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL;
-        cudaStream_t st_io          = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get());
-        struct IoStreamGuard {
-            cudaStream_t st = nullptr;
-            ~IoStreamGuard() noexcept { if (st) (void)cudaStreamSynchronize(st); }
-        } io_stream_guard{st_io};
-
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
         int32_t last_tok = 0;
+
+        // Declared AFTER all resource guards/buffers so reverse-destruction order syncs BOTH streams first!
+        cudaStream_t st_io = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get());
+        struct StreamSyncGuard {
+            cudaStream_t main_st = nullptr;
+            cudaStream_t io_st   = nullptr;
+            ~StreamSyncGuard() noexcept {
+                if (main_st) (void)cudaStreamSynchronize(main_st);
+                if (io_st && io_st != main_st) (void)cudaStreamSynchronize(io_st);
+            }
+        } stream_sync_guard{st_main_, st_io};
 
         for (int p = 0; p < n_passes; ++p) {
             const int  q_beg         = p * width;
@@ -6274,13 +6381,13 @@ private:
             const bool is_first_pass = (p == 0);
             const bool is_last_pass  = (p == n_passes - 1);
 
-            // Give 100% of contiguous GPU Hot-LRU pool to active `[q_beg .. q_end - 1]` QSA layers!
+            // Give 100% of active GPU pool (Hot-LRU or Transient-VRAM) to `[q_beg .. q_end - 1]` QSA layers!
             for (int qi = q_beg; qi < q_end; ++qi) {
                 const size_t local_q = static_cast<size_t>(qi - q_beg);
                 qsa_kv_[static_cast<size_t>(qi)].KV_pages_k4v4 =
-                    qsa_KV_k4v4_pool_ + local_q * static_cast<size_t>(group_pages) * page_k4_bytes;
-                qsa_kv_[static_cast<size_t>(qi)].KV_pages_sc = (qsa_KV_sc_pool_ != nullptr)
-                    ? (qsa_KV_sc_pool_ + local_q * static_cast<size_t>(group_pages) * page_sc_floats)
+                    active_k4_pool + local_q * static_cast<size_t>(group_pages) * page_k4_bytes;
+                qsa_kv_[static_cast<size_t>(qi)].KV_pages_sc = (active_sc_pool != nullptr)
+                    ? (active_sc_pool + local_q * static_cast<size_t>(group_pages) * page_sc_floats)
                     : nullptr;
             }
 
@@ -6303,6 +6410,7 @@ private:
                     d_pos_ids_, pos_buf.data(), static_cast<size_t>(len) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, st_main_));
 
+                const size_t chunk_res_bytes = static_cast<size_t>(len) * res_row_elems * sizeof(__nv_bfloat16);
                 if (is_first_pass) {
                     // Only Pass 0 runs Embed + Layer 1 Direct-NVMe ng3 PLE (`ple_layer_idx_ == 1`)!
                     prefetch_ple_host_tokens(ids_ptr + off, len, ple_hist_, st_main_);
@@ -6310,11 +6418,14 @@ private:
                     OPTC_CK(cudaMemcpyAsync(
                         d_tok_in_, ids_ptr + off, static_cast<size_t>(len) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, st_main_));
+                } else if (!res_guard.pinned && bounce_guard.pinned) {
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                    std::memcpy(bounce_guard.ptr, res_guard.ptr + static_cast<size_t>(off) * res_row_elems, chunk_res_bytes);
+                    OPTC_CK(cudaMemcpyAsync(d_x_hc4_, bounce_guard.ptr, chunk_res_bytes, cudaMemcpyHostToDevice, st_main_));
                 } else {
                     OPTC_CK(cudaMemcpyAsync(
                         d_x_hc4_, res_guard.ptr + static_cast<size_t>(off) * res_row_elems,
-                        static_cast<size_t>(len) * res_row_elems * sizeof(__nv_bfloat16),
-                        cudaMemcpyHostToDevice, st_main_));
+                        chunk_res_bytes, cudaMemcpyHostToDevice, st_main_));
                 }
 
                 const bool chunk_capture_taps = !pass_tap_slots.empty() && (off + len > tap_start);
@@ -6328,10 +6439,15 @@ private:
                     /*bypass_cold_kv=*/true, /*skip_embed=*/!is_first_pass);
 
                 if (!is_last_pass) {
-                    OPTC_CK(cudaMemcpyAsync(
-                        res_guard.ptr + static_cast<size_t>(off) * res_row_elems, d_x_hc4_,
-                        static_cast<size_t>(len) * res_row_elems * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToHost, st_main_));
+                    if (!res_guard.pinned && bounce_guard.pinned) {
+                        OPTC_CK(cudaMemcpyAsync(bounce_guard.ptr, d_x_hc4_, chunk_res_bytes, cudaMemcpyDeviceToHost, st_main_));
+                        OPTC_CK(cudaStreamSynchronize(st_main_));
+                        std::memcpy(res_guard.ptr + static_cast<size_t>(off) * res_row_elems, bounce_guard.ptr, chunk_res_bytes);
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(
+                            res_guard.ptr + static_cast<size_t>(off) * res_row_elems, d_x_hc4_,
+                            chunk_res_bytes, cudaMemcpyDeviceToHost, st_main_));
+                    }
                 }
 
                 if (chunk_capture_taps) {
@@ -6453,10 +6569,12 @@ private:
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
 
-        // Track D3b (`A7-v2`): Auto-route to Row-Major Layer-Grouped Prefill (`layer_prefill`) ONLY when
-        // Cold-KV v2 is active at `cur_pos_ == 0` with `eff_kv_pages_ < prompt_pages <= total_hot_pages`!
+        // Track D3b (`A7-v2`) + Wave F4: Auto-route to Row-Major Layer-Grouped Prefill (`layer_prefill`)
+        // when Cold-KV v2 is active at `cur_pos_ == 0` (either pooled Hot-LRU or transient-VRAM for 1M!).
         if (should_use_layer_prefill(total)) {
-            return prefill_tokens_layer_grouped_locked(ids_ptr, total, sp, greedy, use_pen, compute_final_logits);
+            const int32_t lg_tok = prefill_tokens_layer_grouped_locked(
+                ids_ptr, total, sp, greedy, use_pen, compute_final_logits);
+            if (lg_tok != -2147483647) return lg_tok;
         }
         if (cur_pos_ == 0) {
             last_layer_prefill_passes_    = 1;

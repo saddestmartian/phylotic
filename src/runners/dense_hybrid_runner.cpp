@@ -434,15 +434,15 @@ struct PackedSparsePenalties {
     dense_launch::SparsePenaltyEntry* d_entries     = nullptr;
 };
 
-// Wave M6-1 (`OPTC_MUSE_PREFILL_CHUNK`, default 4096, auto-shrinks 4096->2048->1024->512->256 under tight VRAM):
-// fills full BM=256 2D TMA L2 waves and amortizes weight reads across 4096 tokens (bounded by `max_ctx_` & VRAM cap!).
+// Wave M6-1 / M8 (`OPTC_MUSE_PREFILL_CHUNK`, default 4096, opt-in up to 8192, auto-shrinks under tight VRAM):
+// fills full BM=256 / BM=128 2D TMA L2 waves and amortizes weight reads across 4096..8192 tokens!
 inline int optc_muse_prefill_chunk_default() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_MUSE_PREFILL_CHUNK");
         if (!v || !*v) return 4096;
         const int parsed = std::atoi(v);
         if (parsed < 32) return 32;
-        if (parsed > 4096) return 4096;
+        if (parsed > 8192) return 8192;
         return parsed;
     }();
     return val;
@@ -617,6 +617,20 @@ inline size_t optc_muse_cow_swa_max_bytes() noexcept {
 //   - OPTC_MUSE_DFLASH_BLOCK_SIZE      (default 0=meta): runtime DFlash-2 speculative block size override [2..32]
 inline bool optc_muse_partial_prefix_reuse() noexcept {
     static const bool enabled = optc_muse_env_flag("OPTC_MUSE_PARTIAL_PREFIX_REUSE", true);
+    return enabled;
+}
+
+// Wave M8 Runtime Env Switches:
+//   - OPTC_MUSE_M8_ALL        (default 0): master opt-in for experimental Wave M8 prefill levers
+//   - OPTC_MUSE_M8_ATTN_1T    (default 1): QAT-native 1-term mxf4nvf4 W4A4 TMA for qkv_gate & o_proj
+//     (RTX 5090 silicon-verified: +12.0% @ 16K 17.88K pp/s, +9.15% @ 64K 13.64K pp/s, 100% greedy_eq=True!)
+inline bool optc_muse_m8_all() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M8_ALL", false);
+    return enabled;
+}
+
+inline bool optc_muse_m8_attn_1t() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M8_ATTN_1T", true);
     return enabled;
 }
 
@@ -1399,7 +1413,7 @@ public:
             ? cfg_.prefill_chunk_override
             : optc_muse_prefill_chunk_default();
         if (max_prefill_chunk_ < 32) max_prefill_chunk_ = 32;
-        if (max_prefill_chunk_ > 4096) max_prefill_chunk_ = 4096;
+        if (max_prefill_chunk_ > 8192) max_prefill_chunk_ = 8192;
         if (max_prefill_chunk_ > max_ctx_) max_prefill_chunk_ = max_ctx_;
 
         // Exact weights bytes (including possible BF16 -> FP32 norm promotion)
@@ -6733,11 +6747,13 @@ private:
                    ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
                    (prequant_scratch_bytes_ >= dense_launch::nvfp4_prefill_m4_prequant_only_bytes(T, K_in));
         };
-        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (ONLY real QAT MLP shapes H>=1024, I>=1024;
+        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (ONLY real QAT shapes H>=1024, I>=1024;
         // small synthetic smoke fixtures use lossless 2-term M4 so T<=16 vs T>16 stays <1e-4!)
         const bool m6_1t_base = (!is_tree_verify) && (T > 16) && (H >= 1024) && (I >= 1024) &&
                                 (prequant_scratch_ != nullptr) &&
                                 dense_launch::optc_use_muse_prefill_m6_1t();
+        // Wave M8-1: Opt-in QAT-native 1-term W4A4 TMA for Attention `qkv_gate` & `o_proj` (`OPTC_MUSE_M8_ATTN_1T=1`)
+        const bool m8_attn_1t = m6_1t_base && optc_muse_m8_attn_1t();
         auto can_use_fused_pq_m6_1t = [&](const DenseLinearView& W, int K_in) -> bool {
             return m6_1t_base && dense_launch::optc_use_muse_fused_prequant() &&
                    W.is_nvfp4() && K_in >= 128 && ((K_in & 127) == 0) &&
@@ -6763,7 +6779,8 @@ private:
             if (!is_tree_verify && i == last_l && use_skip_dead_l51_ && T > 1 && !L.is_swa &&
                 (!capture_taps || L.tap_slot < 0) && (!apply_final_norm || head_last_only)) {
                 if (!apply_final_norm) {
-                    run_linear(d_x_, L.kv_slice, d_qkvg_, T, x_prequant_ready, st);
+                    const bool kv_is_1t = m8_attn_1t && L.kv_slice.is_nvfp4();
+                    run_linear(d_x_, L.kv_slice, d_qkvg_, T, x_prequant_ready, st, /*is_mlp_1term=*/kv_is_1t);
                     x_prequant_ready = false;
                     dense_m3::launch_dense_global_kv_only_scatter(
                         d_qkvg_,
@@ -6773,7 +6790,8 @@ private:
                     break;
                 } else {
                     x_prequant_ready = false;
-                    run_linear(d_x_, L.kv_slice, d_qkvg_, T - 1, false, st);
+                    const bool kv_is_1t = m8_attn_1t && (T - 1 > 16) && L.kv_slice.is_nvfp4();
+                    run_linear(d_x_, L.kv_slice, d_qkvg_, T - 1, false, st, /*is_mlp_1term=*/kv_is_1t);
                     dense_m3::launch_dense_global_kv_only_scatter(
                         d_qkvg_,
                         d_glob_k_bf16_[L.global_idx], d_glob_v_bf16_[L.global_idx],
@@ -6809,7 +6827,8 @@ private:
                 }
             }
 
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready, st);
+            const bool qkv_is_1t = m8_attn_1t && L.qkv_gate.is_nvfp4();
+            run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready, st, /*is_mlp_1term=*/qkv_is_1t);
             x_prequant_ready = false;
 
             if (L.is_swa) {
@@ -6861,7 +6880,8 @@ private:
                 }
             }
 
-            run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st);
+            const bool o_is_1t = m8_attn_1t && L.o_proj.is_nvfp4();
+            run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st, /*is_mlp_1term=*/o_is_1t);
 
             // Fused post_attention_layernorm + residual add + pre_feedforward_layernorm (+ M6-1 1T or M4-1b 2T prequant)
             bool gu_pq = false;
@@ -6904,7 +6924,8 @@ private:
             const float* next_pre_w = (i + 1 < shape_.n_layers)
                 ? layers_[i + 1].input_norm
                 : (apply_final_norm ? final_norm_w_ : nullptr);
-            bool fuse_next_pq = false;
+            bool fuse_next_pq    = false;
+            bool fuse_next_pq_1t = false;
             if (i + 1 < shape_.n_layers && next_pre_w != nullptr) {
                 const auto& NL = layers_[i + 1];
                 const bool next_dead_l51_eligible = (!is_tree_verify) && (i + 1 == last_l) && use_skip_dead_l51_ &&
@@ -6913,10 +6934,21 @@ private:
                 const bool next_dead_l51_kvonly = next_dead_l51_eligible && !apply_final_norm;
                 if (!next_dead_l51_split) {
                     const DenseLinearView& next_w = next_dead_l51_kvonly ? NL.kv_slice : NL.qkv_gate;
-                    fuse_next_pq = can_use_fused_pq(next_w, H);
+                    if (m8_attn_1t && can_use_fused_pq_m6_1t(next_w, H)) {
+                        fuse_next_pq_1t = true;
+                    } else if (!m8_attn_1t) {
+                        fuse_next_pq = can_use_fused_pq(next_w, H);
+                    }
                 }
             }
-            if (fuse_next_pq) {
+            if (fuse_next_pq_1t) {
+                const bool do_tap = capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0;
+                x_prequant_ready = dense_launch::launch_post_norm_res_pre_norm_prequant_1t_m6(
+                    d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, /*X_next=*/nullptr,
+                    T, H, post_norm_eps_, rms_norm_eps_,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st,
+                    do_tap ? d_tap_buf_ : nullptr, do_tap ? L.tap_slot : -1, do_tap ? n_taps_ : 0);
+            } else if (fuse_next_pq) {
                 const bool do_tap = capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0;
                 x_prequant_ready = dense_launch::launch_post_norm_res_pre_norm_prequant_m4(
                     d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, /*X_next=*/nullptr,

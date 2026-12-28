@@ -7,7 +7,9 @@
 #include "exl3_mul1_gemm.cuh"
 #include "dflash2_drafter.cuh"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 
 namespace optc::fn_launch {
 
@@ -230,6 +232,596 @@ static inline kernels::exl3::Exl3MoeCsrDesc to_exl3_csr(const Exl3MoeCsrDescPod&
     return csr;
 }
 
+// ============================================================================
+// Wave F4 Runtime Env Toggles (paired A/B on RTX 5090, 0-bit exact parity!)
+//   - OPTC_FN_F4_ALL      (default 0): master opt-in for F4 MoE prefill levers
+//   - OPTC_FN_MOE_W2_WIN  (default 1): L2-hot <=16 MiB tile-windowed PREQUANT_A on MoE W2 (Wave N6 verified!)
+//   - OPTC_FN_MOE_W1_WIN  (default 0): 4-warp L2-hot <=15 MiB tile-windowed PREQUANT_A on MoE W1 (auto ON if X_q > WS!)
+//   - OPTC_FN_MOE_BM128   (default 0): wider BM=128 x BN=128 x BK=64 2-CTA/SM in-SMEM EXL3 MoE INT8-TC prefill
+// ============================================================================
+static inline bool fn_gemm_env_bool(const char* name, bool def_val) noexcept {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def_val;
+    return std::atoi(s) != 0;
+}
+
+static inline bool fn_f4_all_enabled() noexcept {
+    static const bool v = fn_gemm_env_bool("OPTC_FN_F4_ALL", false);
+    return v;
+}
+
+static inline bool fn_moe_w2_win_enabled() noexcept {
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_W2_WIN", fn_f4_all_enabled());
+    return v;
+}
+
+static inline bool fn_moe_w1_win_enabled() noexcept {
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_W1_WIN", fn_f4_all_enabled());
+    return v;
+}
+
+static inline bool fn_moe_bm128_enabled() noexcept {
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_BM128", fn_f4_all_enabled());
+    return v;
+}
+
+// Wave F4-1: 4-warp (128-thread, 16 warps/SM) L2-hot tile-windowed `input_had_i8` kernel.
+// Eliminates the 9-step binary search over `tok_offsets[0..U]` (reads `work[t_idx]` directly!) and
+// writes compact L2-resident `X_q_win[win_tiles * BM, K]` (<= 15 MiB << 96 MiB RTX 5090 L2!).
+// Strictly respects Dead-End #40 (single-bank 4-warp, NEVER 2-warp dual_win, NEVER 100 MiB unwindowed!).
+template <int BM>
+static __global__ __launch_bounds__(128)
+void fn_exl3_moe_input_had_i8_tile_win_kernel(
+    const __half*                          __restrict__ X,
+    kernels::exl3::Exl3ExpertWeights                    weights,
+    kernels::exl3::Exl3MoeCsrDesc                       csr,
+    const int32_t*                         __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    int8_t*                                __restrict__ X_q_win,
+    float*                                 __restrict__ row_scales,
+    const int                                           tile_beg,
+    const int                                           K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    constexpr int kCtasPerTile = BM / 4;
+
+    pdl_wait();
+    const int local_t = static_cast<int>(blockIdx.x) / kCtasPerTile;
+    const int t_idx   = tile_beg + local_t;
+    if (t_idx >= *d_total_tiles) {
+        pdl_trigger();
+        return;
+    }
+
+    const MoeTileWork tw = work[t_idx];
+    const int p_start = csr.tok_offsets[0];
+    const int off0    = csr.tok_offsets[tw.u];
+    const int off1    = csr.tok_offsets[tw.u + 1];
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int r       = (static_cast<int>(blockIdx.x) % kCtasPerTile) * 4 + warp;
+    const int p       = off0 + tw.m_off + r;
+    if (p >= off1) {
+        pdl_trigger();
+        return;
+    }
+
+    extern __shared__ half s_xh_dyn[];
+    half* const sh_w = s_xh_dyn + static_cast<size_t>(warp) * K;
+    const uint4* const sh_u4 = reinterpret_cast<const uint4*>(sh_w);
+
+    const int e       = csr.active_exp[tw.u];
+    const int n_ch    = K >> 7;
+    const int k_u4    = K >> 3;
+    const int local_p = p - p_start;
+    const half* const suh_e = get_expert_suh(weights, e, K);
+    const int tok = (csr.tok_ids != nullptr) ? csr.tok_ids[p] : p;
+    const half* const x_row = X + static_cast<size_t>(tok) * K;
+
+    half2 hmax_v = __float2half2_rn(0.0f);
+    for (int ch = 0; ch < n_ch; ++ch) {
+        float v0, v1, v2, v3;
+        load4_f32(x_row + ch * 128, lane, v0, v1, v2, v3);
+        if (suh_e != nullptr) {
+            float s0, s1, s2, s3;
+            load4_f32(suh_e + ch * 128, lane, s0, s1, s2, s3);
+            v0 *= s0; v1 *= s1; v2 *= s2; v3 *= s3;
+        }
+        had_128_warp_f32(v0, v1, v2, v3, lane, kHad128Scale);
+        const half2 h01 = __floats2half2_rn(v0, v1);
+        const half2 h23 = __floats2half2_rn(v2, v3);
+        hmax_v = __hmax2(hmax_v, __habs2(h01));
+        hmax_v = __hmax2(hmax_v, __habs2(h23));
+        uint2 raw2;
+        raw2.x = *reinterpret_cast<const uint32_t*>(&h01);
+        raw2.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(sh_w + ch * 128)[lane] = raw2;
+    }
+    float am = fmaxf(__low2float(hmax_v), __high2float(hmax_v));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    __syncwarp();
+
+    if (lane == 0) row_scales[local_p] = am * (1.0f / 127.0f);
+    const float inv_sc = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    const int dst_row = local_t * BM + r;
+    uint2* const dst = reinterpret_cast<uint2*>(X_q_win + static_cast<size_t>(dst_row) * K);
+    for (int c = lane; c < k_u4; c += 32) {
+        const uint4 raw = sh_u4[c];
+        uint2 q2;
+        q2.x = quant4_h2_to_i8_u32(raw.x, raw.y, inv_sc, true);
+        q2.y = quant4_h2_to_i8_u32(raw.z, raw.w, inv_sc, true);
+        dst[c] = q2;
+    }
+    pdl_trigger();
+}
+
+// Wave F4-1b: L2-hot tile-windowed W2 quantizer for `BM=128` (16 CTAs/tile, 8 rows/CTA, 1-pass with `in_row_amax`!)
+static __global__ __launch_bounds__(256)
+void fn_exl3_moe_quant_tile_win_bm128_kernel(
+    const __half*                          __restrict__ X_had,
+    kernels::exl3::Exl3MoeCsrDesc                       csr,
+    const int32_t*                         __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    const float*                           __restrict__ in_row_amax,
+    int8_t*                                __restrict__ X_q_win,
+    float*                                 __restrict__ row_scales,
+    const int                                           tile_beg,
+    const int                                           K
+) {
+    using namespace kernels::exl3::detail;
+    pdl_wait();
+    const int local_t = static_cast<int>(blockIdx.x) >> 4; // 16 CTAs per BM=128 tile (8 rows/CTA)
+    const int t_idx   = tile_beg + local_t;
+    if (t_idx >= *d_total_tiles) {
+        pdl_trigger();
+        return;
+    }
+    const MoeTileWork tw = work[t_idx];
+    const int p_start = csr.tok_offsets[0];
+    const int off0    = csr.tok_offsets[tw.u];
+    const int off1    = csr.tok_offsets[tw.u + 1];
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int r       = (static_cast<int>(blockIdx.x) & 15) * 8 + warp;
+    const int p       = off0 + tw.m_off + r;
+    if (p >= off1) {
+        pdl_trigger();
+        return;
+    }
+
+    const int local_p = p - p_start;
+    const int k_u4    = K >> 3;
+    const uint4* const src = reinterpret_cast<const uint4*>(X_had + static_cast<size_t>(p) * K);
+
+    float am = 0.0f;
+    if (in_row_amax != nullptr) {
+        am = in_row_amax[local_p];
+    } else {
+        half2 hmax_v = __float2half2_rn(0.0f);
+        for (int c = lane; c < k_u4; c += 32) {
+            const uint4 raw = src[c];
+            hmax_v = __hmax2(hmax_v, __habs2(*reinterpret_cast<const half2*>(&raw.x)));
+            hmax_v = __hmax2(hmax_v, __habs2(*reinterpret_cast<const half2*>(&raw.y)));
+            hmax_v = __hmax2(hmax_v, __habs2(*reinterpret_cast<const half2*>(&raw.z)));
+            hmax_v = __hmax2(hmax_v, __habs2(*reinterpret_cast<const half2*>(&raw.w)));
+        }
+        am = fmaxf(__low2float(hmax_v), __high2float(hmax_v));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    }
+
+    if (lane == 0) row_scales[local_p] = am * (1.0f / 127.0f);
+    const float inv_sc = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    const int dst_row = local_t * 128 + r;
+    uint2* const dst = reinterpret_cast<uint2*>(X_q_win + static_cast<size_t>(dst_row) * K);
+    for (int c = lane; c < k_u4; c += 32) {
+        const uint4 raw = src[c];
+        uint2 q2;
+        q2.x = quant4_h2_to_i8_u32(raw.x, raw.y, inv_sc, true);
+        q2.y = quant4_h2_to_i8_u32(raw.z, raw.w, inv_sc, true);
+        dst[c] = q2;
+    }
+    pdl_trigger();
+}
+
+// Wave F4-2: Wider `BM=128 x BN=128 x BK=64` In-SMEM EXL3 MoE INT8-TC Kernel (`36..42 KiB <= 48 KiB`, 0 B spills!).
+// Halves EXL3 trellis HBM reads + dequant ALU on hot experts (T=2048 Zipf) and across ALL 512 experts at T=4096!
+// Race-free 2-stage A/B/packed pipeline: `packed[cur]` issued before MMA, `A[cur]` issued after `__syncthreads()`.
+template <int BITS_X2, bool POST_HAD, bool FUSE_SWIGLU>
+static __global__ __launch_bounds__(256, 2)
+void fn_exl3_moe_csr_i8tc_bm128_kernel(
+    const int8_t*                          __restrict__ X_q_win,      // [win_tiles * 128, K] int8
+    const float*                           __restrict__ row_scales,   // [slots]
+    kernels::exl3::Exl3ExpertWeights                    weights,
+    kernels::exl3::Exl3MoeCsrDesc                       csr,
+    const int32_t*                         __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    __half*                                __restrict__ Y,
+    const int                                           K,
+    const int                                           N,
+    const int                                           tile_beg,
+    const kernels::exl3::detail::Exl3PostHadDesc        post_had,
+    float*                                 __restrict__ out_row_amax
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    static_assert(BITS_X2 <= 10, "fn_i8tc_bm128 is gated to bits_x2 <= 10");
+    constexpr int BM = 128, BN = 128, BK = 64;
+    constexpr int WM = 64, WN = 32;
+    constexpr int MT = 4, NT = 4;
+    constexpr int EP_STRIDE = 132;
+    constexpr int kTileU16  = 8 * BITS_X2;
+    constexpr int kTileU32  = 4 * BITS_X2;
+    constexpr int kWarpU4   = 4 * BITS_X2;
+
+    pdl_wait();
+
+    const int local_t = static_cast<int>(blockIdx.y);
+    const int t_idx   = tile_beg + local_t;
+    if (t_idx >= *d_total_tiles) {
+        pdl_trigger();
+        return;
+    }
+    const MoeTileWork tw = work[t_idx];
+    const int nb    = static_cast<int>(blockIdx.x);
+    const int u     = tw.u;
+    const int m_off = tw.m_off;
+
+    const int p_start = csr.tok_offsets[0];
+    const int off0    = csr.tok_offsets[u];
+    const int off1    = csr.tok_offsets[u + 1];
+    const int m_u     = off1 - off0;
+    if (m_off >= m_u) {
+        pdl_trigger();
+        return;
+    }
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int wm     = warp >> 2; // 0..1 (64 rows/warp)
+    const int wn     = warp & 3;  // 0..3 (32 cols/warp)
+    const int k_sl   = warp & 3;  // 0..3
+    const int n_half = warp >> 2; // 0..1
+
+    const int e        = csr.active_exp[u];
+    const int n_tiles  = N >> 4;
+    const int k_slices = K >> 4;
+    const int KT       = K / BK;
+    const size_t default_stride_u16 = static_cast<size_t>(k_slices) * n_tiles * kTileU16;
+    const uint16_t* const trellis_e = get_expert_trellis(weights, e, default_stride_u16);
+
+    union alignas(64) ShMem {
+        struct {
+            int8_t A[2][BM * BK];         // 16,384 B (2-stage!)
+            int8_t B[2][BN * BK];         // 16,384 B (2-stage!)
+            uint4  packed[2][8][kWarpU4]; //  4,096..10,240 B (36..42 KiB <= 48 KiB!)
+        } k;
+        int32_t ep[32][EP_STRIDE];        // 16,896 B (4 passes x 32 rows)
+    };
+    __shared__ ShMem sh;
+
+    const uint32_t sA_base = smem_u32(sh.k.A[0]);
+    const uint32_t sB_base = smem_u32(sh.k.B[0]);
+
+    const int lrow    = lane & 15;
+    const int lchunk  = lane >> 4;
+    const int sw_lrow = (lrow >> 1) & 3;
+    const uint32_t sA_rd0 = sA_base + static_cast<uint32_t>((wm * WM + lrow) * BK + (lchunk ^ sw_lrow) * 16);
+    const uint32_t sB_rd0 = sB_base + static_cast<uint32_t>((wn * WN + lrow) * BK + (lchunk ^ sw_lrow) * 16);
+
+    const DqLaneMeta<BITS_X2> dq_meta(lane);
+    const int slice_stride_u4 = n_tiles * BITS_X2;
+    const uint4* const g_trellis_base = reinterpret_cast<const uint4*>(
+        trellis_e + (static_cast<size_t>(k_sl) * n_tiles + nb * 8 + n_half * 4) * kTileU16
+    );
+
+    const int a_row0 = tid >> 2;
+    const int a_row1 = a_row0 + 64;
+    const int a_grp  = tid & 3;
+    const int a_sw   = a_grp ^ ((a_row0 >> 1) & 3);
+    const uint32_t sA_wr0 = sA_base + static_cast<uint32_t>(a_row0 * BK + a_sw * 16);
+
+    const int col0  = lane >> 2;
+    const int u16_0 = lane & 3;
+    const int u16_1 = u16_0 + 4;
+    const int b_sw  = k_sl ^ ((col0 >> 1) & 3);
+
+    const int cur_m        = min(BM, m_u - m_off);
+    const int p_base       = off0 + m_off;
+    const int local_p_base = p_base - p_start;
+    const bool valid_a0    = (a_row0 < cur_m);
+    const bool valid_a1    = (a_row1 < cur_m);
+
+    const int8_t* const gAq_row0 = valid_a0
+        ? (X_q_win + static_cast<size_t>(local_t * BM + a_row0) * K + a_grp * 16) : nullptr;
+    const int8_t* const gAq_row1 = valid_a1
+        ? (X_q_win + static_cast<size_t>(local_t * BM + a_row1) * K + a_grp * 16) : nullptr;
+
+    auto issue_a = [&](int st, int kt_idx) {
+        const uint32_t dst_st = sA_wr0 + static_cast<uint32_t>(st * (BM * BK));
+        cp_async_cg_16_u32(dst_st,         gAq_row0 + kt_idx * BK, valid_a0);
+        cp_async_cg_16_u32(dst_st + 4096u, gAq_row1 + kt_idx * BK, valid_a1);
+    };
+    auto issue_packed = [&](int st, int kt_idx) {
+        const uint4* src = g_trellis_base + static_cast<size_t>(kt_idx * 4) * slice_stride_u4;
+        uint4* dst = sh.k.packed[st][warp];
+        #pragma unroll
+        for (int idx = lane; idx < kWarpU4; idx += 32) {
+            cp_async_cg_16_l2_256b(dst + idx, src + idx);
+        }
+    };
+
+    auto dequant_b_range = [&](int sb_idx, int ni_beg, int ni_end) {
+        const uint32_t* pk = reinterpret_cast<const uint32_t*>(sh.k.packed[sb_idx][warp]);
+        int8_t* sB_st = sh.k.B[sb_idx];
+        #pragma unroll 1
+        for (int ni = ni_beg; ni < ni_end; ++ni) {
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            dq_extract_w8<BITS_X2>(pk + ni * kTileU32, dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
+            const uint32_t p01 = decode_mul1_i8_pair_u16(w0, w1);
+            const uint32_t p23 = decode_mul1_i8_pair_u16(w2, w3);
+            const uint32_t p45 = decode_mul1_i8_pair_u16(w4, w5);
+            const uint32_t p67 = decode_mul1_i8_pair_u16(w6, w7);
+            const int rn0 = (n_half * 4 + ni) * 16 + col0;
+            const int rn1 = rn0 + 8;
+            uint16_t* d0 = reinterpret_cast<uint16_t*>(sB_st + rn0 * BK + b_sw * 16);
+            uint16_t* d1 = reinterpret_cast<uint16_t*>(sB_st + rn1 * BK + b_sw * 16);
+            d0[u16_0] = static_cast<uint16_t>(p01);
+            d0[u16_1] = static_cast<uint16_t>(p23);
+            d1[u16_0] = static_cast<uint16_t>(p45);
+            d1[u16_1] = static_cast<uint16_t>(p67);
+        }
+    };
+    auto dequant_b = [&](int sb_idx) { dequant_b_range(sb_idx, 0, 4); };
+
+    int32_t acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0;
+
+    // Prologue: stage 0 & stage 1 (A + packed)
+    issue_a(0, 0);
+    issue_packed(0, 0);
+    cp_async_commit();
+    if (KT > 1) {
+        issue_a(1, 1);
+        issue_packed(1, 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+    } else {
+        cp_async_wait<0>();
+    }
+    __syncwarp();
+    dequant_b(0);
+    __syncthreads();
+
+    const bool warp_has_m0 = (wm * WM      < cur_m);
+    const bool warp_has_m1 = (wm * WM + 16 < cur_m);
+    const bool warp_has_m2 = (wm * WM + 32 < cur_m);
+    const bool warp_has_m3 = (wm * WM + 48 < cur_m);
+
+    for (int kt = 0; kt < KT; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        const uint32_t st_a_off = static_cast<uint32_t>(cur * (BM * BK));
+        const uint32_t st_b_off = static_cast<uint32_t>(cur * (BN * BK));
+
+        // 1) packed[cur] is already dead after previous __syncthreads(); issue packed[kt+2] now!
+        if (kt + 2 < KT) {
+            issue_packed(cur, kt + 2);
+            cp_async_commit();
+            cp_async_wait<1>(); // Completes {packed[kt+1], A[kt+1]}, leaving packed[kt+2] in flight!
+            __syncwarp();
+        } else if (kt + 1 < KT) {
+            cp_async_wait<0>();
+            __syncwarp();
+        }
+
+        // 2) Interleave pure INT8-TC MMA with kt+1 B-dequant
+        if (warp_has_m0) {
+            uint32_t af[4];
+            uint32_t bf[NT][2];
+            auto load_b = [&](uint32_t b_base) {
+                uint32_t ra[4], rb[4];
+                ldmatrix_x4_u32(ra, b_base + st_b_off);
+                ldmatrix_x4_u32(rb, b_base + 16u * BK + st_b_off);
+                bf[0][0] = ra[0]; bf[0][1] = ra[2];
+                bf[1][0] = ra[1]; bf[1][1] = ra[3];
+                bf[2][0] = rb[0]; bf[2][1] = rb[2];
+                bf[3][0] = rb[1]; bf[3][1] = rb[3];
+            };
+            auto mma_m4 = [&](uint32_t a_base) {
+                ldmatrix_x4_u32(af, a_base);
+                #pragma unroll
+                for (int j = 0; j < NT; ++j) mma_s8_m16n8k32_s32(acc[0][j], af, bf[j]);
+                if (warp_has_m1) {
+                    ldmatrix_x4_u32(af, a_base + 1024u);
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) mma_s8_m16n8k32_s32(acc[1][j], af, bf[j]);
+                }
+                if (warp_has_m2) {
+                    ldmatrix_x4_u32(af, a_base + 2048u);
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) mma_s8_m16n8k32_s32(acc[2][j], af, bf[j]);
+                }
+                if (warp_has_m3) {
+                    ldmatrix_x4_u32(af, a_base + 3072u);
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) mma_s8_m16n8k32_s32(acc[3][j], af, bf[j]);
+                }
+            };
+
+            load_b(sB_rd0);
+            mma_m4(sA_rd0 + st_a_off);
+            if (kt + 1 < KT) dequant_b_range(nxt, 0, 2);
+
+            load_b(sB_rd0 ^ 32u);
+            mma_m4((sA_rd0 ^ 32u) + st_a_off);
+            if (kt + 1 < KT) dequant_b_range(nxt, 2, 4);
+        } else if (kt + 1 < KT) {
+            dequant_b(nxt);
+        }
+
+        if (kt + 1 < KT) {
+            __syncthreads(); // All warps finished reading A[cur] & writing B[nxt]!
+            if (kt + 2 < KT) {
+                issue_a(cur, kt + 2);
+                cp_async_commit();
+            }
+        }
+    }
+
+    cp_async_wait<0>();
+    pdl_trigger();
+    __syncthreads();
+
+    const half* const svh_e = get_expert_svh(weights, e, N);
+    float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
+    if (svh_e != nullptr) load4_f32(svh_e + nb * 128, lane, sv0, sv1, sv2, sv3);
+    const half* next_suh_e = nullptr;
+    float ns0 = 1.0f, ns1 = 1.0f, ns2 = 1.0f, ns3 = 1.0f;
+    if constexpr (POST_HAD) {
+        if (post_had.enabled) {
+            if (post_had.suh_ptrs != nullptr)      next_suh_e = post_had.suh_ptrs[e];
+            else if (post_had.suh_base != nullptr) next_suh_e = post_had.suh_base + static_cast<size_t>(e) * N;
+            if (next_suh_e != nullptr) load4_f32(next_suh_e + nb * 128, lane, ns0, ns1, ns2, ns3);
+        }
+    }
+    const int32_t* const out_row_ids_ptr = csr.out_row_ids;
+    constexpr float kI8HadScale = kMul1Int8Scale * kHad128Scale;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // 4-pass epilogue (32 rows/pass in 16.5 KB union SMEM, 0-bit identical to i8tc_bm64!)
+    #pragma unroll
+    for (int i = 0; i < MT; ++i) {
+        if (i > 0) {
+            if (i * 16 >= cur_m) break;
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int col = wn * WN + j * 8 + t * 2;
+            const int r0  = wm * 16 + g;
+            const int r1  = r0 + 8;
+            *reinterpret_cast<int2*>(&sh.ep[r0][col]) = make_int2(acc[i][j][0], acc[i][j][1]);
+            *reinterpret_cast<int2*>(&sh.ep[r1][col]) = make_int2(acc[i][j][2], acc[i][j][3]);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int rr_raw = 0; rr_raw < 4; ++rr_raw) {
+            const int rr   = (out_row_amax != nullptr) ? ((rr_raw + (nb & 3)) & 3) : rr_raw;
+            const int r_ep = warp + rr * 8;
+            const int r    = (r_ep < 16) ? (i * 16 + r_ep) : (64 + i * 16 + (r_ep - 16));
+            if (r >= cur_m) continue;
+            const int4 vi = reinterpret_cast<const int4*>(sh.ep[r_ep])[lane];
+            float4 vf = make_float4(
+                static_cast<float>(vi.x), static_cast<float>(vi.y),
+                static_cast<float>(vi.z), static_cast<float>(vi.w));
+            const float sc = row_scales[local_p_base + r] * kI8HadScale;
+            had_128_warp_f32(vf.x, vf.y, vf.z, vf.w, lane, sc);
+            if (svh_e != nullptr) {
+                vf.x *= sv0; vf.y *= sv1; vf.z *= sv2; vf.w *= sv3;
+            }
+            const int p_slot  = p_base + r;
+            const int out_row = (out_row_ids_ptr != nullptr) ? out_row_ids_ptr[p_slot] : p_slot;
+            if constexpr (FUSE_SWIGLU) {
+                float g0, g1, g2, g3;
+                load4_f32(Y + static_cast<size_t>(out_row) * N + nb * 128, lane, g0, g1, g2, g3);
+                const float u0 = __half2float(__float2half_rn(vf.x));
+                const float u1 = __half2float(__float2half_rn(vf.y));
+                const float u2 = __half2float(__float2half_rn(vf.z));
+                const float u3 = __half2float(__float2half_rn(vf.w));
+                vf.x = (g0 / (1.0f + __expf(-g0))) * u0;
+                vf.y = (g1 / (1.0f + __expf(-g1))) * u1;
+                vf.z = (g2 / (1.0f + __expf(-g2))) * u2;
+                vf.w = (g3 / (1.0f + __expf(-g3))) * u3;
+            }
+            if constexpr (POST_HAD) {
+                if (post_had.enabled) {
+                    vf.x = __half2float(__float2half_rn(vf.x));
+                    vf.y = __half2float(__float2half_rn(vf.y));
+                    vf.z = __half2float(__float2half_rn(vf.z));
+                    vf.w = __half2float(__float2half_rn(vf.w));
+                    if (next_suh_e != nullptr) {
+                        vf.x *= ns0; vf.y *= ns1; vf.z *= ns2; vf.w *= ns3;
+                    }
+                    had_128_warp_f32(vf.x, vf.y, vf.z, vf.w, lane, kHad128Scale);
+                }
+            }
+            if (out_row_amax != nullptr) {
+                const half2 h01 = __floats2half2_rn(vf.x, vf.y);
+                const half2 h23 = __floats2half2_rn(vf.z, vf.w);
+                const half2 hm  = __hmax2(__habs2(h01), __habs2(h23));
+                float am = fmaxf(__low2float(hm), __high2float(hm));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                if (lane == 0 && am > 0.0f) {
+                    atomicMax(reinterpret_cast<int*>(&out_row_amax[local_p_base + r]), __float_as_int(am));
+                }
+            }
+            store4_from_f32(Y + static_cast<size_t>(out_row) * N + nb * 128, lane, vf.x, vf.y, vf.z, vf.w);
+        }
+    }
+}
+
+static inline cudaError_t launch_fn_moe_i8tc_bm128(
+    const int8_t* X_q_win, const float* row_scales,
+    const kernels::exl3::Exl3ExpertWeights& weights,
+    const kernels::exl3::Exl3MoeCsrDesc& csr,
+    const int32_t* d_total_tiles, const kernels::exl3::detail::MoeTileWork* d_work,
+    __half* Y, int K, int N, int bits_x2, int grid_tiles, int tile_beg,
+    const kernels::exl3::detail::Exl3PostHadDesc& post_had,
+    float* out_row_amax, bool fuse_swiglu, bool enable_pdl, cudaStream_t stream
+) {
+    const int n_chunks = N >> 7;
+    const dim3 grid(n_chunks, grid_tiles, 1);
+    auto dispatch_ph_sw = [&](auto ph_tag, auto sw_tag) -> cudaError_t {
+        constexpr bool PH = decltype(ph_tag)::value;
+        constexpr bool SW = decltype(sw_tag)::value;
+        return kernels::exl3::detail::dispatch_bits_x2(bits_x2, [&](auto btag) -> cudaError_t {
+            constexpr int BX2 = decltype(btag)::value;
+            if constexpr (BX2 <= 10) {
+                auto kfn = fn_exl3_moe_csr_i8tc_bm128_kernel<BX2, PH, SW>;
+                static bool carveout_done = false;
+                if (!carveout_done) {
+                    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                        cap_st == cudaStreamCaptureStatusNone) {
+                        cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared);
+                        carveout_done = true;
+                    }
+                }
+                return kernels::exl3::detail::launch_exl3_kernel(
+                    enable_pdl, grid, dim3(256), 0, stream,
+                    kfn, X_q_win, row_scales, weights, csr, d_total_tiles, d_work, Y,
+                    K, N, tile_beg, post_had, out_row_amax);
+            }
+            return cudaErrorInvalidValue;
+        });
+    };
+    if (post_had.enabled && fuse_swiglu) return dispatch_ph_sw(std::true_type{},  std::true_type{});
+    if (post_had.enabled)                return dispatch_ph_sw(std::true_type{},  std::false_type{});
+    if (fuse_swiglu)                     return dispatch_ph_sw(std::false_type{}, std::true_type{});
+    return                                      dispatch_ph_sw(std::false_type{}, std::false_type{});
+}
+
 } // namespace
 
 // ============================================================================
@@ -292,6 +884,169 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
     const auto c = to_exl3_csr(csr);
     kernels::exl3::Exl3ExpertWeights dn{};
     if (ew_down_next != nullptr) dn = to_exl3_ew(*ew_down_next);
+
+    // Wave F4 MoE W1 Prefill Fast Paths (`max_slots >= 2048`, `bits_x2 <= 10`, `K % 128 == 0`, `I % 128 == 0`):
+    //   1) `OPTC_FN_MOE_BM128=1` (or `OPTC_FN_F4_ALL=1`): Wider `BM=128 x BN=128 x BK=64` + 4-warp L2-hot <=15 MiB windows!
+    //   2) `OPTC_FN_MOE_W1_WIN=1` OR when unwindowed `X_q` exceeds `ws_bytes` (e.g. T=4096 inside 64 MiB WS!):
+    //      4-warp L2-hot <=15 MiB tile-windowed `BM=64` (keeps INT8-TC active at T=4096 with 0 B extra WS!).
+    const auto& ctrl = kernels::exl3::dispatch_control();
+    const bool enable_pdl = (ctrl.enable_pdl != 0);
+    const int  tc_mode    = ctrl.moe_prefill_tc_mode;
+    const bool use_rows8  = (max_slots <= c.max_active * 4);
+    const bool tc_elig    = (tc_mode != 0) &&
+                            ((tc_mode == 1) || (tc_mode < 0 && !use_rows8 && max_slots >= 2048));
+    if (tc_elig && bits_x2 <= 10 && ws != nullptr && ws_bytes > 0 &&
+        c.max_active > 0 && max_slots > 0 && K > 0 && I > 0 &&
+        (K & 127) == 0 && (I & 127) == 0 && kernels::exl3::is_supported_bits_x2(bits_x2)) {
+        const uintptr_t raw     = reinterpret_cast<uintptr_t>(ws);
+        const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
+        const size_t    pad     = static_cast<size_t>(aligned - raw);
+        const size_t    ws_rem  = (pad < ws_bytes) ? (ws_bytes - pad) : 0ULL;
+        uint8_t*        ws_base = (pad < ws_bytes) ? reinterpret_cast<uint8_t*>(aligned) : nullptr;
+        const size_t    i8_smem = 4ULL * static_cast<size_t>(K) * sizeof(half);
+
+        if (ws_base != nullptr && i8_smem <= 49152ULL) {
+            kernels::exl3::detail::Exl3PostHadDesc post_had{};
+            if (ew_down_next != nullptr) {
+                post_had.suh_base = dn.suh_base;
+                post_had.suh_ptrs = dn.suh_ptrs;
+                post_had.enabled  = 1;
+            }
+            const auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+
+            if (fn_moe_bm128_enabled()) {
+                constexpr int kBM = 128;
+                const int max_tiles   = c.max_active + (max_slots / kBM);
+                const size_t wl_bytes = align256(16ULL + static_cast<size_t>(max_tiles) * sizeof(kernels::exl3::detail::MoeTileWork));
+                const size_t sc_bytes = align256(static_cast<size_t>(max_slots) * sizeof(float));
+                const size_t overhead = wl_bytes + sc_bytes;
+                const size_t tile_xq  = static_cast<size_t>(kBM) * static_cast<size_t>(K);
+                const int    ws_wt    = (ws_rem > overhead + tile_xq) ? static_cast<int>((ws_rem - overhead) / tile_xq) : 0;
+                const int    l2_wt    = (std::max)(1, static_cast<int>((15ULL << 20) / tile_xq)); // <= 15 MiB L2-hot!
+                const int    win_wt   = (std::min)(max_tiles, (std::min)(ws_wt, l2_wt));
+                if (win_wt >= 8) {
+                    int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws_base);
+                    auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(ws_base + 16ULL);
+                    float*   scale_buf     = reinterpret_cast<float*>(ws_base + wl_bytes);
+                    int8_t*  x_q_win       = reinterpret_cast<int8_t*>(ws_base + overhead);
+
+                    cudaError_t ew = kernels::exl3::detail::launch_exl3_kernel(
+                        enable_pdl, dim3(1), dim3(512), 0, stream,
+                        kernels::exl3::detail::build_moe_tile_worklist_kernel<kBM>,
+                        c, d_total_tiles, d_work, max_tiles, out_row_amax,
+                        static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+                    if (ew != cudaSuccess) return ew;
+
+                    for (int tb = 0; tb < max_tiles; tb += win_wt) {
+                        const int cur_wt = (std::min)(win_wt, max_tiles - tb);
+                        const dim3 hgrid(cur_wt * (kBM / 4));
+                        cudaError_t eq1 = kernels::exl3::detail::launch_exl3_kernel(
+                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM>,
+                            X, g, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        if (eq1 != cudaSuccess) return eq1;
+
+                        cudaError_t eg1 = launch_fn_moe_i8tc_bm128(
+                            x_q_win, scale_buf, g, c, d_total_tiles, d_work, Y_act,
+                            K, I, bits_x2, cur_wt, tb, kernels::exl3::detail::Exl3PostHadDesc{},
+                            nullptr, /*fuse_swiglu=*/false, enable_pdl, stream);
+                        if (eg1 != cudaSuccess) return eg1;
+
+                        cudaError_t eq2 = kernels::exl3::detail::launch_exl3_kernel(
+                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM>,
+                            X, u, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        if (eq2 != cudaSuccess) return eq2;
+
+                        cudaError_t eg2 = launch_fn_moe_i8tc_bm128(
+                            x_q_win, scale_buf, u, c, d_total_tiles, d_work, Y_act,
+                            K, I, bits_x2, cur_wt, tb, post_had,
+                            out_row_amax, /*fuse_swiglu=*/true, enable_pdl, stream);
+                        if (eg2 != cudaSuccess) return eg2;
+                    }
+                    return cudaSuccess;
+                }
+            }
+
+            // BM=64 L2-hot <=15 MiB tile-windowed W1 (when explicitly toggled OR when X_q overflows 64 MiB WS at T=4096!)
+            constexpr int kBM64 = 64;
+            const int    max_tiles64 = c.max_active + (max_slots / kBM64);
+            const size_t wl64_bytes  = align256(16ULL + static_cast<size_t>(max_tiles64) * sizeof(kernels::exl3::detail::MoeTileWork));
+            const size_t sc64_bytes  = align256(static_cast<size_t>(max_slots) * sizeof(float));
+            const size_t xq_full_b   = align256(static_cast<size_t>(max_slots) * static_cast<size_t>(K));
+            const bool   need_win64  = fn_moe_w1_win_enabled() || (ws_rem < xq_full_b + sc64_bytes + wl64_bytes);
+            if (need_win64) {
+                const size_t overhead = wl64_bytes + sc64_bytes;
+                const size_t tile_xq  = static_cast<size_t>(kBM64) * static_cast<size_t>(K);
+                const int    ws_wt    = (ws_rem > overhead + tile_xq) ? static_cast<int>((ws_rem - overhead) / tile_xq) : 0;
+                const int    l2_wt    = (std::max)(1, static_cast<int>((15ULL << 20) / tile_xq)); // <= 15 MiB L2-hot!
+                const int    win_wt   = (std::min)(max_tiles64, (std::min)(ws_wt, l2_wt));
+                if (win_wt >= 16) {
+                    int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws_base);
+                    auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(ws_base + 16ULL);
+                    float*   scale_buf     = reinterpret_cast<float*>(ws_base + wl64_bytes);
+                    int8_t*  x_q_win       = reinterpret_cast<int8_t*>(ws_base + overhead);
+                    const int n_chunks     = I >> 7;
+
+                    cudaError_t ew = kernels::exl3::detail::launch_exl3_kernel(
+                        enable_pdl, dim3(1), dim3(512), 0, stream,
+                        kernels::exl3::detail::build_moe_tile_worklist_kernel<kBM64>,
+                        c, d_total_tiles, d_work, max_tiles64, out_row_amax,
+                        static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+                    if (ew != cudaSuccess) return ew;
+
+                    auto launch_bm64 = [&](auto ph_tag, auto sw_tag,
+                                           const kernels::exl3::Exl3ExpertWeights& w_use,
+                                           const kernels::exl3::detail::Exl3PostHadDesc& ph_use,
+                                           float* amax_use, int cur_wt, int tb) -> cudaError_t {
+                        constexpr bool PH = decltype(ph_tag)::value;
+                        constexpr bool SW = decltype(sw_tag)::value;
+                        return kernels::exl3::detail::dispatch_bits_x2(bits_x2, [&](auto btag) -> cudaError_t {
+                            constexpr int BX2 = decltype(btag)::value;
+                            if constexpr (BX2 <= 10) {
+                                auto kfn = kernels::exl3::detail::exl3_mul1_moe_csr_i8tc_bm64_kernel<BX2, true, PH, __half, SW>;
+                                return kernels::exl3::detail::launch_exl3_kernel(
+                                    enable_pdl, dim3(n_chunks, cur_wt, 1), dim3(256), 0, stream,
+                                    kfn, x_q_win, nullptr, scale_buf, nullptr, w_use, c,
+                                    d_total_tiles, d_work, Y_act, K, I, tb,
+                                    kernels::exl3::Exl3Epilogue::NONE, 16.0f, 1.0f / 16.0f,
+                                    ph_use, amax_use, nullptr);
+                            }
+                            return cudaErrorInvalidValue;
+                        });
+                    };
+
+                    for (int tb = 0; tb < max_tiles64; tb += win_wt) {
+                        const int cur_wt = (std::min)(win_wt, max_tiles64 - tb);
+                        const dim3 hgrid(cur_wt * (kBM64 / 4));
+                        cudaError_t eq1 = kernels::exl3::detail::launch_exl3_kernel(
+                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+                            X, g, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        if (eq1 != cudaSuccess) return eq1;
+
+                        cudaError_t eg1 = launch_bm64(
+                            std::false_type{}, std::false_type{}, g,
+                            kernels::exl3::detail::Exl3PostHadDesc{}, nullptr, cur_wt, tb);
+                        if (eg1 != cudaSuccess) return eg1;
+
+                        cudaError_t eq2 = kernels::exl3::detail::launch_exl3_kernel(
+                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+                            X, u, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        if (eq2 != cudaSuccess) return eq2;
+
+                        cudaError_t eg2 = post_had.enabled
+                            ? launch_bm64(std::true_type{},  std::true_type{}, u, post_had, out_row_amax, cur_wt, tb)
+                            : launch_bm64(std::false_type{}, std::true_type{}, u, kernels::exl3::detail::Exl3PostHadDesc{}, out_row_amax, cur_wt, tb);
+                        if (eg2 != cudaSuccess) return eg2;
+                    }
+                    return cudaSuccess;
+                }
+            }
+        }
+    }
+
     return kernels::exl3::exl3_mul1_moe_csr_gate_up_swiglu<__half, __half>(
         X, g, u, c, Y_act, max_slots, K, I, bits_x2, ws, ws_bytes, stream,
         ew_down_next != nullptr ? &dn : nullptr, out_row_amax);
@@ -305,10 +1060,72 @@ cudaError_t exl3_moe_csr_gemm_f16(
 ) {
     const auto w = to_exl3_ew(ew);
     const auto c = to_exl3_csr(csr);
+
+    // Wave F4-2: Wider `BM=128` L2-hot tile-windowed W2 (`down_proj`) when `OPTC_FN_MOE_BM128=1`!
+    const auto& ctrl = kernels::exl3::dispatch_control();
+    const bool enable_pdl = (ctrl.enable_pdl != 0);
+    const int  tc_mode    = ctrl.moe_prefill_tc_mode;
+    const bool use_rows8  = (max_slots <= c.max_active * 4);
+    const bool tc_elig    = (tc_mode != 0) &&
+                            ((tc_mode == 1) || (tc_mode < 0 && !use_rows8 && max_slots >= 2048));
+    if (fn_moe_bm128_enabled() && tc_elig && x_is_pre_rotated && bits_x2 <= 10 &&
+        ws != nullptr && ws_bytes > 0 && c.max_active > 0 && max_slots > 0 &&
+        K > 0 && N > 0 && (K & 127) == 0 && (N & 127) == 0 &&
+        kernels::exl3::is_supported_bits_x2(bits_x2)) {
+        const uintptr_t raw     = reinterpret_cast<uintptr_t>(ws);
+        const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
+        const size_t    pad     = static_cast<size_t>(aligned - raw);
+        const size_t    ws_rem  = (pad < ws_bytes) ? (ws_bytes - pad) : 0ULL;
+        uint8_t*        ws_base = (pad < ws_bytes) ? reinterpret_cast<uint8_t*>(aligned) : nullptr;
+        const auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+
+        constexpr int kBM = 128;
+        const int max_tiles   = c.max_active + (max_slots / kBM);
+        const size_t wl_bytes = align256(16ULL + static_cast<size_t>(max_tiles) * sizeof(kernels::exl3::detail::MoeTileWork));
+        const size_t sc_bytes = align256(static_cast<size_t>(max_slots) * sizeof(float));
+        const size_t overhead = wl_bytes + sc_bytes;
+        const size_t tile_xq  = static_cast<size_t>(kBM) * static_cast<size_t>(K);
+        const int    ws_wt    = (ws_base != nullptr && ws_rem > overhead + tile_xq)
+            ? static_cast<int>((ws_rem - overhead) / tile_xq) : 0;
+        const int    l2_wt    = (std::max)(1, static_cast<int>((10ULL << 20) / tile_xq)); // <= 10 MiB L2-hot for 20x N reuse!
+        const int    win_wt   = (std::min)(max_tiles, (std::min)(ws_wt, l2_wt));
+        if (win_wt >= 8) {
+            int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws_base);
+            auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(ws_base + 16ULL);
+            float*   scale_buf     = reinterpret_cast<float*>(ws_base + wl_bytes);
+            int8_t*  x_q_win       = reinterpret_cast<int8_t*>(ws_base + overhead);
+
+            cudaError_t ew_err = kernels::exl3::detail::launch_exl3_kernel(
+                enable_pdl, dim3(1), dim3(512), 0, stream,
+                kernels::exl3::detail::build_moe_tile_worklist_kernel<kBM>,
+                c, d_total_tiles, d_work, max_tiles, static_cast<float*>(nullptr),
+                static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+            if (ew_err != cudaSuccess) return ew_err;
+
+            for (int tb = 0; tb < max_tiles; tb += win_wt) {
+                const int cur_wt = (std::min)(win_wt, max_tiles - tb);
+                cudaError_t eq = kernels::exl3::detail::launch_exl3_kernel(
+                    enable_pdl, dim3(cur_wt * 16), dim3(256), 0, stream,
+                    fn_exl3_moe_quant_tile_win_bm128_kernel,
+                    X, c, d_total_tiles, d_work, in_row_amax, x_q_win, scale_buf, tb, K);
+                if (eq != cudaSuccess) return eq;
+
+                cudaError_t eg = launch_fn_moe_i8tc_bm128(
+                    x_q_win, scale_buf, w, c, d_total_tiles, d_work, Y,
+                    K, N, bits_x2, cur_wt, tb, kernels::exl3::detail::Exl3PostHadDesc{},
+                    nullptr, /*fuse_swiglu=*/false, enable_pdl, stream);
+                if (eg != cudaSuccess) return eg;
+            }
+            return cudaSuccess;
+        }
+    }
+
+    // Wave F4-1: Default-ON L2-hot <=16 MiB tile-windowed PREQUANT_A (`w2_mode=2`, Wave N6 verified 0-bit exact!)
+    const int w2_mode_ovr = (fn_moe_w2_win_enabled() && x_is_pre_rotated && max_slots >= 2048) ? 2 : -1;
     return kernels::exl3::exl3_mul1_moe_csr_gemm<__half, __half>(
         X, w, c, Y, max_slots, K, N, bits_x2, ws, ws_bytes, stream,
         kernels::exl3::Exl3Epilogue::NONE, 16.0f, x_is_pre_rotated,
-        nullptr, nullptr, in_row_amax);
+        nullptr, nullptr, in_row_amax, w2_mode_ovr);
 }
 
 // ============================================================================

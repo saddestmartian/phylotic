@@ -80,6 +80,7 @@ enum class QuantFormat : uint8_t {
     FP8_E4M3 = 9,        // Wave F1: Native Blackwell per-row FP8-E4M3 ([N, K] uint8 + [N] FP32 scale, 8.0 bpw, zero H64!)
     EXL3_MUL1 = 10,      // Phase 2: ExLlamaV3 mul1 (0x83DCD12D) trellis [K/16, N/16, 8*bits_x2] + suh/svh (1.0..8.0 bpw)
     FP16 = 11,           // Phase 2: IEEE-754 FP16 (EXL3 suh/svh scales, NemoChonk router/beta/decay/indexer weights)
+    MXFP4_UE8M0_G32 = 12, // Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0, 4.25 bpw)
 };
 
 struct ModelShape {
