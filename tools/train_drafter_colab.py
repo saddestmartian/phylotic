@@ -99,7 +99,14 @@ except ImportError:
     _HAS_TORCH = False
 
 
-CANONICAL_DOMAINS = ("code", "math", "agentic", "long_context", "general")
+CANONICAL_DOMAINS = (
+    "agentic_tools",
+    "systems_cicd",
+    "cyber_hardening",
+    "smart_contracts",
+    "gamedev_3d",
+    "general",
+)
 CONTEXT_BANDS = ("2k_8k", "16k_32k", "64k_128k")
 WIDE_VERIFY_BUCKETS = (8, 12, 16, 24, 32)
 
@@ -2798,19 +2805,28 @@ def dequant_h64_int6_to_f32(
     rows: int,
     cols: int,
     apply_h64: bool = True,
+    group_size: int | None = None,
 ) -> np.ndarray:
-    """Exact FP32 inverse of `pack_optc.pack_split_int6_tensor` (g=64, H64) -> `[rows, cols]`."""
-    if cols % 64 != 0:
+    """Exact FP32 inverse of `pack_optc.pack_split_int6_tensor` (g=64 H64 or g=32 INT6-g32) -> `[rows, cols]`."""
+    if group_size is None:
+        sc_cols_inferred = len(sc_bytes) // max(1, rows * 2)
+        if sc_cols_inferred > 0 and cols % sc_cols_inferred == 0:
+            group_size = cols // sc_cols_inferred
+        else:
+            group_size = 64 if apply_h64 else 32
+    if apply_h64 and cols % 64 != 0:
         raise ValueError(f"H64-INT6 dequant requires cols % 64 == 0, got cols={cols}")
+    if cols % group_size != 0 or cols % 8 != 0:
+        raise ValueError(f"Split-INT6 dequant requires cols % {group_size} == 0, got cols={cols}")
     qlo = np.frombuffer(qlo_bytes, dtype=np.uint32).reshape(rows, cols // 8)
     qhi = np.frombuffer(qhi_bytes, dtype=np.uint16).reshape(rows, cols // 8)
-    sc = np.frombuffer(sc_bytes, dtype=np.float16).astype(np.float32).reshape(rows, cols // 64)
+    sc = np.frombuffer(sc_bytes, dtype=np.float16).astype(np.float32).reshape(rows, cols // group_size)
     q = np.empty((rows, cols // 8, 8), dtype=np.float32)
     for i in range(8):
         lo = ((qlo >> np.uint32(i * 4)) & np.uint32(0xF)).astype(np.int32)
         hi = ((qhi >> np.uint16(i * 2)) & np.uint16(0x3)).astype(np.int32)
         q[..., i] = ((lo | (hi << 4)) - 31).astype(np.float32)
-    wf = (q.reshape(rows, cols // 64, 64) * sc[..., None]).reshape(rows, cols)
+    wf = (q.reshape(rows, cols // group_size, group_size) * sc[..., None]).reshape(rows, cols)
     if apply_h64:
         h64 = _h64_matrix_np()
         wf = (wf.reshape(-1, 64) @ h64).reshape(rows, cols)
@@ -3298,6 +3314,82 @@ if _HAS_TORCH:
             x = x + self.down_proj(F.silu(self.gate_proj(m)) * self.up_proj(m))
             return x
 
+        def forward_step(
+            self,
+            x: torch.Tensor,                          # [B, 1, H] (or [B, T, H])
+            past_k: torch.Tensor | None = None,       # [B, n_kv, L_past, HD]
+            past_v: torch.Tensor | None = None,       # [B, n_kv, L_past, HD]
+            prefix_mask: torch.Tensor | None = None,  # [B, P] or [B, 1, 1, L_total] bool (True=valid, False=pad)
+            pos_offset: int | None = None,            # RoPE start position (default: L_past)
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Incremental KV-cached step forward (`O(1)` per AR step -> `O(K)` total across K steps).
+
+            Mathematically equivalent to causal `forward(x_cat, prefix_k, prefix_v, prefix_mask)` at
+            the trailing token position `pos_offset`, preserving full autograd through `(k_full, v_full)`.
+            """
+            B, T, _ = x.shape
+            h = self.attn_norm(x)
+            q = self.q_proj(h).view(B, T, self.n_q, self.head_dim).transpose(1, 2)
+            k = self.k_proj(h).view(B, T, self.n_kv, self.head_dim).transpose(1, 2)
+            v = self.v_proj(h).view(B, T, self.n_kv, self.head_dim).transpose(1, 2)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+            l_past = int(past_k.shape[2]) if (past_k is not None and past_v is not None) else 0
+            p0 = l_past if pos_offset is None else int(pos_offset)
+            pos = torch.arange(p0, p0 + T, device=x.device)
+            q = _apply_neox_rope(q, pos, self.rope_theta)
+            k = _apply_neox_rope(k, pos, self.rope_theta)
+
+            if past_k is not None and past_v is not None:
+                k_full = torch.cat([past_k.to(dtype=k.dtype), k], dim=2)
+                v_full = torch.cat([past_v.to(dtype=v.dtype), v], dim=2)
+            else:
+                k_full = k
+                v_full = v
+
+            if self.n_q != self.n_kv:
+                rep = self.n_q // self.n_kv
+                k_attn = k_full.repeat_interleave(rep, dim=1)
+                v_attn = v_full.repeat_interleave(rep, dim=1)
+            else:
+                k_attn = k_full
+                v_attn = v_full
+
+            total_len = int(k_full.shape[2])
+            if prefix_mask is not None:
+                pm = prefix_mask.to(device=x.device, dtype=torch.bool)
+                if pm.ndim == 2:
+                    p_len = int(pm.shape[1])
+                    if p_len < total_len:
+                        ar_ones = torch.ones((B, total_len - p_len), device=x.device, dtype=torch.bool)
+                        step_mask = torch.cat([pm, ar_ones], dim=-1).view(B, 1, 1, total_len)
+                    else:
+                        step_mask = pm[:, :total_len].view(B, 1, 1, total_len)
+                else:
+                    step_mask = pm[..., :total_len]
+                if T > 1:
+                    ar_causal = torch.ones((T, T), device=x.device, dtype=torch.bool).tril()
+                    step_mask = step_mask.expand(B, 1, T, total_len).clone()
+                    step_mask[..., total_len - T:] &= ar_causal.view(1, 1, T, T)
+                attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=step_mask, is_causal=False)
+            elif T == 1:
+                attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=False)
+            else:
+                ar_causal = torch.ones((T, T), device=x.device, dtype=torch.bool).tril()
+                if l_past > 0:
+                    past_ones = torch.ones((1, 1, T, l_past), device=x.device, dtype=torch.bool)
+                    step_mask = torch.cat([past_ones, ar_causal.view(1, 1, T, T)], dim=-1)
+                    attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=step_mask, is_causal=False)
+                else:
+                    attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+
+            attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, self.n_q * self.head_dim)
+            x = x + self.o_proj(attn_out)
+            m = self.mlp_norm(x)
+            x = x + self.down_proj(F.silu(self.gate_proj(m)) * self.up_proj(m))
+            return x, k_full, v_full
+
 
     class Eagle3B1Drafter(nn.Module):
         """Exact PyTorch implementation of `rolling_kv_ar_v3` + `R=512 DynamicCopyHead`."""
@@ -3445,6 +3537,7 @@ if _HAS_TORCH:
             eagle3_ctx_len: int = 0,                      # >0 enables rolling-KV prefix causal attention
             rollout_prob: float = 0.0,                    # >0 enables scheduled sampling rollout at steps k >= 1
             draft_vocab_ids: torch.Tensor | None = None,  # Optional [V_draft] target-vocab remap for rollout
+            use_kv_cache: bool = True,                    # True = O(K) incremental KV-cached step forward; False = naive O(K^2) ref
         ) -> torch.Tensor:
             del anchor_hidden
             B, K = step_in_ids.shape
@@ -3477,13 +3570,26 @@ if _HAS_TORCH:
                     prefix_kvs = [blk.compute_prefix_kv(x_prefix) for blk in self.blocks]
                     h_prev = x_prefix[:, -1, :]
             else:
+                eff_prefix_mask = None
                 if anchor_taps is not None:
                     tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
                     h_prev = self.tap_norm(self.tap_fuse(tap_cat))  # [B, H] exact C++ tap_fuse -> tap_norm!
                 else:
                     h_prev = self._build_anchor_hidden(ctx_ids)  # [B, H] proxy_anchor fallback
 
+            P_prefix = int(prefix_kvs[0][0].shape[2]) if prefix_kvs is not None else 0
             seq_x: list[torch.Tensor] = []
+            kv_caches: list[tuple[torch.Tensor | None, torch.Tensor | None]] = (
+                [(pk, pv) for pk, pv in prefix_kvs]
+                if prefix_kvs is not None
+                else [(None, None) for _ in self.blocks]
+            )
+            full_step_mask: torch.Tensor | None = None
+            if use_kv_cache and P_prefix > 0 and eff_prefix_mask is not None:
+                pm_b = eff_prefix_mask.to(device=step_in_ids.device, dtype=torch.bool)
+                ar_ones = torch.ones((B, K), device=step_in_ids.device, dtype=torch.bool)
+                full_step_mask = torch.cat([pm_b, ar_ones], dim=-1).view(B, 1, 1, P_prefix + K)
+
             logits_steps: list[torch.Tensor] = []
             inv_sqrt_h = 1.0 / math.sqrt(float(self.H))
             p_roll = max(0.0, min(1.0, float(rollout_prob)))
@@ -3502,15 +3608,38 @@ if _HAS_TORCH:
 
                 tok_emb = self.embed_tokens(in_tok)  # [B, H]
                 fused = self.fc_fusion(torch.cat([self.fusion_h_norm(h_prev), self.fusion_e_norm(tok_emb)], dim=-1))
-                seq_x.append(fused.unsqueeze(1))
-                x_cat = torch.cat(seq_x, dim=1)  # [B, k+1, H]
-                for li, blk in enumerate(self.blocks):
-                    pk, pv = prefix_kvs[li] if prefix_kvs is not None else (None, None)
-                    if self.grad_checkpoint and self.training:
-                        x_cat = _torch_checkpoint(blk, x_cat, pk, pv, eff_prefix_mask, use_reentrant=False)
-                    else:
-                        x_cat = blk(x_cat, pk, pv, eff_prefix_mask)
-                h_out = x_cat[:, -1, :]  # [B, H]
+                if use_kv_cache:
+                    h_step = fused.unsqueeze(1)  # [B, 1, H]
+                    step_pos = P_prefix + k
+                    step_mask = full_step_mask[..., : step_pos + 1] if full_step_mask is not None else None
+                    for li, blk in enumerate(self.blocks):
+                        past_k, past_v = kv_caches[li]
+                        if self.grad_checkpoint and self.training:
+                            h_step, k_new, v_new = _torch_checkpoint(
+                                blk.forward_step,
+                                h_step,
+                                past_k,
+                                past_v,
+                                step_mask,
+                                step_pos,
+                                use_reentrant=False,
+                            )
+                        else:
+                            h_step, k_new, v_new = blk.forward_step(
+                                h_step, past_k, past_v, step_mask, step_pos
+                            )
+                        kv_caches[li] = (k_new, v_new)
+                    h_out = h_step[:, 0, :]  # [B, H]
+                else:
+                    seq_x.append(fused.unsqueeze(1))
+                    x_cat = torch.cat(seq_x, dim=1)  # [B, k+1, H]
+                    for li, blk in enumerate(self.blocks):
+                        pk, pv = prefix_kvs[li] if prefix_kvs is not None else (None, None)
+                        if self.grad_checkpoint and self.training:
+                            x_cat = _torch_checkpoint(blk, x_cat, pk, pv, eff_prefix_mask, use_reentrant=False)
+                        else:
+                            x_cat = blk(x_cat, pk, pv, eff_prefix_mask)
+                    h_out = x_cat[:, -1, :]  # [B, H]
                 g_out = self.final_norm(h_out)
                 static_logits = self.draft_lm_head(g_out).float()  # [B, V_draft]
 
@@ -5339,10 +5468,11 @@ def train_drafter(
 def generate_synthetic_traces_jsonl(path: Path, n_per_domain: int = 4, n_steps: int = 24) -> Path:
     """Create structured multi-domain, 3-band synthetic trace JSONL matching `collect_onpolicy_traces.py`."""
     domain_patterns: dict[str, list[str]] = {
-        "code": ["def", " solve", "(", "x", "):", "\n", "    return", " x", " *", " 2", "\n", "print"],
-        "math": ["Let", " n", " =", " 2", "k", "+", "1", ".", " Then", " n", "^2", " ="],
-        "agentic": ["<tool>", "read", "_file", "(", "path", ")", "</tool>", "\n", "OK", ":", " done", "."],
-        "long_context": ["Section", " 4", ":", " The", " key", " value", " cache", " stays", " bounded", " at", " 64k", "."],
+        "agentic_tools": ["<tool>", "read", "_file", "(", "path", ")", "</tool>", "\n", "OK", ":", " done", "."],
+        "systems_cicd": ["def", " solve", "(", "x", "):", "\n", "    return", " x", " *", " 2", "\n", "print"],
+        "cyber_hardening": ["Let", " tls", " =", " verify", "(", "cert", ",", " pin", ")", ":", "\n", "audit"],
+        "smart_contracts": ["function", " transfer", "(", "to", ",", " amt", ")", ":", "\n", " return", " ok", "."],
+        "gamedev_3d": ["vec3", " normal", " =", " normalize", "(", "x", ",", " amt", ")", ":", "\n", "render"],
         "general": ["Sure", ",", " here", " is", " a", " clear", " summary", " of", " the", " topic", ":", "\n"],
     }
     rows: list[str] = []
@@ -5351,7 +5481,7 @@ def generate_synthetic_traces_jsonl(path: Path, n_per_domain: int = 4, n_steps: 
         pat = domain_patterns[dom]
         for rep in range(n_per_domain):
             band = CONTEXT_BANDS[(dom_idx + rep) % len(CONTEXT_BANDS)]
-            temp = 0.0 if dom in ("code", "math") else 0.6
+            temp = 0.0 if dom in ("systems_cicd", "cyber_hardening", "smart_contracts") else 0.6
             steps = []
             # Include rare per-sequence OOV identifier tokens so DynamicCopyHead is actively exercised!
             oov_tok = f"ident_{dom}_{rep:02d}"

@@ -30,6 +30,7 @@ TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import extract_teacher_lm_head as etlm
 import package_traces_for_colab as pkg
 import train_drafter_colab as tr
 
@@ -1815,6 +1816,451 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             self.assertIn("empirical_top4xtop2_tree", ov)
             self.assertIn("d0_top4_hit_rate", ov["empirical_top4xtop2_tree"])
             self.assertIn("d1_top2_hit_rate", ov["empirical_top4xtop2_tree"])
+
+    def test_19_eagle3_kv_cache_ok_numerical_and_gradient_parity(self) -> None:
+        """Verify NEW#6 (`O(K^2)` -> `O(K)` incremental KV-cached `_Eagle3Block.forward_step`):
+        exact numerical parity (< 1e-5 max abs diff) on BOTH forward logits AND backward parameter
+        gradients vs naive `use_kv_cache=False`, across `ctx_len=0`, `ctx_len=8` (real + proxy,
+        masked left-pad), `n_layers in (1, 2)`, `grad_checkpoint in (False, True)`, `oov_ids`, and rollout."""
+        # Always verify AST presence of `_Eagle3Block.forward_step` even in torch-less environments
+        src = (TOOLS_DIR / "train_drafter_colab.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="train_drafter_colab.py")
+        block_cls = next(
+            (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "_Eagle3Block"),
+            None,
+        )
+        self.assertIsNotNone(block_cls)
+        block_methods = {n.name for n in block_cls.body if isinstance(n, ast.FunctionDef)}  # type: ignore[union-attr]
+        self.assertIn("forward_step", block_methods)
+
+        if not tr._HAS_TORCH:
+            return
+
+        torch = tr.torch
+        H, N_TAPS, V_draft, V_total, K, B = 32, 5, 24, 64, 7, 2
+        base_cfg = {
+            "target_family": "qwen4",
+            "hidden_size": H,
+            "n_taps": N_TAPS,
+            "tap_layers": [19, 24, 29, 34, 39],
+            "tap_mode": "attn_gr",
+            "n_layers": 1,
+            "head_dim": 8,
+            "n_q_heads": 4,
+            "n_kv_heads": 2,
+            "inter_size": 64,
+            "rope_theta": 10000000.0,
+            "k_draft": K,
+            "draft_vocab_size": V_draft,
+            "rms_norm_eps": 1e-6,
+            "copy_rank": 8,
+        }
+
+        cases = [
+            # (label, n_layers, ctx_len, use_real_prefix, grad_ckpt, rollout_prob, with_oov)
+            ("ctx0_1L", 1, 0, False, False, 0.0, True),
+            ("ctx0_2L", 2, 0, False, False, 0.0, False),
+            ("ctx8_real_1L", 1, 8, True, False, 0.0, True),
+            ("ctx8_real_2L", 2, 8, True, False, 0.0, True),
+            ("ctx8_real_1L_gradckpt", 1, 8, True, True, 0.0, False),
+            ("ctx8_proxy_1L_rollout1", 1, 8, False, False, 1.0, True),
+        ]
+
+        for idx, (label, n_layers, ctx_len, use_real_prefix, grad_ckpt, roll_p, with_oov) in enumerate(cases):
+            torch.manual_seed(1900 + idx)
+            cfg = dict(base_cfg, n_layers=n_layers)
+            model = tr.Eagle3B1Drafter(cfg, total_vocab_size=V_total, grad_checkpoint=grad_ckpt)
+            model.train()
+
+            P = max(ctx_len, 4)
+            ctx_ids = torch.randint(0, V_draft, (B, P))
+            step_in = torch.randint(0, V_draft, (B, K))
+            oov_ids = torch.tensor([[30, 31, -1], [32, 33, 34]], dtype=torch.long) if with_oov else None
+            anchor_taps = torch.randn(B, N_TAPS, H) if (ctx_len == 0 or use_real_prefix) else None
+            prefix_taps = torch.randn(B, ctx_len, N_TAPS, H) if (ctx_len > 0 and use_real_prefix) else None
+            prefix_mask = (
+                torch.tensor(
+                    [[False, False, False, True, True, True, True, True],
+                     [True, True, True, True, True, True, True, True]],
+                    dtype=torch.bool,
+                )
+                if ctx_len == 8
+                else None
+            )
+            if prefix_taps is not None and anchor_taps is not None:
+                anchor_taps = prefix_taps[:, -1]
+
+            # Deterministic weighting tensor for scalar loss so backward exercises every (b, k, v) output!
+            v_eff = V_draft + (int(oov_ids.shape[1]) if oov_ids is not None else 0)
+            loss_w = torch.randn(B, K, v_eff)
+
+            # 1) O(K) KV-cached forward + backward
+            model.zero_grad(set_to_none=True)
+            logits_fast = model(
+                ctx_ids,
+                step_in,
+                oov_ids=oov_ids,
+                anchor_taps=anchor_taps,
+                prefix_taps=prefix_taps,
+                prefix_mask=prefix_mask,
+                eagle3_ctx_len=ctx_len,
+                rollout_prob=roll_p,
+                use_kv_cache=True,
+            )
+            (logits_fast * loss_w).mean().backward()
+            grads_fast = {
+                nm: p.grad.detach().clone()
+                for nm, p in model.named_parameters()
+                if p.grad is not None
+            }
+
+            # 2) Naive O(K^2) reference forward + backward
+            model.zero_grad(set_to_none=True)
+            logits_ref = model(
+                ctx_ids,
+                step_in,
+                oov_ids=oov_ids,
+                anchor_taps=anchor_taps,
+                prefix_taps=prefix_taps,
+                prefix_mask=prefix_mask,
+                eagle3_ctx_len=ctx_len,
+                rollout_prob=roll_p,
+                use_kv_cache=False,
+            )
+            (logits_ref * loss_w).mean().backward()
+            grads_ref = {
+                nm: p.grad.detach().clone()
+                for nm, p in model.named_parameters()
+                if p.grad is not None
+            }
+
+            max_logit_diff = float((logits_fast.detach() - logits_ref.detach()).abs().max())
+            self.assertLess(
+                max_logit_diff,
+                1e-5,
+                f"[{label}] O(K) KV-cache forward max_abs_diff={max_logit_diff:.3e} >= 1e-5",
+            )
+            self.assertEqual(
+                set(grads_fast.keys()),
+                set(grads_ref.keys()),
+                f"[{label}] Parameter gradient key set mismatch",
+            )
+            for nm in grads_ref:
+                g_diff = float((grads_fast[nm] - grads_ref[nm]).abs().max())
+                self.assertLess(
+                    g_diff,
+                    1e-5,
+                    f"[{label}] Gradient parity failed for {nm}: max_abs_diff={g_diff:.3e} >= 1e-5",
+                )
+            # Confirm core projections actively received non-trivial gradients
+            for must_grad in ("tap_fuse.weight", "fc_fusion.weight", "blocks.0.q_proj.weight", "blocks.0.k_proj.weight", "blocks.0.v_proj.weight", "draft_lm_head.weight"):
+                self.assertIn(must_grad, grads_fast, f"[{label}] missing grad for {must_grad}")
+                self.assertGreater(float(grads_fast[must_grad].abs().max()), 1e-7, f"[{label}] zero grad for {must_grad}")
+
+    def test_20_extract_teacher_lm_head_all_formats_and_init_lm_head(self) -> None:
+        """Verify `tools/extract_teacher_lm_head.py` across ALL flagship `.jane` lm_head formats
+        (BF16, FP32, NVFP4, H64-INT6, INT6_G32, EXL3_MUL1), all draft_vocab_ids sources (drafter .jane,
+        VocabTable from traces, tap cache manifest), sanity checks, and `--init-lm-head` integration."""
+        import pack_flash_next_dflash2 as pfnd
+        import pack_muse_jane as pm
+
+        # AST / zero-pickle audit on extract_teacher_lm_head.py
+        src = (TOOLS_DIR / "extract_teacher_lm_head.py").read_text(encoding="utf-8")
+        ast.parse(src, filename="extract_teacher_lm_head.py")
+        self.assertNotIn("allow_pickle=True", src)
+        self.assertIn("allow_pickle=False", src)
+
+        def _pack_h64_int6_np(w: tr.np.ndarray) -> tuple[bytes, bytes, bytes]:
+            wf = tr.np.asarray(w, dtype=tr.np.float32)
+            rows, cols = wf.shape
+            h64 = tr._h64_matrix_np()
+            wrot = (wf.reshape(-1, 64) @ h64).reshape(rows, cols)
+            wg = wrot.reshape(rows, cols // 64, 64)
+            sc = tr.np.maximum(tr.np.max(tr.np.abs(wg), axis=-1) / 31.0, 1e-8).astype(tr.np.float16)
+            q = tr.np.clip(tr.np.rint(wg / sc.astype(tr.np.float32)[..., None]), -31.0, 31.0).astype(tr.np.int32) + 31
+            q8 = q.reshape(rows, cols // 8, 8)
+            lo8 = tr.np.zeros((rows, cols // 8), dtype=tr.np.uint32)
+            hi8 = tr.np.zeros((rows, cols // 8), dtype=tr.np.uint16)
+            for i in range(8):
+                qi = q8[..., i]
+                lo8 |= (qi & 0xF).astype(tr.np.uint32) << tr.np.uint32(i * 4)
+                hi8 |= ((qi >> 4) & 0x3).astype(tr.np.uint16) << tr.np.uint16(i * 2)
+            return lo8.tobytes(), hi8.tobytes(), sc.tobytes()
+
+        def _row_cos_mean(a: tr.np.ndarray, b: tr.np.ndarray) -> float:
+            af = a.astype(tr.np.float64)
+            bf = b.astype(tr.np.float64)
+            dot = tr.np.sum(af * bf, axis=-1)
+            na = tr.np.linalg.norm(af, axis=-1)
+            nb = tr.np.linalg.norm(bf, axis=-1)
+            return float(tr.np.mean(dot / tr.np.maximum(na * nb, 1e-12)))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rng = tr.np.random.default_rng(2026)
+            V_t, H, V_d = 256, 128, 32
+            w_teacher = (rng.normal(0.0, 0.12, size=(V_t, H))).astype(tr.np.float32)
+            # Draft vocab IDs spanning BOTH 128-wide EXL3 blocks (0..127 and 128..255), strictly ascending
+            draft_vids = tr.np.array(
+                [0, 1, 5, 11, 19, 27, 33, 42, 55, 63, 71, 88, 99, 108, 119, 127,
+                 128, 131, 140, 152, 166, 177, 185, 194, 203, 211, 222, 230, 238, 244, 250, 255],
+                dtype=tr.np.int32,
+            )
+            self.assertEqual(len(draft_vids), V_d)
+            w_ref_rows = w_teacher[draft_vids]
+
+            # Build synthetic teacher .jane containers for ALL formats
+            containers: list[tuple[str, Path, tr.np.ndarray, float]] = []
+
+            # 1) BF16
+            p_bf16 = td_path / "teacher_bf16.jane"
+            wr = tr.po.OptcContainerWriter()
+            wr.add("lm_head.weight", tr.po.FMT_BF16, [V_t, H], tr.f32_to_bf16_bytes(w_teacher))
+            wr.write(p_bf16, {"arch": "mock_bf16", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            containers.append(("bf16", p_bf16, w_ref_rows, 0.9999))
+
+            # 2) FP32
+            p_fp32 = td_path / "teacher_fp32.jane"
+            wr = tr.po.OptcContainerWriter()
+            wr.add("lm_head.weight", tr.po.FMT_FP32, [V_t, H], w_teacher.tobytes())
+            wr.write(p_fp32, {"arch": "mock_fp32", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            containers.append(("fp32", p_fp32, w_ref_rows, 0.9999))
+
+            # 3) NVFP4 (Muse-Glimmer format)
+            p_nvfp4 = td_path / "teacher_nvfp4.jane"
+            q4_b, s1_b, s2_b = pm.pack_nvfp4_2d_numpy(w_teacher)
+            wr = tr.po.OptcContainerWriter()
+            wr.add("lm_head.q4", tr.po.FMT_NVFP4, [V_t, H // 16], q4_b)
+            wr.add("lm_head.s1", tr.po.FMT_NVFP4, [V_t, H // 16], s1_b)
+            wr.add("lm_head.s2", tr.po.FMT_FP32, [1], s2_b)
+            wr.write(p_nvfp4, {"arch": "muse_mock", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            containers.append(("nvfp4", p_nvfp4, w_ref_rows, 0.985))
+
+            # 4) H64-INT6 (g=64, H64=True)
+            p_h64 = td_path / "teacher_h64_int6.jane"
+            qlo_b, qhi_b, sc_b = _pack_h64_int6_np(w_teacher)
+            wr = tr.po.OptcContainerWriter()
+            wr.add("lm_head.qlo", tr.po.FMT_H64_INT6, [V_t, H // 8], qlo_b)
+            wr.add("lm_head.qhi", tr.po.FMT_H64_INT6, [V_t, H // 8], qhi_b)
+            wr.add("lm_head.sc", tr.po.FMT_H64_INT6, [V_t, H // 64], sc_b)
+            wr.write(p_h64, {"arch": "h64_mock", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            containers.append(("h64_int6", p_h64, w_ref_rows, 0.999))
+
+            # 5) INT6_G32 (Qwen4 lm_head format: g=32, H64=False!)
+            p_g32 = td_path / "teacher_int6_g32.jane"
+            glo_b, ghi_b, gsc_b = pm.pack_split_int6_g32_numpy(w_teacher)
+            wr = tr.po.OptcContainerWriter()
+            wr.add("lm_head.qlo", tr.po.FMT_INT6_G32, [V_t, H // 8], glo_b)
+            wr.add("lm_head.qhi", tr.po.FMT_INT6_G32, [V_t, H // 8], ghi_b)
+            wr.add("lm_head.sc", tr.po.FMT_INT6_G32, [V_t, H // 32], gsc_b)
+            wr.write(p_g32, {"arch": "qwen4_mock", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            containers.append(("int6_g32", p_g32, w_ref_rows, 0.999))
+
+            # 6) EXL3_MUL1 (Nano / Flash-Next lm_head format: both 3.0 bpw bits_x2=6 & 2.5 bpw bits_x2=5!)
+            for bits_x2 in (6, 5):
+                p_exl3 = td_path / f"teacher_exl3_bx{bits_x2}.jane"
+                tr_u16 = rng.integers(0, 65536, size=(H // 16, V_t // 16, 8 * bits_x2), dtype=tr.np.uint16)
+                suh_f16 = (rng.choice(tr.np.array([-1.0, 1.0], dtype=tr.np.float32), size=(H,)) * 0.1).astype(tr.np.float16)
+                svh_f16 = (rng.choice(tr.np.array([-1.0, 1.0], dtype=tr.np.float32), size=(V_t,)) * 0.4).astype(tr.np.float16)
+                wr = tr.po.OptcContainerWriter()
+                wr.add("lm_head.trellis", etlm.FMT_EXL3_MUL1, [H // 16, V_t // 16, 8 * bits_x2], tr_u16.tobytes())
+                wr.add("lm_head.suh", etlm.FMT_FP16, [H], suh_f16.tobytes())
+                wr.add("lm_head.svh", etlm.FMT_FP16, [V_t], svh_f16.tobytes())
+                wr.write(p_exl3, {"arch": f"exl3_bx{bits_x2}", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+                # Reference using battle-tested pack_flash_next_dflash2 EXL3 dequantizer
+                w_exl3_ref = pfnd.dequant_exl3_mul1_blocks_f32(tr_u16, suh_f16, svh_f16)[draft_vids]
+                containers.append(("exl3_mul1", p_exl3, w_exl3_ref, 0.9999))
+
+            # Verify --inspect AND extraction accuracy across all 7 containers
+            extracted_npzs: dict[str, Path] = {}
+            for kind, t_path, ref_rows, min_cos in containers:
+                insp = etlm.inspect_teacher_jane(t_path)
+                self.assertEqual(insp["lm_head"]["kind"], kind)
+                self.assertEqual(insp["lm_head"]["vocab_size"], V_t)
+                self.assertEqual(insp["lm_head"]["hidden_size"], H)
+
+                out_npz = td_path / f"lm_{t_path.stem}.npz"
+                rep = etlm.extract_teacher_lm_head(t_path, draft_vids, out_npz, verify_checksum=True)
+                self.assertEqual(rep["draft_vocab_size"], V_d)
+                self.assertEqual(rep["hidden_size"], H)
+                self.assertTrue(rep["vocab_ids_strictly_sorted"])
+                self.assertTrue(rep["vocab_ids_unique"])
+                self.assertEqual(rep["sanity"]["non_finite_f32_count"], 0)
+                self.assertEqual(rep["sanity"]["non_finite_bf16_count"], 0)
+                self.assertGreater(rep["sanity"]["bf16_roundtrip_cos_mean"], 0.999)
+
+                with tr.np.load(out_npz, allow_pickle=False) as npz:
+                    got_u16 = npz["lm_head_bf16"]
+                    got_vids = npz["draft_vocab_ids"]
+                self.assertEqual(got_u16.dtype, tr.np.uint16)
+                self.assertEqual(got_u16.shape, (V_d, H))
+                self.assertTrue(tr.np.array_equal(got_vids, draft_vids))
+
+                got_f32 = tr.bf16_u16_to_f32(got_u16)
+                cos_val = _row_cos_mean(got_f32, ref_rows)
+                self.assertGreater(cos_val, min_cos, f"{t_path.name} ({kind}) row cosine={cos_val:.6f} < {min_cos}")
+                if kind == "exl3_mul1":
+                    self.assertTrue(
+                        tr.np.array_equal(got_u16, tr.f32_to_bf16_u16(ref_rows)),
+                        f"{t_path.name} EXL3 extraction not bit-exact vs pack_flash_next_dflash2 reference!",
+                    )
+                extracted_npzs[t_path.stem] = out_npz
+
+            # Also verify train_drafter_colab.load_jane_weights_fp32 handles Qwen4 INT6_G32 (g=32) directly!
+            _, g32_map, _, _ = tr.load_jane_weights_fp32(p_g32)
+            self.assertIn("lm_head.weight", g32_map)
+            self.assertGreater(_row_cos_mean(g32_map["lm_head.weight"][draft_vids], w_ref_rows), 0.999)
+
+            # Verify draft_vocab_ids resolution from: (a) existing drafter .jane, (b) traces VocabTable, (c) tap cache
+            cfg_h = {"target_family": "nano", "hidden_size": H, "rank": 16, "n_heads": 4, "draft_vocab_size": V_d, "rms_norm_eps": 1e-6}
+            hydra_w = tr.NumpyDrafterModel("hydra_b4", cfg_h, total_vocab_size=V_d, seed=201).weights
+            drafter_p = td_path / "existing_hydra.jane"
+            tr.export_hydra_b4_jane(drafter_p, hydra_w, cfg_h, draft_vids)
+            vids_from_jane = etlm.load_draft_vocab_ids_from_jane(drafter_p)
+            self.assertTrue(tr.np.array_equal(vids_from_jane, draft_vids))
+
+            trace_file = tr.generate_synthetic_traces_jsonl(td_path / "ext_traces.jsonl", n_per_domain=2, n_steps=16)
+            vids_from_traces = etlm.load_draft_vocab_ids_from_traces([trace_file], draft_vocab_size=V_d)
+            self.assertEqual(vids_from_traces.shape, (V_d,))
+            self.assertTrue(tr.np.array_equal(vids_from_traces, tr.np.arange(V_d, dtype=tr.np.int32)))
+
+            tap_m = td_path / "tap_cache_manifest.json"
+            tap_m.write_text(json.dumps({"vocab": {"draft_vocab_ids": draft_vids.tolist()}}), encoding="utf-8")
+            self.assertTrue(tr.np.array_equal(etlm.load_draft_vocab_ids_from_tap_cache(tap_m), draft_vids))
+
+            # Verify CLI subprocess execution (--inspect AND --drafter-jane extraction)
+            cli_insp = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "extract_teacher_lm_head.py"), "--teacher-jane", str(p_g32), "--inspect"],
+                env=_cpu_env(), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cli_insp.returncode, 0, f"CLI --inspect failed:\n{cli_insp.stderr}")
+            self.assertEqual(json.loads(cli_insp.stdout)["lm_head"]["kind"], "int6_g32")
+
+            cli_out = td_path / "cli_extracted.npz"
+            cli_ext = subprocess.run(
+                [
+                    sys.executable, str(TOOLS_DIR / "extract_teacher_lm_head.py"),
+                    "--teacher-jane", str(p_nvfp4),
+                    "--drafter-jane", str(drafter_p),
+                    "--out", str(cli_out),
+                ],
+                env=_cpu_env(), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cli_ext.returncode, 0, f"CLI extraction failed:\n{cli_ext.stderr}")
+            self.assertIn("[OK] Extracted lm_head (nvfp4)", cli_ext.stdout)
+            self.assertTrue(cli_out.is_file())
+
+            # End-to-end integration: extracted teacher lm_head -> train_drafter(--init-lm-head, --freeze-lm-head)
+            # Build a tokenizer.json whose IDs match `draft_vids` so `VocabTable` binds the exact same target IDs!
+            tok_json = td_path / "tok_256.json"
+            records_tr = tr.load_trace_records([trace_file])
+            tok_map: dict[str, int] = {}
+            vid_iter = iter(draft_vids.tolist())
+            for rec in records_tr:
+                for st in rec["steps"]:
+                    tk = st["token"]
+                    if tk not in tok_map:
+                        nxt_id = next(vid_iter, None)
+                        if nxt_id is not None:
+                            tok_map[tk] = nxt_id
+            for tid in draft_vids.tolist():
+                if tid not in tok_map.values():
+                    tok_map[f"filler_{tid}"] = tid
+            tok_json.write_text(json.dumps({"model": {"vocab": tok_map}, "added_tokens": []}), encoding="utf-8")
+
+            # Feed Qwen4 INT6_G32 extracted .npz into BOTH hydra_b4 AND eagle3_b1 with --freeze-lm-head
+            g32_npz = extracted_npzs["teacher_int6_g32"]
+            with tr.np.load(g32_npz, allow_pickle=False) as npz_exp:
+                exp_g32_f32 = tr.bf16_u16_to_f32(npz_exp["lm_head_bf16"])
+
+            out_h_init = td_path / "hydra_from_teacher_lm.jane"
+            res_h = tr.train_drafter(
+                arch="hydra_b4", cfg=cfg_h, trace_inputs=[trace_file],
+                out_jane=out_h_init, work_dir=td_path / "w_h_tlm",
+                tokenizer_path=tok_json, init_lm_head=g32_npz, freeze_lm_head=True,
+                steps=6, batch_size=4, eval_every=6, save_every=6, device_arg="cpu", seed=202,
+            )
+            self.assertEqual(res_h["lm_head_init_report"]["matched_rows"], V_d)
+            _, loaded_h, _, _ = tr.load_jane_weights_fp32(out_h_init)
+            self.assertTrue(tr.np.allclose(loaded_h["hydra.lm_head.weight"], exp_g32_f32, atol=0.0))
+
+            cfg_e = {
+                "target_family": "qwen4", "hidden_size": H, "n_taps": 5,
+                "tap_layers": [19, 24, 29, 34, 39], "tap_mode": "attn_gr",
+                "n_layers": 1, "head_dim": 16, "n_q_heads": 8, "n_kv_heads": 2,
+                "inter_size": 256, "rope_theta": 10000000.0, "k_draft": 4,
+                "draft_vocab_size": V_d, "rms_norm_eps": 1e-6, "copy_rank": 16,
+            }
+            out_e_init = td_path / "eagle3_from_teacher_lm.jane"
+            res_e = tr.train_drafter(
+                arch="eagle3_b1", cfg=cfg_e, trace_inputs=[trace_file],
+                out_jane=out_e_init, work_dir=td_path / "w_e_tlm",
+                tokenizer_path=tok_json, init_lm_head=g32_npz, freeze_lm_head=True,
+                steps=6, batch_size=4, eval_every=6, save_every=6, device_arg="cpu", seed=203,
+                allow_numpy_eagle3=True,
+            )
+            self.assertEqual(res_e["lm_head_init_report"]["matched_rows"], V_d)
+            _, loaded_e, _, _ = tr.load_jane_weights_fp32(out_e_init)
+            self.assertTrue(tr.np.allclose(loaded_e["drafter.draft_lm_head.weight"], exp_g32_f32, atol=0.0))
+
+            # Fail-closed guards: out-of-range vocab ID & NaN value in teacher lm_head
+            with self.assertRaises(ValueError):
+                etlm.extract_teacher_lm_head(p_bf16, tr.np.array([0, V_t], dtype=tr.np.int32), td_path / "oob.npz")
+            w_nan = w_teacher.copy()
+            w_nan[0, 0] = tr.np.nan
+            p_nan = td_path / "teacher_nan.jane"
+            wr_nan = tr.po.OptcContainerWriter()
+            wr_nan.add("lm_head.weight", tr.po.FMT_FP32, [V_t, H], w_nan.tobytes())
+            wr_nan.write(p_nan, {"arch": "nan_mock", "hidden_size": H, "vocab_size": V_t}, magic=tr.po.JANE_MAGIC)
+            with self.assertRaises(ValueError):
+                etlm.extract_teacher_lm_head(p_nan, draft_vids, td_path / "nan_out.npz")
+
+    def test_21_canonical_domains_real_5_domains_eval_reporting(self) -> None:
+        """Verify NEW#7: `CANONICAL_DOMAINS` reports our real 5 trace domains (+ `general`) with non-zero
+        eval metrics and zero empty legacy `code`/`math`/`agentic`/`long_context` placeholders."""
+        expected_domains = (
+            "agentic_tools",
+            "systems_cicd",
+            "cyber_hardening",
+            "smart_contracts",
+            "gamedev_3d",
+            "general",
+        )
+        self.assertEqual(tr.CANONICAL_DOMAINS, expected_domains)
+        for legacy_empty in ("code", "math", "agentic", "long_context"):
+            self.assertNotIn(legacy_empty, tr.CANONICAL_DOMAINS)
+
+        # Build synthetic validation records covering all 5 real domains + general
+        K = 4
+        per_sample = []
+        for idx, dom in enumerate(expected_domains):
+            for _ in range(3):
+                per_sample.append({
+                    "domain": dom,
+                    "context_band": tr.CONTEXT_BANDS[idx % len(tr.CONTEXT_BANDS)],
+                    "loss": 0.4 + 0.05 * idx,
+                    "alpha_k": tr.np.array([0.85, 0.75, 0.65, 0.55], dtype=tr.np.float32),
+                    "top1_acc": 0.75,
+                    "top2_k": tr.np.array([0.92, 0.86, 0.80, 0.72], dtype=tr.np.float32),
+                    "top4_k": tr.np.array([0.97, 0.94, 0.90, 0.85], dtype=tr.np.float32),
+                    "gt_ranks": tr.np.array([0, 0, 1, 999], dtype=tr.np.int32),
+                })
+
+        rep = tr.aggregate_validation_report(per_sample, k_steps=K)
+        by_dom = rep["by_domain"]
+        self.assertEqual(set(by_dom.keys()), set(expected_domains))
+        for dom in expected_domains:
+            self.assertEqual(by_dom[dom]["samples"], 3, f"Expected 3 samples for domain {dom}")
+            self.assertGreater(by_dom[dom]["loss"], 0.0)
+            self.assertGreater(by_dom[dom]["expected_emit_per_rd"], 1.0)
+        for legacy_empty in ("code", "math", "agentic", "long_context"):
+            self.assertNotIn(legacy_empty, by_dom)
+
+        # Extra non-canonical domains (if present in a trace) must still be preserved dynamically
+        per_sample_extra = list(per_sample) + [dict(per_sample[0], domain="custom_domain")]
+        rep_extra = tr.aggregate_validation_report(per_sample_extra, k_steps=K)
+        self.assertIn("custom_domain", rep_extra["by_domain"])
+        self.assertEqual(rep_extra["by_domain"]["custom_domain"]["samples"], 1)
 
 
 if __name__ == "__main__":
