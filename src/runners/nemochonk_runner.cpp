@@ -11081,12 +11081,23 @@ public:
         const std::vector<int>& tap_layers_override,
         const std::string& tap_mode_override) override
     {
-        (void)tap_mode_override;
         TapExtractResult res;
         std::lock_guard<std::mutex> lk(mu_);
         if (!drafter_enabled_ || d_tap_buf_ == nullptr || dflash_cfg_.target_layer_ids.empty()) {
             res.error = "NemoChonkRunner: d_tap_buf_ requires --drafter + --enable-tap-extract";
             return res;
+        }
+        if (!tap_mode_override.empty()) {
+            const NemoTapMode cur_mode = optc_nemo_tap_mode();
+            const bool mode_ok =
+                ((tap_mode_override == "block_readout" || tap_mode_override == "readout") && cur_mode == NemoTapMode::READOUT) ||
+                (tap_mode_override == "mean" && cur_mode == NemoTapMode::MEAN) ||
+                (tap_mode_override == "next_reader" && cur_mode == NemoTapMode::NEXT_READER);
+            if (!mode_ok) {
+                res.error = "NemoChonkRunner: tap_mode_override='" + tap_mode_override +
+                            "' mismatches active OPTC_NEMOCHONK_TAP_MODE (set OPTC_NEMOCHONK_TAP_MODE=readout for block_readout)";
+                return res;
+            }
         }
         if (!tap_layers_override.empty() && tap_layers_override != dflash_cfg_.target_layer_ids) {
             res.error = "NemoChonkRunner: tap_layers_override does not match configured drafter target_layer_ids";

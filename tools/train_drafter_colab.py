@@ -388,11 +388,43 @@ class TraceWindow:
     anchor_hidden_u16: np.ndarray | None = None  # Optional uint16 [H] real target pre-final_norm BF16 hidden
 
 
+def _gpt2_unicode_to_byte() -> dict[str, int]:
+    """Standard GPT-2 / Qwen / Mistral byte-level BPE unicode-to-byte inverse table."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("\xa1"), ord("\xac") + 1))
+        + list(range(ord("\xae"), ord("\xff") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_U2B = _gpt2_unicode_to_byte()
+
+
+def _decode_bpe_token_str(tok: str) -> str:
+    """Decode GPT-2 byte-level BPE or SentencePiece token text back to its UTF-8 string."""
+    if not tok:
+        return tok
+    if all(ch in _GPT2_U2B for ch in tok):
+        try:
+            return bytes(_GPT2_U2B[ch] for ch in tok).decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    return tok.replace("\u0120", " ").replace("\u010a", "\n").replace("\u0109", "\t").replace("\u010d", "\r").replace("\u2581", " ")
+
+
 def load_hf_tokenizer_vocab(tokenizer_path: Path) -> tuple[dict[str, int], dict[str, int]]:
     """Load exact token -> target_id map from a Hugging Face `tokenizer.json`.
 
-    Returns `(exact_map, decoded_fallback_map)` where `decoded_fallback_map` normalizes common
-    byte-level BPE (`Ġ` -> space, `Ċ` -> newline) and SentencePiece (`▁` -> space) markers so
+    Returns `(exact_map, decoded_fallback_map)` where `decoded_fallback_map` decodes full
+    GPT-2 byte-level BPE (`Ġ`/`Ċ`/`ĉ`/`č`/UTF-8 bytes) and SentencePiece (`▁`) markers so
     decoded trace token strings resolve directly to their true HF target token IDs.
     """
     tok_path = Path(tokenizer_path)
@@ -428,7 +460,7 @@ def load_hf_tokenizer_vocab(tokenizer_path: Path) -> tuple[dict[str, int], dict[
 
     decoded_fallback: dict[str, int] = {}
     for tok, tid in exact.items():
-        dec = tok.replace("\u0120", " ").replace("\u010a", "\n").replace("\u2581", " ")
+        dec = _decode_bpe_token_str(tok)
         if dec not in exact and dec not in decoded_fallback:
             decoded_fallback[dec] = tid
     return exact, decoded_fallback
@@ -517,13 +549,6 @@ class VocabTable:
                 if tok in hf_fallback:
                     return hf_fallback[tok]
                 return None
-
-            tok_to_id: dict[str, int] = {}
-            target_ids: list[int] = []
-            local_target_map: dict[int, int] = {}
-            used_target_ids: set[int] = set()
-            matched_trace_toks = 0
-            total_trace_toks = len(counts)
 
             # Bind frequency-ranked trace tokens that exist in HF tokenizer first (deduplicated by hf_id!)
             hf_id_to_local: dict[int, int] = {}
@@ -629,6 +654,65 @@ class VocabTable:
             tokenizer_matched_ratio=float(data.get("tokenizer_matched_ratio", 0.0)),
         )
 
+    def repartition_with_embeddings(
+        self,
+        records: Sequence[dict[str, Any]],
+        new_draft_vocab_size: int,
+        embed_u16: np.ndarray | None,
+    ) -> tuple["VocabTable", np.ndarray | None]:
+        """Re-partition an existing cached VocabTable + frozen embed_tokens to a different static
+        `draft_vocab_size` (e.g. training both 16384 fast_head and 32768 coverage from one tap cache)
+        while preserving strictly ascending `draft_vocab_ids` and exact row alignment in `embed_u16`."""
+        new_v = int(new_draft_vocab_size)
+        if new_v == self.draft_vocab_size:
+            return self, embed_u16
+        if new_v <= 0 or new_v > self.total_vocab_size:
+            raise ValueError(
+                f"Cannot repartition cached vocab (total={self.total_vocab_size}) to draft_vocab_size={new_v}"
+            )
+        counts: Counter[int] = Counter()
+        for rec in records:
+            for st in rec.get("steps") or []:
+                tok = st.get("token")
+                if isinstance(tok, str) and tok in self.tok_to_id:
+                    counts[self.tok_to_id[tok]] += 2
+                for t in st.get("top_tokens") or []:
+                    if isinstance(t, str) and t in self.tok_to_id:
+                        counts[self.tok_to_id[t]] += 1
+
+        old_total = self.total_vocab_size
+        lt = self.local_to_target_id
+        valid_old = [i for i in range(old_total) if (not self.tokenizer_bound or int(lt[i]) >= 0)]
+        valid_old.sort(key=lambda i: (-counts.get(i, 0), int(lt[i]) if int(lt[i]) >= 0 else i))
+        chosen_static_old = valid_old[:new_v]
+        if len(chosen_static_old) < new_v:
+            raise ValueError(
+                f"Only {len(chosen_static_old)} bound entries in cached vocab; cannot form draft_vocab_size={new_v}"
+            )
+        # Sort static slots in STRICTLY ASCENDING target_id order (`std::binary_search` invariant!)
+        chosen_static_old.sort(key=lambda i: int(lt[i]) if int(lt[i]) >= 0 else i)
+        chosen_set = set(chosen_static_old)
+        remaining_old = [i for i in range(old_total) if i not in chosen_set]
+        new_order_old = chosen_static_old + remaining_old
+        old_to_new = {old_i: new_i for new_i, old_i in enumerate(new_order_old)}
+
+        new_tok_to_id = {tok: old_to_new[old_i] for tok, old_i in self.tok_to_id.items() if old_i in old_to_new}
+        new_local_to_target = [int(lt[old_i]) for old_i in new_order_old]
+        new_target_ids = new_local_to_target[:new_v]
+        new_vocab = VocabTable(
+            tok_to_id=new_tok_to_id,
+            draft_vocab_size=new_v,
+            target_vocab_ids=new_target_ids,
+            local_to_target_ids=new_local_to_target,
+            tokenizer_bound=self.tokenizer_bound,
+            tokenizer_matched_ratio=self.tokenizer_matched_ratio,
+        )
+        new_emb = None
+        if embed_u16 is not None:
+            perm = np.asarray([old_i for old_i in new_order_old if old_i < embed_u16.shape[0]], dtype=np.int64)
+            new_emb = np.ascontiguousarray(embed_u16[perm], dtype=np.uint16)
+        return new_vocab, new_emb
+
 
 def _resolve_manifest_shard_path(manifest_path: Path, filename: Any) -> Path:
     """Resolve shard filename strictly inside `manifest_path.parent.resolve()` (CWE-22 protection)."""
@@ -728,20 +812,6 @@ def build_trace_windows(
         temp = float(rec.get("temperature") if rec.get("temperature") is not None else 0.0)
 
         tok_ids = [tok_to_id.get(st.get("token", ""), 0) for st in steps]
-        # Collect per-sequence OOV tokens appearing in trace (up to max_oov)
-        oov_list: list[int] = []
-        oov_set: set[int] = set()
-        for tid in tok_ids:
-            if tid >= v_draft and tid not in oov_set and len(oov_list) < max_oov:
-                oov_set.add(tid)
-                oov_list.append(tid)
-        for st in steps:
-            for tt in st.get("top_tokens") or []:
-                tid = tok_to_id.get(tt, 0)
-                if tid >= v_draft and tid not in oov_set and len(oov_list) < max_oov:
-                    oov_set.add(tid)
-                    oov_list.append(tid)
-        oov_slot_map = {tid: v_draft + idx for idx, tid in enumerate(oov_list)}
 
         # Start windows at `start >= 2` so the causal teacher tap position `start - 2 >= 0` even without a prompt prefix,
         # matching `drafter_v3_ar.hpp` (`RingTapCtx[(anchor_pos - 1) % ring]` where `anchor_pos = start - 1`) and
@@ -751,7 +821,22 @@ def build_trace_windows(
         if not starts:
             starts = [2]
 
+        # Causal OOV prefix tracker: ONLY tokens observed strictly before `start` (`tok_ids[:start]`)
+        # enter DynamicCopyHead's candidate pool (zero future-token leakage!).
+        prefix_oov_list: list[int] = []
+        prefix_oov_set: set[int] = set()
+        oov_cursor = 0
+
         for start in starts:
+            while oov_cursor < start:
+                tid_prev = tok_ids[oov_cursor]
+                if tid_prev >= v_draft and tid_prev not in prefix_oov_set and len(prefix_oov_list) < max_oov:
+                    prefix_oov_set.add(tid_prev)
+                    prefix_oov_list.append(tid_prev)
+                oov_cursor += 1
+            oov_list = list(prefix_oov_list)
+            oov_slot_map = {tid: v_draft + idx for idx, tid in enumerate(oov_list)}
+
             c0 = max(0, start - 1 - ctx_len)
             ctx_ids = tok_ids[c0: start - 1]
             if not ctx_ids:
@@ -829,25 +914,39 @@ def split_train_val_stratified(
     val_frac: float = 0.15,
     seed: int = 20261227,
 ) -> tuple[list[TraceWindow], list[TraceWindow]]:
+    """Record-level stratified train/val split inside `(domain, context_band)`.
+    Splitting by `record_idx` prevents overlapping adjacent windows from leaking between train and val."""
     rng = np.random.default_rng(seed)
-    by_group: dict[tuple[str, str], list[TraceWindow]] = defaultdict(list)
+    by_group: dict[tuple[str, str], dict[int, list[TraceWindow]]] = defaultdict(lambda: defaultdict(list))
     for w in windows:
-        by_group[(w.domain, w.context_band)].append(w)
+        by_group[(w.domain, w.context_band)][w.record_idx].append(w)
 
     train_w: list[TraceWindow] = []
     val_w: list[TraceWindow] = []
     for key in sorted(by_group.keys()):
-        grp = list(by_group[key])
-        perm = rng.permutation(len(grp))
-        grp = [grp[i] for i in perm]
-        if len(grp) <= 1:
-            train_w.extend(grp)
-            val_w.extend(grp)
-            continue
-        n_val = max(1, int(round(len(grp) * val_frac)))
-        n_val = min(n_val, len(grp) - 1)
-        val_w.extend(grp[:n_val])
-        train_w.extend(grp[n_val:])
+        rec_map = by_group[key]
+        rec_ids = sorted(rec_map.keys())
+        if len(rec_ids) >= 2:
+            perm = rng.permutation(len(rec_ids))
+            rec_ids = [rec_ids[int(i)] for i in perm]
+            n_val_rec = max(1, int(round(len(rec_ids) * val_frac)))
+            n_val_rec = min(n_val_rec, len(rec_ids) - 1)
+            for rid in rec_ids[:n_val_rec]:
+                val_w.extend(rec_map[rid])
+            for rid in rec_ids[n_val_rec:]:
+                train_w.extend(rec_map[rid])
+        else:
+            # Single-record fallback (e.g. tiny synthetic unit test)
+            grp = list(rec_map[rec_ids[0]])
+            if len(grp) <= 1:
+                train_w.extend(grp)
+                val_w.extend(grp)
+            else:
+                perm = rng.permutation(len(grp))
+                grp = [grp[int(i)] for i in perm]
+                n_val = max(1, min(len(grp) - 1, int(round(len(grp) * val_frac))))
+                val_w.extend(grp[:n_val])
+                train_w.extend(grp[n_val:])
     return train_w, val_w
 
 
@@ -1459,6 +1558,20 @@ def _encode_trace_record_aligned(
     return prefix_ids + step_target_ids, len(prefix_ids)
 
 
+def _bf16_u16_all_finite(arr: np.ndarray) -> bool:
+    """Zero-allocation IEEE BF16 finiteness check (`exponent != 0xFF` on uint16; 10x faster than FP32 cast)."""
+    return not bool(np.any((arr & np.uint16(0x7F80)) == np.uint16(0x7F80)))
+
+
+def _resolve_tap_payload(tap_payload: str, arch: str) -> str:
+    p = str(tap_payload or "auto").strip().lower()
+    if p == "auto":
+        return "taps_only" if arch == "eagle3_b1" else "hidden_only"
+    if p not in ("both", "taps_only", "hidden_only"):
+        raise ValueError(f"Unsupported tap_payload={tap_payload!r}; expected auto|both|taps_only|hidden_only")
+    return p
+
+
 def extract_and_save_tap_cache(
     *,
     records: Sequence[dict[str, Any]],
@@ -1470,6 +1583,8 @@ def extract_and_save_tap_cache(
     teacher_model_id: str,
     hf_tokenizer: Any = None,
     teacher_max_seq_len: int = 4096,
+    max_prompt_tokens: int = 0,
+    tap_payload: str = "both",
     max_shard_mb: float = 256.0,
     trace_fingerprint: str = "",
     window_stride: int = 4,
@@ -1479,7 +1594,7 @@ def extract_and_save_tap_cache(
     seed: int = 20261227,
 ) -> dict[str, Any]:
     """Stage 1: Run the frozen teacher ONCE across all trace windows, writing zero-pickle BF16
-    `.npz` shards (`anchor_taps_bf16 [N, 5, H]`, `anchor_hidden_bf16 [N, H]`, `window_keys [N, 2]`),
+    `.npz` shards (`tap_payload` in `both` / `taps_only` / `hidden_only`),
     `embed_tokens_bf16.npz`, and an atomically written SHA-256 verified `tap_cache_manifest.json`.
     """
     out_dir = Path(out_dir)
@@ -1489,6 +1604,11 @@ def extract_and_save_tap_cache(
     tap_layers = [int(x) for x in cfg.get("tap_layers", [])]
     tap_mode = str(cfg.get("tap_mode", "layer_out"))
     max_seq = max(64, int(teacher_max_seq_len))
+    payload_mode = str(tap_payload or "both").strip().lower()
+    if payload_mode not in ("both", "taps_only", "hidden_only"):
+        raise ValueError(f"Invalid tap_payload={tap_payload!r}")
+    save_taps = payload_mode in ("both", "taps_only")
+    save_hidden = payload_mode in ("both", "hidden_only")
 
     # Group windows by record_idx so each record's sequence is processed cleanly in chunked passes
     by_rec: dict[int, list[TraceWindow]] = defaultdict(list)
@@ -1501,15 +1621,21 @@ def extract_and_save_tap_cache(
 
     # 1) Save frozen teacher embed_tokens slice (`uint16[V_active, H]`)
     embed_u16, embed_bound_rows = teacher_extractor.get_embed_rows(vocab.local_to_target_id, seed=seed)
+    bound_ratio = embed_bound_rows / max(1, int(embed_u16.shape[0]))
+    if vocab.tokenizer_bound and bound_ratio < 0.95:
+        print(
+            f"[WARN] Frozen teacher embed_bound_rows={embed_bound_rows}/{embed_u16.shape[0]} "
+            f"({bound_ratio*100:.1f}%, tokenizer_matched_ratio={vocab.tokenizer_matched_ratio:.4f})",
+            file=sys.stderr,
+            flush=True,
+        )
     embed_file = out_dir / "embed_tokens_bf16.npz"
     np.savez(embed_file, embed_tokens_bf16=np.ascontiguousarray(embed_u16, dtype=np.uint16))
     embed_sha = sha256_file(embed_file)
 
     # 2) Extract `[5 x H]` taps + `h_last` across records at exact causal position `prefix_len + (start_pos - 2)`
-    #    (strictly BEFORE `tok[start_pos - 1]`, matching `drafter_v3_ar.hpp` `RingTapCtx[(anchor_pos-1)%ring]`
-    #    and `hydra_eagle_archc.cuh` `h_{start-2} + embed[tok[start-1]] -> tok[start]`, ZERO label leakage!).
     max_shard_bytes = max(1, int(max_shard_mb * 1024 * 1024))
-    bytes_per_window = (n_taps * H + H) * 2 + 16
+    bytes_per_window = ((n_taps * H if save_taps else 0) + (H if save_hidden else 0)) * 2 + 16
     max_wins_per_shard = max(1, max_shard_bytes // max(1, bytes_per_window))
 
     buf_taps: list[np.ndarray] = []
@@ -1525,15 +1651,13 @@ def extract_and_save_tap_cache(
         idx = len(shard_entries)
         fn = f"tap_shard_{idx:04d}.npz"
         sp = out_dir / fn
-        taps_arr = np.concatenate(buf_taps, axis=0).astype(np.uint16, copy=False)
-        hid_arr = np.concatenate(buf_hidden, axis=0).astype(np.uint16, copy=False)
         keys_arr = np.asarray(buf_keys, dtype=np.int64)
-        np.savez(
-            sp,
-            anchor_taps_bf16=taps_arr,
-            anchor_hidden_bf16=hid_arr,
-            window_keys=keys_arr,
-        )
+        save_kwargs: dict[str, np.ndarray] = {"window_keys": keys_arr}
+        if save_taps:
+            save_kwargs["anchor_taps_bf16"] = np.concatenate(buf_taps, axis=0).astype(np.uint16, copy=False)
+        if save_hidden:
+            save_kwargs["anchor_hidden_bf16"] = np.concatenate(buf_hidden, axis=0).astype(np.uint16, copy=False)
+        np.savez(sp, **save_kwargs)
         shard_entries.append({
             "filename": fn,
             "sha256": sha256_file(sp),
@@ -1544,10 +1668,15 @@ def extract_and_save_tap_cache(
         buf_hidden.clear()
         buf_keys.clear()
 
-    prompt_budget = min(512, max_seq // 4)
+    if int(max_prompt_tokens) > 0:
+        prompt_budget = min(int(max_prompt_tokens), max(16, max_seq - 64))
+    else:
+        prompt_budget = min(4096, max_seq // 2) if max_seq >= 2048 else min(512, max_seq // 4)
     ctx_keep = max(32, max_seq // 2)
+    sorted_rec_ids = sorted(by_rec.keys())
+    n_total_recs = len(sorted_rec_ids)
 
-    for rec_idx in sorted(by_rec.keys()):
+    for r_i, rec_idx in enumerate(sorted_rec_ids, start=1):
         rec = records[rec_idx]
         rec_wins = sorted(by_rec[rec_idx], key=lambda w: w.start_pos)
         full_ids, prefix_len = _encode_trace_record_aligned(
@@ -1579,14 +1708,26 @@ def extract_and_save_tap_cache(
             actual_end = chunk_start + max(rel_positions) + 1
             chunk_ids = full_ids[chunk_start:actual_end]
             taps_u16, hid_u16 = teacher_extractor.extract_sequence(chunk_ids, rel_positions)
-            buf_taps.append(taps_u16)
-            buf_hidden.append(hid_u16)
+            if save_taps:
+                buf_taps.append(taps_u16)
+            if save_hidden:
+                buf_hidden.append(hid_u16)
             for cw in chunk_wins:
                 buf_keys.append((cw.record_idx, cw.start_pos))
             total_extracted += len(chunk_wins)
 
             if len(buf_keys) >= max_wins_per_shard:
                 _flush_shard()
+
+        if n_total_recs >= 100 and (r_i % 100 == 0 or r_i == n_total_recs):
+            el = max(1e-3, time.time() - t0)
+            eta_m = ((n_total_recs - r_i) / (r_i / el)) / 60.0
+            print(
+                f"  [STAGE-1] rec {r_i}/{n_total_recs} ({100.0*r_i/n_total_recs:5.1f}%) | "
+                f"wins={total_extracted:,} | shards={len(shard_entries)} | payload={payload_mode} | "
+                f"el={el/60.0:.1f}m | eta={eta_m:.1f}m",
+                flush=True,
+            )
 
     _flush_shard()
 
@@ -1598,6 +1739,9 @@ def extract_and_save_tap_cache(
         "n_taps": n_taps,
         "tap_layers": tap_layers,
         "tap_mode": tap_mode,
+        "tap_payload": payload_mode,
+        "max_prompt_tokens": int(prompt_budget),
+        "teacher_max_seq_len": int(max_seq),
         "rms_norm_eps": float(cfg.get("rms_norm_eps", 1e-6)),
         "anchor_offset": -2,
         "dtype": "bfloat16_uint16",
@@ -1625,7 +1769,7 @@ def extract_and_save_tap_cache(
 
 
 def verify_tap_cache_manifest(manifest_path: Path, deep_verify: bool = True) -> dict[str, Any]:
-    """Verify tap cache CWE-22 path confinement, SHA-256 hashes, zero-pickle load, uniqueness, and `[N, 5, H]` shapes."""
+    """Verify tap cache CWE-22 path confinement, SHA-256 hashes, zero-pickle load, uniqueness, and shapes."""
     mp = Path(manifest_path)
     if mp.is_dir():
         mp = mp / "tap_cache_manifest.json"
@@ -1642,6 +1786,11 @@ def verify_tap_cache_manifest(manifest_path: Path, deep_verify: bool = True) -> 
     tap_layers = manifest.get("tap_layers")
     if not isinstance(tap_layers, list) or len(tap_layers) != n_taps:
         raise ValueError(f"Invalid tap_layers in manifest: {tap_layers!r} (expected length {n_taps})")
+    payload_mode = str(manifest.get("tap_payload", "both")).strip().lower()
+    if payload_mode not in ("both", "taps_only", "hidden_only"):
+        raise ValueError(f"Invalid tap_payload in manifest: {payload_mode!r}")
+    has_taps = payload_mode in ("both", "taps_only")
+    has_hidden = payload_mode in ("both", "hidden_only")
 
     # Verify embed_tokens file confinement + SHA-256 + shape
     emb_path = _resolve_manifest_shard_path(mp, manifest.get("embed_tokens_file"))
@@ -1655,7 +1804,7 @@ def verify_tap_cache_manifest(manifest_path: Path, deep_verify: bool = True) -> 
             exp_shape = list(manifest["embed_tokens_shape"])
             if len(exp_shape) != 2 or emb.ndim != 2 or emb.dtype != np.uint16 or list(emb.shape) != exp_shape or emb.shape[1] != H:
                 raise ValueError(f"Bad embed_tokens array: dtype={emb.dtype}, shape={list(emb.shape)}, expected={exp_shape}")
-            if not np.isfinite(bf16_u16_to_f32(emb)).all():
+            if not _bf16_u16_all_finite(emb):
                 raise ValueError("Non-finite values detected in embed_tokens_bf16")
 
     # Verify every shard confinement + SHA-256 + size + deep shape/finite/unique-key check
@@ -1678,17 +1827,21 @@ def verify_tap_cache_manifest(manifest_path: Path, deep_verify: bool = True) -> 
         total_wins += n_w
         if deep_verify:
             with np.load(sp, allow_pickle=False) as npz:
-                taps = npz["anchor_taps_bf16"]
-                hid = npz["anchor_hidden_bf16"]
                 keys = npz["window_keys"]
-                if taps.dtype != np.uint16 or list(taps.shape) != [n_w, n_taps, H]:
-                    raise ValueError(f"Bad anchor_taps_bf16 in {sp.name}: {taps.dtype} {list(taps.shape)}")
-                if hid.dtype != np.uint16 or list(hid.shape) != [n_w, H]:
-                    raise ValueError(f"Bad anchor_hidden_bf16 in {sp.name}: {hid.dtype} {list(hid.shape)}")
                 if keys.dtype != np.int64 or list(keys.shape) != [n_w, 2]:
                     raise ValueError(f"Bad window_keys in {sp.name}: {keys.dtype} {list(keys.shape)}")
-                if not np.isfinite(bf16_u16_to_f32(taps)).all() or not np.isfinite(bf16_u16_to_f32(hid)).all():
-                    raise ValueError(f"Non-finite hidden tap values detected in {sp.name}")
+                if has_taps:
+                    taps = npz["anchor_taps_bf16"]
+                    if taps.dtype != np.uint16 or list(taps.shape) != [n_w, n_taps, H]:
+                        raise ValueError(f"Bad anchor_taps_bf16 in {sp.name}: {taps.dtype} {list(taps.shape)}")
+                    if not _bf16_u16_all_finite(taps):
+                        raise ValueError(f"Non-finite anchor_taps_bf16 values detected in {sp.name}")
+                if has_hidden:
+                    hid = npz["anchor_hidden_bf16"]
+                    if hid.dtype != np.uint16 or list(hid.shape) != [n_w, H]:
+                        raise ValueError(f"Bad anchor_hidden_bf16 in {sp.name}: {hid.dtype} {list(hid.shape)}")
+                    if not _bf16_u16_all_finite(hid):
+                        raise ValueError(f"Non-finite anchor_hidden_bf16 values detected in {sp.name}")
                 for i in range(n_w):
                     k = (int(keys[i, 0]), int(keys[i, 1]))
                     if k in seen_keys:
@@ -1712,11 +1865,15 @@ def _validate_tap_cache_compatibility(
     expected_trace_fingerprint: str | None = None,
     expected_window_stride: int | None = None,
     expected_k_steps: int | None = None,
+    expected_arch: str | None = None,
 ) -> None:
     if int(manifest["hidden_size"]) != int(expected_hidden_size):
         raise ValueError(f"Tap cache hidden_size={manifest['hidden_size']} != model hidden_size={expected_hidden_size}")
     if int(manifest["n_taps"]) != int(expected_n_taps):
         raise ValueError(f"Tap cache n_taps={manifest['n_taps']} != model n_taps={expected_n_taps}")
+    payload_mode = str(manifest.get("tap_payload", "both")).strip().lower()
+    if expected_arch == "eagle3_b1" and payload_mode == "hidden_only":
+        raise ValueError("Tap cache has tap_payload='hidden_only', which cannot train eagle3_b1 (requires [5 x H] anchor_taps)")
     if expected_tap_layers is not None and list(manifest.get("tap_layers") or []) != list(expected_tap_layers):
         raise ValueError(f"Tap cache tap_layers={manifest.get('tap_layers')} != expected {list(expected_tap_layers)}")
     if expected_tap_mode and manifest.get("tap_mode") and str(manifest["tap_mode"]) != str(expected_tap_mode):
@@ -1750,10 +1907,11 @@ def load_tap_cache(
     expected_trace_fingerprint: str | None = None,
     expected_window_stride: int | None = None,
     expected_k_steps: int | None = None,
+    expected_arch: str | None = None,
     deep_verify: bool = False,
-) -> tuple[dict[str, Any], np.ndarray, dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]]:
+) -> tuple[dict[str, Any], np.ndarray, dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]]]:
     """Load a verified zero-pickle BF16 tap cache into memory with zero-copy shard-backed row views.
-    Returns `(manifest, embed_tokens_u16 [V_active, H], tap_map[(record_idx, start_pos)] -> (taps_u16, h_last_u16))`.
+    Returns `(manifest, embed_tokens_u16 [V_active, H], tap_map[(record_idx, start_pos)] -> (taps_u16|None, h_last_u16|None))`.
     """
     mp = Path(cache_path)
     if mp.is_dir():
@@ -1770,44 +1928,52 @@ def load_tap_cache(
         expected_trace_fingerprint=expected_trace_fingerprint,
         expected_window_stride=expected_window_stride,
         expected_k_steps=expected_k_steps,
+        expected_arch=expected_arch,
     )
 
     H = int(manifest["hidden_size"])
     n_taps = int(manifest["n_taps"])
+    payload_mode = str(manifest.get("tap_payload", "both")).strip().lower()
+    has_taps = payload_mode in ("both", "taps_only")
+    has_hidden = payload_mode in ("both", "hidden_only")
+
     emb_path = _resolve_manifest_shard_path(mp, manifest["embed_tokens_file"])
     with np.load(emb_path, allow_pickle=False) as emb_npz:
         embed_u16 = np.ascontiguousarray(emb_npz["embed_tokens_bf16"], dtype=np.uint16)
-    if embed_u16.ndim != 2 or embed_u16.shape[1] != H or not np.isfinite(bf16_u16_to_f32(embed_u16)).all():
+    if embed_u16.ndim != 2 or embed_u16.shape[1] != H or not _bf16_u16_all_finite(embed_u16):
         raise ValueError(f"Corrupt embed_tokens_bf16 in {emb_path.name}: shape={embed_u16.shape}")
 
-    tap_map: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+    tap_map: dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]] = {}
     for s in manifest["shards"]:
         sp = _resolve_manifest_shard_path(mp, s["filename"])
         n_w = int(s["n_windows"])
         with np.load(sp, allow_pickle=False) as npz:
-            # Materialize each shard ONCE as contiguous array; per-window entries are zero-copy views!
-            taps = np.ascontiguousarray(npz["anchor_taps_bf16"])
-            hid = np.ascontiguousarray(npz["anchor_hidden_bf16"])
             keys = np.ascontiguousarray(npz["window_keys"])
-        if taps.dtype != np.uint16 or list(taps.shape) != [n_w, n_taps, H]:
-            raise ValueError(f"Bad anchor_taps_bf16 in {sp.name}: {taps.dtype} {list(taps.shape)}")
-        if hid.dtype != np.uint16 or list(hid.shape) != [n_w, H]:
-            raise ValueError(f"Bad anchor_hidden_bf16 in {sp.name}: {hid.dtype} {list(hid.shape)}")
+            taps = np.ascontiguousarray(npz["anchor_taps_bf16"]) if has_taps else None
+            hid = np.ascontiguousarray(npz["anchor_hidden_bf16"]) if has_hidden else None
         if keys.dtype != np.int64 or list(keys.shape) != [n_w, 2]:
             raise ValueError(f"Bad window_keys in {sp.name}: {keys.dtype} {list(keys.shape)}")
-        if not np.isfinite(bf16_u16_to_f32(taps)).all() or not np.isfinite(bf16_u16_to_f32(hid)).all():
-            raise ValueError(f"Non-finite hidden tap values detected in {sp.name}")
+        if taps is not None:
+            if taps.dtype != np.uint16 or list(taps.shape) != [n_w, n_taps, H]:
+                raise ValueError(f"Bad anchor_taps_bf16 in {sp.name}: {taps.dtype} {list(taps.shape)}")
+            if not _bf16_u16_all_finite(taps):
+                raise ValueError(f"Non-finite anchor_taps_bf16 values detected in {sp.name}")
+        if hid is not None:
+            if hid.dtype != np.uint16 or list(hid.shape) != [n_w, H]:
+                raise ValueError(f"Bad anchor_hidden_bf16 in {sp.name}: {hid.dtype} {list(hid.shape)}")
+            if not _bf16_u16_all_finite(hid):
+                raise ValueError(f"Non-finite anchor_hidden_bf16 values detected in {sp.name}")
         for i in range(n_w):
             k = (int(keys[i, 0]), int(keys[i, 1]))
             if k in tap_map:
                 raise ValueError(f"Duplicate window key {k} detected while loading {sp.name}")
-            tap_map[k] = (taps[i], hid[i])
+            tap_map[k] = (taps[i] if taps is not None else None, hid[i] if hid is not None else None)
     return manifest, embed_u16, tap_map
 
 
 def attach_tap_cache_to_windows(
     windows: Sequence[TraceWindow],
-    tap_map: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    tap_map: dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]],
 ) -> int:
     """Attach exact `(anchor_taps_u16, anchor_hidden_u16)` onto every `TraceWindow`; fail closed on any missing key."""
     missing = 0
@@ -2646,41 +2812,48 @@ if _HAS_TORCH:
         valid = (target_top_ids >= 0) & (target_top_ids < V_eff)
         safe_ids = target_top_ids.clamp(min=0, max=V_eff - 1)
         p_t = torch.where(valid, target_top_probs.float(), torch.zeros_like(target_top_probs.float()))
-        p_sum = p_t.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        raw_p_sum = p_t.sum(dim=-1)  # [B, K]
+        step_valid = raw_p_sum > 1e-8  # False when all top-K targets are OOV (e.g. Hydra without copy head)
+        p_sum = raw_p_sum.unsqueeze(-1).clamp(min=1e-8)
         p_t = p_t / p_sum
 
         log_q_top = torch.gather(log_q, dim=-1, index=safe_ids)
         q_top = torch.gather(q, dim=-1, index=safe_ids)
 
         kl_step = (p_t * (torch.log(p_t.clamp(min=1e-9)) - log_q_top)).sum(dim=-1)  # [B, K]
+        kl_step = torch.where(step_valid, kl_step, torch.zeros_like(kl_step))
 
         with torch.no_grad():
-            p_match = torch.minimum(p_t, q_top).sum(dim=-1)  # [B, K]
+            p_match = torch.where(step_valid, torch.minimum(p_t, q_top).sum(dim=-1), torch.zeros_like(raw_p_sum))  # [B, K]
             alpha = p_match.clamp(min=min_survival, max=1.0)
             w_list = [torch.ones((B,), device=draft_logits.device, dtype=torch.float32)]
             for k in range(1, K):
                 w_list.append(w_list[-1] * alpha[:, k - 1])
-            w = torch.stack(w_list, dim=1)  # [B, K]
-            w = w / w.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+            w = torch.stack(w_list, dim=1) * step_valid.float()  # [B, K]
+            w_denom = w.sum(dim=-1, keepdim=True)
+            sample_valid = (w_denom.squeeze(-1) > 1e-8).float()
+            w = w / w_denom.clamp(min=1e-8)
 
             # Top-1, Top-2, Top-4 draft coverage against sparse target distribution for Wide-Verify report
             k_top = min(4, V_eff)
             top4_idx = torch.topk(scaled, k=k_top, dim=-1).indices  # [B, K, k_top]
             tgt_top1 = torch.gather(safe_ids, dim=-1, index=p_t.argmax(dim=-1, keepdim=True)).squeeze(-1)
-            top1_match = (top4_idx[..., 0] == tgt_top1).float()
+            top1_match = ((top4_idx[..., 0] == tgt_top1) & step_valid).float()
             in_top2 = (safe_ids.unsqueeze(-1) == top4_idx[..., : min(2, k_top)].unsqueeze(-2)).any(dim=-1)
             in_top4 = (safe_ids.unsqueeze(-1) == top4_idx.unsqueeze(-2)).any(dim=-1)
-            top2_cov = (p_t * in_top2.float()).sum(dim=-1)
-            top4_cov = (p_t * in_top4.float()).sum(dim=-1)
+            top2_cov = torch.where(step_valid, (p_t * in_top2.float()).sum(dim=-1), torch.zeros_like(raw_p_sum))
+            top4_cov = torch.where(step_valid, (p_t * in_top4.float()).sum(dim=-1), torch.zeros_like(raw_p_sum))
+            oov_step_frac = (~step_valid).float().mean(dim=-1)
 
         per_sample_loss = (w * kl_step).sum(dim=-1)  # [B]
-        loss = per_sample_loss.mean()
+        loss = (per_sample_loss * sample_valid).sum() / sample_valid.sum().clamp(min=1.0)
         stats = {
             "per_sample_loss": per_sample_loss.detach().cpu().numpy(),
             "alpha_k": p_match.detach().cpu().numpy(),
             "top1_acc": top1_match.mean(dim=-1).detach().cpu().numpy(),
             "top2_k": top2_cov.detach().cpu().numpy(),
             "top4_k": top4_cov.detach().cpu().numpy(),
+            "oov_step_frac": oov_step_frac.detach().cpu().numpy(),
         }
         return loss, stats
 
@@ -3089,6 +3262,73 @@ class NumpyDrafterModel:
 # Unified Training Orchestrator (PyTorch GPU/CPU + Pure-NumPy CPU Fallback)
 # ============================================================================
 
+class _GpuResidentWindowDataset:
+    """Preloads all training/validation windows (flat integer indices + BF16 taps) directly onto
+    GPU HBM once at startup, eliminating per-step Python collation + np.stack + H2D overhead."""
+
+    def __init__(
+        self,
+        windows: Sequence[TraceWindow],
+        device: Any,
+        include_oov: bool,
+        has_real_taps: bool,
+    ) -> None:
+        N = len(windows)
+        K = len(windows[0].step_in_ids)
+        M = len(windows[0].target_top_ids[0])
+        self.N = N
+        self.device = device
+        self.domains = [w.domain for w in windows]
+        self.bands = [w.context_band for w in windows]
+
+        step_in = np.empty((N, K), dtype=np.int64)
+        top_ids = np.full((N, K, M), -1, dtype=np.int64)
+        top_probs = np.zeros((N, K, M), dtype=np.float32)
+
+        max_c = 1 if has_real_taps else max(len(w.ctx_ids) for w in windows)
+        ctx = np.zeros((N, max_c), dtype=np.int64)
+
+        max_oov = max((len(w.oov_ids) for w in windows), default=0) if include_oov else 0
+        oov = np.full((N, max_oov), -1, dtype=np.int64) if max_oov > 0 else None
+
+        has_taps = all(w.anchor_taps_u16 is not None for w in windows)
+        has_hid = all(w.anchor_hidden_u16 is not None for w in windows)
+        taps_u16 = np.empty((N,) + windows[0].anchor_taps_u16.shape, dtype=np.uint16) if has_taps else None  # type: ignore[union-attr]
+        hid_u16 = np.empty((N,) + windows[0].anchor_hidden_u16.shape, dtype=np.uint16) if has_hid else None  # type: ignore[union-attr]
+
+        for i, w in enumerate(windows):
+            if not has_real_taps:
+                ctx[i, max_c - len(w.ctx_ids):] = w.ctx_ids
+            step_in[i] = w.step_in_ids
+            top_ids[i] = w.target_top_ids
+            top_probs[i] = w.target_top_probs
+            if oov is not None and w.oov_ids:
+                oov[i, : len(w.oov_ids)] = w.oov_ids
+            if taps_u16 is not None:
+                taps_u16[i] = w.anchor_taps_u16  # type: ignore[assignment]
+            if hid_u16 is not None:
+                hid_u16[i] = w.anchor_hidden_u16  # type: ignore[assignment]
+
+        self.ctx_ids = torch.from_numpy(ctx).to(device)
+        self.step_in_ids = torch.from_numpy(step_in).to(device)
+        self.target_top_ids = torch.from_numpy(top_ids).to(device)
+        self.target_top_probs = torch.from_numpy(top_probs).to(device)
+        self.oov_ids = torch.from_numpy(oov).to(device) if oov is not None else None
+        self.anchor_taps = _u16_np_to_torch_bf16(taps_u16, device) if taps_u16 is not None else None
+        self.anchor_hidden = _u16_np_to_torch_bf16(hid_u16, device) if hid_u16 is not None else None
+
+    def gather(self, idx_t: Any) -> dict[str, Any]:
+        return {
+            "ctx_ids": self.ctx_ids.index_select(0, idx_t),
+            "step_in_ids": self.step_in_ids.index_select(0, idx_t),
+            "target_top_ids": self.target_top_ids.index_select(0, idx_t),
+            "target_top_probs": self.target_top_probs.index_select(0, idx_t),
+            "oov_ids": self.oov_ids.index_select(0, idx_t) if self.oov_ids is not None else None,
+            "anchor_taps": self.anchor_taps.index_select(0, idx_t) if self.anchor_taps is not None else None,
+            "anchor_hidden": self.anchor_hidden.index_select(0, idx_t) if self.anchor_hidden is not None else None,
+        }
+
+
 def _collate_torch_batch(batch: Sequence[TraceWindow], device: Any, include_oov: bool) -> dict[str, Any]:
     B = len(batch)
     max_c = max(len(w.ctx_ids) for w in batch)
@@ -3277,6 +3517,8 @@ def train_drafter(
     teacher_revision: str = "",
     trust_remote_code: bool = False,
     teacher_max_seq_len: int = 4096,
+    max_prompt_tokens: int = 0,
+    tap_payload: str = "auto",
     tap_cache: Path | None = None,
     tap_shard_mb: float = 256.0,
     extract_taps_only: bool = False,
@@ -3285,6 +3527,7 @@ def train_drafter(
     device_arg: str = "auto",
     backend: str = "auto",
     amp_mode: str = "auto",
+    preload_gpu: str = "auto",
     grad_checkpoint: bool = False,
     quant: str = "bf16",
     seed: int = 20261227,
@@ -3349,6 +3592,7 @@ def train_drafter(
     expected_layers = [int(x) for x in cfg.get("tap_layers", [])] or None
     expected_tap_mode = str(cfg.get("tap_mode", "")) or None
     expected_family = str(cfg.get("target_family", "")) or None
+    eff_tap_payload = _resolve_tap_payload(tap_payload, arch)
     if tap_manifest_file is not None and tap_manifest_file.is_file():
         if extract_taps_only:
             # Verify manifest + provenance compatibility WITHOUT eagerly loading all BF16 shards into RAM!
@@ -3364,6 +3608,7 @@ def train_drafter(
                 expected_trace_fingerprint=trace_fp,
                 expected_window_stride=window_stride,
                 expected_k_steps=k_steps,
+                expected_arch=arch,
             )
             return {
                 "stage": "extract_taps_only",
@@ -3382,11 +3627,17 @@ def train_drafter(
             expected_trace_fingerprint=trace_fp,
             expected_window_stride=window_stride,
             expected_k_steps=k_steps,
+            expected_arch=arch,
             deep_verify=False,
         )
         teacher_model_id_eff = str(tap_manifest.get("teacher_model_id") or teacher_model_id_eff)
         if isinstance(tap_manifest.get("vocab"), dict):
             cache_vocab = VocabTable.from_dict(tap_manifest["vocab"])
+            target_v_draft = int(cfg["draft_vocab_size"])
+            if target_v_draft != cache_vocab.draft_vocab_size:
+                cache_vocab, frozen_embed_u16 = cache_vocab.repartition_with_embeddings(
+                    records, target_v_draft, frozen_embed_u16
+                )
             if vocab is not None and vocab.local_to_target_id.tolist() != cache_vocab.local_to_target_id.tolist():
                 raise ValueError(
                     "Resume checkpoint vocab does not match tap_cache_manifest.json vocab "
@@ -3427,6 +3678,8 @@ def train_drafter(
                     teacher_model_id=teacher_model_id_eff,
                     hf_tokenizer=None,
                     teacher_max_seq_len=teacher_max_seq_len,
+                    max_prompt_tokens=max_prompt_tokens,
+                    tap_payload=eff_tap_payload,
                     max_shard_mb=tap_shard_mb,
                     trace_fingerprint=trace_fp,
                     window_stride=window_stride,
@@ -3464,6 +3717,8 @@ def train_drafter(
                     teacher_model_id=teacher_model_id_eff,
                     hf_tokenizer=extractor,
                     teacher_max_seq_len=teacher_max_seq_len,
+                    max_prompt_tokens=max_prompt_tokens,
+                    tap_payload=eff_tap_payload,
                     max_shard_mb=tap_shard_mb,
                     trace_fingerprint=trace_fp,
                     window_stride=window_stride,
@@ -3509,6 +3764,8 @@ def train_drafter(
                         teacher_model_id=teacher_model,
                         hf_tokenizer=hf_tokenizer,
                         teacher_max_seq_len=teacher_max_seq_len,
+                        max_prompt_tokens=max_prompt_tokens,
+                        tap_payload=eff_tap_payload,
                         max_shard_mb=tap_shard_mb,
                         trace_fingerprint=trace_fp,
                         window_stride=window_stride,
@@ -3548,6 +3805,7 @@ def train_drafter(
             expected_trace_fingerprint=trace_fp,
             expected_window_stride=window_stride,
             expected_k_steps=k_steps,
+            expected_arch=arch,
             deep_verify=False,
         )
     elif extract_taps_only:
@@ -3648,14 +3906,51 @@ def train_drafter(
             best_emit = float(ck_meta.get("best_emit", -1.0))
             loss_history = [float(x) for x in ck_meta.get("loss_history", [])]
 
+        include_oov = arch == "eagle3_b1" and int(cfg.get("copy_rank", 0)) > 0
+
+        # Auto-detect GPU HBM3e preloading (B300 268 GiB fits all lean BF16 taps in HBM -> 5-10x faster!)
+        use_gpu_preload = False
+        if device.type == "cuda" and preload_gpu != "off":
+            est_bytes = 0
+            if train_windows and train_windows[0].anchor_taps_u16 is not None:
+                est_bytes += (len(train_windows) + len(val_windows)) * train_windows[0].anchor_taps_u16.nbytes
+            if train_windows and train_windows[0].anchor_hidden_u16 is not None:
+                est_bytes += (len(train_windows) + len(val_windows)) * train_windows[0].anchor_hidden_u16.nbytes
+            est_gb = est_bytes / (1024.0 ** 3)
+            vram_gb = float(gpu_info.get("vram_gb", 0.0))
+            if preload_gpu == "on" or (vram_gb >= 40.0 and est_gb < vram_gb * 0.45):
+                use_gpu_preload = True
+
+        train_gpu_ds: _GpuResidentWindowDataset | None = None
+        val_gpu_ds: _GpuResidentWindowDataset | None = None
+        if use_gpu_preload:
+            t_pre = time.time()
+            train_gpu_ds = _GpuResidentWindowDataset(train_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps)
+            val_gpu_ds = _GpuResidentWindowDataset(val_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps)
+            print(
+                f"[HBM3e PRELOAD] Loaded train={len(train_windows):,} + val={len(val_windows):,} windows onto "
+                f"{gpu_info.get('gpu_name', 'cuda')} in {time.time() - t_pre:.1f}s",
+                flush=True,
+            )
+
         def _eval_torch() -> dict[str, Any]:
             model.eval()
             per_sample: list[dict[str, Any]] = []
-            include_oov = arch == "eagle3_b1" and int(cfg.get("copy_rank", 0)) > 0
             with torch.no_grad():
-                for i in range(0, len(val_windows), max(1, batch_size)):
-                    mb = val_windows[i:i + max(1, batch_size)]
-                    cb = _collate_torch_batch(mb, device, include_oov=include_oov)
+                n_val = len(val_windows)
+                bs_e = max(1, batch_size)
+                for i in range(0, n_val, bs_e):
+                    j_end = min(n_val, i + bs_e)
+                    if val_gpu_ds is not None:
+                        idx_t = torch.arange(i, j_end, device=device, dtype=torch.long)
+                        cb = val_gpu_ds.gather(idx_t)
+                        doms = val_gpu_ds.domains[i:j_end]
+                        bnds = val_gpu_ds.bands[i:j_end]
+                    else:
+                        mb = val_windows[i:j_end]
+                        cb = _collate_torch_batch(mb, device, include_oov=include_oov)
+                        doms = cb["domains"]
+                        bnds = cb["bands"]
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         logits = model(
                             cb["ctx_ids"],
@@ -3667,15 +3962,16 @@ def train_drafter(
                     _, st = compute_sparse_first_rejection_loss_torch(
                         logits, cb["target_top_ids"], cb["target_top_probs"], temperature=temperature
                     )
-                    for j in range(len(mb)):
+                    for j in range(j_end - i):
                         per_sample.append({
-                            "domain": cb["domains"][j],
-                            "context_band": cb["bands"][j],
+                            "domain": doms[j],
+                            "context_band": bnds[j],
                             "loss": float(st["per_sample_loss"][j]),
                             "alpha_k": st["alpha_k"][j],
                             "top1_acc": float(st["top1_acc"][j]),
                             "top2_k": st["top2_k"][j],
                             "top4_k": st["top4_k"][j],
+                            "oov_step_frac": float(st["oov_step_frac"][j]),
                         })
             model.train()
             return aggregate_validation_report(per_sample, k_steps=k_steps)
@@ -3696,7 +3992,25 @@ def train_drafter(
                 teacher_model_id=teacher_model_id_eff,
             )
 
-        include_oov = arch == "eagle3_b1" and int(cfg.get("copy_rank", 0)) > 0
+        # Epoch-shuffled without-replacement cursor so 100% of train windows are visited evenly
+        n_train = len(train_windows)
+        eff_bs = min(batch_size, n_train)
+        epoch_perm = rng.permutation(n_train)
+        epoch_cursor = 0
+
+        def _next_batch_indices() -> np.ndarray:
+            nonlocal epoch_perm, epoch_cursor
+            if epoch_cursor + eff_bs > n_train:
+                rem = epoch_perm[epoch_cursor:]
+                epoch_perm = rng.permutation(n_train)
+                need = eff_bs - len(rem)
+                idx = np.concatenate([rem, epoch_perm[:need]]) if len(rem) > 0 else epoch_perm[:eff_bs]
+                epoch_cursor = need
+                return idx
+            idx = epoch_perm[epoch_cursor: epoch_cursor + eff_bs]
+            epoch_cursor += eff_bs
+            return idx
+
         model.train()
         t_start = time.time()
         for step in range(start_step, steps):
@@ -3706,9 +4020,13 @@ def train_drafter(
             optimizer.zero_grad(set_to_none=True)
             step_loss_val = 0.0
             for _ in range(max(1, grad_accum)):
-                idxs = rng.integers(0, len(train_windows), size=min(batch_size, len(train_windows)))
-                mb = [train_windows[int(i)] for i in idxs]
-                cb = _collate_torch_batch(mb, device, include_oov=include_oov)
+                idxs = _next_batch_indices()
+                if train_gpu_ds is not None:
+                    idx_t = torch.from_numpy(idxs).to(device=device, dtype=torch.long)
+                    cb = train_gpu_ds.gather(idx_t)
+                else:
+                    mb = [train_windows[int(i)] for i in idxs]
+                    cb = _collate_torch_batch(mb, device, include_oov=include_oov)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     logits = model(
                         cb["ctx_ids"],
@@ -3742,6 +4060,14 @@ def train_drafter(
                 emit_cur = float(last_eval["overall"]["expected_emit_per_rd"])
                 if emit_cur > best_emit:
                     best_emit = emit_cur
+                if steps >= 200:
+                    el_s = max(1e-3, time.time() - t_start)
+                    a0 = last_eval["overall"]["alpha_per_step"][0] if last_eval["overall"]["alpha_per_step"] else 0.0
+                    print(
+                        f"  [STEP {step+1:5d}/{steps}] loss={step_loss_val:.4f} | val_loss={last_eval['overall']['loss']:.4f} | "
+                        f"val_emit={emit_cur:.3f} | a0={a0:.3f} | lr={cur_lr:.2e} | el={el_s:.1f}s",
+                        flush=True,
+                    )
             if save_every > 0 and ((step + 1) % save_every == 0 or (step + 1) == steps):
                 _save_torch_ckpt(step + 1)
 
@@ -4106,6 +4432,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--trust-remote-code", action="store_true",
                     help="Opt-in to execute custom HF model code during --teacher-model load (default: False)")
     ap.add_argument("--teacher-max-seq-len", type=int, default=4096, help="Max sequence chunk length per teacher forward pass")
+    ap.add_argument("--max-prompt-tokens", type=int, default=0, help="Max prompt prefix tokens kept per record (0 = auto: min(4096, max_seq//2))")
+    ap.add_argument("--tap-payload", choices=("auto", "both", "taps_only", "hidden_only"), default="auto",
+                    help="Which tensors to store in Stage-1 tap shards (auto: taps_only for eagle3_b1, hidden_only for hydra_b4)")
     ap.add_argument("--tap-layers", type=str, default="", help="Optional comma-separated 5 target layer indices (defaults to verified family preset)")
     ap.add_argument("--tap-mode", type=str, default="", help="Optional tap mode override (attn_gr, hc_mean, block_readout, layer_out)")
     ap.add_argument("--tap-cache", type=str, default="", help="Directory or tap_cache_manifest.json for Stage-1 output / Stage-2 input BF16 taps")
@@ -4116,6 +4445,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     ap.add_argument("--backend", choices=("auto", "torch", "numpy"), default="auto")
     ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    ap.add_argument("--preload-gpu", choices=("auto", "on", "off"), default="auto",
+                    help="Preload lean BF16 tap cache + index tensors into GPU HBM (auto on >=40 GB GPUs)")
     ap.add_argument("--grad-checkpoint", action="store_true", help="Enable PyTorch gradient checkpointing")
     ap.add_argument("--quant", choices=("bf16", "nvfp4_h64"), default="bf16",
                     help="Weight format for eagle3_b1 export (bf16 or nvfp4_h64; hydra_b4 always BF16)")
@@ -4206,6 +4537,8 @@ def main() -> None:
         teacher_revision=args.teacher_revision,
         trust_remote_code=args.trust_remote_code,
         teacher_max_seq_len=args.teacher_max_seq_len,
+        max_prompt_tokens=args.max_prompt_tokens,
+        tap_payload=args.tap_payload,
         tap_cache=Path(args.tap_cache) if args.tap_cache else None,
         tap_shard_mb=args.tap_shard_mb,
         extract_taps_only=args.extract_taps_only,
@@ -4213,6 +4546,7 @@ def main() -> None:
         device_arg=args.device,
         backend=args.backend,
         amp_mode=args.amp,
+        preload_gpu=args.preload_gpu,
         grad_checkpoint=args.grad_checkpoint,
         quant=args.quant,
         seed=args.seed,

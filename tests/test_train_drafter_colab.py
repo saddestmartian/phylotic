@@ -1111,9 +1111,68 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
                 self.assertLess(res["final_loss"], res["initial_loss"] * 0.75)
                 info = tr.verify_jane_contract(out_jane, expected_arch="hydra_b4")
                 self.assertEqual(info["meta"]["teacher_model_id"], "phylotic:mock-qwen4-jane")
+                self.assertEqual(s1["manifest"]["tap_payload"], "hidden_only")
+                # Fail-closed guard: hidden_only tap cache must reject eagle3_b1
+                with self.assertRaises(ValueError):
+                    tr._validate_tap_cache_compatibility(
+                        s1["manifest"],
+                        expected_hidden_size=H,
+                        expected_n_taps=N_TAPS,
+                        expected_arch="eagle3_b1",
+                    )
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_14_pro_review_guards_byte_bpe_causal_oov_record_split_and_repartition(self) -> None:
+        """Verify Pro-review fixes: full GPT-2 byte-BPE decode, record-level train/val split (zero leakage),
+        causal oov_list (zero future leakage), and VocabTable.repartition_with_embeddings (16k/32k reuse)."""
+        # 1) Full GPT-2 byte-BPE decoding (tab, CR, UTF-8 multi-byte)
+        self.assertEqual(tr._decode_bpe_token_str("\u0109"), "\t")
+        self.assertEqual(tr._decode_bpe_token_str("\u010d\u010a"), "\r\n")
+        self.assertEqual(tr._decode_bpe_token_str("\u0120return"), " return")
+        # UTF-8 'é' = 0xC3 0xA9 -> GPT-2 unicode chars '\u00c3\u00a9'
+        self.assertEqual(tr._decode_bpe_token_str("\u00c3\u00a9"), "\u00e9")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trace_file = tr.generate_synthetic_traces_jsonl(td_path / "rec_split.jsonl", n_per_domain=6, n_steps=24)
+            records = tr.load_trace_records([trace_file])
+            vocab = tr.VocabTable.from_traces(records, draft_vocab_size=32)
+            windows = tr.build_trace_windows(records, vocab, k_steps=4, stride=4)
+
+            # 2) Record-level stratified split: zero shared record_idx between train and val
+            tr_w, va_w = tr.split_train_val_stratified(windows, val_frac=0.25, seed=42)
+            tr_recs = {w.record_idx for w in tr_w}
+            va_recs = {w.record_idx for w in va_w}
+            self.assertGreater(len(tr_recs), 0)
+            self.assertGreater(len(va_recs), 0)
+            self.assertEqual(tr_recs & va_recs, set(), "Train/val split leaked overlapping record_idx")
+
+            # 3) Causal oov_list: future OOV token must NOT appear in earlier window's oov_ids
+            # In synthetic traces, per-record `ident_<dom>_<rep>` occurs ONLY at t=5, 14, 23 (never at t<5).
+            for w in windows:
+                rec = records[w.record_idx]
+                ident_tok = f"ident_{rec['domain']}_{int(rec['prompt_id'].split('-')[-1]):02d}"
+                ident_id = vocab.tok_to_id[ident_tok]
+                self.assertGreaterEqual(ident_id, vocab.draft_vocab_size)
+                if w.start_pos <= 5:
+                    self.assertNotIn(ident_id, w.oov_ids, f"Future OOV token leaked into start={w.start_pos}")
+                else:
+                    self.assertIn(ident_id, w.oov_ids, f"Past OOV token missing from start={w.start_pos}")
+
+            # 4) VocabTable.repartition_with_embeddings preserves target_id sorting & exact embedding rows
+            H = 16
+            rng = tr.np.random.default_rng(123)
+            orig_emb = rng.integers(0, 0x7F00, size=(vocab.total_vocab_size, H), dtype=tr.np.uint16)
+            rep_vocab, rep_emb = vocab.repartition_with_embeddings(records, 16, orig_emb)
+            self.assertEqual(rep_vocab.draft_vocab_size, 16)
+            self.assertIsNotNone(rep_emb)
+            self.assertEqual(rep_vocab.draft_vocab_ids.tolist(), sorted(rep_vocab.draft_vocab_ids.tolist()))
+            for tok, new_lid in rep_vocab.tok_to_id.items():
+                old_lid = vocab.tok_to_id[tok]
+                self.assertEqual(int(rep_vocab.local_to_target_id[new_lid]), int(vocab.local_to_target_id[old_lid]))
+                self.assertTrue(tr.np.array_equal(rep_emb[new_lid], orig_emb[old_lid]))
 
 
 if __name__ == "__main__":

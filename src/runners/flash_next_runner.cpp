@@ -9718,30 +9718,32 @@ public:
                 if (ap >= off && ap < off + len) chunk_anchors.push_back(ai);
             }
             if (!chunk_anchors.empty()) {
-                for (int ai : chunk_anchors) {
+                std::vector<uint16_t> hc4_chunk(chunk_anchors.size() * 4ULL * static_cast<size_t>(H_));
+                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                    const int ai = chunk_anchors[ci];
                     const int r = anchor_positions[static_cast<size_t>(ai)] - off;
                     OPTC_CK(cudaMemcpyAsync(
                         res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
                         d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
                         static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
                         cudaMemcpyDeviceToHost, st_main_));
-                }
-                OPTC_CK(cudaStreamSynchronize(st_main_));
-                for (int ai : chunk_anchors) {
-                    const int r = anchor_positions[static_cast<size_t>(ai)] - off;
                     OPTC_CK(cudaMemcpyAsync(
-                        hc4_row.data(),
+                        hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_),
                         d_x_hc4_ + static_cast<size_t>(r) * 4ULL * static_cast<size_t>(H_),
                         4ULL * static_cast<size_t>(H_) * sizeof(uint16_t),
                         cudaMemcpyDeviceToHost, st_main_));
-                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                }
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                    const int ai = chunk_anchors[ci];
+                    const uint16_t* hc4_row_ptr = hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_);
                     uint16_t* dst_h = res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_);
                     for (int h = 0; h < H_; ++h) {
                         const float m = 0.25f * (
-                            bf16_to_f32(hc4_row[static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row[static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row[2ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row[3ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)])
+                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[2ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[3ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)])
                         );
                         dst_h[h] = f32_to_bf16(m);
                     }
