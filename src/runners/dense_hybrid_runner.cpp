@@ -779,6 +779,76 @@ inline bool optc_supertree_force_t16_m2() noexcept {
     return enabled;
 }
 
+// SuperTree online auto-gate (`OPTC_SUPERTREE_AUTO_GATE=1`, default ON):
+//   Protects against both high Hydra/host-sync overhead and low Hydra rescue rate by
+//   cleanly bypassing Path S -> Path A (`Tree-DFlash2` SPEC_WHILE) after warmup.
+inline bool optc_supertree_auto_gate_enabled() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_SUPERTREE_AUTO_GATE", true);
+    return enabled;
+}
+
+inline int optc_supertree_gate_warmup() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_SUPERTREE_GATE_WARMUP");
+        if (!v || !*v) return 8;
+        const int parsed = std::atoi(v);
+        if (parsed < 2) return 2;
+        if (parsed > 64) return 64;
+        return parsed;
+    }();
+    return val;
+}
+
+inline float optc_supertree_rescue_thresh() noexcept {
+    static const float val = []() -> float {
+        const char* v = std::getenv("OPTC_SUPERTREE_RESCUE_THRESH");
+        if (!v || !*v) return 0.06f;
+        const float parsed = std::strtof(v, nullptr);
+        if (!std::isfinite(parsed) || parsed < 0.0f) return 0.0f;
+        if (parsed > 1.0f) return 1.0f;
+        return parsed;
+    }();
+    return val;
+}
+
+inline int optc_supertree_reprobe_interval() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_SUPERTREE_REPROBE_INTERVAL");
+        if (!v || !*v) return 32;
+        const int parsed = std::atoi(v);
+        if (parsed < 0) return 0;
+        if (parsed > 512) return 512;
+        return parsed;
+    }();
+    return val;
+}
+
+// Standalone Batched Tree-Hydra (`OPTC_HYDRA_TREE=1`, default ON when `swa_ring_cap_ >= W + 16`):
+//   Routes standalone Hydra (`has_hydra_ && !has_drafter_`) through Entropy-Adaptive
+//   `hydra_.draft_tree_to_host(...)` + `OPTC_HYDRA_COPY_BIAS` into Muse's fast graphed `T=16`
+//   `nvfp4_t16_m2` tree verify (~12.9 ms flat HBM, 100% lossless TVD=0!).
+inline bool optc_hydra_tree_enabled() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_HYDRA_TREE", true);
+    return enabled;
+}
+
+inline int optc_hydra_tree_max_nodes() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_HYDRA_TREE_MAX_NODES");
+        if (!v || !*v) return 16;
+        const int parsed = std::atoi(v);
+        if (parsed < 2) return 2;
+        if (parsed > dense_launch::kTreeMaxNodes) return dense_launch::kTreeMaxNodes;
+        return parsed;
+    }();
+    return val;
+}
+
+inline bool optc_hydra_tree_stats_enabled() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_HYDRA_TREE_STATS", false);
+    return enabled;
+}
+
 inline int parse_hydra_active_k_from_meta(const std::string& meta_json) noexcept {
     int n_heads = 4;
     JsonVal root;
@@ -1563,21 +1633,17 @@ public:
                 dflash_tree_ingest_cap_  = std::max(1, D_eff + 1);
 
                 // Experiment #3: Orthogonal SuperTree Fusion (`has_drafter_ && has_hydra_`)
+                // Default `supertree_max_nodes_ = 16` (single flat-HBM `nvfp4_t16_m2` tile) so SuperTree
+                // NEVER triggers `T>16` regressions unless `OPTC_SUPERTREE_MAX_NODES` is explicitly set!
                 if (has_hydra_ && hydra_aux_rd != nullptr) {
                     has_supertree_ = true;
                     const int hk = std::max(1, hydra_aux_k_est);
-                    int st_max = optc_supertree_max_nodes();
-                    if (!optc_supertree_max_nodes_explicit() && optc_muse_tree_b_explicit()) {
-                        st_max = std::min(dense_sampler::kTreeMaxNodes, std::max(16, b_clamped + hk));
-                    }
+                    const int st_max = optc_supertree_max_nodes();
                     supertree_max_nodes_ = std::max(2, std::min(st_max, dense_sampler::kTreeMaxNodes));
                     const int df_override = optc_supertree_dflash_nodes();
                     if (df_override > 0) {
                         supertree_dflash_nodes_ = std::max(
                             2, std::min({df_override, dflash2_cfg_.block_size, supertree_max_nodes_}));
-                    } else if (optc_muse_tree_b_explicit()) {
-                        supertree_dflash_nodes_ = std::max(
-                            2, std::min({b_clamped, dflash2_cfg_.block_size, supertree_max_nodes_}));
                     } else {
                         supertree_dflash_nodes_ = std::max(
                             2, std::min({dflash_tree_verify_size_, dflash2_cfg_.block_size,
@@ -1586,6 +1652,10 @@ public:
                     dflash_tree_ingest_cap_ = std::max(
                         dflash_tree_ingest_cap_,
                         std::min(supertree_max_nodes_, dense_launch::kDFlash2MaxBlockSize));
+                    use_supertree_auto_gate_   = optc_supertree_auto_gate_enabled();
+                    supertree_gate_warmup_     = optc_supertree_gate_warmup();
+                    supertree_rescue_thresh_   = optc_supertree_rescue_thresh();
+                    supertree_reprobe_interval_= optc_supertree_reprobe_interval();
                 }
             } else {
                 dflash_tree_verify_size_ = dflash2_cfg_.block_size;
@@ -1606,6 +1676,11 @@ public:
         draft_swa_ring_cap_    = has_drafter_
             ? (std::max(1, dflash2_cfg_.swa_window) + (use_zero_rollback_swa_ ? sam_pad : 0))
             : 0;
+        hydra_tree_max_nodes_ = std::max(
+            2, std::min(optc_hydra_tree_max_nodes(), std::min(dense_sampler::kTreeMaxNodes, max_prefill_chunk_)));
+        has_hydra_tree_ = has_hydra_ && !has_drafter_ && optc_hydra_tree_enabled() &&
+                          (swa_ring_cap_ >= shape_.swa_window + hydra_tree_max_nodes_) &&
+                          (hydra_tree_max_nodes_ <= max_prefill_chunk_);
         const size_t swa_per_layer_elems =
             static_cast<size_t>(shape_.qsa_kv_heads) * static_cast<size_t>(swa_ring_alloc_cap_) * dense_launch::kDenseAttnHeadDim;
         size_t swa_total_bytes =
@@ -1630,6 +1705,12 @@ public:
                 swa_total_bytes += static_cast<size_t>(n_swa_) * 2ULL *
                     ((bak_elems * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL);
             }
+        } else if (has_hydra_tree_) {
+            // Standalone Tree-Hydra per-layer L2-hot SWA tree scratch (`624 KiB` @ 39L B=16)
+            const size_t tree_elems =
+                static_cast<size_t>(hydra_tree_max_nodes_) * static_cast<size_t>(shape_.qsa_kv_heads) * dense_launch::kDenseAttnHeadDim;
+            swa_total_bytes += static_cast<size_t>(n_swa_) * 2ULL *
+                ((tree_elems * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL);
         }
 
         // Per-page bytes across ALL Global NoPE layers
@@ -1729,7 +1810,8 @@ public:
         info_.supported_kv_modes = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
         if (has_supertree_) {
             info_.drafter_label = "SuperTree(DFlash2-B" + std::to_string(supertree_dflash_nodes_) +
-                                  "+" + hydra_.label() + ",N=" + std::to_string(supertree_max_nodes_) + ")" +
+                                  "+" + hydra_.label() + ",N=" + std::to_string(supertree_max_nodes_) +
+                                  (use_supertree_auto_gate_ ? ",gate" : "") + ")" +
                                   (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : "");
         } else if (has_drafter_) {
             info_.drafter_label = use_tree_dflash_
@@ -1737,6 +1819,9 @@ public:
                    (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : ""))
                 : ("DFlash-2-B" + std::to_string(dflash2_cfg_.block_size) +
                    (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : ""));
+        } else if (has_hydra_tree_) {
+            info_.drafter_label = "Tree-" + hydra_.label() + "-B" + std::to_string(hydra_tree_max_nodes_) +
+                                  (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : "");
         } else if (has_hydra_) {
             info_.drafter_label = hydra_.label() + (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : "");
         } else {
@@ -1798,34 +1883,25 @@ public:
         for (int g = 0; g < 2; ++g) {
             for (int s = 0; s < kTreeBudgetSlots; ++s) {
                 if (tree_spec_while_exec_[g][s]) cudaGraphExecDestroy(tree_spec_while_exec_[g][s]);
-                if (tree_spec_while_graph_[g][s]) cudaGraphDestroy(tree_spec_while_graph_[g][s]);
             }
             for (int s = 0; s < 2; ++s) {
                 if (supertree_verify_exec_[g][s]) cudaGraphExecDestroy(supertree_verify_exec_[g][s]);
-                if (supertree_verify_graph_[g][s]) cudaGraphDestroy(supertree_verify_graph_[g][s]);
             }
             if (tree_spec_round_exec_[g]) cudaGraphExecDestroy(tree_spec_round_exec_[g]);
-            if (tree_spec_round_graph_[g]) cudaGraphDestroy(tree_spec_round_graph_[g]);
             if (spec_while_graph_exec_[g]) cudaGraphExecDestroy(spec_while_graph_exec_[g]);
             if (decode_graph_while_exec_[g]) cudaGraphExecDestroy(decode_graph_while_exec_[g]);
             if (spec_round_graph_exec_[g]) cudaGraphExecDestroy(spec_round_graph_exec_[g]);
-            if (spec_round_graph_[g]) cudaGraphDestroy(spec_round_graph_[g]);
             if (decode_graph_t1_mapped_exec_[g]) cudaGraphExecDestroy(decode_graph_t1_mapped_exec_[g]);
-            if (decode_graph_t1_mapped_[g]) cudaGraphDestroy(decode_graph_t1_mapped_[g]);
             if (decode_graph_t1_exec_[g]) cudaGraphExecDestroy(decode_graph_t1_exec_[g]);
-            if (decode_graph_t1_[g]) cudaGraphDestroy(decode_graph_t1_[g]);
             for (int b = 0; b < dense_sampler::kSamBuckets; ++b) {
                 if (sam_graph_exec_[g][b]) cudaGraphExecDestroy(sam_graph_exec_[g][b]);
-                if (sam_graph_[g][b]) cudaGraphDestroy(sam_graph_[g][b]);
             }
         }
         for (int b = 0; b < dense_sampler::kSamBuckets; ++b) {
             if (warm_pf_graph_exec_[b]) cudaGraphExecDestroy(warm_pf_graph_exec_[b]);
-            if (warm_pf_graph_[b]) cudaGraphDestroy(warm_pf_graph_[b]);
         }
         for (int b = 0; b < kNumBatchGraphBuckets; ++b) {
             if (batch_decode_graph_exec_[b]) cudaGraphExecDestroy(batch_decode_graph_exec_[b]);
-            if (batch_decode_graph_[b]) cudaGraphDestroy(batch_decode_graph_[b]);
         }
         global_kv_pool_.reset();
         target_swa_slab_.reset();
@@ -1847,7 +1923,6 @@ public:
         vmm_glob_a_.clear();
         vmm_glob_b_.clear();
         if (supertree_draft_exec_) cudaGraphExecDestroy(supertree_draft_exec_);
-        if (supertree_draft_graph_) cudaGraphDestroy(supertree_draft_graph_);
         if (h_supertree_commit_io_pinned_) cudaFreeHost(h_supertree_commit_io_pinned_);
         if (h_supertree_out_tok_pinned_)   cudaFreeHost(h_supertree_out_tok_pinned_);
         if (h_supertree_plan_pinned_)      cudaFreeHost(h_supertree_plan_pinned_);
@@ -1994,6 +2069,8 @@ public:
         invalidate_live_vram_state();
         if (session_sam_) session_sam_->reset();
         spec_ctrl_.reset();
+        supertree_baseline_tps_ewma_ = 0.0;
+        sam_padded_in_flight_ = false;
         if (st_main_) {
             OPTC_CK(cudaStreamSynchronize(st_main_));
         }
@@ -2070,6 +2147,9 @@ public:
                             (void)run_one([&]() { (void)ensure_supertree_verify_graph(/*greedy=*/true, supertree_max_nodes_); });
                         }
                     }
+                    if (use_supertree_auto_gate_ && use_tree_dflash_ && can_use_spec_while()) {
+                        (void)run_one([&]() { ensure_tree_spec_while_graph_captured(/*greedy=*/true); });
+                    }
                 } else if (has_drafter_) {
                     if (use_tree_dflash_ && can_use_spec_while()) {
                         (void)run_one([&]() { ensure_tree_spec_while_graph_captured(/*greedy=*/true); });
@@ -2079,6 +2159,9 @@ public:
                         (void)run_one([&]() { ensure_spec_round_graph_captured(/*greedy=*/true); });
                     }
                 } else {
+                    if (has_hydra_tree_ && use_spec_graph_ && mapped_io_ready_) {
+                        (void)run_one([&]() { (void)ensure_supertree_verify_graph(/*greedy=*/true, hydra_tree_max_nodes_); });
+                    }
                     if (can_use_while_decode()) {
                         (void)run_one([&]() { ensure_while_graph_captured(/*greedy=*/true); });
                     } else {
@@ -3433,6 +3516,10 @@ public:
             } else if (use_spec_graph_ && mapped_io_ready_) {
                 ensure_spec_round_graph_captured(greedy_req);
             }
+        } else if (has_hydra_tree_ && !use_pen) {
+            if (use_spec_graph_ && mapped_io_ready_) {
+                (void)ensure_supertree_verify_graph(greedy_req, hydra_tree_max_nodes_);
+            }
         } else if (can_use_while_decode()) {
             ensure_while_graph_captured(greedy_req);
         } else {
@@ -3871,11 +3958,20 @@ public:
                     promote_anchor_tok = next_tok;
                     promoted_out       = true;
                 } else if (((cfg_.sam_enabled && sam_active) ||
+                            (has_hydra_tree_ && !has_fsm && !use_pen) ||
                             (has_hydra_ && greedy_req && !has_fsm && !use_pen &&
                              swa_ring_cap_ >= shape_.swa_window + hydra_.block_size() &&
                              hydra_.block_size() <= max_prefill_chunk_)) && max_steps > 0) {
-                    // Lever #3: Persistent cross-request Online Bayesian Speculation Controller + Hydra-EAGLE Arch C
+                    // Lever #3: Persistent cross-request Online Bayesian Speculation Controller
+                    // + Batched Tree-Hydra (`H64-INT6`, `B=16`, flat-HBM `nvfp4_t16_m2`) + Linear Hydra fallback
                     const bool use_bayesian = cfg_.sam_enabled && sam_active && spec_ctrl_.config().bayesian_enabled;
+                    uint64_t req_ht_rounds   = 0;
+                    uint64_t req_ht_emitted  = 0;
+                    uint64_t req_ht_nodes    = 0;
+                    uint64_t req_ht_lm_reads = 0;
+                    uint64_t req_ht_spine    = 0;
+                    uint64_t req_ht_bal      = 0;
+                    uint64_t req_ht_bush     = 0;
                     int32_t cur_tok = next_tok;
                     while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
                         if (can_promote_now(cur_pos, emitted, max_gen)) {
@@ -3964,12 +4060,59 @@ public:
                             if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
                             continue;
                         }
+                        if (has_hydra_tree_ && hydra_.h0_valid() && !has_fsm && !use_pen &&
+                            rem >= 2 && (cur_pos + 2 <= max_ctx_)) {
+                            HydraTreeRoundResult htr{};
+                            run_hydra_tree_spec_round(cur_tok, cur_pos, rem, greedy_req, req.logprobs, htr);
+                            if (htr.tree_nodes >= 2) {
+                                const int n_commit = htr.n_commit;
+                                const int acc      = n_commit - 1;
+                                st.spec_rounds   += 1;
+                                st.spec_drafted  += (htr.tree_nodes - 1);
+                                st.spec_accepted += acc;
+                                req_ht_rounds    += 1;
+                                req_ht_emitted   += static_cast<uint64_t>(n_commit);
+                                req_ht_nodes     += static_cast<uint64_t>(htr.tree_nodes);
+                                req_ht_lm_reads  += static_cast<uint64_t>(htr.lm_head_reads);
+                                if      (htr.shape == HydraTreeShape::DEEP_SPINE) ++req_ht_spine;
+                                else if (htr.shape == HydraTreeShape::WIDE_BUSH)  ++req_ht_bush;
+                                else                                              ++req_ht_bal;
+                                for (int j = 0; j < n_commit; ++j) {
+                                    live_tokens_.push_back(htr.commit_toks[j]);
+                                }
+                                live_swa_max_written_ = std::max(live_swa_max_written_, cur_pos + n_commit);
+                                live_logits_valid_    = (n_commit == 1);
+                                live_logits_pos_      = (n_commit == 1) ? cur_pos : -1;
+                                if (req.logprobs && n_commit > 0) {
+                                    extract_solo_gpu_logprobs_locked(
+                                        d_tree_win_path_, d_tree_emit_tokens_, n_commit, req.top_logprobs);
+                                }
+                                bool keep_going = true;
+                                for (int j = 0; j < n_commit; ++j) {
+                                    if (emitted >= max_gen) { keep_going = false; break; }
+                                    st.spec_emitted += 1;
+                                    if (!emit_token(htr.emit_toks[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                cur_pos += n_commit;
+                                cur_tok  = htr.emit_toks[acc];
+                                if (!keep_going || htr.hit_eos || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
+                                continue;
+                            }
+                        }
                         if (has_hydra_ && hydra_.h0_valid() && greedy_req && !has_fsm && !use_pen &&
                             swa_ring_cap_ >= shape_.swa_window + hydra_.block_size() &&
                             hydra_.block_size() <= max_prefill_chunk_ &&
                             rem >= 2 && cur_pos + hydra_.block_size() + 2 <= max_ctx_) {
                             int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
                             int hydra_k = 0;
+                            if (hydra_.config().default_copy_bias > 0.0f && !live_tokens_.empty()) {
+                                const int recent_n = static_cast<int>(std::min<size_t>(live_tokens_.size(), 2048ULL));
+                                const int32_t* recent_ptr = live_tokens_.data() + (live_tokens_.size() - static_cast<size_t>(recent_n));
+                                hydra_.set_copy_context(recent_ptr, recent_n, st_main_);
+                            }
                             // Parity note: matches Stage-1 `extract_embed_rows_bf16` (`apply_scaleless_norm=false`).
                             auto decode_nvfp4_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
                                 dense_launch::launch_nvfp4_embed_lookup_norm(
@@ -4031,6 +4174,22 @@ public:
                         live_logits_pos_      = cur_pos;
                         ++cur_pos;
                         if (!emit_token(cur_tok)) break;
+                    }
+                    if (has_hydra_tree_ && req_ht_rounds > 0 && optc_hydra_tree_stats_enabled()) {
+                        const double epr = static_cast<double>(req_ht_emitted) / static_cast<double>(req_ht_rounds);
+                        const double avgn = static_cast<double>(req_ht_nodes) / static_cast<double>(req_ht_rounds);
+                        const double avgl = static_cast<double>(req_ht_lm_reads) / static_cast<double>(req_ht_rounds);
+                        std::fprintf(stderr,
+                            "[HYDRA-TREE] rounds=%llu emit=%llu emit/r=%.3f avg_nodes=%.2f avg_lm_reads=%.2f "
+                            "shapes(spine=%llu,bal=%llu,bush=%llu) copy_bias=%.2f\n",
+                            static_cast<unsigned long long>(req_ht_rounds),
+                            static_cast<unsigned long long>(req_ht_emitted),
+                            epr, avgn, avgl,
+                            static_cast<unsigned long long>(req_ht_spine),
+                            static_cast<unsigned long long>(req_ht_bal),
+                            static_cast<unsigned long long>(req_ht_bush),
+                            hydra_.config().default_copy_bias);
+                        std::fflush(stderr);
                     }
                 } else if (!req.logprobs && !has_fsm && max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
                     hydra_.invalidate_h0();
@@ -4180,6 +4339,16 @@ public:
             uint64_t req_st_hydra_acc         = 0;
             uint64_t req_st_hydra_added       = 0;
             uint64_t req_st_tree_nodes        = 0;
+            int      st_gate_rounds           = 0;
+            uint64_t st_gate_emitted          = 0;
+            double   st_gate_ms               = 0.0;
+            int      st_gate_rescues          = 0;
+            bool     st_gate_bypassed         = false;
+            bool     st_gate_calibrating      = false;
+            int      st_gate_calib_rounds     = 0;
+            int      st_gate_dflash_rounds    = 0;
+            int      st_gate_reprobes         = 0;
+            double   st_gate_st_tps           = 0.0;
             if (emit_token(anchor)) {
                 wait_swa_ckpt_on_main();
                 while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
@@ -4326,7 +4495,9 @@ public:
                     }
 
                     // Path S: Experiment #3 — Orthogonal SuperTree Fusion (`DFlash-2 + Hydra-ArchC` in 1 Target Tree-Verify!)
-                    if (has_supertree_ && !use_pen && rem >= 2 && (cur_pos + 2 <= max_ctx_)) {
+                    // Protected by `OPTC_SUPERTREE_AUTO_GATE=1`: bypasses to Path A Tree-DFlash2 if rescue rate or tok/s trails!
+                    if (has_supertree_ && !st_gate_bypassed && !st_gate_calibrating &&
+                        !use_pen && rem >= 2 && (cur_pos + 2 <= max_ctx_)) {
                         sam_hot = false;
                         SuperTreeRoundResult sr{};
                         const auto t_st0 = std::chrono::steady_clock::now();
@@ -4365,6 +4536,32 @@ public:
                         supertree_dflash_wins_total_       += sr.dflash_win ? 1ULL : 0ULL;
                         supertree_hydra_rescue_wins_total_ += sr.hydra_rescue_win ? 1ULL : 0ULL;
 
+                        st_gate_rounds  += 1;
+                        st_gate_emitted += static_cast<uint64_t>(n_commit);
+                        st_gate_ms      += st_ms;
+                        if (sr.hydra_rescue_win) ++st_gate_rescues;
+                        if (use_supertree_auto_gate_ && use_tree_dflash_ && can_use_spec_while() &&
+                            st_gate_rounds >= supertree_gate_warmup_) {
+                            const double rescue_rate = static_cast<double>(st_gate_rescues) / static_cast<double>(st_gate_rounds);
+                            const double st_tps = (st_gate_ms > 1.0)
+                                ? (static_cast<double>(st_gate_emitted) * 1000.0 / st_gate_ms)
+                                : 0.0;
+                            st_gate_st_tps = st_tps;
+                            if (rescue_rate < static_cast<double>(supertree_rescue_thresh_)) {
+                                st_gate_bypassed      = true;
+                                st_gate_dflash_rounds = 0;
+                                ++supertree_gate_bypasses_total_;
+                            } else if (supertree_baseline_tps_ewma_ > 0.0 && st_tps > 0.0 &&
+                                       st_tps < supertree_baseline_tps_ewma_ * 0.985) {
+                                st_gate_bypassed      = true;
+                                st_gate_dflash_rounds = 0;
+                                ++supertree_gate_bypasses_total_;
+                            } else if (supertree_baseline_tps_ewma_ <= 0.0 && st_tps > 0.0) {
+                                st_gate_calibrating  = true;
+                                st_gate_calib_rounds = 0;
+                            }
+                        }
+
                         for (int j = 0; j < n_commit; ++j) {
                             live_tokens_.push_back(sr.commit_toks[j]);
                         }
@@ -4400,7 +4597,13 @@ public:
                         rem >= 2 && B_tree >= 2 && (cur_pos + B_tree <= max_ctx_)) {
                         ensure_tree_spec_while_graph_captured(greedy_req, B_tree);
                         if (get_tree_spec_while_exec(greedy_req, B_tree) != nullptr) {
-                            const int chunk_rounds = (sam_hot || req.logprobs) ? 1 : effective_spec_while_chunk_rounds(cur_pos);
+                            int chunk_rounds = (sam_hot || req.logprobs) ? 1 : effective_spec_while_chunk_rounds(cur_pos);
+                            if (st_gate_calibrating) {
+                                chunk_rounds = std::min(chunk_rounds, std::max(1, 4 - st_gate_calib_rounds));
+                            } else if (st_gate_bypassed && supertree_reprobe_interval_ > 0 && st_gate_reprobes < 1) {
+                                const int until_reprobe = supertree_reprobe_interval_ - st_gate_dflash_rounds;
+                                if (until_reprobe > 0) chunk_rounds = std::min(chunk_rounds, until_reprobe);
+                            }
                             sam_hot = false;
 
                             const auto t_chunk0 = std::chrono::steady_clock::now();
@@ -4440,6 +4643,18 @@ public:
                                     // Skip round-0 (may include async SWA ckpt wait) and sub-0.5ms mini-model timer noise
                                     out.observed_latency_ms = (r > 0 && round_ms >= 0.5) ? round_ms : 0.0;
                                     spec_ctrl_.observe_outcome(out);
+                                }
+
+                                if (has_supertree_ && r > 0 && round_ms >= 0.5) {
+                                    const double r_tps = static_cast<double>(n_commit) * 1000.0 / round_ms;
+                                    supertree_baseline_tps_ewma_ = (supertree_baseline_tps_ewma_ <= 0.0)
+                                        ? r_tps
+                                        : (0.85 * supertree_baseline_tps_ewma_ + 0.15 * r_tps);
+                                }
+                                if (st_gate_calibrating) {
+                                    ++st_gate_calib_rounds;
+                                } else if (st_gate_bypassed) {
+                                    ++st_gate_dflash_rounds;
                                 }
 
                                 st.spec_rounds   += 1;
@@ -4566,6 +4781,24 @@ public:
                             }
 
                             if (stop_early) break;
+                            if (st_gate_calibrating && st_gate_calib_rounds >= 4) {
+                                st_gate_calibrating = false;
+                                if (supertree_baseline_tps_ewma_ > 0.0 && st_gate_st_tps > 0.0 &&
+                                    st_gate_st_tps < supertree_baseline_tps_ewma_ * 0.985) {
+                                    st_gate_bypassed      = true;
+                                    st_gate_dflash_rounds = 0;
+                                    ++supertree_gate_bypasses_total_;
+                                }
+                            } else if (st_gate_bypassed && supertree_reprobe_interval_ > 0 &&
+                                       st_gate_reprobes < 1 && st_gate_dflash_rounds >= supertree_reprobe_interval_) {
+                                st_gate_bypassed      = false;
+                                st_gate_dflash_rounds = 0;
+                                st_gate_rounds        = 0;
+                                st_gate_emitted       = 0;
+                                st_gate_ms            = 0.0;
+                                st_gate_rescues       = 0;
+                                ++st_gate_reprobes;
+                            }
                             if (can_promote_now(cur_pos, emitted, max_gen)) {
                                 promote_anchor_tok = anchor;
                                 promoted_out       = true;
@@ -4817,7 +5050,8 @@ public:
                 std::fprintf(stderr,
                     "[SUPERTREE] total_rounds=%llu emit=%llu emit/r=%.3f dflash_wins=%llu hydra_rescue_wins=%llu "
                     "both_miss=%llu dflash_acc=%llu hydra_acc=%llu avg_tree=%.2f avg_hydra_add=%.2f "
-                    "(cum: total_rounds=%llu emit/r=%.3f dflash_wins=%llu hydra_rescue_wins=%llu)\n",
+                    "gate_bypass=%d base_tps=%.1f (cum: total_rounds=%llu emit/r=%.3f dflash_wins=%llu "
+                    "hydra_rescue_wins=%llu gate_bypasses=%llu)\n",
                     static_cast<unsigned long long>(req_st_rounds),
                     static_cast<unsigned long long>(req_st_emitted),
                     req_epr,
@@ -4828,10 +5062,13 @@ public:
                     static_cast<unsigned long long>(req_st_hydra_acc),
                     avg_tree,
                     avg_hadd,
+                    st_gate_bypassed ? 1 : 0,
+                    supertree_baseline_tps_ewma_,
                     static_cast<unsigned long long>(supertree_rounds_total_),
                     cum_epr,
                     static_cast<unsigned long long>(supertree_dflash_wins_total_),
-                    static_cast<unsigned long long>(supertree_hydra_rescue_wins_total_));
+                    static_cast<unsigned long long>(supertree_hydra_rescue_wins_total_),
+                    static_cast<unsigned long long>(supertree_gate_bypasses_total_));
                 std::fflush(stderr);
             }
         }
@@ -6242,6 +6479,24 @@ private:
         return std::max<size_t>(static_cast<size_t>(dense_sampler::kMaxSamTokens), max_spec_batch_tokens());
     }
 
+    // SS-4 VRAM Cap: cap DFlash-2 tap & context projection scratch (`d_tap_buf_`, `d_draft_ctx_proj_`,
+    // `d_draft_ctx_`, `d_draft_ctx_kv_`) to `max(2056, swa_window+8, max_spec_t, max_sam_t)` rows instead of
+    // full `max_prefill_chunk_` (`4096`/`8192`) -> saves 215..647 MiB VRAM on Muse-30B with ZERO OOB because
+    // `prefill_tokens()` splits so taps are captured ONLY on trailing `<= dflash2_cfg_.swa_window` rows!
+    size_t tap_buf_cap_rows(int max_T) const noexcept {
+        const size_t raw = std::max<size_t>(
+            static_cast<size_t>(std::max(1, max_T)),
+            std::max<size_t>(has_drafter_ ? static_cast<size_t>(dflash2_cfg_.block_size) : 16ULL,
+                             max_sam_batch_tokens()));
+        if (!has_drafter_) return raw;
+        const size_t swa_need = static_cast<size_t>(std::max(2048, dflash2_cfg_.swa_window)) + 8ULL;
+        const size_t cap = std::max<size_t>(
+            std::max<size_t>(2056ULL, swa_need),
+            std::max<size_t>(max_spec_batch_tokens(),
+                             std::max<size_t>(max_sam_batch_tokens(), static_cast<size_t>(dflash2_cfg_.block_size))));
+        return std::min(raw, cap);
+    }
+
     size_t compute_global_m3_scratch_bytes() const noexcept {
         if (n_global_ <= 0) return 0ULL;
         const size_t need = dense_launch::dense_global_m3_scratch_bytes(
@@ -6299,7 +6554,7 @@ private:
 
         if (has_drafter_) {
             const size_t B = static_cast<size_t>(dflash2_cfg_.block_size);
-            const size_t T_tap = std::max(T, std::max(B, max_sam_t));
+            const size_t T_tap = tap_buf_cap_rows(max_T);
             const size_t T_ing = static_cast<size_t>(std::max(1, dflash_tree_ingest_cap_));
             const size_t Hq_d  = static_cast<size_t>(dflash2_cfg_.q_heads);
             const size_t Hkv_d = static_cast<size_t>(dflash2_cfg_.kv_heads);
@@ -6797,7 +7052,8 @@ private:
 
         if (has_drafter_) {
             const size_t B     = static_cast<size_t>(dflash2_cfg_.block_size);
-            const size_t T_tap = std::max(T, std::max(B, max_sam_t));
+            const size_t T_tap = tap_buf_cap_rows(max_prefill_chunk_);
+            tap_buf_cap_       = static_cast<int>(T_tap);
             const size_t T_ing = static_cast<size_t>(std::max(1, dflash_tree_ingest_cap_));
             const size_t Hq_d  = static_cast<size_t>(dflash2_cfg_.q_heads);
             const size_t Hkv_d = static_cast<size_t>(dflash2_cfg_.kv_heads);
@@ -6995,8 +7251,66 @@ private:
                     d_single_tok_tmp_, embed_.bf16, d_draft_mask_embed_,
                     1, embed_.V, static_cast<int>(H), /*apply_scaleless_norm=*/false, dflash2_cfg_.rms_norm_eps, st_main_);
             }
-        } else if (n_taps_ > 0) {
-            d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_taps_) * 16ULL * H);
+        } else {
+            if (n_taps_ > 0) {
+                d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_taps_) * 16ULL * H);
+            }
+            if (has_hydra_tree_) {
+                // Standalone Tree-Hydra (`H64-INT6`, `B=16`) target tree verify & commit buffers
+                if (n_swa_ > 0) {
+                    const size_t tree_elems = static_cast<size_t>(hydra_tree_max_nodes_) * Hkv * D;
+                    d_swa_tree_k_.resize(static_cast<size_t>(n_swa_), nullptr);
+                    d_swa_tree_v_.resize(static_cast<size_t>(n_swa_), nullptr);
+                    for (int s = 0; s < n_swa_; ++s) {
+                        d_swa_tree_k_[s] = arena_->alloc_typed<__nv_bfloat16>(tree_elems);
+                        d_swa_tree_v_[s] = arena_->alloc_typed<__nv_bfloat16>(tree_elems);
+                    }
+                    const size_t ptr_bytes = static_cast<size_t>(n_swa_) * sizeof(__nv_bfloat16*);
+                    d_swa_k_ptrs_      = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                    d_swa_v_ptrs_      = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                    d_swa_tree_k_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                    d_swa_tree_v_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                    OPTC_CK(cudaMemcpyAsync(d_swa_k_ptrs_,      d_swa_k_.data(),      ptr_bytes, cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(d_swa_v_ptrs_,      d_swa_v_.data(),      ptr_bytes, cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(d_swa_tree_k_ptrs_, d_swa_tree_k_.data(), ptr_bytes, cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(d_swa_tree_v_ptrs_, d_swa_tree_v_.data(), ptr_bytes, cudaMemcpyHostToDevice, st_main_));
+                }
+                if (n_global_ > 0) {
+                    const size_t ng = static_cast<size_t>(n_global_);
+                    if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                        d_glob_k_bf16_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(ng);
+                        d_glob_v_bf16_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(ng);
+                        OPTC_CK(cudaMemcpyAsync(d_glob_k_bf16_ptrs_, d_glob_k_bf16_.data(), ng * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, st_main_));
+                        OPTC_CK(cudaMemcpyAsync(d_glob_v_bf16_ptrs_, d_glob_v_bf16_.data(), ng * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, st_main_));
+                    } else {
+                        d_glob_kv_q_ptrs_  = arena_->alloc_typed<uint32_t*>(ng);
+                        d_glob_kv_sc_ptrs_ = arena_->alloc_typed<float*>(ng);
+                        OPTC_CK(cudaMemcpyAsync(d_glob_kv_q_ptrs_,  d_glob_kv_q_.data(),  ng * sizeof(uint32_t*), cudaMemcpyHostToDevice, st_main_));
+                        OPTC_CK(cudaMemcpyAsync(d_glob_kv_sc_ptrs_, d_glob_kv_sc_.data(), ng * sizeof(float*),    cudaMemcpyHostToDevice, st_main_));
+                    }
+                }
+                d_draft_anchor_pos_    = arena_->alloc_typed<int32_t>(1);
+                d_tree_plan_           = arena_->alloc_typed<dense_launch::DFlash2TreePlanDevice>(1);
+                d_tree_win_path_       = arena_->alloc_typed<int32_t>(dense_sampler::kTreeMaxNodes);
+                d_tree_emit_tokens_    = arena_->alloc_typed<int32_t>(dense_sampler::kTreeMaxNodes);
+                d_tree_n_commit_       = arena_->alloc_typed<int32_t>(1);
+                d_tree_pre_anchor_pos_ = arena_->alloc_typed<int32_t>(1);
+                OPTC_CK(cudaMemsetAsync(d_draft_anchor_pos_, 0, sizeof(int32_t), st_main_));
+                OPTC_CK(cudaMemsetAsync(d_tree_plan_, 0, sizeof(dense_launch::DFlash2TreePlanDevice), st_main_));
+
+                OPTC_CK(cudaHostAlloc(&h_supertree_plan_pinned_, sizeof(dense_launch::DFlash2TreePlanDevice), cudaHostAllocDefault));
+                std::memset(h_supertree_plan_pinned_, 0, sizeof(dense_launch::DFlash2TreePlanDevice));
+                OPTC_CK(cudaHostAlloc(&h_supertree_out_tok_pinned_,
+                                      static_cast<size_t>(dense_sampler::kTreeMaxNodes) * sizeof(int32_t),
+                                      cudaHostAllocDefault));
+                OPTC_CK(cudaHostAlloc(&h_supertree_commit_io_pinned_,
+                                      static_cast<size_t>(2 * dense_sampler::kTreeMaxNodes + 2) * sizeof(int32_t),
+                                      cudaHostAllocDefault));
+                std::memset(h_supertree_out_tok_pinned_, 0,
+                            static_cast<size_t>(dense_sampler::kTreeMaxNodes) * sizeof(int32_t));
+                std::memset(h_supertree_commit_io_pinned_, 0,
+                            static_cast<size_t>(2 * dense_sampler::kTreeMaxNodes + 2) * sizeof(int32_t));
+            }
         }
 
         // Zero d_token_counts_ ONCE at boot (no redundant 118 MiB SWA ring memset — strict causal masking protects reads!)
@@ -7258,9 +7572,10 @@ private:
                    ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
                    (prequant_scratch_bytes_ >= dense_launch::nvfp4_prefill_m4_prequant_only_bytes(T, K_in));
         };
-        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (ONLY real QAT shapes H>=1024, I>=1024;
-        // small synthetic smoke fixtures use lossless 2-term M4 so T<=16 vs T>16 stays <1e-4!)
-        const bool m6_1t_base = (!tree_force_m2) && (T > 16) && (H >= 1024) && (I >= 1024) &&
+        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (`BM=256`, NO Split-K -> gate to `T >= 128` so
+        // `T=17..127` SuperTree/SAM/Warm-PF never suffers 52-CTA SM starvation on RTX 5090 170 SMs;
+        // small synthetic smoke fixtures keep lossless 2-term M4 so T<=16 vs T>16 stays <1e-4!)
+        const bool m6_1t_base = (!tree_force_m2) && (T >= 128) && (H >= 1024) && (I >= 1024) &&
                                 (prequant_scratch_ != nullptr) &&
                                 dense_launch::optc_use_muse_prefill_m6_1t();
         // Wave M8-1: Opt-in QAT-native 1-term W4A4 TMA for Attention `qkv_gate` & `o_proj` (`OPTC_MUSE_M8_ATTN_1T=1`)
@@ -7515,27 +7830,29 @@ private:
 
     cudaGraphExec_t ensure_warm_pf_graph(int bucket) {
         cudaGraphExec_t& exec = warm_pf_graph_exec_[bucket];
-        cudaGraph_t&     gr   = warm_pf_graph_[bucket];
         if (exec != nullptr) return exec;
         const int T_b = sam_bucket_size(bucket);
         OPTC_CK(cudaStreamSynchronize(st_aux_));
         OPTC_CK(cudaStreamSynchronize(st_main_));
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_layers(T_b, /*capture_taps=*/has_drafter_, /*apply_final_norm=*/true,
                        /*head_last_only=*/false, /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/false, st_main_);
         OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, 0));
+        const cudaError_t inst_err = cudaGraphInstantiate(&exec, gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately (`cudaGraphExecUpdate` unused)
+        OPTC_CK(inst_err);
         return exec;
     }
 
     cudaGraphExec_t ensure_sam_graph(int bucket, bool greedy) {
         const int gi = greedy ? 1 : 0;
         cudaGraphExec_t& exec = sam_graph_exec_[gi][bucket];
-        cudaGraph_t&     gr   = sam_graph_[gi][bucket];
         if (exec != nullptr) return exec;
         const int T_b = sam_bucket_size(bucket);
         OPTC_CK(cudaStreamSynchronize(st_aux_));
         OPTC_CK(cudaStreamSynchronize(st_main_));
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_tokens(T_b, /*head_last_only=*/false, /*capture_taps=*/has_drafter_,
                        /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/false, st_main_);
@@ -7545,7 +7862,9 @@ private:
             T_b, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
             greedy, st_main_);
         OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, 0));
+        const cudaError_t inst_err = cudaGraphInstantiate(&exec, gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+        OPTC_CK(inst_err);
         return exec;
     }
 
@@ -7603,9 +7922,22 @@ private:
         ensure_global_kv_tokens_committed(start_pos + n_toks);
         std::vector<int32_t> pos_buf(static_cast<size_t>(max_prefill_chunk_));
         const int total_end = start_pos + n_toks;
+        // SS-4 zero-OOB split: when `has_drafter_ && max_prefill_chunk_ > tap_buf_cap_`, keep leading
+        // non-tap chunks at full `max_prefill_chunk_` (0 tap writes) and cap tap-capturing trailing chunks
+        // to `<= tap_buf_cap_` (always `>= dflash2_cfg_.swa_window + 8`).
+        const int tap_start_off = has_drafter_ ? std::max(0, n_toks - dflash2_cfg_.swa_window) : n_toks;
         int off = 0;
         while (off < n_toks) {
-            const int chunk = std::min(max_prefill_chunk_, n_toks - off);
+            int chunk = std::min(max_prefill_chunk_, n_toks - off);
+            if (has_drafter_ && max_prefill_chunk_ > tap_buf_cap_) {
+                if ((n_toks - off) <= tap_buf_cap_) {
+                    chunk = n_toks - off;
+                } else if (off < tap_start_off) {
+                    chunk = std::min(max_prefill_chunk_, tap_start_off - off);
+                } else {
+                    chunk = std::min(std::min(max_prefill_chunk_, tap_buf_cap_), n_toks - off);
+                }
+            }
             const bool is_last_chunk = (off + chunk == n_toks);
             const bool need_draft_taps = has_drafter_ &&
                 ((start_pos + off + chunk) > (total_end - dflash2_cfg_.swa_window));
@@ -7961,6 +8293,15 @@ private:
         }
     }
 
+    // SS-2 race guard: if a previous graphed SAM/Tree verify returned early after spinning ONLY on
+    // active slots `[0..n_active-1]` (`n_active < T_b`), ensure its trailing padded stores into
+    // `h_io_mapped_->out_tok[n_active..T_b-1]` have retired before clearing `out_tok` again.
+    void drain_sam_padded_out_if_needed() {
+        if (!sam_padded_in_flight_) return;
+        wddm_safe_wait_event(ev_step_);
+        sam_padded_in_flight_ = false;
+    }
+
     // Lever M1-4 + Wave M3 P1-2: Capture ONE combined CUDA Graph covering the entire Linear DFlash-2 steady-state round
     void ensure_spec_round_graph_captured(bool greedy) {
         const int gi = greedy ? 1 : 0;
@@ -7974,6 +8315,7 @@ private:
         OPTC_CK(cudaStreamSynchronize(st_aux_));
         OPTC_CK(cudaStreamSynchronize(st_main_));
 
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         dense_launch::launch_dense_stage_spec_inputs(
             d_io_mapped_, d_draft_anchor_tok_, d_draft_anchor_pos_,
@@ -7998,8 +8340,10 @@ private:
         if (stage_async) {
             OPTC_CK(cudaStreamWaitEvent(st_main_, ev_aux_done_, 0));
         }
-        OPTC_CK(cudaStreamEndCapture(st_main_, &spec_round_graph_[gi]));
-        OPTC_CK(cudaGraphInstantiate(&spec_round_graph_exec_[gi], spec_round_graph_[gi], 0));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
+        const cudaError_t inst_err = cudaGraphInstantiate(&spec_round_graph_exec_[gi], gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+        OPTC_CK(inst_err);
         spec_round_graph_stages_ctx_kv_ = stage_async;
     }
 
@@ -8013,6 +8357,7 @@ private:
         const int gi = greedy ? 1 : 0;
         if (use_spec_graph_ && mapped_io_ready_ && B_eff == dflash2_cfg_.block_size) {
             ensure_spec_round_graph_captured(greedy);
+            drain_sam_padded_out_if_needed();
             h_io_mapped_->anchor_tok        = anchor;
             h_io_mapped_->anchor_pos        = static_cast<int32_t>(pos_0);
             h_io_mapped_->use_pen           = use_pen ? 1 : 0;
@@ -8315,21 +8660,23 @@ private:
         }
         OPTC_CK(cudaStreamSynchronize(st_aux_));
         OPTC_CK(cudaStreamSynchronize(st_main_));
-        if (supertree_draft_exec_)  { cudaGraphExecDestroy(supertree_draft_exec_); supertree_draft_exec_ = nullptr; }
-        if (supertree_draft_graph_) { cudaGraphDestroy(supertree_draft_graph_);    supertree_draft_graph_ = nullptr; }
+        if (supertree_draft_exec_) { cudaGraphExecDestroy(supertree_draft_exec_); supertree_draft_exec_ = nullptr; }
 
         const int B_draft = dflash2_cfg_.block_size;
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         run_dflash2_draft_block_device(
             B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, st_main_, B_dflash);
-        OPTC_CK(cudaStreamEndCapture(st_main_, &supertree_draft_graph_));
-        OPTC_CK(cudaGraphInstantiate(&supertree_draft_exec_, supertree_draft_graph_, 0));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
+        const cudaError_t inst_err = cudaGraphInstantiate(&supertree_draft_exec_, gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+        OPTC_CK(inst_err);
         supertree_draft_graph_b_ = B_dflash;
         return supertree_draft_exec_;
     }
 
     cudaGraphExec_t ensure_supertree_verify_graph(bool greedy, int B_verify) {
-        if (!has_supertree_ || !use_spec_graph_ || !mapped_io_ready_) return nullptr;
+        if ((!has_supertree_ && !has_hydra_tree_) || !use_spec_graph_ || !mapped_io_ready_) return nullptr;
         const int gi   = greedy ? 1 : 0;
         const int slot = (B_verify <= 16) ? 0 : 1;
         if (supertree_verify_exec_[gi][slot] != nullptr && supertree_verify_graph_b_[gi][slot] == B_verify) {
@@ -8341,21 +8688,20 @@ private:
             cudaGraphExecDestroy(supertree_verify_exec_[gi][slot]);
             supertree_verify_exec_[gi][slot] = nullptr;
         }
-        if (supertree_verify_graph_[gi][slot]) {
-            cudaGraphDestroy(supertree_verify_graph_[gi][slot]);
-            supertree_verify_graph_[gi][slot] = nullptr;
-        }
 
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
-        forward_tokens(B_verify, /*head_last_only=*/false, /*capture_taps=*/true,
+        forward_tokens(B_verify, /*head_last_only=*/false, /*capture_taps=*/has_drafter_,
                        /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/true, st_main_);
         dense_sampler::launch_sample_logits(
             d_logits_, d_argmax_val_, d_argmax_idx_, d_tree_plan_->abs_pos,
             d_out_tok_, d_io_mapped_->out_tok,
             B_verify, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
             greedy, st_main_);
-        OPTC_CK(cudaStreamEndCapture(st_main_, &supertree_verify_graph_[gi][slot]));
-        OPTC_CK(cudaGraphInstantiate(&supertree_verify_exec_[gi][slot], supertree_verify_graph_[gi][slot], 0));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
+        const cudaError_t inst_err = cudaGraphInstantiate(&supertree_verify_exec_[gi][slot], gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+        OPTC_CK(inst_err);
         supertree_verify_graph_b_[gi][slot] = B_verify;
         return supertree_verify_exec_[gi][slot];
     }
@@ -8406,10 +8752,16 @@ private:
             h_supertree_plan_pinned_, d_tree_plan_, sizeof(dense_launch::DFlash2TreePlanDevice),
             cudaMemcpyDeviceToHost, st_main_));
         OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        (void)cudaStreamQuery(st_main_); // Immediately kick DFlash-2 on WDDM in parallel with Hydra!
 
         int32_t hydra_cands[hydra_launch::kMaxHydraHeads]{};
         int hydra_k = 0;
         if (run_hydra_now) {
+            if (hydra_.config().default_copy_bias > 0.0f && !live_tokens_.empty()) {
+                const int recent_n = static_cast<int>(std::min<size_t>(live_tokens_.size(), 2048ULL));
+                const int32_t* recent_ptr = live_tokens_.data() + (live_tokens_.size() - static_cast<size_t>(recent_n));
+                hydra_.set_copy_context(recent_ptr, recent_n, st_aux_);
+            }
             auto decode_nvfp4_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
                 dense_launch::launch_nvfp4_embed_lookup_norm(
                     d_tok, embed_.q4, embed_.s1, embed_.s2, d_row_out,
@@ -8447,12 +8799,17 @@ private:
         int32_t h_pred[dense_sampler::kTreeMaxNodes]{};
         if (can_graph) {
             cudaGraphExec_t ver_exec = ensure_supertree_verify_graph(greedy, T_verify);
-            for (int k = 0; k < T_verify; ++k) {
+            drain_sam_padded_out_if_needed();
+            for (int k = 0; k < real_sz; ++k) {
                 *reinterpret_cast<volatile int32_t*>(&h_io_mapped_->out_tok[k]) = -1;
             }
             std::atomic_thread_fence(std::memory_order_release);
             OPTC_CK(cudaGraphLaunch(ver_exec, st_main_));
-            wait_mapped_out_spin(T_verify);
+            if (real_sz < T_verify) {
+                OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+                sam_padded_in_flight_ = true;
+            }
+            wait_mapped_out_spin(real_sz);
             for (int k = 0; k < real_sz; ++k) {
                 h_pred[k] = *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[k]);
             }
@@ -8597,6 +8954,200 @@ private:
         OPTC_CK(cudaStreamWaitEvent(st_main_, ev_commit_join_, 0));
     }
 
+    // =========================================================================
+    // Standalone Batched Tree-Hydra (`H64-INT6`, `B=16`) + `OPTC_HYDRA_COPY_BIAS`
+    // Verified in ONE flat-HBM `nvfp4_t16_m2` Target Tree-Verify pass (`TVD=0`!)
+    // =========================================================================
+    struct HydraTreeRoundResult {
+        int32_t        commit_toks[dense_sampler::kTreeMaxNodes]{};
+        int32_t        emit_toks[dense_sampler::kTreeMaxNodes]{};
+        int            n_commit      = 1;
+        int            tree_nodes    = 0;
+        int            lm_head_reads = 0;
+        HydraTreeShape shape         = HydraTreeShape::BALANCED;
+        bool           hit_eos       = false;
+    };
+
+    void run_hydra_tree_spec_round(
+        int32_t anchor,
+        int pos_0,
+        int rem_emit,
+        bool greedy,
+        bool need_logprobs,
+        HydraTreeRoundResult& out
+    ) {
+        out = HydraTreeRoundResult{};
+        if (!has_hydra_tree_ || !hydra_.is_loaded() || !hydra_.h0_valid()) return;
+
+        const int max_nodes_round = std::max(2, std::min(hydra_tree_max_nodes_, max_ctx_ - pos_0));
+        const int32_t pos0_i32    = static_cast<int32_t>(pos_0);
+
+        // 1. Batched Entropy-Adaptive Tree-Hydra (`DEEP_SPINE` / `BALANCED` / `WIDE_BUSH`) + Copy-Bias
+        HydraTreeConfig tcfg{};
+        tcfg.max_nodes = max_nodes_round;
+        const int32_t* recent_ptr = nullptr;
+        int recent_n = 0;
+        if (hydra_.config().default_copy_bias > 0.0f && !live_tokens_.empty()) {
+            recent_n   = static_cast<int>(std::min<size_t>(live_tokens_.size(), 2048ULL));
+            recent_ptr = live_tokens_.data() + (live_tokens_.size() - static_cast<size_t>(recent_n));
+        }
+        auto decode_nvfp4_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
+            dense_launch::launch_nvfp4_embed_lookup_norm(
+                d_tok, embed_.q4, embed_.s1, embed_.s2, d_row_out,
+                /*T=*/1, shape_.vocab_size, shape_.hidden_size,
+                /*apply_scaleless_norm=*/false, rms_norm_eps_, st_cb);
+        };
+        const HydraDraftTree htree = hydra_.draft_tree_to_host(
+            anchor, embed_.bf16, decode_nvfp4_1tok, st_main_, tcfg, recent_ptr, recent_n);
+        if (htree.size < 2) {
+            out.tree_nodes = htree.size;
+            return;
+        }
+
+        // 2. Convert `HydraDraftTree` -> `DFlash2TreePlanDevice` with collision-free padding
+        dense_launch::DFlash2TreePlanDevice& plan = *h_supertree_plan_pinned_;
+        const int real_sz = std::max(1, std::min<int>(htree.size, max_nodes_round));
+        plan.size = real_sz;
+        for (int i = 0; i < real_sz; ++i) {
+            plan.token_ids[i]  = htree.nodes[static_cast<size_t>(i)];
+            plan.parent_idx[i] = htree.parent[static_cast<size_t>(i)];
+            plan.depth[i]      = htree.depth[static_cast<size_t>(i)];
+        }
+
+        const int B_graph_cand = (real_sz <= 16) ? std::min(16, hydra_tree_max_nodes_) : hydra_tree_max_nodes_;
+        const bool can_graph   = use_spec_graph_ && mapped_io_ready_ && (pos_0 + B_graph_cand <= max_ctx_);
+        const int T_verify     = can_graph ? B_graph_cand : real_sz;
+        rebuild_supertree_plan_derived_fields(plan, pos0_i32, T_verify);
+
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, pos_0 + T_verify));
+        OPTC_CK(cudaMemcpyAsync(d_draft_anchor_pos_, &pos0_i32, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(
+            d_tree_plan_, h_supertree_plan_pinned_, sizeof(dense_launch::DFlash2TreePlanDevice),
+            cudaMemcpyHostToDevice, st_main_));
+
+        // 3. ONE Single Fast Graphed `T=16` `nvfp4_t16_m2` Target Tree-Verify Pass (`TVD=0`!)
+        int32_t h_pred[dense_sampler::kTreeMaxNodes]{};
+        if (can_graph) {
+            cudaGraphExec_t ver_exec = ensure_supertree_verify_graph(greedy, T_verify);
+            drain_sam_padded_out_if_needed();
+            for (int k = 0; k < real_sz; ++k) {
+                *reinterpret_cast<volatile int32_t*>(&h_io_mapped_->out_tok[k]) = -1;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            OPTC_CK(cudaGraphLaunch(ver_exec, st_main_));
+            if (real_sz < T_verify) {
+                OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+                sam_padded_in_flight_ = true;
+            }
+            wait_mapped_out_spin(real_sz);
+            for (int k = 0; k < real_sz; ++k) {
+                h_pred[k] = *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[k]);
+            }
+        } else {
+            forward_tokens(T_verify, /*head_last_only=*/false, /*capture_taps=*/false,
+                           /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/true, st_main_);
+            dense_sampler::launch_sample_logits(
+                d_logits_, d_argmax_val_, d_argmax_idx_, d_tree_plan_->abs_pos,
+                d_out_tok_, nullptr,
+                T_verify, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
+                greedy, st_main_);
+            OPTC_CK(cudaMemcpyAsync(
+                h_supertree_out_tok_pinned_, d_out_tok_, static_cast<size_t>(real_sz) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+            wddm_safe_wait_event(ev_step_);
+            for (int k = 0; k < real_sz; ++k) {
+                h_pred[k] = h_supertree_out_tok_pinned_[k];
+            }
+        }
+
+        // 4. Lossless CSR Tree Walk & Clamp
+        int32_t win_path[dense_sampler::kTreeMaxNodes]{};
+        int32_t emit_toks[dense_sampler::kTreeMaxNodes]{};
+        int raw_nc = 0;
+        int u = 0;
+        for (int step = 0; step < dense_sampler::kTreeMaxNodes; ++step) {
+            win_path[raw_nc]  = u;
+            const int32_t sampled = h_pred[u];
+            emit_toks[raw_nc] = sampled;
+            ++raw_nc;
+
+            const int cbeg = plan.child_offsets[u];
+            const int cend = plan.child_offsets[u + 1];
+            int next_u = -1;
+            for (int ci = cbeg; ci < cend; ++ci) {
+                const int c = plan.children[ci];
+                if (c > u && c < real_sz && plan.token_ids[c] == sampled) {
+                    next_u = c;
+                    break;
+                }
+            }
+            if (next_u < 0) break;
+            u = next_u;
+        }
+
+        const int rem_ctx = max_ctx_ - pos_0 - 1;
+        int max_take = std::min(raw_nc, std::min(rem_emit, rem_ctx));
+        if (max_take < 1) max_take = 1;
+
+        int n_commit = max_take;
+        bool hit_eos = false;
+        for (int k = 0; k < max_take; ++k) {
+            const int32_t pt = emit_toks[k];
+            if (pt < 0 || pt >= shape_.vocab_size || is_eos_token(pt)) {
+                n_commit = k + 1;
+                hit_eos  = true;
+                break;
+            }
+        }
+
+        const int acc = n_commit - 1;
+        const int accepted_leaf_node_idx = win_path[acc];
+
+        out.n_commit      = n_commit;
+        out.tree_nodes    = real_sz;
+        out.lm_head_reads = htree.lm_head_reads;
+        out.shape         = htree.shape;
+        out.hit_eos       = hit_eos;
+        for (int k = 0; k < n_commit; ++k) {
+            out.commit_toks[k] = plan.token_ids[win_path[k]];
+            out.emit_toks[k]   = emit_toks[k];
+        }
+
+        // 5. Commit ONLY winning path into 39L SWA + 13L Global KV & extract `d_h_[accepted_leaf]` -> `hydra_.d_h0_bf16()`
+        int32_t* h_wp   = h_supertree_commit_io_pinned_;
+        int32_t* h_emit = h_supertree_commit_io_pinned_ + dense_sampler::kTreeMaxNodes;
+        int32_t* h_nc   = h_supertree_commit_io_pinned_ + 2 * dense_sampler::kTreeMaxNodes;
+        int32_t* h_pre  = h_nc + 1;
+        for (int k = 0; k < n_commit; ++k) {
+            h_wp[k]   = win_path[k];
+            h_emit[k] = emit_toks[k];
+        }
+        *h_nc  = static_cast<int32_t>(n_commit);
+        *h_pre = pos0_i32;
+
+        OPTC_CK(cudaMemcpyAsync(
+            d_tree_win_path_, h_wp, static_cast<size_t>(n_commit) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, st_main_));
+        if (need_logprobs) {
+            OPTC_CK(cudaMemcpyAsync(
+                d_tree_emit_tokens_, h_emit, static_cast<size_t>(n_commit) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, st_main_));
+        }
+        OPTC_CK(cudaMemcpyAsync(d_tree_n_commit_, h_nc, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_tree_pre_anchor_pos_, h_pre, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+
+        if (accepted_leaf_node_idx >= 0 && accepted_leaf_node_idx < max_prefill_chunk_) {
+            OPTC_CK(hydra_launch::select_row_bf16(
+                d_h_, accepted_leaf_node_idx, max_prefill_chunk_,
+                hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+            hydra_.set_h0_valid(true);
+        } else {
+            hydra_.invalidate_h0();
+        }
+        launch_tree_target_commits_only(st_main_);
+    }
+
     // Wave M5 Pillar 1: 1-launch 39L SWA tree commit (<2 us) + 1-launch 13L Global NoPE tree compaction (<1.6 us)!
     void launch_tree_target_commits_only(cudaStream_t st) {
         if (n_swa_ > 0) {
@@ -8654,10 +9205,6 @@ private:
             OPTC_CK(cudaStreamSynchronize(st_main_));
             cudaGraphExecDestroy(tree_spec_while_exec_[gi][slot]);
             tree_spec_while_exec_[gi][slot] = nullptr;
-            if (tree_spec_while_graph_[gi][slot]) {
-                cudaGraphDestroy(tree_spec_while_graph_[gi][slot]);
-                tree_spec_while_graph_[gi][slot] = nullptr;
-            }
         }
         if (tree_spec_while_exec_[gi][slot] != nullptr) return;
 
@@ -8794,15 +9341,14 @@ private:
 
         cudaGraphExec_t exec = nullptr;
         const cudaError_t inst_err = cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0);
+        (void)cudaGraphDestroy(root_g); // SS-1: release raw template immediately
         if (inst_err == cudaSuccess) {
-            tree_spec_while_graph_[gi][slot] = root_g;
             tree_spec_while_exec_[gi][slot]  = exec;
             if (slot == 3) tree_spec_while_custom_b_[gi] = B_verify;
         } else {
             std::fprintf(stderr,
                 "[DENSE-HYBRID] Tree-Spec-WHILE(B=%d) cudaGraphInstantiate failed: %s\n",
                 B_verify, cudaGetErrorString(inst_err));
-            cudaGraphDestroy(root_g);
         }
 #else
         (void)greedy; (void)tree_verify_b;
@@ -8911,13 +9457,19 @@ private:
                                 cudaMemcpyHostToDevice, st_main_));
 
         if (can_graph) {
-            for (int k = 0; k < T_b; ++k) {
+            // SS-2: Clear & spin ONLY on active `[0..n_verify-1]` slots (not padded `n_verify..T_b-1`!)
+            drain_sam_padded_out_if_needed();
+            for (int k = 0; k < n_verify; ++k) {
                 *reinterpret_cast<volatile int32_t*>(&h_io_mapped_->out_tok[k]) = -1;
             }
             std::atomic_thread_fence(std::memory_order_release);
             cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
             OPTC_CK(cudaGraphLaunch(exec, st_main_));
-            wait_mapped_out_spin(T_b);
+            if (n_verify < T_b) {
+                OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+                sam_padded_in_flight_ = true;
+            }
+            wait_mapped_out_spin(n_verify);
             for (int k = 0; k < n_verify; ++k) {
                 out_preds[k] = *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[k]);
             }
@@ -9389,6 +9941,7 @@ private:
             h_io_mapped_->sample_params.top_p = 1.0f;
             OPTC_CK(cudaStreamSynchronize(st_main_));
 
+            cudaGraph_t gr = nullptr;
             OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
             dense_launch::launch_dense_stage_t1_inputs(
                 d_io_mapped_, d_tok_in_, d_pos_ids_, d_sample_params_, d_use_pen_, d_token_counts_, shape_.vocab_size, st_main_);
@@ -9397,8 +9950,10 @@ private:
                 d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_, d_io_mapped_->out_tok,
                 1, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
                 greedy, st_main_);
-            OPTC_CK(cudaStreamEndCapture(st_main_, &decode_graph_t1_mapped_[gi]));
-            OPTC_CK(cudaGraphInstantiate(&decode_graph_t1_mapped_exec_[gi], decode_graph_t1_mapped_[gi], 0));
+            OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
+            const cudaError_t inst_err = cudaGraphInstantiate(&decode_graph_t1_mapped_exec_[gi], gr, 0);
+            (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+            OPTC_CK(inst_err);
             return;
         }
 
@@ -9412,14 +9967,17 @@ private:
         OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaStreamSynchronize(st_main_));
 
+        cudaGraph_t gr = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/false);
         dense_sampler::launch_sample_logits(
             d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_, nullptr,
             1, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
             greedy, st_main_);
-        OPTC_CK(cudaStreamEndCapture(st_main_, &decode_graph_t1_[gi]));
-        OPTC_CK(cudaGraphInstantiate(&decode_graph_t1_exec_[gi], decode_graph_t1_[gi], 0));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
+        const cudaError_t inst_err = cudaGraphInstantiate(&decode_graph_t1_exec_[gi], gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
+        OPTC_CK(inst_err);
     }
 
     int32_t run_t1_graphed_step(int32_t tok_id, int32_t pos, bool use_pen = false) {
@@ -9428,6 +9986,7 @@ private:
         const int gi = greedy ? 1 : 0;
         if (use_spec_graph_ && mapped_io_ready_) {
             ensure_t1_graph_captured(greedy);
+            drain_sam_padded_out_if_needed();
             h_io_mapped_->tok_in[0]     = tok_id;
             h_io_mapped_->pos_ids[0]    = pos;
             h_io_mapped_->use_pen       = use_pen ? 1 : 0;
@@ -11446,7 +12005,8 @@ private:
                    ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
                    (prequant_scratch_bytes_ >= dense_launch::nvfp4_prefill_m4_prequant_only_bytes(n_rows, K_in));
         };
-        const bool m6_1t_base = (!capture_taps) && (n_rows > 16) && (H >= 1024) && (I >= 1024) &&
+        // Gate M6 `BM=256` 1-term TMA (no Split-K) to `n_rows >= 128` to avoid 52-CTA SM starvation at `T=17..127`
+        const bool m6_1t_base = (!capture_taps) && (n_rows >= 128) && (H >= 1024) && (I >= 1024) &&
                                 (prequant_scratch_ != nullptr) &&
                                 dense_launch::optc_use_muse_prefill_m6_1t();
         auto can_use_fused_pq_m6_1t = [&](const DenseLinearView& W, int K_in) -> bool {
@@ -12470,12 +13030,11 @@ private:
         }
         cudaGraphExec_t exec = nullptr;
         const cudaError_t inst_err = cudaGraphInstantiate(&exec, gr, 0);
+        (void)cudaGraphDestroy(gr); // SS-1: release raw template immediately
         if (inst_err != cudaSuccess || exec == nullptr) {
-            cudaGraphDestroy(gr);
             (void)cudaGetLastError();
             return false;
         }
-        batch_decode_graph_[bucket_idx]      = gr;
         batch_decode_graph_exec_[bucket_idx] = exec;
         return true;
     }
@@ -12529,23 +13088,16 @@ private:
     cudaEvent_t  ev_swa_ckpt_done_ = nullptr;
     cudaEvent_t  ev_commit_fork_   = nullptr;
     cudaEvent_t  ev_commit_join_   = nullptr;
-    cudaGraph_t     decode_graph_t1_[2]             = {nullptr, nullptr};
     cudaGraphExec_t decode_graph_t1_exec_[2]        = {nullptr, nullptr};
-    cudaGraph_t     decode_graph_t1_mapped_[2]      = {nullptr, nullptr};
     cudaGraphExec_t decode_graph_t1_mapped_exec_[2] = {nullptr, nullptr};
-    cudaGraph_t     spec_round_graph_[2]            = {nullptr, nullptr};
     cudaGraphExec_t spec_round_graph_exec_[2]       = {nullptr, nullptr};
     cudaGraphExec_t decode_graph_while_exec_[2]     = {nullptr, nullptr};
     cudaGraphExec_t spec_while_graph_exec_[2]       = {nullptr, nullptr};
     static constexpr int kTreeBudgetSlots = 4; // [0]=B4, [1]=B8, [2]=B16, [3]=custom
-    cudaGraph_t     tree_spec_while_graph_[2][kTreeBudgetSlots] = {};
     cudaGraphExec_t tree_spec_while_exec_[2][kTreeBudgetSlots]  = {};
     int             tree_spec_while_custom_b_[2]                = {0, 0};
-    cudaGraph_t     tree_spec_round_graph_[2]       = {nullptr, nullptr};
     cudaGraphExec_t tree_spec_round_exec_[2]        = {nullptr, nullptr};
-    cudaGraph_t     sam_graph_[2][dense_sampler::kSamBuckets]      = {};
     cudaGraphExec_t sam_graph_exec_[2][dense_sampler::kSamBuckets] = {};
-    cudaGraph_t     warm_pf_graph_[dense_sampler::kSamBuckets]      = {};
     cudaGraphExec_t warm_pf_graph_exec_[dense_sampler::kSamBuckets] = {};
 
     // Wave M5 Tree-DFlash2 & SAM K=63 configuration & runtime state
@@ -12656,6 +13208,8 @@ private:
     // Optional Phase 1B DFlash-2 Speculative Drafter state (zero allocations when !has_drafter_)
     bool           has_drafter_ = false;
     int            n_taps_      = 0;
+    int            tap_buf_cap_ = 2056;
+    bool           sam_padded_in_flight_ = false;
     DFlash2Config  dflash2_cfg_;
     DFlash2Weights dflash2_w_;
     size_t         draft_swa_ring_elems_ = 0;
@@ -12793,7 +13347,6 @@ private:
     dense_launch::SparsePenaltyEntry*          h_batch_pen_overflow_       = nullptr;
     size_t                                     batch_pen_overflow_cap_     = 0;
 
-    cudaGraph_t                                batch_decode_graph_[kNumBatchGraphBuckets]      = {};
     cudaGraphExec_t                            batch_decode_graph_exec_[kNumBatchGraphBuckets] = {};
 
     // CoW SWA boundary cache (RAM-capped by `max_cow_swa_bytes_`) + reusable pinned host buffer pool
@@ -12858,15 +13411,21 @@ private:
     std::map<int32_t, int32_t>                 pending_solo_pen_counts_;
     HydraEagleArchCRuntime                     hydra_;
     bool                                       has_hydra_                  = false;
+    bool                                       has_hydra_tree_             = false;
+    int                                        hydra_tree_max_nodes_       = 16;
 
     // Experiment #3: Orthogonal SuperTree Fusion (`DFlash-2 + Hydra-ArchC + SAM`) state & telemetry
     bool                                       has_supertree_              = false;
     int                                        supertree_max_nodes_        = 16;
     int                                        supertree_dflash_nodes_     = 12;
-    cudaGraph_t                                supertree_draft_graph_      = nullptr;
+    bool                                       use_supertree_auto_gate_    = true;
+    int                                        supertree_gate_warmup_      = 8;
+    float                                      supertree_rescue_thresh_    = 0.06f;
+    int                                        supertree_reprobe_interval_ = 32;
+    double                                     supertree_baseline_tps_ewma_= 0.0;
+    uint64_t                                   supertree_gate_bypasses_total_ = 0;
     cudaGraphExec_t                            supertree_draft_exec_       = nullptr;
     int                                        supertree_draft_graph_b_    = 0;
-    cudaGraph_t                                supertree_verify_graph_[2][2] = {};
     cudaGraphExec_t                            supertree_verify_exec_[2][2]  = {};
     int                                        supertree_verify_graph_b_[2][2] = {};
     dense_launch::DFlash2TreePlanDevice*       h_supertree_plan_pinned_      = nullptr;
