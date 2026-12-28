@@ -311,6 +311,11 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
         self.assertIn("hydra_b4", joined_code)
         self.assertIn("--verify-manifest", joined_code)
         self.assertIn("--verify-jane", joined_code)
+        self.assertIn("--verify-tap-cache", joined_code)
+        self.assertIn("--extract-taps-only", joined_code)
+        self.assertIn("--teacher-model", joined_code)
+        self.assertIn("--tap-cache", joined_code)
+        self.assertIn("--require-real-taps", joined_code)
         self.assertIn("--grad-checkpoint", joined_code)
         self.assertIn("--resume-ckpt", joined_code)
 
@@ -323,7 +328,11 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             "--arch", "--target-family", "--traces", "--out-jane", "--work-dir",
             "--device", "--amp", "--quant", "--steps", "--batch-size", "--grad-accum",
             "--lr", "--min-lr", "--warmup-steps", "--eval-every", "--save-every",
-            "--grad-checkpoint", "--resume-ckpt", "--verify-jane",
+            "--grad-checkpoint", "--resume-ckpt", "--verify-jane", "--tokenizer",
+            "--teacher-model", "--teacher-dtype", "--teacher-quant", "--teacher-revision",
+            "--trust-remote-code", "--teacher-max-seq-len",
+            "--tap-layers", "--tap-mode", "--tap-cache", "--tap-shard-mb",
+            "--extract-taps-only", "--verify-tap-cache", "--require-real-taps",
         ):
             self.assertIn(flag, known_flags, f"Notebook flag {flag} missing from train_drafter_colab.py")
 
@@ -336,7 +345,13 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
         tree = ast.parse(src, filename="train_drafter_colab.py")
         class_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
         func_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-        for expected_cls in ("Eagle3B1Drafter", "HydraEagleArchCDrafter", "NumpyDrafterModel", "VocabTable"):
+        for expected_cls in (
+            "Eagle3B1Drafter",
+            "HydraEagleArchCDrafter",
+            "NumpyDrafterModel",
+            "VocabTable",
+            "FrozenTeacherTapExtractor",
+        ):
             self.assertIn(expected_cls, class_names)
         for expected_fn in (
             "compute_sparse_first_rejection_loss_torch",
@@ -347,11 +362,22 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             "load_hf_tokenizer_vocab",
             "_save_torch_checkpoint_safe",
             "_load_torch_checkpoint_meta",
+            "_resolve_teacher_layers_and_norm",
+            "_collapse_multistream_tap",
+            "extract_and_save_tap_cache",
+            "verify_tap_cache_manifest",
+            "load_tap_cache",
+            "attach_tap_cache_to_windows",
+            "f32_to_bf16_u16",
+            "bf16_u16_to_f32",
+            "_rms_norm_backward_np",
         ):
             self.assertIn(expected_fn, func_names)
         # Zero unsafe pickle deserialization anywhere in trainer source
         self.assertNotIn("weights_only=False", src)
+        self.assertNotIn("allow_pickle=True", src)
         self.assertIn("weights_only=True", src)
+        self.assertIn("allow_pickle=False", src)
 
     def test_08_cwe22_path_traversal_rejection(self) -> None:
         """Verify BOTH packager verify_manifest and trainer resolve_trace_files reject CWE-22 path traversal."""
@@ -442,12 +468,23 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
 
     def test_10_presets_tokenizer_binding_numpy_guard_and_weights_only_resume(self) -> None:
         """Verify corrected flash_next/nano presets, --tokenizer binding, eagle3_b1 numpy guard, and weights_only=True resume."""
-        # 1) Exact corrected presets for flash_next (48L, H=2560) & nano (40L, H=3072)
+        # 1) Exact verified on-disk .jane presets for all 4 flagship families
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["qwen4"]["hidden_size"], 2048)
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["qwen4"]["tap_layers"], [19, 24, 29, 34, 39])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["qwen4"]["tap_mode"], "attn_gr")
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["muse"]["hidden_size"], 6656)
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["muse"]["tap_layers"], [1, 13, 25, 37, 49])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["muse"]["tap_mode"], "layer_out")
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["muse"]["rms_norm_eps"], 1e-5)
+        self.assertEqual(tr.HYDRA_B4_PRESETS["muse"]["hidden_size"], 6656)
+        self.assertEqual(tr.HYDRA_B4_PRESETS["muse"]["tap_layers"], [1, 13, 25, 37, 49])
         self.assertEqual(tr.EAGLE3_B1_PRESETS["flash_next"]["hidden_size"], 2560)
-        self.assertEqual(tr.EAGLE3_B1_PRESETS["flash_next"]["tap_layers"], [7, 15, 23, 31, 47])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["flash_next"]["tap_layers"], [5, 15, 25, 35, 45])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["flash_next"]["tap_mode"], "hc_mean")
         self.assertEqual(tr.HYDRA_B4_PRESETS["flash_next"]["hidden_size"], 2560)
         self.assertEqual(tr.EAGLE3_B1_PRESETS["nano"]["hidden_size"], 3072)
-        self.assertEqual(tr.EAGLE3_B1_PRESETS["nano"]["tap_layers"], [7, 15, 23, 31, 39])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["nano"]["tap_layers"], [0, 10, 19, 29, 39])
+        self.assertEqual(tr.EAGLE3_B1_PRESETS["nano"]["tap_mode"], "block_readout")
         self.assertEqual(tr.HYDRA_B4_PRESETS["nano"]["hidden_size"], 3072)
 
         with tempfile.TemporaryDirectory() as td:
@@ -505,9 +542,12 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             ve = entries_tok["hydra.draft_vocab_ids"]
             vids = list(tr.np.frombuffer(raw_jane[ve["offset"]:ve["offset"] + ve["nbytes"]], dtype=tr.np.int32))
             self.assertEqual(len(vids), 32)
-            # Every exported draft_vocab_id must be a real HF token ID from tokenizer.json!
+            # Every exported draft_vocab_id must be a real, UNIQUE, STRICTLY SORTED HF token ID
+            # (strictly ascending order is required by `std::binary_search` in `drafter_v3_ar.hpp`!)
             all_hf_ids = set(hf_vocab.values())
             self.assertTrue(all(int(v) in all_hf_ids for v in vids), f"Non-HF IDs found: {vids[:10]}")
+            self.assertEqual(len(set(vids)), len(vids), "draft_vocab_ids must contain zero duplicates")
+            self.assertEqual(vids, sorted(vids), "draft_vocab_ids must be strictly sorted ascending for C++ std::binary_search")
             self.assertIn(10001, vids)  # "def"
             self.assertIn(10003, vids)  # " x" via BPE Ġ decoding
 
@@ -562,6 +602,358 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
                     self.assertEqual(set(saved_calls[0]["obj"].keys()), {"model", "optimizer"})  # type: ignore[union-attr]
             finally:
                 tr.torch = orig_torch
+
+    def test_11_stage1_stage2_5xh_tap_extraction_and_training(self) -> None:
+        """End-to-end pure-CPU test of Stage-1 `[5 x H]` tap extraction + multi-shard BF16 cache + Stage-2
+        training with frozen teacher embeddings for BOTH `eagle3_b1` and `hydra_b4`."""
+
+        class _MockFrozenTeacher:
+            def __init__(self, trace_path: Path, hidden_size: int, n_taps: int, vocab_size: int = 256, seed: int = 777) -> None:
+                self.hidden_size = hidden_size
+                self.n_taps = n_taps
+                self.teacher_model_id = "mock/phylotic-teacher-5xh"
+                rng = tr.np.random.default_rng(seed)
+                self.embed_table = rng.normal(0.0, 0.25, size=(vocab_size, hidden_size)).astype(tr.np.float32)
+                self.tap_projs = [
+                    rng.normal(0.0, 0.15, size=(hidden_size, hidden_size)).astype(tr.np.float32)
+                    for _ in range(n_taps)
+                ]
+                # Populate mock HF tokenizer vocab with real trace tokens (leaving rare ident_* as OOV beyond draft_vocab_size)
+                hf_exact: dict[str, int] = {}
+                next_tid = 10
+                for rec in tr.load_trace_records([trace_path]):
+                    for st in rec["steps"]:
+                        tok = st["token"]
+                        if tok not in hf_exact and next_tid < vocab_size - 16:
+                            hf_exact[tok] = next_tid
+                            next_tid += 1
+                        for tt in st.get("top_tokens") or []:
+                            if tt not in hf_exact and next_tid < vocab_size - 16:
+                                hf_exact[tt] = next_tid
+                                next_tid += 1
+                while next_tid < vocab_size:
+                    hf_exact[f"extra_hf_{next_tid}"] = next_tid
+                    next_tid += 1
+                self.hf_vocab_maps = (hf_exact, {})
+                self.extract_calls = 0
+                self.seen_anchor_positions: list[tuple[int, list[int]]] = []
+
+            def extract_sequence(self, token_ids: list[int], anchor_positions: list[int]):
+                self.extract_calls += 1
+                self.seen_anchor_positions.append((len(token_ids), list(anchor_positions)))
+                ids = tr.np.asarray(token_ids, dtype=tr.np.int64) % self.embed_table.shape[0]
+                seq_emb = self.embed_table[ids]  # [T, H]
+                # Build deterministic causal hidden states across 5 simulated layers
+                taps_out = tr.np.zeros((len(anchor_positions), self.n_taps, self.hidden_size), dtype=tr.np.float32)
+                hid_out = tr.np.zeros((len(anchor_positions), self.hidden_size), dtype=tr.np.float32)
+                for idx_a, pos in enumerate(anchor_positions):
+                    h_cur = seq_emb[max(0, pos - 3): pos + 1].mean(axis=0)
+                    for ti in range(self.n_taps):
+                        h_cur = tr.np.tanh(h_cur @ self.tap_projs[ti]) + 0.5 * seq_emb[pos]
+                        taps_out[idx_a, ti] = h_cur
+                    hid_out[idx_a] = h_cur
+                return tr.f32_to_bf16_u16(taps_out), tr.f32_to_bf16_u16(hid_out)
+
+            def get_embed_rows(self, local_to_target_id, seed: int = 0):
+                del seed
+                v_act = len(local_to_target_id)
+                out = tr.np.zeros((v_act, self.hidden_size), dtype=tr.np.float32)
+                bound = 0
+                for lid, tid in enumerate(local_to_target_id):
+                    if 0 <= int(tid) < self.embed_table.shape[0]:
+                        out[lid] = self.embed_table[int(tid)]
+                        bound += 1
+                return tr.f32_to_bf16_u16(out), bound
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trace_file = tr.generate_synthetic_traces_jsonl(td_path / "t5xh.jsonl", n_per_domain=3, n_steps=28)
+            teacher = _MockFrozenTeacher(trace_file, hidden_size=64, n_taps=5, vocab_size=256)
+            tap_dir = td_path / "tap_cache_qwen4"
+
+            cfg_b1 = {
+                "target_family": "qwen4",
+                "hidden_size": 64,
+                "n_taps": 5,
+                "tap_layers": [19, 24, 29, 34, 39],
+                "tap_mode": "attn_gr",
+                "n_layers": 1,
+                "head_dim": 16,
+                "n_q_heads": 4,
+                "n_kv_heads": 2,
+                "inter_size": 128,
+                "rope_theta": 10000000.0,
+                "swa_window": 2048,
+                "l4_ward_centroids": 0,
+                "ward_window": 256,
+                "ward_k": 16,
+                "ring_size": 2112,
+                "k_draft": 4,
+                "draft_vocab_size": 48,
+                "rms_norm_eps": 1e-6,
+                "copy_rank": 16,
+            }
+
+            # 1) Stage 1: Extract `[5 x H]` taps with small shard cap & short teacher_max_seq_len to test chunking + multi-sharding
+            s1 = tr.train_drafter(
+                arch="eagle3_b1",
+                cfg=cfg_b1,
+                trace_inputs=[trace_file],
+                out_jane=td_path / "unused.jane",
+                work_dir=td_path / "work_s1",
+                tap_cache=tap_dir,
+                tap_shard_mb=0.015,
+                teacher_max_seq_len=16,
+                extract_taps_only=True,
+                teacher_extractor_override=teacher,
+                device_arg="cpu",
+                seed=55,
+            )
+            self.assertEqual(s1["stage"], "extract_taps_only")
+            self.assertFalse(s1["reused_existing_cache"])
+            self.assertEqual(s1["manifest"]["anchor_offset"], -2, "Causal anchor offset must be -2 (zero label leakage)")
+            self.assertGreater(len(s1["manifest"]["shards"]), 1, "Expected multi-shard tap cache split")
+            self.assertGreater(teacher.extract_calls, 10, "Expected chunked sequence extraction")
+            # Re-running Stage 1 on the same cache must reuse it cleanly without calling the teacher again
+            prev_calls = teacher.extract_calls
+            s1_reuse = tr.train_drafter(
+                arch="eagle3_b1",
+                cfg=cfg_b1,
+                trace_inputs=[trace_file],
+                out_jane=td_path / "unused.jane",
+                work_dir=td_path / "work_s1",
+                tap_cache=tap_dir,
+                extract_taps_only=True,
+                teacher_extractor_override=teacher,
+                device_arg="cpu",
+                seed=55,
+            )
+            self.assertTrue(s1_reuse["reused_existing_cache"])
+            self.assertEqual(teacher.extract_calls, prev_calls)
+
+            # Verify via CLI `--verify-tap-cache`
+            v_proc = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "train_drafter_colab.py"), "--verify-tap-cache", s1["tap_cache_manifest"]],
+                env=_cpu_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(v_proc.returncode, 0, f"CLI --verify-tap-cache failed:\n{v_proc.stdout}\n{v_proc.stderr}")
+            self.assertIn("[PASS] Verified tap cache", v_proc.stdout)
+
+            # 2) Stage 2A: Train `eagle3_b1` from verified tap cache with `--require-real-taps`
+            out_b1 = td_path / "qwen4_real_taps.jane"
+            res_b1 = tr.train_drafter(
+                arch="eagle3_b1",
+                cfg=cfg_b1,
+                trace_inputs=[trace_file],
+                out_jane=out_b1,
+                work_dir=td_path / "work_b1_taps",
+                tap_cache=tap_dir,
+                require_real_taps=True,
+                steps=16,
+                batch_size=8,
+                lr=3e-2,
+                min_lr=3e-3,
+                warmup_steps=3,
+                eval_every=8,
+                save_every=16,
+                device_arg="cpu",
+                seed=55,
+                allow_numpy_eagle3=True,
+            )
+            self.assertEqual(res_b1["training_mode"], "target_hidden_taps")
+            self.assertTrue(res_b1["uses_target_hidden_taps"])
+            self.assertTrue(res_b1["frozen_teacher_embeddings"])
+            self.assertEqual(res_b1["teacher_model_id"], "mock/phylotic-teacher-5xh")
+            self.assertLess(res_b1["final_loss"], res_b1["initial_loss"] * 0.75)
+
+            info_b1 = tr.verify_jane_contract(out_b1, expected_arch="eagle3_b1")
+            self.assertEqual(info_b1["meta"]["training_mode"], "target_hidden_taps")
+            self.assertTrue(info_b1["meta"]["uses_target_hidden_taps"])
+            self.assertTrue(info_b1["meta"]["frozen_teacher_embeddings"])
+            self.assertEqual(info_b1["meta"]["teacher_model_id"], "mock/phylotic-teacher-5xh")
+
+            # Verify `drafter.tap_fuse.weight` actively moved away from init & `embed_tokens` stayed bit-exact frozen!
+            init_probe = tr.NumpyDrafterModel("eagle3_b1", cfg_b1, tr.VocabTable.from_dict(s1["manifest"]["vocab"]).total_vocab_size, seed=55)
+            ckpt_npz = tr.np.load(Path(res_b1["checkpoint_path"]).with_suffix(".npz"), allow_pickle=False)
+            self.assertNotIn("p::embed_tokens", ckpt_npz, "Frozen teacher embed_tokens must be excluded from trainable params")
+            tap_fuse_diff = float(tr.np.max(tr.np.abs(ckpt_npz["p::drafter.tap_fuse.weight"] - init_probe.weights["drafter.tap_fuse.weight"])))
+            self.assertGreater(tap_fuse_diff, 1e-4, "drafter.tap_fuse.weight must receive real [5 x H] tap gradients")
+            ckpt_npz.close()
+
+            # 3) Stage 2B: Train `hydra_b4` (k=4 matching k_draft=4 in tap_dir) from real pre-final_norm `h_last` taps + frozen embeddings
+            cfg_b4 = {
+                "target_family": "qwen4",
+                "hidden_size": 64,
+                "rank": 32,
+                "n_heads": 4,
+                "n_taps": 5,
+                "tap_layers": [19, 24, 29, 34, 39],
+                "tap_mode": "attn_gr",
+                "draft_vocab_size": 48,
+                "rms_norm_eps": 1e-6,
+            }
+            out_b4 = td_path / "qwen4_hydra_real_taps.jane"
+            res_b4 = tr.train_drafter(
+                arch="hydra_b4",
+                cfg=cfg_b4,
+                trace_inputs=[trace_file],
+                out_jane=out_b4,
+                work_dir=td_path / "work_b4_taps",
+                tap_cache=tap_dir,
+                require_real_taps=True,
+                steps=16,
+                batch_size=8,
+                lr=3e-2,
+                min_lr=3e-3,
+                warmup_steps=3,
+                eval_every=8,
+                save_every=16,
+                device_arg="cpu",
+                seed=66,
+            )
+            self.assertEqual(res_b4["training_mode"], "target_hidden_taps")
+            self.assertTrue(res_b4["uses_target_hidden_taps"])
+            self.assertTrue(res_b4["frozen_teacher_embeddings"])
+            self.assertLess(res_b4["final_loss"], res_b4["initial_loss"] * 0.75)
+            info_b4 = tr.verify_jane_contract(out_b4, expected_arch="hydra_b4")
+            self.assertEqual(info_b4["meta"]["training_mode"], "target_hidden_taps")
+            self.assertTrue(info_b4["meta"]["frozen_teacher_embeddings"])
+
+            # 4) Verify resuming a real-tap checkpoint into proxy_anchor mode fails closed!
+            with self.assertRaises(ValueError) as ctx_res:
+                tr.train_drafter(
+                    arch="hydra_b4",
+                    cfg=cfg_b4,
+                    trace_inputs=[trace_file],
+                    out_jane=td_path / "bad_resume.jane",
+                    work_dir=td_path / "work_b4_taps",
+                    resume_ckpt=Path(res_b4["checkpoint_path"]),
+                    steps=20,
+                    device_arg="cpu",
+                )
+            self.assertIn("incompatible run", str(ctx_res.exception))
+
+    def test_12_tap_cache_fail_closed_security_and_alignment_guards(self) -> None:
+        """Verify --require-real-taps, CWE-22 path confinement, SHA-256 tamper rejection, shape mismatch, and alignment checks."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trace_file = tr.generate_synthetic_traces_jsonl(td_path / "t_guard.jsonl", n_per_domain=2, n_steps=16)
+
+            # 1) --require-real-taps without teacher or tap_cache fails closed
+            with self.assertRaises(RuntimeError) as ctx_req:
+                tr.train_drafter(
+                    arch="hydra_b4",
+                    cfg={"target_family": "nano", "hidden_size": 64, "rank": 16, "n_heads": 4, "draft_vocab_size": 32, "rms_norm_eps": 1e-6},
+                    trace_inputs=[trace_file],
+                    out_jane=td_path / "fail.jane",
+                    work_dir=td_path / "work_fail",
+                    steps=2,
+                    require_real_taps=True,
+                    device_arg="cpu",
+                )
+            self.assertIn("--require-real-taps", str(ctx_req.exception))
+
+            # 2) Build a valid mini tap cache, then test tamper + CWE-22 + shape/alignment failures
+            cache_dir = td_path / "cache"
+            cache_dir.mkdir()
+            emb_p = cache_dir / "embed_tokens_bf16.npz"
+            tr.np.savez(emb_p, embed_tokens_bf16=tr.np.zeros((32, 64), dtype=tr.np.uint16))
+            sh_p = cache_dir / "tap_shard_0000.npz"
+            tr.np.savez(
+                sh_p,
+                anchor_taps_bf16=tr.np.zeros((2, 5, 64), dtype=tr.np.uint16),
+                anchor_hidden_bf16=tr.np.zeros((2, 64), dtype=tr.np.uint16),
+                window_keys=tr.np.array([[0, 1], [0, 5]], dtype=tr.np.int64),
+            )
+            base_manifest = {
+                "schema_version": 1,
+                "teacher_model_id": "mock/teacher",
+                "target_family": "nano",
+                "hidden_size": 64,
+                "n_taps": 5,
+                "tap_layers": [0, 10, 19, 29, 39],
+                "tap_mode": "block_readout",
+                "total_windows": 2,
+                "embed_tokens_file": "embed_tokens_bf16.npz",
+                "embed_tokens_sha256": tr.sha256_file(emb_p),
+                "embed_tokens_shape": [32, 64],
+                "shards": [{
+                    "filename": "tap_shard_0000.npz",
+                    "sha256": tr.sha256_file(sh_p),
+                    "n_windows": 2,
+                    "nbytes": sh_p.stat().st_size,
+                }],
+            }
+            mp = cache_dir / "tap_cache_manifest.json"
+            mp.write_text(json.dumps(base_manifest), encoding="utf-8")
+            tr.verify_tap_cache_manifest(mp, deep_verify=True)
+
+            # CWE-22 traversal on embed_tokens_file and shard filename
+            bad_emb_m = dict(base_manifest, embed_tokens_file="../escape.npz")
+            mp.write_text(json.dumps(bad_emb_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tr.verify_tap_cache_manifest(mp)
+
+            bad_sh_m = dict(base_manifest, shards=[dict(base_manifest["shards"][0], filename="../escape.npz")])
+            mp.write_text(json.dumps(bad_sh_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tr.verify_tap_cache_manifest(mp)
+
+            # SHA-256 tamper detection
+            tamper_m = dict(base_manifest, shards=[dict(base_manifest["shards"][0], sha256="0" * 64)])
+            mp.write_text(json.dumps(tamper_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tr.verify_tap_cache_manifest(mp)
+
+            # Restore valid manifest -> test hidden_size, tap_layers, tap_mode, k_steps, trace_fingerprint, and duplicate key mismatches
+            mp.write_text(json.dumps(base_manifest), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tr.load_tap_cache(mp, expected_hidden_size=128, expected_n_taps=5)
+            with self.assertRaises(ValueError):
+                tr.load_tap_cache(mp, expected_hidden_size=64, expected_n_taps=5, expected_tap_layers=[1, 2, 3, 4, 5])
+            with self.assertRaises(ValueError):
+                tr.load_tap_cache(mp, expected_hidden_size=64, expected_n_taps=5, expected_tap_mode="attn_gr")
+            with self.assertRaises(ValueError):
+                tr.load_tap_cache(mp, expected_hidden_size=64, expected_n_taps=5, expected_target_family="qwen4")
+
+            # Verify --trust-remote-code defaults to False in argparse
+            parsed_defaults = tr.build_arg_parser().parse_args([])
+            self.assertFalse(parsed_defaults.trust_remote_code)
+
+            # Verify duplicate window keys in a tap shard fail closed!
+            dup_sh = cache_dir / "tap_shard_0000.npz"
+            tr.np.savez(
+                dup_sh,
+                anchor_taps_bf16=tr.np.zeros((2, 5, 64), dtype=tr.np.uint16),
+                anchor_hidden_bf16=tr.np.zeros((2, 64), dtype=tr.np.uint16),
+                window_keys=tr.np.array([[0, 2], [0, 2]], dtype=tr.np.int64),
+            )
+            dup_m = dict(base_manifest, shards=[dict(base_manifest["shards"][0], sha256=tr.sha256_file(dup_sh), nbytes=dup_sh.stat().st_size)])
+            mp.write_text(json.dumps(dup_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                tr.verify_tap_cache_manifest(mp, deep_verify=True)
+
+            # Restore unique keys -> test window alignment mismatch
+            tr.np.savez(
+                dup_sh,
+                anchor_taps_bf16=tr.np.zeros((2, 5, 64), dtype=tr.np.uint16),
+                anchor_hidden_bf16=tr.np.zeros((2, 64), dtype=tr.np.uint16),
+                window_keys=tr.np.array([[0, 2], [0, 6]], dtype=tr.np.int64),
+            )
+            clean_m = dict(base_manifest, shards=[dict(base_manifest["shards"][0], sha256=tr.sha256_file(dup_sh), nbytes=dup_sh.stat().st_size)])
+            mp.write_text(json.dumps(clean_m), encoding="utf-8")
+            _, _, tap_map = tr.load_tap_cache(mp, expected_hidden_size=64, expected_n_taps=5)
+            fake_win = tr.TraceWindow(
+                ctx_ids=[0], step_in_ids=[0], target_tok_ids=[0],
+                target_top_ids=[[0]], target_top_probs=[[1.0]], oov_ids=[],
+                domain="code", context_band="2k_8k", temperature=0.0,
+                record_idx=99, start_pos=99,
+            )
+            with self.assertRaises(ValueError):
+                tr.attach_tap_cache_to_windows([fake_win], tap_map)
 
 
 if __name__ == "__main__":
