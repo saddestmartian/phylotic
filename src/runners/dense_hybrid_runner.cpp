@@ -5691,6 +5691,145 @@ public:
             : 0ULL;
     }
 
+    bool extract_embed_rows_bf16(
+        const std::vector<int32_t>& token_ids,
+        int& hidden_size_out,
+        std::vector<uint16_t>& out_bf16,
+        std::string& err_out) override
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int H = shape_.hidden_size;
+        const int V = embed_.V;
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V) {
+                err_out = "DenseHybridRunner: token_id out of vocab range in embed-rows";
+                return false;
+            }
+        }
+        hidden_size_out = H;
+        out_bf16.resize(token_ids.size() * static_cast<size_t>(H));
+        const int n_total = static_cast<int>(token_ids.size());
+        const int chunk_cap = (std::max)(1, max_prefill_chunk_);
+        for (int off = 0; off < n_total; off += chunk_cap) {
+            const int len = (std::min)(chunk_cap, n_total - off);
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, token_ids.data() + off,
+                                    static_cast<size_t>(len) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main_));
+            if (embed_.q4 != nullptr) {
+                dense_launch::launch_nvfp4_embed_lookup_norm(
+                    d_tok_in_, embed_.q4, embed_.s1, embed_.s2, d_h_,
+                    len, V, H, /*apply_scaleless_norm=*/false, rms_norm_eps_, st_main_);
+            } else {
+                dense_launch::launch_bf16_embed_lookup_norm(
+                    d_tok_in_, embed_.bf16, d_h_,
+                    len, V, H, /*apply_scaleless_norm=*/false, rms_norm_eps_, st_main_);
+            }
+            OPTC_CK(cudaMemcpyAsync(
+                out_bf16.data() + static_cast<size_t>(off) * static_cast<size_t>(H),
+                d_h_,
+                static_cast<size_t>(len) * static_cast<size_t>(H) * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+        return true;
+    }
+
+    TapExtractResult extract_hidden_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_override,
+        const std::string& tap_mode_override) override
+    {
+        TapExtractResult res;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (d_tap_buf_ == nullptr || n_taps_ <= 0) {
+            res.error = "DenseHybridRunner: d_tap_buf_ not allocated";
+            return res;
+        }
+        const auto& active_taps = has_drafter_ ? dflash2_cfg_.target_layer_ids : shape_.tap_layers;
+        if (!tap_layers_override.empty() && tap_layers_override != active_taps) {
+            res.error = "DenseHybridRunner: tap_layers_override does not match configured runner tap_layers";
+            return res;
+        }
+        if (!tap_mode_override.empty() && tap_mode_override != "layer_out") {
+            res.error = "DenseHybridRunner: only tap_mode='layer_out' is supported";
+            return res;
+        }
+        const int T = static_cast<int>(token_ids.size());
+        const int H = shape_.hidden_size;
+        const int V = embed_.V;
+        if (T <= 0 || T > max_ctx_) {
+            res.error = "DenseHybridRunner: token_ids length out of [1, max_ctx]";
+            return res;
+        }
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V) { res.error = "DenseHybridRunner: token_id out of vocab range"; return res; }
+        }
+        for (int32_t ap : anchor_positions) {
+            if (ap < 0 || ap >= T) { res.error = "DenseHybridRunner: anchor_position out of [0, T-1]"; return res; }
+        }
+
+        const int n_anchors = static_cast<int>(anchor_positions.size());
+        res.n_anchors = n_anchors;
+        res.n_taps = n_taps_;
+        res.hidden_size = H;
+        res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H));
+        res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H));
+
+        // Disable Dead-L51 skip during tap extraction so Layer 51 ALWAYS updates `d_h_` for `anchor_hidden_bf16`!
+        const bool saved_skip_l51 = use_skip_dead_l51_;
+        use_skip_dead_l51_ = false;
+        struct DenseTapGuard {
+            DenseHybridRunner* self;
+            bool skip_l51;
+            ~DenseTapGuard() {
+                if (self) {
+                    cudaStreamSynchronize(self->st_main_);
+                    self->use_skip_dead_l51_ = skip_l51;
+                    self->invalidate_live_vram_state();
+                    self->reset_kv_and_counts();
+                }
+            }
+        } guard{this, saved_skip_l51};
+
+        invalidate_live_vram_state();
+        reset_kv_and_counts();
+        ensure_global_kv_tokens_committed(T);
+        const int chunk_cap = (std::max)(1, has_drafter_ ? max_prefill_chunk_ : (std::min)(max_prefill_chunk_, 16));
+        std::vector<int32_t> pos_buf(static_cast<size_t>(chunk_cap));
+
+        for (int off = 0; off < T; off += chunk_cap) {
+            const int len = (std::min)(chunk_cap, T - off);
+            for (int k = 0; k < len; ++k) pos_buf[static_cast<size_t>(k)] = off + k;
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, token_ids.data() + off,
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            forward_layers(len, /*capture_taps=*/true, /*apply_final_norm=*/false);
+            bool any_in_chunk = false;
+            for (int ai = 0; ai < n_anchors; ++ai) {
+                const int ap = anchor_positions[static_cast<size_t>(ai)];
+                if (ap < off || ap >= off + len) continue;
+                any_in_chunk = true;
+                const int r = ap - off;
+                OPTC_CK(cudaMemcpyAsync(
+                    res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H),
+                    d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H),
+                    static_cast<size_t>(n_taps_) * static_cast<size_t>(H) * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost, st_main_));
+                OPTC_CK(cudaMemcpyAsync(
+                    res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H),
+                    d_h_ + static_cast<size_t>(r) * static_cast<size_t>(H),
+                    static_cast<size_t>(H) * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost, st_main_));
+            }
+            if (any_in_chunk) {
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+            }
+        }
+        return res;
+    }
+
 private:
     size_t global_kv_u32_per_blk() const noexcept {
         switch (kv_mode_) {

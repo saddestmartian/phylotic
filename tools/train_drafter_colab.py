@@ -57,6 +57,8 @@ import struct
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -342,7 +344,9 @@ def detect_gpu_profile(device_arg: str = "auto") -> dict[str, Any]:
     amp = "bf16" if sm_major >= 8 else "fp16"
 
     upper = name.upper()
-    if "B200" in upper or "H100" in upper or vram_gb >= 75.0:
+    if "B300" in upper or vram_gb >= 180.0:
+        bs, ga, gc = 128, 1, False
+    elif "B200" in upper or "H100" in upper or vram_gb >= 75.0:
         bs, ga, gc = 64, 1, False
     elif "A100" in upper or vram_gb >= 38.0:
         bs, ga, gc = 32, 2, True
@@ -1170,6 +1174,151 @@ class FrozenTeacherTapExtractor:
             tgt_idx = torch.tensor(local_to_target_id[valid_local].tolist(), dtype=torch.long, device=w.device)
             out_u16[valid_local] = _torch_bf16_to_u16_np(w.index_select(0, tgt_idx))
         return out_u16, int(len(valid_local))
+
+
+class PhyloticHttpTapExtractor:
+    """Stage-1 `[5 x H]` tap + `h_last` + `embed_tokens` extractor backed by a live local
+    `phylotic-server --enable-tap-extract` instance (zero HF `transformers` dependency; captures
+    100% bit-exact silicon taps from your quantized `.jane` target model!).
+    """
+
+    EMB1_MAGIC = 0x31424D45  # "EMB1"
+    TAP1_MAGIC = 0x31504154  # "TAP1"
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        tap_layers: Sequence[int],
+        tap_mode: str = "layer_out",
+        hidden_size: int = 0,
+        timeout_s: float = 300.0,
+    ) -> None:
+        self.base_url = str(base_url).rstrip("/")
+        self.tap_layers = [int(x) for x in tap_layers]
+        self.tap_mode = str(tap_mode or "layer_out")
+        self.n_taps = len(self.tap_layers)
+        self.hidden_size = int(hidden_size)
+        self.timeout_s = float(timeout_s)
+        self.teacher_model_id = f"phylotic:{self.base_url}"
+        # Probe /health to resolve live model name
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/health", timeout=10.0) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    m_name = data.get("model") or data.get("model_id")
+                    if isinstance(m_name, str) and m_name.strip():
+                        self.teacher_model_id = f"phylotic:{m_name.strip()}"
+        except Exception:
+            pass
+
+    def _post_raw(self, path: str, payload: dict[str, Any]) -> bytes:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=body_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as he:
+                detail = he.read().decode("utf-8", errors="ignore")[:400]
+                last_err = RuntimeError(f"Phylotic {path} failed with HTTP {he.code}: {detail}")
+                if he.code == 503 and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise last_err from he
+        raise last_err  # type: ignore[misc]
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        del add_special_tokens
+        raw = self._post_raw("/v1/tokenize", {"content": text})
+        data = json.loads(raw.decode("utf-8"))
+        toks = data.get("tokens")
+        return [int(x) for x in toks] if isinstance(toks, list) else []
+
+    def get_embed_rows(self, local_to_target_id: np.ndarray, seed: int = 20261227) -> tuple[np.ndarray, int]:
+        valid_local = np.nonzero(local_to_target_id >= 0)[0]
+        if len(valid_local) == 0:
+            raise ValueError("PhyloticHttpTapExtractor: 0 bound target token IDs (pass --tokenizer tokenizer.json)")
+        target_ids = [int(local_to_target_id[i]) for i in valid_local]
+        chunks: list[np.ndarray] = []
+        h_dim = self.hidden_size
+        batch_cap = 16384
+        for off in range(0, len(target_ids), batch_cap):
+            sub = target_ids[off: off + batch_cap]
+            raw = self._post_raw("/v1/internal/embed-rows", {"token_ids": sub})
+            if len(raw) < 16:
+                raise RuntimeError(f"Truncated EMB1 header ({len(raw)} bytes)")
+            magic, n_rows, row_h, _ = struct.unpack("<4I", raw[:16])
+            if magic != self.EMB1_MAGIC or n_rows != len(sub):
+                raise RuntimeError(f"Bad EMB1 header: magic={magic:#x}, n_rows={n_rows} (expected {len(sub)})")
+            if h_dim > 0 and row_h != h_dim:
+                raise ValueError(f"Server embed_tokens hidden_size={row_h} != expected {h_dim}")
+            h_dim = row_h
+            exp_bytes = 16 + n_rows * h_dim * 2
+            if len(raw) != exp_bytes:
+                raise RuntimeError(f"EMB1 payload size mismatch: {len(raw)} != {exp_bytes}")
+            arr = np.frombuffer(raw, dtype="<u2", offset=16).reshape(n_rows, h_dim).astype(np.uint16, copy=True)
+            chunks.append(arr)
+        self.hidden_size = h_dim
+        v_active = int(len(local_to_target_id))
+        rng = np.random.default_rng(seed)
+        out_u16 = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(v_active, h_dim)).astype(np.float32))
+        out_u16[valid_local] = np.concatenate(chunks, axis=0)
+        return out_u16, int(len(valid_local))
+
+    def extract_sequence(
+        self,
+        token_ids: Sequence[int],
+        anchor_positions: Sequence[int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not anchor_positions:
+            return (
+                np.zeros((0, self.n_taps, self.hidden_size), dtype=np.uint16),
+                np.zeros((0, self.hidden_size), dtype=np.uint16),
+            )
+        if not token_ids:
+            raise ValueError("PhyloticHttpTapExtractor: token_ids must be non-empty")
+        t_len = len(token_ids)
+        for p in anchor_positions:
+            if int(p) < 0 or int(p) >= t_len:
+                raise ValueError(f"Anchor position {p} out of bounds for sequence length {t_len}")
+        raw = self._post_raw(
+            "/v1/internal/extract-taps",
+            {
+                "token_ids": [int(x) for x in token_ids],
+                "anchor_positions": [int(x) for x in anchor_positions],
+                "tap_layers": self.tap_layers,
+                "tap_mode": self.tap_mode,
+            },
+        )
+        if len(raw) < 16:
+            raise RuntimeError(f"Truncated TAP1 header ({len(raw)} bytes)")
+        magic, n_anc, n_taps, h_dim = struct.unpack("<4I", raw[:16])
+        if magic != self.TAP1_MAGIC or n_anc != len(anchor_positions) or n_taps != self.n_taps:
+            raise RuntimeError(
+                f"Bad TAP1 header: magic={magic:#x}, n_anc={n_anc} (exp {len(anchor_positions)}), "
+                f"n_taps={n_taps} (exp {self.n_taps})"
+            )
+        if self.hidden_size > 0 and h_dim != self.hidden_size:
+            raise ValueError(f"Server tap hidden_size={h_dim} != expected {self.hidden_size}")
+        self.hidden_size = h_dim
+        taps_n = n_anc * n_taps * h_dim
+        hid_n = n_anc * h_dim
+        exp_bytes = 16 + (taps_n + hid_n) * 2
+        if len(raw) != exp_bytes:
+            raise RuntimeError(f"TAP1 payload size mismatch: {len(raw)} != {exp_bytes}")
+        taps_u16 = np.frombuffer(raw, dtype="<u2", offset=16, count=taps_n).reshape(n_anc, n_taps, h_dim).astype(np.uint16, copy=True)
+        hid_u16 = np.frombuffer(raw, dtype="<u2", offset=16 + taps_n * 2, count=hid_n).reshape(n_anc, h_dim).astype(np.uint16, copy=True)
+        return taps_u16, hid_u16
+
+    def close(self) -> None:
+        pass
 
 
 def _load_hf_teacher_and_tokenizer(
@@ -3122,6 +3271,7 @@ def train_drafter(
     resume_ckpt: Path | None = None,
     tokenizer_path: Path | None = None,
     teacher_model: str = "",
+    phylotic_url: str = "",
     teacher_dtype: str = "auto",
     teacher_quant: str = "none",
     teacher_revision: str = "",
@@ -3243,7 +3393,7 @@ def train_drafter(
                     "(refusing to mix mismatched embedding tables)"
                 )
             vocab = cache_vocab
-    elif teacher_extractor_override is not None or bool(teacher_model.strip()):
+    elif teacher_extractor_override is not None or bool(phylotic_url.strip()) or bool(teacher_model.strip()):
         stage1_dir = (
             tap_cache_path.parent if (tap_cache_path is not None and tap_cache_path.name == "tap_cache_manifest.json")
             else (tap_cache_path if tap_cache_path is not None else (work_dir / "tap_cache"))
@@ -3276,6 +3426,43 @@ def train_drafter(
                     teacher_extractor=extractor,
                     teacher_model_id=teacher_model_id_eff,
                     hf_tokenizer=None,
+                    teacher_max_seq_len=teacher_max_seq_len,
+                    max_shard_mb=tap_shard_mb,
+                    trace_fingerprint=trace_fp,
+                    window_stride=window_stride,
+                    ctx_len=ctx_len,
+                    k_steps=k_steps,
+                    max_records=max_records,
+                    seed=seed,
+                )
+            elif bool(phylotic_url.strip()):
+                if tokenizer_path is None and vocab is None:
+                    raise RuntimeError("--phylotic-url requires --tokenizer <tokenizer.json> to bind exact target token IDs")
+                if vocab is None:
+                    vocab = VocabTable.from_traces(
+                        records,
+                        draft_vocab_size=int(cfg["draft_vocab_size"]),
+                        tokenizer_path=tokenizer_path,
+                    )
+                windows_stage1 = build_trace_windows(
+                    records, vocab, k_steps=k_steps, ctx_len=ctx_len, max_oov=max_oov, stride=window_stride
+                )
+                extractor = PhyloticHttpTapExtractor(
+                    phylotic_url.strip(),
+                    tap_layers=[int(x) for x in cfg.get("tap_layers", [])],
+                    tap_mode=str(cfg.get("tap_mode", "layer_out")),
+                    hidden_size=int(cfg["hidden_size"]),
+                )
+                teacher_model_id_eff = teacher_model_id_eff or extractor.teacher_model_id
+                tap_manifest = extract_and_save_tap_cache(
+                    records=records,
+                    windows=windows_stage1,
+                    vocab=vocab,
+                    cfg=cfg,
+                    out_dir=stage1_dir,
+                    teacher_extractor=extractor,
+                    teacher_model_id=teacher_model_id_eff,
+                    hf_tokenizer=extractor,
                     teacher_max_seq_len=teacher_max_seq_len,
                     max_shard_mb=tap_shard_mb,
                     trace_fingerprint=trace_fp,
@@ -3911,6 +4098,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tokenizer", type=str, default="", help="Optional path to HF tokenizer.json to bind real target token IDs")
     # Stage-1 Frozen-Teacher `[5 x H]` Hidden-State Tap Extraction & Cache options
     ap.add_argument("--teacher-model", type=str, default="", help="Frozen HF teacher repo/path for real [5 x H] hidden-state tap extraction")
+    ap.add_argument("--phylotic-url", type=str, default="", help="Live local phylotic-server URL (--enable-tap-extract) for exact silicon [5 x H] tap extraction")
     ap.add_argument("--teacher-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     ap.add_argument("--teacher-quant", choices=("none", "4bit", "8bit"), default="none",
                     help="Optional bitsandbytes quantization for frozen teacher extraction on 24-80 GB Colab GPUs")
@@ -4012,6 +4200,7 @@ def main() -> None:
         resume_ckpt=Path(args.resume_ckpt) if args.resume_ckpt else None,
         tokenizer_path=Path(args.tokenizer) if args.tokenizer else None,
         teacher_model=args.teacher_model,
+        phylotic_url=args.phylotic_url,
         teacher_dtype=args.teacher_dtype,
         teacher_quant=args.teacher_quant,
         teacher_revision=args.teacher_revision,
