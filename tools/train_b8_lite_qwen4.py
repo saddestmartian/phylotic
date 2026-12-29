@@ -41,7 +41,6 @@ import struct
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -105,6 +104,7 @@ def compute_b8_router_losses(
     block_T: int = 16,
     union_weight: float = 0.05,
     lb_gamma: float = 0.01,
+    batch_shape: Optional[Tuple[int, int]] = None,
 ) -> Tuple["torch.Tensor", "torch.Tensor", Dict[str, float]]:
     """
     Computes exact differentiable B8-Lite sticky-router + expected-|U_T| + load-balance losses
@@ -129,7 +129,10 @@ def compute_b8_router_losses(
 
     for logits in router_logits_list:
         if logits.ndim == 2:
-            logits = logits.unsqueeze(0)
+            if batch_shape is not None and logits.shape[0] == batch_shape[0] * batch_shape[1]:
+                logits = logits.reshape(batch_shape[0], batch_shape[1], logits.shape[-1])
+            else:
+                logits = logits.unsqueeze(0)
         B, S, E = logits.shape
         probs = F.softmax(logits.float(), dim=-1)  # [B, S, E]
 
@@ -246,9 +249,16 @@ class TeacherSwapContext:
 
     def __enter__(self):
         with torch.no_grad():
-            for n, p in self.trainable:
-                self._saved_student[n] = p.data.clone()
-                p.data.copy_(self.teacher_cpu[n].to(p.device, dtype=p.dtype))
+            try:
+                for n, p in self.trainable:
+                    self._saved_student[n] = p.data.clone()
+                    p.data.copy_(self.teacher_cpu[n].to(p.device, dtype=p.dtype))
+            except BaseException:
+                for n, p in self.trainable:
+                    if n in self._saved_student:
+                        p.data.copy_(self._saved_student[n])
+                self._saved_student.clear()
+                raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -292,7 +302,11 @@ def export_b8lite_delta(trainable: List[Tuple[str, "nn.Parameter"]], out_path: P
     tensors: Dict[str, np.ndarray] = {}
     for name, p in trainable:
         nk = name[6:] if name.startswith("model.") else name
-        tensors[nk] = p.detach().float().cpu().numpy()
+        arr = p.detach().float().cpu().numpy()
+        # Canonical Qwen4 .jane packs nn.Linear(H, 1) shared_expert_gate.weight as 1D (H,)
+        if nk.endswith(".shared_expert_gate.weight") and arr.ndim == 2 and arr.shape[0] == 1:
+            arr = arr.reshape(arr.shape[1])
+        tensors[nk] = arr
     save_safetensors_numpy(tensors, out_path, metadata={k: str(v) for k, v in meta.items()})
 
 
@@ -310,7 +324,7 @@ if _HAS_TORCH:
             self.experts_w2 = nn.Parameter(torch.randn(E, H, I) * 0.15)
             self.shared_gate_up = nn.Linear(H, 2 * I, bias=False)
             self.shared_down = nn.Linear(I, H, bias=False)
-            self.shared_expert_gate = nn.Parameter(torch.randn(H) * 0.1)
+            self.shared_expert_gate = nn.Linear(H, 1, bias=False)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             B, S, H = x.shape
@@ -332,7 +346,7 @@ if _HAS_TORCH:
             gu = self.shared_gate_up(x)
             g, u = gu.chunk(2, dim=-1)
             sh_y = self.shared_down(F.silu(g) * u)
-            sh_gate = torch.sigmoid(torch.einsum("bsh,h->bs", x, self.shared_expert_gate)).unsqueeze(-1)
+            sh_gate = torch.sigmoid(self.shared_expert_gate(x))
             return x + y_moe + sh_gate * sh_y
 
     class _MiniQwen4Block(nn.Module):
@@ -492,8 +506,12 @@ def run_b300_training(args: argparse.Namespace) -> int:
         trust_remote_code=True,
     ).to(device)
     model.config.use_cache = False
-    if hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
+    # 1x B300 (288 GB HBM3e) fits 35B BF16 (~70 GB) + activations without checkpointing.
+    # Default OFF because reentrant checkpointing breaks autograd on frozen embed_tokens and detaches router hooks!
+    if args.grad_checkpoint and hasattr(model, "gradient_checkpointing_enable"):
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     trainable, router_mods = select_b8lite_parameters(model, train_shared_expert=args.train_shared_expert)
     n_train = sum(p.numel() for _, p in trainable)
@@ -515,7 +533,13 @@ def run_b300_training(args: argparse.Namespace) -> int:
 
     teacher_swap = TeacherSwapContext(trainable)
     captured: List[torch.Tensor] = []
-    hooks = [m.register_forward_hook(lambda _m, _inp, out: captured.append(out[0] if isinstance(out, tuple) else out)) for _, m in router_mods]
+    capture_active = [False]
+
+    def _router_hook(_m: Any, _inp: Any, out: Any) -> None:
+        if capture_active[0]:
+            captured.append(out[0] if isinstance(out, tuple) else out)
+
+    hooks = [m.register_forward_hook(_router_hook) for _, m in router_mods]
 
     opt = torch.optim.AdamW([p for _, p in trainable], lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
     out_dir = Path(args.out_dir)
@@ -526,14 +550,20 @@ def run_b300_training(args: argparse.Namespace) -> int:
         klds, top1s, u16s, jaccs, cv2s = [], [], [], [], []
         for i in range(0, len(split), args.batch_size):
             ids = torch.tensor(split[i : i + args.batch_size], dtype=torch.long, device=device)
+            b_shape = (int(ids.shape[0]), int(ids.shape[1]))
             with torch.no_grad():
                 captured.clear()
+                capture_active[0] = False
                 with teacher_swap:
                     t_log = model(ids).logits.detach()
                 captured.clear()
+                capture_active[0] = True
                 s_log = model(ids).logits
+                capture_active[0] = False
                 kl, t1 = forward_kl_loss(s_log, t_log)
-                _, _, m = compute_b8_router_losses(captured, top_k=args.top_k, block_T=args.block_T)
+                _, _, m = compute_b8_router_losses(
+                    captured, top_k=args.top_k, block_T=args.block_T, batch_shape=b_shape
+                )
                 klds.append(float(kl.item()))
                 top1s.append(t1)
                 u16s.append(m["mean_U16"])
@@ -570,21 +600,27 @@ def run_b300_training(args: argparse.Namespace) -> int:
                 random.shuffle(train_seqs)
                 idx_ptr = 0
             ids = torch.tensor(train_seqs[idx_ptr : idx_ptr + args.batch_size], dtype=torch.long, device=device)
+            b_shape = (int(ids.shape[0]), int(ids.shape[1]))
             idx_ptr += args.batch_size
 
             with torch.no_grad(), teacher_swap:
                 captured.clear()
+                capture_active[0] = False
                 t_logits = model(ids).logits.detach()
 
             captured.clear()
+            capture_active[0] = True
             s_logits = model(ids).logits
+            capture_active[0] = False  # Prevent recomputation hooks during backward()!
             kl, _ = forward_kl_loss(s_logits, t_logits)
             l_st, l_lb, m = compute_b8_router_losses(
                 captured, top_k=args.top_k, block_T=args.block_T,
                 union_weight=args.union_weight, lb_gamma=args.lb_gamma,
+                batch_shape=b_shape,
             )
             loss = (kl + beta_now * l_st + l_lb) / float(args.grad_accum)
             loss.backward()
+            captured.clear()
             kl_acc += float(kl.item()) / args.grad_accum
             u16_acc += m["mean_U16"] / args.grad_accum
 
@@ -608,16 +644,17 @@ def run_b300_training(args: argparse.Namespace) -> int:
     export_b8lite_delta(trainable, out_dir / "b8_lite_qwen4_final_delta.safetensors", history[-1])
     for h in hooks:
         h.remove()
+    gate_passed = bool(best_metrics["val_kld"] <= args.kld_gate and best_metrics["mean_U16"] < base_eval["mean_U16"])
     summary = {
         "baseline": base_eval,
         "best_gated": best_metrics,
         "kld_gate": args.kld_gate,
-        "gate_passed": best_metrics["val_kld"] <= args.kld_gate and best_metrics["mean_U16"] < base_eval["mean_U16"],
+        "gate_passed": gate_passed,
         "history": history,
     }
     (out_dir / "b8_lite_eval.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"[B8-Lite DONE] {json.dumps(summary['best_gated'])}", flush=True)
-    return 0
+    print(f"[B8-Lite DONE] gate_passed={gate_passed} best={json.dumps(summary['best_gated'])}", flush=True)
+    return 0 if gate_passed else 2
 
 
 def main() -> int:
@@ -642,6 +679,8 @@ def main() -> int:
     ap.add_argument("--kld-gate", type=float, default=0.005)
     ap.add_argument("--train-shared-expert", action="store_true", default=True)
     ap.add_argument("--routers-only", action="store_true")
+    ap.add_argument("--grad-checkpoint", action="store_true", default=False,
+                    help="Opt-in non-reentrant gradient checkpointing (OFF by default on 288 GB B300)")
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=20261229)
