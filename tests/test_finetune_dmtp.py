@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for `tools/finetune_dmtp.py` and the B300 `sm_103` SDPA guard in `tools/train_drafter_colab.py`.
+"""Unit tests for `tools/finetune_dmtp.py` and the B300 `sm_103` SDPA / `next_reader` guards in `tools/train_drafter_colab.py`.
 
 All tests run strictly on CPU (`device="cpu"`), never touching GPU 0.
 """
 from __future__ import annotations
 
 import json
-import math
 import sys
 import tempfile
 import unittest
@@ -63,6 +62,7 @@ class TestB300GuardAndDequantCPU(unittest.TestCase):
         self.assertEqual(int(meta["dmtp_rotary_dim"]), 64)
         self.assertEqual(int(meta["dmtp_num_q_heads"]), 16)
         self.assertEqual(int(meta["dmtp_num_kv_heads"]), 2)
+        self.assertEqual(list(meta["target_layer_ids"]), [0, 10, 20, 30, 39])
         self.assertIs(meta["dmtp_conditioner_norm_zero_centered"], False)
 
         mtp_names = [k for k in entries if k.startswith("mtp.")]
@@ -92,7 +92,12 @@ class TestB300GuardAndDequantCPU(unittest.TestCase):
 
 @unittest.skipUnless(ft._HAS_TORCH, "PyTorch not installed in this Python interpreter")
 class TestFinetuneDmtpTorchCPU(unittest.TestCase):
-    """Comprehensive CPU-only PyTorch tests for `Qwen4DmtpDrafter`, loaders, LoRA, full FT, and `.jane` repack."""
+    """Comprehensive CPU-only PyTorch tests for `Qwen4DmtpDrafter`, loaders, safety guards, LoRA, full FT, and `.jane` repack."""
+
+    def test_frozen_teacher_tap_extractor_rejects_next_reader(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            tdc.FrozenTeacherTapExtractor(object(), [0, 10, 19, 29, 39], tap_mode="next_reader")
+        self.assertIn("next_reader", str(ctx.exception))
 
     def test_hyper_connection_exact_math(self) -> None:
         torch = ft.torch
@@ -140,7 +145,6 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
         proj = conv.project(x)  # [1, 5, 4, 2]
         prep = conv.prepare(x, proj)
 
-        # Manual check at s=0 (left-padded zero) and s=2 (uses s and s-1)
         d0_s0 = proj[0, 0, 0].repeat_interleave(16)
         ref_s0 = (conv.base_kernel[0] + d0_s0) * x[0, 0]
         self.assertLess(float((prep[0, 0] - ref_s0).abs().max().item()), 1e-6)
@@ -150,22 +154,200 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
         ref_s2 = (conv.base_kernel[0] + d0_s2) * x[0, 2] + (conv.base_kernel[1] + d1_s2) * x[0, 1]
         self.assertLess(float((prep[0, 2] - ref_s2).abs().max().item()), 1e-6)
 
-        # Check MLP clip=1000.0 clamping
         huge = torch.full((1, 3, H), 1e5)
         fin_clipped = conv.finish(huge, proj[:, :3], clip=1000.0)
         self.assertLessEqual(float(fin_clipped.abs().max().item()), 1000.0)
 
-        # Check partial NeoX RoPE rotates ONLY first `rotary_dim=8` of `D=32`
         q = torch.randn(1, 2, 4, 32)
         pos = torch.arange(10, 14, dtype=torch.long)
         q_rot = ft.apply_partial_neox_rope(q, pos, rotary_dim=8, theta=1e7)
         self.assertTrue(torch.equal(q[..., 8:], q_rot[..., 8:]), "Unrotated tail dims must be bit-identical!")
         self.assertGreater(float((q[..., :8] - q_rot[..., :8]).abs().max().item()), 1e-3)
-        # Rotation preserves L2 norm of rotated slice
         self.assertLess(
             float((q[..., :8].norm(dim=-1) - q_rot[..., :8].norm(dim=-1)).abs().max().item()),
             1e-5,
         )
+
+    def test_swa_window_exact_lookback_minus_one(self) -> None:
+        torch = ft.torch
+        torch.manual_seed(17)
+        # SWA window=4 with P=6 prefix keys and B_blk=2:
+        # Query at pos P=6 must see keys {3, 4, 5, 6, 7} (my_lo = 6 - (4-1) = 3), NOT key 2!
+        layer = ft.DmtpLayer(
+            hidden_size=32,
+            hc_lowrank=16,
+            num_q_heads=2,
+            num_kv_heads=2,
+            head_dim=16,
+            rotary_dim=8,
+            intermediate_size=16,
+            rope_theta=1e7,
+            swa_window=4,
+            is_full_attn=False,
+        )
+        layer.eval()
+        S = torch.randn(1, 2, 4, 32)
+        ctx_k = torch.randn(1, 2, 6, 16)
+        ctx_v_a = torch.randn(1, 2, 6, 16)
+        ctx_v_b = ctx_v_a.clone()
+        ctx_v_b[:, :, 2, :] += 1000.0  # Key 2 is outside `q_pos - 3 = 3` for BOTH q_pos=6 and q_pos=7!
+        ctx_v_c = ctx_v_a.clone()
+        ctx_v_c[:, :, 3, :] += 1000.0  # Key 3 IS inside `q_pos - 3 = 3` for q_pos=6!
+        with torch.no_grad():
+            y_a = layer(S, ctx_k, ctx_v_a)
+            y_b = layer(S, ctx_k, ctx_v_b)
+            y_c = layer(S, ctx_k, ctx_v_c)
+        self.assertLess(float((y_a - y_b).abs().max().item()), 1e-6, "Key at q_pos - swa_window must be masked out!")
+        self.assertGreater(float((y_a - y_c).abs().max().item()), 1e-2, "Key at q_pos - (swa_window - 1) must be visible!")
+
+    def test_conditioner_zero_delta_guard_and_fail_closed_train_conditioner(self) -> None:
+        torch = ft.torch
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            base_jane = td_p / "base.jane"
+            trace_file = tdc.generate_synthetic_traces_jsonl(td_p / "traces.jsonl", n_per_domain=2, n_steps=16)
+            ft.build_synthetic_dmtp_jane(base_jane, H=64, R_hc=16, V_full=128, V_draft=64, n_layers=2, block_size=8)
+            meta, weights, _ = ft.load_dmtp_from_jane(base_jane, load_selector_codebooks=False)
+
+            model = ft.Qwen4DmtpDrafter(meta, total_vocab_size=64, draft_vocab_size=64, mode="full")
+            model.load_dmtp_weights_f32(weights, strict=True)
+            model.eval()
+            a_tok = torch.tensor([1, 2])
+            t1_tok = torch.tensor([3, 4])
+            taps = torch.randn(2, 5, 64)
+
+            with torch.no_grad():
+                y_no_hmtp_a = model(a_tok, t1_tok, anchor_taps=taps, h_mtp=None, block_size=8)
+                model.conditioner.proj.weight.add_(5.0)
+                y_no_hmtp_b = model(a_tok, t1_tok, anchor_taps=taps, h_mtp=None, block_size=8)
+                y_with_hmtp = model(a_tok, t1_tok, anchor_taps=taps, h_mtp=torch.randn(2, 64), block_size=8)
+            self.assertTrue(
+                torch.equal(y_no_hmtp_a, y_no_hmtp_b),
+                "When h_mtp is None, conditioner MUST NOT run (exact zero-delta guard)!",
+            )
+            self.assertGreater(float((y_no_hmtp_b - y_with_hmtp).abs().max().item()), 1e-3)
+
+            # `--train-conditioner` must fail closed without cached `d_h_mtp_`
+            with self.assertRaises(ValueError) as ctx:
+                ft.finetune_dmtp(
+                    pretrained_jane=base_jane,
+                    trace_inputs=[trace_file],
+                    out_jane=td_p / "out.jane",
+                    work_dir=td_p / "wk",
+                    train_conditioner=True,
+                    allow_synthetic_mask_embed=True,
+                    allow_synthetic_lm_head=True,
+                    device_arg="cpu",
+                    steps=2,
+                )
+            self.assertIn("d_h_mtp_", str(ctx.exception))
+
+    def test_mask_embed_and_lm_head_fail_closed_invariants(self) -> None:
+        torch = ft.torch
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            base_jane = td_p / "base.jane"
+            fixture = ft.build_synthetic_dmtp_jane(base_jane, H=64, R_hc=16, V_full=128, V_draft=64, n_layers=2, block_size=8)
+            meta, weights, _ = ft.load_dmtp_from_jane(base_jane, load_selector_codebooks=False)
+            model = ft.Qwen4DmtpDrafter(meta, total_vocab_size=64, draft_vocab_size=64, mode="lora", lora_rank=4)
+            model.load_dmtp_weights_f32(weights, strict=True)
+
+            # 1) Missing mask embeds MUST fail closed unless allow_synthetic_mask_embed=True
+            emb_u16 = tdc.f32_to_bf16_u16(np.zeros((64, 64), dtype=np.float32))
+            with self.assertRaises(ValueError):
+                model.bind_frozen_embeddings(
+                    emb_u16,
+                    local_to_target_id=np.arange(64, dtype=np.int32),
+                    required_mask_slots=6,
+                    allow_synthetic_mask_embed=False,
+                )
+
+            # 2) Valid `--mask-embed` binds exact rows and freezes mask_embeddings
+            mask_base = int(meta["dmtp_mask_token_id"])
+            mask_tids = np.arange(mask_base + 1, mask_base + 7, dtype=np.int32)
+            mask_f32 = np.arange(6 * 64, dtype=np.float32).reshape(6, 64) * 0.01
+            rep = model.bind_frozen_embeddings(
+                emb_u16,
+                mask_embed_u16=tdc.f32_to_bf16_u16(mask_f32),
+                mask_embed_token_ids=mask_tids,
+                required_mask_slots=6,
+            )
+            self.assertEqual(rep["bound_mask_tokens"], 6)
+            self.assertFalse(model.mask_embeddings.weight.requires_grad)
+            self.assertLess(
+                float((model.mask_embeddings.weight[:6].cpu() - torch.from_numpy(mask_f32)).abs().max().item()),
+                0.02,
+            )
+
+            # 3) Truncated lm_head without draft_vocab_ids MUST fail closed (H-3)
+            bad_npy = td_p / "bad_lm_head.npy"
+            np.save(bad_npy, np.zeros((64, 64), dtype=np.float32))
+            with self.assertRaises(ValueError):
+                model.bind_frozen_lm_head(
+                    draft_vocab_ids=fixture["draft_vocab_ids"],
+                    init_lm_head=bad_npy,
+                )
+
+            # 4) Partial lm_head match MUST fail closed unless allow_synthetic_lm_head=True
+            partial_npz = td_p / "partial_lm_head.npz"
+            np.savez(
+                partial_npz,
+                lm_head_bf16=tdc.f32_to_bf16_u16(fixture["draft_head_w"][:32]),
+                draft_vocab_ids=fixture["draft_vocab_ids"][:32],
+            )
+            with self.assertRaises(ValueError):
+                model.bind_frozen_lm_head(
+                    draft_vocab_ids=fixture["draft_vocab_ids"],
+                    init_lm_head=partial_npz,
+                )
+
+            # 5) export_dmtp_jane refuses verbatim draft_head preservation on vocab mismatch (H-2)
+            with self.assertRaises(ValueError):
+                ft.export_dmtp_jane(
+                    model.export_dmtp_weights_f32(include_selector_codebooks=False),
+                    td_p / "mismatch.jane",
+                    metadata=meta,
+                    pretrained_jane=base_jane,
+                    draft_vocab_ids=fixture["draft_vocab_ids"] + 1,
+                    repack_draft_head=False,
+                )
+
+    def test_selector_oov_pred_masking(self) -> None:
+        torch = ft.torch
+        torch.manual_seed(29)
+        with tempfile.TemporaryDirectory() as td:
+            base_jane = Path(td) / "base.jane"
+            ft.build_synthetic_dmtp_jane(base_jane, H=64, R_hc=16, V_full=128, V_draft=64, n_layers=1, block_size=8)
+            meta, weights, _ = ft.load_dmtp_from_jane(base_jane, load_selector_codebooks=True)
+            model = ft.Qwen4DmtpDrafter(
+                meta, total_vocab_size=65, draft_vocab_size=64, mode="full",
+                polish_selector=True, allocate_selector_codebooks=True,
+            )
+            model.load_dmtp_weights_f32(weights, strict=True)
+            model.configure_trainability(mode="full", polish_selector=True)
+
+            # Local token 64 maps to target_id = -1 (unbound OOV!)
+            local_to_target_t = torch.arange(65, dtype=torch.long)
+            local_to_target_t[64] = -1
+            draft_vocab_t = torch.arange(64, dtype=torch.long)
+
+            logits = torch.zeros((1, 2, 64))
+            logits[0, 0, 5] = 10.0
+            logits[0, 1, 6] = 10.0
+            scored_h = torch.randn((1, 2, 64))
+            pred_local_ids = torch.tensor([[64, 64]], dtype=torch.long)  # ALL -1 OOV predecessors!
+            tgt_ids = torch.tensor([[[5], [6]]], dtype=torch.long)
+            tgt_probs = torch.ones((1, 2, 1), dtype=torch.float32)
+
+            loss = ft._compute_selector_polish_loss(
+                model, logits, scored_h, pred_local_ids, tgt_ids, tgt_probs, local_to_target_t, draft_vocab_t
+            )
+            self.assertEqual(float(loss.item()), 0.0)
+            loss.backward()
+            assert model.selector.predecessor_codebook is not None
+            grad = model.selector.predecessor_codebook.grad
+            if grad is not None:
+                self.assertEqual(float(grad[0].abs().max().item()), 0.0, "predecessor_codebook[0] must get 0 grad for -1 OOV!")
 
     def test_hf_dir_loader_norm_conventions_1_plus_w_vs_plain_w(self) -> None:
         torch = ft.torch
@@ -181,8 +363,7 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 "hc_mixer.hc_norm.weight": torch.full((4 * H,), 0.10, dtype=torch.bfloat16),      # 1+w -> 1.10
                 "hc_mixer.input_mix_weight_down.weight": (torch.randn(R_hc, 4 * H) * 0.03).bfloat16(),
                 "hc_mixer.input_mix_weight_up.weight": (torch.randn(4 * H, R_hc) * 0.03).bfloat16(),
-                # PLAIN w -> MUST STAY 0.03 (NOT 1.03!)
-                "mtp_prefix_conditioner.norm.weight": torch.full((H,), 0.03, dtype=torch.bfloat16),
+                "mtp_prefix_conditioner.norm.weight": torch.full((H,), 0.03, dtype=torch.bfloat16),  # PLAIN w -> 0.03!
                 "mtp_prefix_conditioner.down_proj.weight": (torch.randn(R_cond, H) * 0.03).bfloat16(),
                 "mtp_prefix_conditioner.proj.weight": (torch.randn(H, R_cond) * 0.03).bfloat16(),
                 "candidate_selector.hidden_projection.weight": (torch.randn(R_sel, H) * 0.03).bfloat16(),
@@ -225,7 +406,6 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             self.assertAlmostEqual(float(weights["dmtp.layers.0.mlp_hc.gamma"].mean()), 1.05, places=2)
             self.assertAlmostEqual(float(weights["dmtp.layers.0.self_attn.q_norm"].mean()), 1.15, places=2)
             self.assertAlmostEqual(float(weights["dmtp.layers.0.self_attn.k_norm"].mean()), 0.90, places=2)
-            # CRITICAL: conditioner norm MUST be plain w=0.03!
             self.assertAlmostEqual(float(weights["dmtp.conditioner.norm.weight"].mean()), 0.03, places=3)
 
             model = ft.Qwen4DmtpDrafter(meta, total_vocab_size=V, draft_vocab_size=64, mode="full")
@@ -244,19 +424,19 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             model.load_dmtp_weights_f32(weights, strict=True)
             model.configure_trainability(mode="full")
 
+            # Hard invariants: lm_head, embed_tokens, mask_embeddings, and conditioner (default) are all frozen!
             self.assertFalse(model.lm_head.weight.requires_grad)
             self.assertFalse(model.embed_tokens.weight.requires_grad)
+            self.assertFalse(model.mask_embeddings.weight.requires_grad)
+            self.assertFalse(model.conditioner.norm.weight.requires_grad)
 
             groups = model.build_adamw_param_groups(weight_decay=0.01)
             by_name = {g["group_name"]: g for g in groups}
-            self.assertIn("decay", by_name)
-            self.assertIn("no_decay", by_name)
             self.assertEqual(by_name["no_decay"]["weight_decay"], 0.0)
             self.assertAlmostEqual(by_name["decay"]["weight_decay"], 0.01)
 
             no_decay_ids = {id(p) for p in by_name["no_decay"]["params"]}
             self.assertIn(id(model.hidden_norm.weight), no_decay_ids)
-            self.assertIn(id(model.conditioner.norm.weight), no_decay_ids)
             self.assertIn(id(model.hc_mixer.gamma), no_decay_ids)
             self.assertIn(id(model.layers[0].attn_hc.gamma), no_decay_ids)
             self.assertIn(id(model.layers[0].q_norm.weight), no_decay_ids)
@@ -268,7 +448,6 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             self.assertIn(id(model.layers[0].qkvg.weight), decay_ids)
             self.assertIn(id(model.layers[0].o_proj.weight), decay_ids)
 
-            # Verify lm_head stays byte-for-byte unchanged across an optimizer step
             lm_before = model.lm_head.weight.detach().clone()
             opt = torch.optim.AdamW(groups, lr=1e-2)
             logits = model(
@@ -281,7 +460,7 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             opt.step()
             self.assertTrue(torch.equal(lm_before, model.lm_head.weight))
 
-    def test_end_to_end_tap_cache_lora_full_selector_and_jane_roundtrip(self) -> None:
+    def test_end_to_end_tap_cache_guards_lora_full_selector_and_jane_roundtrip(self) -> None:
         torch = ft.torch
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -291,7 +470,6 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 base_jane, H=64, R_hc=16, V_full=128, V_draft=64, n_layers=2, block_size=8
             )
 
-            # Build a real zero-pickle BF16 [5 x H] tap cache matching `qwen4_eagle3_b1_taps` schema!
             records = tdc.load_trace_records([trace_file])
             vocab = tdc.VocabTable.from_traces(records, draft_vocab_size=64)
             wins = tdc.build_trace_windows(records, vocab=vocab, k_steps=7, ctx_len=8, max_oov=0, stride=4)
@@ -312,6 +490,7 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 "schema_version": 1,
                 "teacher_model_id": "synth:qwen4",
                 "target_family": "qwen4",
+                "trace_fingerprint": tdc._compute_trace_fingerprint([trace_file]),
                 "hidden_size": 64,
                 "n_taps": 5,
                 "tap_layers": [19, 24, 29, 34, 39],
@@ -319,6 +498,7 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 "tap_payload": "taps_only",
                 "dtype": "bfloat16_uint16",
                 "window_stride": 4,
+                "eagle3_ctx_len": 0,
                 "k_steps": 7,
                 "total_windows": len(wins),
                 "embed_tokens_file": emb_file.name,
@@ -340,11 +520,55 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 lm_head_bf16=tdc.f32_to_bf16_u16(fixture["draft_head_w"]),
                 draft_vocab_ids=vocab.draft_vocab_ids,
             )
+            mask_base = int(fixture["meta"]["dmtp_mask_token_id"])
+            mask_npz = td_p / "qwen4_mask_embed_bf16.npz"
+            np.savez(
+                mask_npz,
+                mask_embed_bf16=tdc.f32_to_bf16_u16((rng.standard_normal((14, 64)) * 0.05).astype(np.float32)),
+                mask_token_ids=np.arange(mask_base + 1, mask_base + 15, dtype=np.int32),
+            )
+
+            # Guard A (#220 #4): tap_layers mismatch ([19,24,29,34,39] vs [0,10,20,30,39]) MUST fail without --allow-retap-layers!
+            with self.assertRaises(ValueError):
+                ft.finetune_dmtp(
+                    pretrained_jane=base_jane,
+                    trace_inputs=[trace_file],
+                    tap_cache=tap_dir,
+                    require_real_taps=True,
+                    init_lm_head=lm_npz,
+                    mask_embed=mask_npz,
+                    out_jane=td_p / "fail_retap.jane",
+                    work_dir=td_p / "wk_fail",
+                    ctx_taps=0,
+                    window_stride=4,
+                    steps=2,
+                    device_arg="cpu",
+                )
+
+            # Guard B (H-4 / #220 #3): ctx_taps > 0 on sparse stride=4 cache MUST fail closed!
+            with self.assertRaises(ValueError) as ctx_rope:
+                ft.finetune_dmtp(
+                    pretrained_jane=base_jane,
+                    trace_inputs=[trace_file],
+                    tap_cache=tap_dir,
+                    require_real_taps=True,
+                    allow_retap_layers=True,
+                    init_lm_head=lm_npz,
+                    mask_embed=mask_npz,
+                    out_jane=td_p / "fail_rope.jane",
+                    work_dir=td_p / "wk_fail2",
+                    ctx_taps=4,
+                    window_stride=4,
+                    steps=2,
+                    device_arg="cpu",
+                )
+            self.assertIn("sparse tap_cache", str(ctx_rope.exception))
 
             # Capture exact passthrough bytes before fine-tuning
             _, base_entries = pd.read_optc_container(base_jane)
             mtp_bytes = {}
             head_bytes = {}
+            cond_bytes = {}
             with base_jane.open("rb") as fh:
                 for k, e in base_entries.items():
                     fh.seek(int(e["offset"]))
@@ -352,22 +576,26 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                         mtp_bytes[k] = fh.read(int(e["nbytes"]))
                     elif k.startswith("dmtp.draft_head.") or k == "dmtp.draft_vocab_ids":
                         head_bytes[k] = fh.read(int(e["nbytes"]))
+                    elif k.startswith("dmtp.conditioner."):
+                        cond_bytes[k] = fh.read(int(e["nbytes"]))
 
-            # 1) LoRA fine-tune with real tap cache + ctx_taps=4 rolling prefix KV
+            # 1) LoRA fine-tune with real tap cache + allow_retap_layers=True + ctx_taps=0 + --mask-embed
             out_lora = td_p / "ft_lora.jane"
             res_lora = ft.finetune_dmtp(
                 pretrained_jane=base_jane,
                 trace_inputs=[trace_file],
                 tap_cache=tap_dir,
                 require_real_taps=True,
+                allow_retap_layers=True,
                 init_lm_head=lm_npz,
+                mask_embed=mask_npz,
                 out_jane=out_lora,
                 work_dir=td_p / "wk_lora",
                 mode="lora",
                 lora_rank=8,
                 lora_alpha=16.0,
                 block_size=8,
-                ctx_taps=4,
+                ctx_taps=0,
                 window_stride=4,
                 steps=12,
                 batch_size=8,
@@ -382,11 +610,11 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             self.assertEqual(res_lora["contract"]["target_layer_ids"], [19, 24, 29, 34, 39])
             self.assertEqual(res_lora["export_report"]["preserved_mtp_tensors"], len(mtp_bytes))
             self.assertEqual(res_lora["export_report"]["preserved_draft_head_tensors"], len(head_bytes))
+            self.assertEqual(res_lora["export_report"]["preserved_conditioner_tensors"], len(cond_bytes))
 
-            # Byte-for-byte check of `mtp.*` and `draft_head.*`
             _, out_entries = pd.read_optc_container(out_lora)
             with out_lora.open("rb") as fh:
-                for k, expected in {**mtp_bytes, **head_bytes}.items():
+                for k, expected in {**mtp_bytes, **head_bytes, **cond_bytes}.items():
                     fh.seek(int(out_entries[k]["offset"]))
                     self.assertEqual(fh.read(int(out_entries[k]["nbytes"])), expected, f"{k} bytes changed!")
 
@@ -397,14 +625,16 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
                 trace_inputs=[trace_file],
                 tap_cache=tap_dir,
                 require_real_taps=True,
+                allow_retap_layers=True,
                 init_lm_head=lm_npz,
+                mask_embed=mask_npz,
                 out_jane=out_sel,
                 work_dir=td_p / "wk_sel",
                 mode="full",
                 polish_selector=True,
                 selector_loss_weight=0.1,
                 block_size=8,
-                ctx_taps=2,
+                ctx_taps=0,
                 window_stride=4,
                 steps=10,
                 batch_size=8,
@@ -418,6 +648,38 @@ class TestFinetuneDmtpTorchCPU(unittest.TestCase):
             self.assertLess(res_sel["final_loss"], res_sel["initial_loss"])
             self.assertEqual(res_sel["export_report"]["preserved_selector_tensors"], 0)
             self.assertEqual(res_sel["export_report"]["preserved_mtp_tensors"], len(mtp_bytes))
+
+    def test_shared_tap_pool_dataset_no_duplication(self) -> None:
+        torch = ft.torch
+        rng = np.random.default_rng(5)
+        pool_u16 = tdc.f32_to_bf16_u16(rng.standard_normal((10, 5, 32)).astype(np.float32))
+        shared_pool = tdc._u16_np_to_torch_bf16(pool_u16, torch.device("cpu"))
+        wins = [
+            tdc.TraceWindow(
+                ctx_ids=[0],
+                step_in_ids=[1, 2, 3],
+                target_tok_ids=[2, 3, 4],
+                target_top_ids=[[2], [3], [4]],
+                target_top_probs=[[1.0], [1.0], [1.0]],
+                oov_ids=[],
+                domain="general",
+                context_band="2k_8k",
+                temperature=0.0,
+                record_idx=0,
+                start_pos=i,
+                anchor_taps_u16=pool_u16[i],
+                prefix_tap_indices=[-1, i],
+            )
+            for i in range(6)
+        ]
+        ds_tr = ft._DmtpGpuWindowDataset(wins[:4], torch.device("cpu"), has_real_taps=True, shared_tap_pool=shared_pool, ctx_taps=2)
+        ds_va = ft._DmtpGpuWindowDataset(wins[4:], torch.device("cpu"), has_real_taps=True, shared_tap_pool=shared_pool, ctx_taps=2)
+        self.assertIs(ds_tr.tap_pool, ds_va.tap_pool)
+        self.assertIsNone(ds_tr.anchor_taps)
+        self.assertIsNone(ds_va.anchor_taps)
+        b = ds_tr.gather(torch.tensor([0, 1], dtype=torch.long))
+        self.assertEqual(tuple(b["prefix_taps"].shape), (2, 2, 5, 32))
+        self.assertEqual(tuple(b["anchor_taps"].shape), (2, 5, 32))
 
 
 if __name__ == "__main__":

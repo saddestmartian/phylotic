@@ -880,8 +880,8 @@ if _HAS_TORCH:
                 if need_swa:
                     q_pos = torch.arange(P, P + B_blk, device=S.device).view(1, 1, B_blk, 1)
                     k_pos = torch.arange(0, total_k, device=S.device).view(1, 1, 1, total_k)
-                    # Matches `my_lo = max(0, frontier + j - swa_window)` in `dmtp_attn_split_kernel`
-                    swa_ok = k_pos >= (q_pos - self.swa_window).clamp(min=0)
+                    # Matches `lookback = kDmtpRing - 1 = 2047` (`my_lo = max(0, q_pos - (swa_window - 1))`)
+                    swa_ok = k_pos >= (q_pos - (self.swa_window - 1)).clamp(min=0)
                     attn_mask = attn_mask & swa_ok
 
             # Non-causal block attention (`is_causal=False`, exact scale `1/sqrt(D)`)
@@ -1107,13 +1107,21 @@ if _HAS_TORCH:
             mode: str | None = None,
             unfreeze_fc: bool = False,
             lora_train_norms: bool = False,
-            freeze_conditioner: bool = False,
+            freeze_conditioner: bool = True,
+            train_conditioner: bool = False,
             polish_selector: bool | None = None,
         ) -> dict[str, int]:
-            """Apply strict parameter trainability rules (always keeping `lm_head` 100% frozen)."""
+            """Apply strict parameter trainability rules.
+
+            Hard invariants:
+              - `lm_head`, `embed_tokens`, and `mask_embeddings` are ALWAYS 100% frozen.
+              - `conditioner` (`mtp_prefix_conditioner`) is frozen unless `train_conditioner=True`
+                (and `freeze_conditioner=False`) with real `d_h_mtp_` inputs.
+            """
             eff_mode = (mode or self.mode).lower()
             eff_sel = self.polish_selector if polish_selector is None else bool(polish_selector)
             self.polish_selector = eff_sel
+            eff_freeze_cond = bool(freeze_conditioner) or (not bool(train_conditioner))
 
             # Start by freezing everything
             for p in self.parameters():
@@ -1133,22 +1141,22 @@ if _HAS_TORCH:
                         or name.endswith("base_kernel")
                     ):
                         p.requires_grad_(True)
-                if not self._mask_embeddings_frozen_from_teacher:
-                    self.mask_embeddings.weight.requires_grad_(True)
             elif eff_mode == "full":
                 for name, p in self.named_parameters():
-                    if name.startswith("lm_head.") or name.startswith("embed_tokens."):
+                    if (
+                        name.startswith("lm_head.")
+                        or name.startswith("embed_tokens.")
+                        or name.startswith("mask_embeddings.")
+                    ):
                         p.requires_grad_(False)
                     elif name.startswith("selector."):
                         p.requires_grad_(eff_sel)
-                    elif name.startswith("mask_embeddings."):
-                        p.requires_grad_(not self._mask_embeddings_frozen_from_teacher)
                     else:
                         p.requires_grad_(True)
             else:
                 raise ValueError(f"Unsupported mode={eff_mode!r}; expected 'lora' or 'full'")
 
-            if freeze_conditioner:
+            if eff_freeze_cond:
                 for p in self.conditioner.parameters():
                     p.requires_grad_(False)
 
@@ -1162,9 +1170,10 @@ if _HAS_TORCH:
                 for p in self.selector.parameters():
                     p.requires_grad_(False)
 
-            # Hard invariant: teacher lm_head is ALWAYS 100% frozen!
+            # Hard invariants: teacher lm_head, embed_tokens, and mask_embeddings are ALWAYS 100% frozen!
             self.lm_head.weight.requires_grad_(False)
             self.embed_tokens.weight.requires_grad_(False)
+            self.mask_embeddings.weight.requires_grad_(False)
 
             trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
             total = sum(p.numel() for p in self.parameters())
@@ -1201,28 +1210,99 @@ if _HAS_TORCH:
         @torch.no_grad()
         def bind_frozen_embeddings(
             self,
-            embed_u16: np.ndarray,
+            embed_u16: np.ndarray | None,
             *,
             local_to_target_id: np.ndarray | None = None,
             full_teacher_embed_u16: np.ndarray | None = None,
+            mask_embed_u16: np.ndarray | None = None,
+            mask_embed_token_ids: np.ndarray | None = None,
+            required_mask_slots: int | None = None,
+            allow_synthetic_mask_embed: bool = False,
         ) -> dict[str, Any]:
-            """Bind exact frozen teacher `embed_tokens` and (when available) exact DMTP mask embeddings."""
-            emb_f32 = tdc.bf16_u16_to_f32(embed_u16)
-            if emb_f32.shape[1] != self.H or emb_f32.shape[0] > self.embed_tokens.weight.shape[0]:
-                raise ValueError(
-                    f"Teacher embed_tokens shape {emb_f32.shape} incompatible with drafter "
-                    f"{tuple(self.embed_tokens.weight.shape)}"
+            """Bind exact frozen teacher `embed_tokens` and exact frozen DMTP mask token embeddings
+            (`mask_token_id + 1 .. mask_token_id + B - 2`).
+
+            Fails closed if all required mask token rows cannot be resolved from `--mask-embed`,
+            `--teacher-embed-tokens`, or `tap_cache`'s `embed_tokens_bf16`, unless
+            `allow_synthetic_mask_embed=True` (for `--self-test` only).
+            """
+            emb_rows = 0
+            emb_f32: np.ndarray | None = None
+            if embed_u16 is not None:
+                emb_f32 = tdc.bf16_u16_to_f32(embed_u16)
+                if emb_f32.shape[1] != self.H or emb_f32.shape[0] > self.embed_tokens.weight.shape[0]:
+                    raise ValueError(
+                        f"Teacher embed_tokens shape {emb_f32.shape} incompatible with drafter "
+                        f"{tuple(self.embed_tokens.weight.shape)}"
+                    )
+                self.embed_tokens.weight[: emb_f32.shape[0]].copy_(
+                    torch.from_numpy(emb_f32).to(
+                        device=self.embed_tokens.weight.device, dtype=self.embed_tokens.weight.dtype
+                    )
                 )
-            self.embed_tokens.weight[: emb_f32.shape[0]].copy_(
-                torch.from_numpy(emb_f32).to(device=self.embed_tokens.weight.device, dtype=self.embed_tokens.weight.dtype)
-            )
+                emb_rows = int(emb_f32.shape[0])
             self.embed_tokens.weight.requires_grad_(False)
 
-            bound_masks = 0
+            req_masks = max(1, int(required_mask_slots if required_mask_slots is not None else (self.block_size - 2)))
             max_m = int(self.mask_embeddings.weight.shape[0])
-            if full_teacher_embed_u16 is not None:
+            bound_flags = [False] * max_m
+            mask_source = "unbound"
+
+            # Priority 1: Explicit `--mask-embed` (supports pre-sliced `[N_m, H]` OR full `[V, H]`)
+            if mask_embed_u16 is not None:
+                m_f32 = tdc.bf16_u16_to_f32(mask_embed_u16)
+                if m_f32.ndim == 1:
+                    m_f32 = m_f32.reshape(1, -1)
+                if m_f32.ndim != 2 or int(m_f32.shape[1]) != self.H:
+                    raise ValueError(f"--mask-embed shape {list(m_f32.shape)} incompatible with H={self.H}")
+                if mask_embed_token_ids is not None:
+                    tid_to_row = {int(t): r for r, t in enumerate(mask_embed_token_ids.tolist()) if r < m_f32.shape[0]}
+                    for m_idx in range(max_m):
+                        tid = self.mask_token_id + 1 + m_idx
+                        r = tid_to_row.get(tid)
+                        if r is not None:
+                            self.mask_embeddings.weight[m_idx].copy_(
+                                torch.from_numpy(m_f32[r]).to(
+                                    device=self.mask_embeddings.weight.device,
+                                    dtype=self.mask_embeddings.weight.dtype,
+                                )
+                            )
+                            bound_flags[m_idx] = True
+                    mask_source = "mask_embed_by_id"
+                elif int(m_f32.shape[0]) > self.mask_token_id + req_masks:
+                    for m_idx in range(max_m):
+                        tid = self.mask_token_id + 1 + m_idx
+                        if 0 <= tid < m_f32.shape[0]:
+                            self.mask_embeddings.weight[m_idx].copy_(
+                                torch.from_numpy(m_f32[tid]).to(
+                                    device=self.mask_embeddings.weight.device,
+                                    dtype=self.mask_embeddings.weight.dtype,
+                                )
+                            )
+                            bound_flags[m_idx] = True
+                    mask_source = "mask_embed_full_table"
+                else:
+                    n_copy = min(max_m, int(m_f32.shape[0]))
+                    for m_idx in range(n_copy):
+                        self.mask_embeddings.weight[m_idx].copy_(
+                            torch.from_numpy(m_f32[m_idx]).to(
+                                device=self.mask_embeddings.weight.device,
+                                dtype=self.mask_embeddings.weight.dtype,
+                            )
+                        )
+                        bound_flags[m_idx] = True
+                    mask_source = "mask_embed_sequential"
+
+            # Priority 2: Full teacher `embed_tokens` table (`--teacher-embed-tokens`)
+            if sum(bound_flags[:req_masks]) < req_masks and full_teacher_embed_u16 is not None:
                 full_f32 = tdc.bf16_u16_to_f32(full_teacher_embed_u16)
+                if full_f32.ndim != 2 or int(full_f32.shape[1]) != self.H:
+                    raise ValueError(
+                        f"--teacher-embed-tokens shape {list(full_f32.shape)} incompatible with H={self.H}"
+                    )
                 for m_idx in range(max_m):
+                    if bound_flags[m_idx]:
+                        continue
                     tid = self.mask_token_id + 1 + m_idx
                     if 0 <= tid < full_f32.shape[0]:
                         self.mask_embeddings.weight[m_idx].copy_(
@@ -1231,10 +1311,19 @@ if _HAS_TORCH:
                                 dtype=self.mask_embeddings.weight.dtype,
                             )
                         )
-                        bound_masks += 1
-            elif local_to_target_id is not None:
-                t2l = {int(t): idx for idx, t in enumerate(local_to_target_id.tolist()) if int(t) >= 0 and idx < emb_f32.shape[0]}
+                        bound_flags[m_idx] = True
+                mask_source = "teacher_embed_tokens"
+
+            # Priority 3: Tap cache `embed_tokens_bf16` via `local_to_target_id`
+            if sum(bound_flags[:req_masks]) < req_masks and emb_f32 is not None and local_to_target_id is not None:
+                t2l = {
+                    int(t): idx
+                    for idx, t in enumerate(local_to_target_id.tolist())
+                    if int(t) >= 0 and idx < emb_f32.shape[0]
+                }
                 for m_idx in range(max_m):
+                    if bound_flags[m_idx]:
+                        continue
                     tid = self.mask_token_id + 1 + m_idx
                     loc = t2l.get(tid)
                     if loc is not None:
@@ -1244,12 +1333,29 @@ if _HAS_TORCH:
                                 dtype=self.mask_embeddings.weight.dtype,
                             )
                         )
-                        bound_masks += 1
+                        bound_flags[m_idx] = True
+                if sum(bound_flags[:req_masks]) >= req_masks:
+                    mask_source = "tap_cache_embed_tokens"
 
-            if bound_masks >= max(1, self.block_size - 2):
-                self._mask_embeddings_frozen_from_teacher = True
-                self.mask_embeddings.weight.requires_grad_(False)
-            return {"embed_rows": int(emb_f32.shape[0]), "bound_mask_tokens": bound_masks}
+            bound_req = sum(bound_flags[:req_masks])
+            if bound_req < req_masks:
+                if not allow_synthetic_mask_embed:
+                    missing_ids = [self.mask_token_id + 1 + i for i in range(req_masks) if not bound_flags[i]]
+                    raise ValueError(
+                        f"Missing exact teacher mask token embeddings ({bound_req}/{req_masks} bound; "
+                        f"missing token IDs {missing_ids[:6]}...). Pass --mask-embed <qwen4_mask_embed_bf16.npz> "
+                        "or --teacher-embed-tokens <embed_tokens.npz> (or --allow-synthetic-mask-embed for self-tests)."
+                    )
+                mask_source = "synthetic_frozen_fallback"
+
+            self._mask_embeddings_frozen_from_teacher = bound_req >= req_masks
+            self.mask_embeddings.weight.requires_grad_(False)
+            return {
+                "embed_rows": emb_rows,
+                "bound_mask_tokens": int(bound_req),
+                "required_mask_tokens": int(req_masks),
+                "mask_source": mask_source,
+            }
 
         @torch.no_grad()
         def load_dmtp_weights_f32(
@@ -1329,8 +1435,13 @@ if _HAS_TORCH:
             pretrained_draft_head_f32: np.ndarray | None = None,
             pretrained_draft_vocab_ids: np.ndarray | None = None,
             frozen_embed_u16: np.ndarray | None = None,
+            allow_synthetic_lm_head: bool = False,
         ) -> dict[str, Any]:
-            """Initialize and permanently freeze `self.lm_head` to teacher `lm_head[draft_vocab_ids]`."""
+            """Initialize and permanently freeze `self.lm_head` to teacher `lm_head[draft_vocab_ids]`.
+
+            Fails closed unless `matched_rows == total_rows` (and rejects truncated `--init-lm-head`
+            files missing `draft_vocab_ids`), unless `allow_synthetic_lm_head=True` (self-test only).
+            """
             v_dst, h_dst = int(self.lm_head.weight.shape[0]), int(self.lm_head.weight.shape[1])
             dst_np = self.lm_head.weight.detach().float().cpu().numpy()
             matched = 0
@@ -1358,12 +1469,19 @@ if _HAS_TORCH:
                             aligned[dst_r] = src_w[int(tid)]
                             matched += 1
                 else:
-                    aligned, matched, _ = tdc._align_lm_head_weights(src_w, dst_np, None, draft_vocab_ids)
+                    raise ValueError(
+                        f"--init-lm-head {src_label!r} has truncated shape {list(src_w.shape)} (<= v_dst={v_dst}) "
+                        "without `draft_vocab_ids`; refusing unsafe positional row copy!"
+                    )
                 self.lm_head.weight.copy_(
                     torch.from_numpy(aligned).to(device=self.lm_head.weight.device, dtype=self.lm_head.weight.dtype)
                 )
             elif pretrained_draft_head_f32 is not None:
                 src_label = "pretrained_jane:dmtp.draft_head"
+                if pretrained_draft_vocab_ids is None and int(pretrained_draft_head_f32.shape[0]) <= v_dst:
+                    raise ValueError(
+                        "Pretrained dmtp.draft_head is missing dmtp.draft_vocab_ids; refusing unsafe positional copy!"
+                    )
                 aligned, matched, _ = tdc._align_lm_head_weights(
                     pretrained_draft_head_f32, dst_np, pretrained_draft_vocab_ids, draft_vocab_ids
                 )
@@ -1371,9 +1489,16 @@ if _HAS_TORCH:
                     torch.from_numpy(aligned).to(device=self.lm_head.weight.device, dtype=self.lm_head.weight.dtype)
                 )
 
+            if matched != v_dst and not allow_synthetic_lm_head:
+                raise ValueError(
+                    f"Frozen teacher lm_head matched only {matched}/{v_dst} draft_vocab_ids rows "
+                    f"(source={src_label or 'none'})! Pass --init-lm-head <qwen4_v32k_lm_head_bf16.npz> "
+                    "matching tap_cache vocab (or --allow-synthetic-lm-head for synthetic tests)."
+                )
+
             self.lm_head.weight.requires_grad_(False)
             return {
-                "source": src_label,
+                "source": src_label or "synthetic_frozen",
                 "frozen": True,
                 "matched_rows": int(matched),
                 "total_rows": int(v_dst),
@@ -1463,7 +1588,7 @@ if _HAS_TORCH:
             *,
             prefix_taps: torch.Tensor | None = None,   # [B, P, n_taps, H] or [B, P, n_taps*H]
             prefix_mask: torch.Tensor | None = None,   # [B, P] bool
-            anchor_hidden: torch.Tensor | None = None, # [B, H] optional h_mtp / h_last for conditioner
+            h_mtp: torch.Tensor | None = None,         # [B, H] real MTP-T1 output `d_h_mtp_` ONLY (never target L39!)
             ctx_ids: torch.Tensor | None = None,       # [B, C] fallback for synthetic proxy mode
             block_size: int | None = None,
             return_hidden: bool = False,
@@ -1481,32 +1606,29 @@ if _HAS_TORCH:
                 P = int(prefix_taps.shape[1])
                 taps_flat = prefix_taps.reshape(B, P, self.n_taps * self.H).to(dtype=work_dtype)
                 eff_prefix_mask = prefix_mask
-                if anchor_hidden is not None:
-                    h_cond = anchor_hidden.to(dtype=work_dtype)
-                elif anchor_taps is not None:
-                    h_cond = anchor_taps.reshape(B, self.n_taps, self.H)[:, -1, :].to(dtype=work_dtype)
-                else:
-                    h_cond = prefix_taps.reshape(B, P, self.n_taps, self.H)[:, -1, -1, :].to(dtype=work_dtype)
             elif anchor_taps is not None:
                 taps_3d = anchor_taps.reshape(B, self.n_taps, self.H).to(dtype=work_dtype)
                 taps_flat = taps_3d.reshape(B, 1, self.n_taps * self.H)
-                h_cond = anchor_hidden.to(dtype=work_dtype) if anchor_hidden is not None else taps_3d[:, -1, :]
             elif ctx_ids is not None:
                 taps_3d = self._build_proxy_taps(ctx_ids).to(dtype=work_dtype)
                 taps_flat = taps_3d.reshape(B, 1, self.n_taps * self.H)
-                h_cond = anchor_hidden.to(dtype=work_dtype) if anchor_hidden is not None else taps_3d[:, -1, :]
             else:
                 raise ValueError("Qwen4DmtpDrafter.forward requires anchor_taps, prefix_taps, or ctx_ids")
 
             ctx_n = self.hidden_norm(self.fc(taps_flat))  # [B, P, H]
             P_ctx = int(ctx_n.shape[1])
 
-            # 2) MTP prefix conditioner (`PLAIN w` norm -> `down_proj` -> `proj`, NO activation!)
-            delta = self.conditioner(h_cond)  # [B, H]
-
-            # 3) DMTP Block Embedding (`[anchor, embed[T1] + delta, mask_1..mask_{B_blk-2}]` -> 4 HC streams)
+            # 2) MTP prefix conditioner (`PLAIN w` norm -> `down_proj` -> `proj`, NO activation!).
+            #    CRITICAL SILICON PARITY GUARD: ONLY apply `mtp_prefix_conditioner` to real `d_h_mtp_`
+            #    from MTP-T1 (`OptcDmtpDrafter`). When `h_mtp is None`, enforce exact zero-delta guard
+            #    (`delta = 0`) so target L39 features NEVER corrupt `embed[T1] + delta` or conditioner weights!
             emb_a = self.embed_tokens(anchor_tok.clamp(min=0)).to(dtype=work_dtype)  # [B, H]
-            emb_t1 = (self.embed_tokens(t1_tok.clamp(min=0)).to(dtype=work_dtype) + delta.to(dtype=work_dtype))
+            emb_t1 = self.embed_tokens(t1_tok.clamp(min=0)).to(dtype=work_dtype)
+            if h_mtp is not None:
+                delta = self.conditioner(h_mtp.to(dtype=work_dtype))  # [B, H]
+                emb_t1 = emb_t1 + delta.to(dtype=work_dtype)
+
+            # 3) DMTP Block Embedding (`[anchor, embed[T1] (+ delta), mask_1..mask_{B_blk-2}]` -> 4 HC streams)
             n_masks = B_blk - 2
             mask_idx = torch.arange(n_masks, device=device, dtype=torch.long)
             emb_masks = self.mask_embeddings(mask_idx).to(dtype=work_dtype).unsqueeze(0).expand(B, n_masks, self.H)
@@ -1552,6 +1674,7 @@ def export_dmtp_jane(
     draft_head_f32: np.ndarray | None = None,
     repack_draft_head: bool = False,
     preserve_selector_from_jane: bool = True,
+    preserve_conditioner_from_jane: bool = True,
     target_layer_ids: Sequence[int] | None = None,
     finetune_info: dict[str, Any] | None = None,
     device_str: str = "cpu",
@@ -1605,6 +1728,7 @@ def export_dmtp_jane(
     preserved_mtp = 0
     preserved_draft_head = 0
     preserved_selector = 0
+    preserved_conditioner = 0
     repacked_dmtp = 0
 
     def _add_bf16(name: str, arr: np.ndarray) -> None:
@@ -1695,10 +1819,27 @@ def export_dmtp_jane(
         _add_dense(f"{dp}.mlp.gate_up", weights_f32[f"{dp}.mlp.gate_up.weight"], eff_dense)
         _add_dense(f"{dp}.mlp.down_proj", weights_f32[f"{dp}.mlp.down_proj.weight"], eff_dense)
 
-    # Conditioner: PLAIN `norm.weight` (already stored plain!)
-    _add_fp32("dmtp.conditioner.norm.weight", weights_f32["dmtp.conditioner.norm.weight"])
-    _add_bf16("dmtp.conditioner.down_proj.weight", weights_f32["dmtp.conditioner.down_proj.weight"])
-    _add_bf16("dmtp.conditioner.proj.weight", weights_f32["dmtp.conditioner.proj.weight"])
+    # Conditioner: PLAIN `norm.weight` (preserve byte-for-byte verbatim from `pretrained_jane` when frozen!)
+    cond_keys = (
+        "dmtp.conditioner.norm.weight",
+        "dmtp.conditioner.down_proj.weight",
+        "dmtp.conditioner.proj.weight",
+    )
+    if (
+        preserve_conditioner_from_jane
+        and pretrained_jane is not None
+        and all(k in src_entries for k in cond_keys)
+    ):
+        with Path(pretrained_jane).open("rb") as fh:
+            for k in cond_keys:
+                e = src_entries[k]
+                fh.seek(int(e["offset"]))
+                wr.add(k, int(e["format"]), list(e["shape"]), fh.read(int(e["nbytes"])))
+                preserved_conditioner += 1
+    else:
+        _add_fp32("dmtp.conditioner.norm.weight", weights_f32["dmtp.conditioner.norm.weight"])
+        _add_bf16("dmtp.conditioner.down_proj.weight", weights_f32["dmtp.conditioner.down_proj.weight"])
+        _add_bf16("dmtp.conditioner.proj.weight", weights_f32["dmtp.conditioner.proj.weight"])
 
     # 3) Candidate selector: preserve verbatim from `pretrained_jane` if untouched, else pack updated weights
     sel_keys = (
@@ -1728,13 +1869,23 @@ def export_dmtp_jane(
                     wr.add(k, int(e["format"]), list(e["shape"]), fh.read(int(e["nbytes"])))
                     preserved_selector += 1
 
-    # 4) Draft head + draft_vocab_ids: preserve verbatim from `pretrained_jane` unless repacking requested
+    # 4) Draft head + draft_vocab_ids: preserve verbatim from `pretrained_jane` ONLY when vocab IDs match!
     src_head_keys = [
         k for k in src_entries.keys()
         if k == "dmtp.draft_vocab_ids" or k.startswith("dmtp.draft_head.")
     ]
     if (not repack_draft_head) and pretrained_jane is not None and src_head_keys:
         with Path(pretrained_jane).open("rb") as fh:
+            if draft_vocab_ids is not None and "dmtp.draft_vocab_ids" in src_entries:
+                ev = src_entries["dmtp.draft_vocab_ids"]
+                fh.seek(int(ev["offset"]))
+                src_vids = np.frombuffer(fh.read(int(ev["nbytes"])), dtype=np.int32)
+                dst_vids = np.ascontiguousarray(draft_vocab_ids, dtype=np.int32).reshape(-1)
+                if not np.array_equal(src_vids, dst_vids):
+                    raise ValueError(
+                        "Cannot preserve dmtp.draft_head verbatim: pretrained dmtp.draft_vocab_ids differs from "
+                        "training vocab.draft_vocab_ids! Pass repack_draft_head=True to repack aligned draft_head."
+                    )
             for k in src_head_keys:
                 e = src_entries[k]
                 fh.seek(int(e["offset"]))
@@ -1767,6 +1918,7 @@ def export_dmtp_jane(
         "preserved_mtp_tensors": preserved_mtp,
         "preserved_draft_head_tensors": preserved_draft_head,
         "preserved_selector_tensors": preserved_selector,
+        "preserved_conditioner_tensors": preserved_conditioner,
         "repacked_dmtp_tensors": repacked_dmtp,
         "total_bytes": out_p.stat().st_size,
         "elapsed_sec": round(elapsed, 3),
@@ -1920,21 +2072,147 @@ def _compute_selector_polish_loss(
 
     # Map local pred IDs and candidate slots to target vocab IDs for codebook lookup
     p_loc = pred_local_ids.clamp(min=0, max=local_to_target_t.shape[0] - 1)
-    pred_tids = local_to_target_t[p_loc].clamp(min=0)               # [B, S]
+    raw_pred_tids = local_to_target_t[p_loc]                        # [B, S] (-1 if unbound OOV!)
+    pred_valid = raw_pred_tids >= 0
+    pred_tids = raw_pred_tids.clamp(min=0)                          # [B, S]
     cand_tids = draft_vocab_t[top_slots].clamp(min=0)               # [B, S, k_sel]
 
     bonus = model.selector.score_candidates(scored_h.detach(), pred_tids, cand_tids)  # [B, S, k_sel]
     sel_scores = (top_vals + bonus) / max(1e-4, float(temperature))
     log_q_sel = F.log_softmax(sel_scores, dim=-1)
 
-    # Match teacher top-1 target inside candidate top-K
+    # Match teacher top-1 target inside candidate top-K (strictly masking invalid -1 OOV predecessors!)
     tgt_top1 = tgt_ids[:, :, 0]  # [B, S]
     match = top_slots == tgt_top1.unsqueeze(-1)  # [B, S, k_sel]
-    has_hit = match.any(dim=-1) & (tgt_top1 >= 0) & (tgt_probs[:, :, 0] > 0.0)
+    has_hit = match.any(dim=-1) & pred_valid & (tgt_top1 >= 0) & (tgt_probs[:, :, 0] > 0.0)
     hit_idx = match.to(torch.long).argmax(dim=-1)  # [B, S]
     nll = -torch.gather(log_q_sel, dim=-1, index=hit_idx.unsqueeze(-1)).squeeze(-1)
     nll = torch.where(has_hit, nll, torch.zeros_like(nll))
     return nll.sum() / has_hit.float().sum().clamp(min=1.0)
+
+
+def _load_mask_embed_npz(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+    """Load BF16 uint16 mask embeddings (+ optional `mask_token_ids` int32) from `.npz` or `.npy`."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"--mask-embed file not found: {p}")
+    suf = p.suffix.lower()
+    if suf == ".npz":
+        with np.load(p, allow_pickle=False) as z:
+            tids = None
+            for tk in ("mask_token_ids", "token_ids", "ids"):
+                if tk in z:
+                    tids = np.ascontiguousarray(z[tk], dtype=np.int32).reshape(-1)
+                    break
+            for ck in (
+                "mask_embed_bf16",
+                "embed_bf16",
+                "mask_embeds_bf16",
+                "mask_embeddings",
+                "embed_tokens_bf16",
+                "embed_tokens",
+                "weight",
+            ):
+                if ck in z:
+                    arr = z[ck]
+                    u16 = arr if arr.dtype == np.uint16 else tdc.f32_to_bf16_u16(arr)
+                    return np.ascontiguousarray(u16, dtype=np.uint16), tids
+            raise ValueError(f"--mask-embed {p} missing expected embedding key (keys={list(z.files)})")
+    if suf == ".npy":
+        arr = np.load(p, allow_pickle=False)
+        u16 = arr if arr.dtype == np.uint16 else tdc.f32_to_bf16_u16(arr)
+        return np.ascontiguousarray(u16, dtype=np.uint16), None
+    raise ValueError(f"Unsupported --mask-embed format: {p} (expected .npz or .npy)")
+
+
+class _DmtpGpuWindowDataset:
+    """Zero-duplication GPU-resident window dataset sharing ONE `tap_pool` across train and val splits."""
+
+    def __init__(
+        self,
+        windows: Sequence[tdc.TraceWindow],
+        device: Any,
+        *,
+        has_real_taps: bool,
+        shared_tap_pool: Any | None = None,
+        ctx_taps: int = 0,
+    ) -> None:
+        N = len(windows)
+        K = len(windows[0].step_in_ids)
+        M = len(windows[0].target_top_ids[0])
+        self.N = N
+        self.device = device
+        self.domains = [w.domain for w in windows]
+        self.bands = [w.context_band for w in windows]
+
+        step_in = np.empty((N, K), dtype=np.int64)
+        top_ids = np.full((N, K, M), -1, dtype=np.int64)
+        top_probs = np.zeros((N, K, M), dtype=np.float32)
+
+        max_c = 1 if has_real_taps else max(len(w.ctx_ids) for w in windows)
+        ctx = np.zeros((N, max_c), dtype=np.int64)
+
+        use_prefix_pool = (
+            int(ctx_taps) > 0
+            and shared_tap_pool is not None
+            and all(w.prefix_tap_indices is not None for w in windows)
+        )
+        prefix_idx = np.full((N, int(ctx_taps)), -1, dtype=np.int64) if use_prefix_pool else None
+
+        # Only store separate `anchor_taps` when `shared_tap_pool` is NOT used for prefix indexing
+        store_anchor = (not use_prefix_pool) and all(w.anchor_taps_u16 is not None for w in windows)
+        taps_u16 = (
+            np.empty((N,) + windows[0].anchor_taps_u16.shape, dtype=np.uint16)  # type: ignore[union-attr]
+            if store_anchor
+            else None
+        )
+
+        for i, w in enumerate(windows):
+            if not has_real_taps:
+                ctx[i, max_c - len(w.ctx_ids) :] = w.ctx_ids
+            step_in[i] = w.step_in_ids
+            top_ids[i] = w.target_top_ids
+            top_probs[i] = w.target_top_probs
+            if taps_u16 is not None:
+                taps_u16[i] = w.anchor_taps_u16  # type: ignore[assignment]
+            if prefix_idx is not None and w.prefix_tap_indices is not None:
+                prefix_idx[i] = w.prefix_tap_indices
+
+        self.ctx_ids = torch.from_numpy(ctx).to(device)
+        self.step_in_ids = torch.from_numpy(step_in).to(device)
+        self.target_top_ids = torch.from_numpy(top_ids).to(device)
+        self.target_top_probs = torch.from_numpy(top_probs).to(device)
+        self.anchor_taps = tdc._u16_np_to_torch_bf16(taps_u16, device) if taps_u16 is not None else None
+        if use_prefix_pool and shared_tap_pool is not None and prefix_idx is not None:
+            self.tap_pool = shared_tap_pool
+            self.prefix_idx = torch.from_numpy(prefix_idx).to(device)
+            self.prefix_mask = self.prefix_idx >= 0
+        else:
+            self.tap_pool = None
+            self.prefix_idx = None
+            self.prefix_mask = None
+
+    def gather(self, idx_t: Any) -> dict[str, Any]:
+        prefix_taps = None
+        prefix_mask = None
+        anchor_taps = None
+        if self.tap_pool is not None and self.prefix_idx is not None and self.prefix_mask is not None:
+            p_idx = self.prefix_idx.index_select(0, idx_t)
+            prefix_mask = self.prefix_mask.index_select(0, idx_t)
+            prefix_taps = self.tap_pool[p_idx.clamp(min=0)]
+            anchor_taps = prefix_taps[:, -1]
+        elif self.anchor_taps is not None:
+            anchor_taps = self.anchor_taps.index_select(0, idx_t)
+        return {
+            "ctx_ids": self.ctx_ids.index_select(0, idx_t),
+            "step_in_ids": self.step_in_ids.index_select(0, idx_t),
+            "target_top_ids": self.target_top_ids.index_select(0, idx_t),
+            "target_top_probs": self.target_top_probs.index_select(0, idx_t),
+            "oov_ids": None,
+            "anchor_taps": anchor_taps,
+            "prefix_taps": prefix_taps,
+            "prefix_mask": prefix_mask,
+        }
 
 
 def finetune_dmtp(
@@ -1946,17 +2224,19 @@ def finetune_dmtp(
     work_dir: Path,
     tap_cache: Path | None = None,
     init_lm_head: str | Path | None = None,
+    mask_embed: Path | None = None,
     teacher_embed_tokens: Path | None = None,
     mode: str = "lora",
     lora_rank: int = 32,
     lora_alpha: float = 64.0,
     unfreeze_fc: bool = False,
     lora_train_norms: bool = False,
-    freeze_conditioner: bool = False,
+    freeze_conditioner: bool = True,
+    train_conditioner: bool = False,
     polish_selector: bool = False,
     selector_loss_weight: float = 0.1,
     block_size: int | None = None,
-    ctx_taps: int = 16,
+    ctx_taps: int = 0,
     window_stride: int = 8,
     max_records: int = 0,
     val_frac: float = 0.15,
@@ -1980,6 +2260,9 @@ def finetune_dmtp(
     conv_proj_fmt: str | None = None,
     repack_draft_head: bool = False,
     target_layer_ids_override: Sequence[int] | None = None,
+    allow_retap_layers: bool = False,
+    allow_synthetic_mask_embed: bool = False,
+    allow_synthetic_lm_head: bool = False,
     eval_json: Path | None = None,
     seed: int = 20261228,
     require_real_taps: bool = False,
@@ -1989,6 +2272,11 @@ def finetune_dmtp(
         raise RuntimeError("finetune_dmtp requires PyTorch (`torch`)")
     if pretrained_jane is None and pretrained_dmtp_dir is None:
         raise ValueError("Must provide either --pretrained-jane or --pretrained-dmtp-dir")
+    if train_conditioner:
+        raise ValueError(
+            "--train-conditioner requested, but cached `d_h_mtp_` (MTP-T1 output) is not present in tap_cache! "
+            "Refusing to train `mtp_prefix_conditioner` on target L39 features (zero-delta guard enforced)."
+        )
 
     t_start = time.time()
     work_dir = Path(work_dir)
@@ -2019,19 +2307,28 @@ def finetune_dmtp(
     n_scored = eff_block_size - 2
     k_steps_req = eff_block_size - 1  # step 0 = T1 (slot 1 input), steps 1..eff_block_size-2 = DMTP scored targets
 
-    # 2) Load traces & optional `[5 x H]` silicon tap cache
+    # 2) Load traces & optional `[5 x H]` silicon tap cache (with strict provenance & RoPE spacing guards!)
     records = tdc.load_trace_records(trace_inputs, max_records=max_records)
     tap_manifest: dict[str, Any] | None = None
     frozen_embed_u16: np.ndarray | None = None
     tap_map: dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]] | None = None
     prefix_index: tdc.TapCachePrefixIndex | None = None
-    trained_tap_layers: list[int] = list(meta.get("target_layer_ids", [0, 10, 20, 30, 39][:n_taps]))
+    pretrained_tap_layers = [int(x) for x in meta.get("target_layer_ids", [0, 10, 20, 30, 39][:n_taps])]
+    trained_tap_layers: list[int] = list(pretrained_tap_layers)
 
     if tap_cache is not None:
+        trace_fp = tdc._compute_trace_fingerprint(trace_inputs)
+        exp_tap_layers = None if allow_retap_layers else pretrained_tap_layers
+        # `post_next_hc_mix` in DMTP config maps to `attn_gr` in Qwen4 runner; enforce tap_mode unless retapping
+        exp_tap_mode = None if allow_retap_layers else "attn_gr"
         tap_manifest, frozen_embed_u16, tap_map = tdc.load_tap_cache(
             Path(tap_cache),
             expected_hidden_size=H,
             expected_n_taps=n_taps,
+            expected_tap_layers=exp_tap_layers,
+            expected_tap_mode=exp_tap_mode,
+            expected_target_family="qwen4",
+            expected_trace_fingerprint=trace_fp,
             expected_window_stride=window_stride if window_stride > 0 else None,
             expected_k_steps=None,  # Allow reusing k_steps=7 Qwen4 taps for B=8 OR B=16!
             deep_verify=False,
@@ -2039,8 +2336,16 @@ def finetune_dmtp(
         vocab = tdc.VocabTable.from_dict(tap_manifest["vocab"])
         if tap_manifest.get("tap_layers"):
             trained_tap_layers = [int(x) for x in tap_manifest["tap_layers"]]
-        # If tap cache has shorter k_steps than requested AND records are short, respect minimum available
         eff_stride = int(tap_manifest.get("window_stride", window_stride))
+
+        # Sparse tap_cache RoPE spacing guard (H-4 / #220 #3)
+        cached_ctx = int(tap_manifest.get("eagle3_ctx_len", 0) or 0)
+        if int(ctx_taps) > 0 and cached_ctx < int(ctx_taps) and eff_stride > 1:
+            raise ValueError(
+                f"Cannot use --ctx-taps {ctx_taps} on sparse tap_cache (eagle3_ctx_len={cached_ctx}, "
+                f"window_stride={eff_stride} > 1): stride-{eff_stride}-spaced taps would be placed at "
+                "contiguous RoPE positions 0..P-1! Pass --ctx-taps 0 (or extract dense taps with stride=1)."
+            )
     else:
         if require_real_taps:
             raise ValueError("--require-real-taps specified, but --tap-cache was not provided")
@@ -2066,13 +2371,9 @@ def finetune_dmtp(
 
     has_real_taps = False
     if tap_map is not None:
-        # Filter to windows present in tap_map (handles k_steps_win > manifest.k_steps cleanly)
-        matched_windows = [w for w in windows if (w.record_idx, w.start_pos) in tap_map]
-        if not matched_windows:
-            raise ValueError("0 trace windows matched keys in --tap-cache")
-        windows = matched_windows
+        # Fail closed on ANY missing window key (no silent pre-filtering!)
         tdc.attach_tap_cache_to_windows(windows, tap_map)
-        if ctx_taps > 0:
+        if int(ctx_taps) > 0:
             prefix_index = tdc.attach_prefix_taps_to_windows(windows, tap_map, eagle3_ctx_len=ctx_taps)
         has_real_taps = True
 
@@ -2104,44 +2405,47 @@ def finetune_dmtp(
     ).to(device)
     load_report = model.load_dmtp_weights_f32(pretrained_weights, strict=True)
 
-    # Bind frozen teacher embeddings (and optional full teacher embed table for exact mask tokens)
-    full_teacher_embed_u16: np.ndarray | None = None
-    if teacher_embed_tokens is not None and Path(teacher_embed_tokens).is_file():
-        te_p = Path(teacher_embed_tokens)
-        if te_p.suffix.lower() == ".npz":
-            with np.load(te_p, allow_pickle=False) as z:
-                for ck in ("embed_tokens_bf16", "embed_tokens", "weight"):
-                    if ck in z:
-                        arr = z[ck]
-                        full_teacher_embed_u16 = arr if arr.dtype == np.uint16 else tdc.f32_to_bf16_u16(arr)
-                        break
-        elif te_p.suffix.lower() == ".npy":
-            arr = np.load(te_p, allow_pickle=False)
-            full_teacher_embed_u16 = arr if arr.dtype == np.uint16 else tdc.f32_to_bf16_u16(arr)
-    if frozen_embed_u16 is not None:
-        model.bind_frozen_embeddings(
-            frozen_embed_u16,
-            local_to_target_id=vocab.local_to_target_id,
-            full_teacher_embed_u16=full_teacher_embed_u16,
-        )
+    # Bind frozen teacher embeddings & exact DMTP mask token embeddings (fail closed unless --allow-synthetic-mask-embed!)
+    mask_embed_u16: np.ndarray | None = None
+    mask_embed_tids: np.ndarray | None = None
+    if mask_embed is not None and str(mask_embed).strip():
+        mask_embed_u16, mask_embed_tids = _load_mask_embed_npz(Path(mask_embed))
 
-    # Bind & permanently freeze teacher lm_head
+    full_teacher_embed_u16: np.ndarray | None = None
+    if teacher_embed_tokens is not None and str(teacher_embed_tokens).strip():
+        full_teacher_embed_u16, _ = _load_mask_embed_npz(Path(teacher_embed_tokens))
+
+    embed_report = model.bind_frozen_embeddings(
+        frozen_embed_u16,
+        local_to_target_id=vocab.local_to_target_id,
+        full_teacher_embed_u16=full_teacher_embed_u16,
+        mask_embed_u16=mask_embed_u16,
+        mask_embed_token_ids=mask_embed_tids,
+        required_mask_slots=eff_block_size - 2,
+        allow_synthetic_mask_embed=allow_synthetic_mask_embed,
+    )
+
+    # Bind & permanently freeze teacher lm_head (fail closed unless matched_rows == total_rows!)
     lm_head_report = model.bind_frozen_lm_head(
         draft_vocab_ids=vocab.draft_vocab_ids,
         init_lm_head=init_lm_head,
         pretrained_draft_head_f32=pretrained_weights.get("dmtp.draft_head.weight"),
         pretrained_draft_vocab_ids=load_info.get("draft_vocab_ids"),
         frozen_embed_u16=frozen_embed_u16,
+        allow_synthetic_lm_head=allow_synthetic_lm_head,
     )
 
     trainability = model.configure_trainability(
         mode=mode,
         unfreeze_fc=unfreeze_fc,
         lora_train_norms=lora_train_norms,
-        freeze_conditioner=freeze_conditioner,
+        freeze_conditioner=True,  # Always frozen without real `d_h_mtp_`!
+        train_conditioner=False,
         polish_selector=polish_selector,
     )
     assert not model.lm_head.weight.requires_grad, "Teacher lm_head MUST remain 100% frozen!"
+    assert not model.embed_tokens.weight.requires_grad, "Teacher embed_tokens MUST remain 100% frozen!"
+    assert not model.mask_embeddings.weight.requires_grad, "DMTP mask_embeddings MUST remain 100% frozen!"
 
     # Default LR by mode: 1e-4 for LoRA, 3e-5 for full fine-tuning
     eff_lr = float(lr) if (lr is not None and float(lr) > 0.0) else (1e-4 if mode == "lora" else 3e-5)
@@ -2151,36 +2455,47 @@ def finetune_dmtp(
     optimizer = torch.optim.AdamW(param_groups, lr=eff_lr)
     scaler = torch.amp.GradScaler("cuda", enabled=True) if (use_scaler and hasattr(torch, "amp")) else None
 
-    # 5) Optional HBM3e GPU preloading (B300 268 GiB fits all BF16 taps in HBM -> 5-10x faster!)
+    # 5) Zero-duplication HBM3e GPU preloading (shares ONE `tap_pool`, enforces hard VRAM headroom check!)
     tap_pool_u16 = prefix_index.tap_pool_u16 if prefix_index is not None else None
     use_gpu_preload = False
     if device.type == "cuda" and preload_gpu != "off":
-        est_bytes = 0
-        if train_windows and train_windows[0].anchor_taps_u16 is not None:
-            est_bytes += (len(train_windows) + len(val_windows)) * train_windows[0].anchor_taps_u16.nbytes
-        if tap_pool_u16 is not None:
-            est_bytes += 2 * tap_pool_u16.nbytes
+        if tap_pool_u16 is not None and int(ctx_taps) > 0:
+            est_bytes = int(tap_pool_u16.nbytes)
+        elif train_windows and train_windows[0].anchor_taps_u16 is not None:
+            est_bytes = (len(train_windows) + len(val_windows)) * int(train_windows[0].anchor_taps_u16.nbytes)
+        else:
+            est_bytes = 0
         est_gb = est_bytes / (1024.0 ** 3)
         vram_gb = float(gpu_info.get("vram_gb", 0.0))
-        if preload_gpu == "on" or (vram_gb >= 40.0 and est_gb < vram_gb * 0.45):
+        if preload_gpu == "on":
+            if vram_gb > 0.0 and est_gb >= vram_gb * 0.75:
+                raise MemoryError(
+                    f"--preload-gpu on refused: estimated tap preload {est_gb:.1f} GiB >= 75% of {vram_gb:.1f} GiB VRAM"
+                )
+            use_gpu_preload = True
+        elif vram_gb >= 40.0 and est_gb < vram_gb * 0.45:
             use_gpu_preload = True
 
-    train_gpu_ds: tdc._GpuResidentWindowDataset | None = None
-    val_gpu_ds: tdc._GpuResidentWindowDataset | None = None
+    train_gpu_ds: _DmtpGpuWindowDataset | None = None
+    val_gpu_ds: _DmtpGpuWindowDataset | None = None
     if use_gpu_preload:
         t_pre = time.time()
-        train_gpu_ds = tdc._GpuResidentWindowDataset(
-            train_windows, device, include_oov=False, has_real_taps=has_real_taps,
-            tap_pool_u16=tap_pool_u16, eagle3_ctx_len=ctx_taps,
+        shared_pool = (
+            tdc._u16_np_to_torch_bf16(tap_pool_u16, device)
+            if (tap_pool_u16 is not None and int(ctx_taps) > 0)
+            else None
         )
-        val_gpu_ds = tdc._GpuResidentWindowDataset(
-            val_windows, device, include_oov=False, has_real_taps=has_real_taps,
-            tap_pool_u16=tap_pool_u16, eagle3_ctx_len=ctx_taps,
+        train_gpu_ds = _DmtpGpuWindowDataset(
+            train_windows, device, has_real_taps=has_real_taps,
+            shared_tap_pool=shared_pool, ctx_taps=ctx_taps,
         )
-        if train_gpu_ds.tap_pool is not None and val_gpu_ds.tap_pool is not None:
-            val_gpu_ds.tap_pool = train_gpu_ds.tap_pool
+        val_gpu_ds = _DmtpGpuWindowDataset(
+            val_windows, device, has_real_taps=has_real_taps,
+            shared_tap_pool=shared_pool, ctx_taps=ctx_taps,
+        )
         print(
-            f"[HBM3e PRELOAD] Loaded train={len(train_windows):,} + val={len(val_windows):,} windows onto "
+            f"[HBM3e PRELOAD] Loaded train={len(train_windows):,} + val={len(val_windows):,} windows "
+            f"(shared_tap_pool={'yes' if shared_pool is not None else 'no'}) onto "
             f"{gpu_info.get('gpu_name', 'cuda')} in {time.time() - t_pre:.1f}s",
             flush=True,
         )
@@ -2196,7 +2511,7 @@ def finetune_dmtp(
             anchor_taps=cb["anchor_taps"],
             prefix_taps=cb.get("prefix_taps"),
             prefix_mask=cb.get("prefix_mask"),
-            anchor_hidden=cb.get("anchor_hidden"),
+            h_mtp=None,  # Zero-delta guard: never pass target L39 features into `mtp_prefix_conditioner`!
             ctx_ids=cb["ctx_ids"],
             block_size=eff_block_size,
             return_hidden=polish_selector,
@@ -2382,6 +2697,20 @@ def finetune_dmtp(
         ),
     }
 
+    # H-2: Auto-repack draft_head if pretrained_jane draft_vocab_ids differ from training vocab!
+    eff_repack_draft_head = bool(repack_draft_head) or (pretrained_jane is None)
+    if (
+        not eff_repack_draft_head
+        and load_info.get("draft_vocab_ids") is not None
+        and not np.array_equal(vocab.draft_vocab_ids, load_info["draft_vocab_ids"])
+    ):
+        print(
+            "[EXPORT_DMTP] Pretrained dmtp.draft_vocab_ids differs from training vocab.draft_vocab_ids; "
+            "auto-repacking aligned frozen teacher dmtp.draft_head + dmtp.draft_vocab_ids.",
+            flush=True,
+        )
+        eff_repack_draft_head = True
+
     export_report = export_dmtp_jane(
         export_weights,
         out_jane,
@@ -2392,11 +2721,12 @@ def finetune_dmtp(
         conv_proj_fmt=conv_proj_fmt,
         draft_vocab_ids=vocab.draft_vocab_ids,
         draft_head_f32=model.lm_head.weight.detach().float().cpu().numpy(),
-        repack_draft_head=repack_draft_head or (pretrained_jane is None),
+        repack_draft_head=eff_repack_draft_head,
         preserve_selector_from_jane=(not polish_selector),
+        preserve_conditioner_from_jane=(not train_conditioner),
         target_layer_ids=trained_tap_layers,
         finetune_info=ft_provenance,
-        device_str="cpu",
+        device_str=device.type,
     )
 
     contract = verify_dmtp_jane_contract(out_jane, verify_checksums=True)
@@ -2412,6 +2742,7 @@ def finetune_dmtp(
         "best_emp_b16": ft_provenance["best_emp_b16"],
         "validation": best_eval or last_eval,
         "load_report": load_report,
+        "embed_report": embed_report,
         "lm_head_report": lm_head_report,
         "trainability": trainability,
         "export_report": export_report,
@@ -2610,35 +2941,50 @@ def run_self_test(require_torch: bool = False) -> None:
             lm_head_bf16=tdc.f32_to_bf16_u16(fixture["draft_head_w"]),
             draft_vocab_ids=fixture["draft_vocab_ids"],
         )
+        mask_npz = td_p / "qwen4_mask_embed_bf16.npz"
+        rng_m = np.random.default_rng(777)
+        mask_base = int(fixture["meta"]["dmtp_mask_token_id"])
+        mask_tids = np.arange(mask_base + 1, mask_base + 1 + 14, dtype=np.int32)
+        np.savez(
+            mask_npz,
+            mask_embed_bf16=tdc.f32_to_bf16_u16((rng_m.standard_normal((14, 64)) * 0.05).astype(np.float32)),
+            mask_token_ids=mask_tids,
+        )
 
-        # Capture exact raw bytes of `mtp.*` and `dmtp.draft_head.*` from base_jane
+        # Capture exact raw bytes of `mtp.*`, `dmtp.conditioner.*`, and `dmtp.draft_head.*` from base_jane
         _, base_entries = pd.read_optc_container(base_jane)
         base_preserved: dict[str, bytes] = {}
         with base_jane.open("rb") as fh:
             for k, e in base_entries.items():
-                if k.startswith("mtp.") or k.startswith("dmtp.draft_head.") or k == "dmtp.draft_vocab_ids":
+                if (
+                    k.startswith("mtp.")
+                    or k.startswith("dmtp.draft_head.")
+                    or k == "dmtp.draft_vocab_ids"
+                    or k.startswith("dmtp.conditioner.")
+                ):
                     fh.seek(int(e["offset"]))
                     base_preserved[k] = fh.read(int(e["nbytes"]))
 
-        # 1) LoRA fine-tune on CPU
+        # 1) LoRA fine-tune on CPU (with real --mask-embed + --init-lm-head + zero-delta conditioner guard!)
         res_lora = finetune_dmtp(
             pretrained_jane=base_jane,
             trace_inputs=[trace_file],
             out_jane=out_lora,
             work_dir=td_p / "work_lora",
             init_lm_head=lm_npz,
+            mask_embed=mask_npz,
             mode="lora",
             lora_rank=8,
             lora_alpha=16.0,
             block_size=8,
-            ctx_taps=4,
+            ctx_taps=0,
             window_stride=4,
-            steps=18,
+            steps=24,
             batch_size=8,
             lr=1.5e-2,
             min_lr=3e-3,
             warmup_steps=3,
-            eval_every=9,
+            eval_every=12,
             save_every=0,
             device_arg="cpu",
             eval_json=eval_json,
@@ -2648,8 +2994,9 @@ def run_self_test(require_torch: bool = False) -> None:
             f"LoRA loss did not decrease enough: {res_lora['initial_loss']:.4f} -> {res_lora['final_loss']:.4f}"
         )
         assert eval_json.is_file(), "eval_json report not written"
+        assert res_lora["embed_report"]["mask_source"] == "mask_embed_by_id"
 
-        # Verify byte-for-byte preservation of `mtp.*` and `dmtp.draft_head.*`!
+        # Verify byte-for-byte preservation of `mtp.*`, `dmtp.conditioner.*`, and `dmtp.draft_head.*`!
         _, lora_entries = pd.read_optc_container(out_lora)
         with out_lora.open("rb") as fh:
             for k, expected_bytes in base_preserved.items():
@@ -2685,9 +3032,10 @@ def run_self_test(require_torch: bool = False) -> None:
             out_jane=out_full,
             work_dir=td_p / "work_full",
             init_lm_head=lm_npz,
+            mask_embed=mask_npz,
             mode="full",
             block_size=8,
-            ctx_taps=4,
+            ctx_taps=0,
             window_stride=4,
             steps=16,
             batch_size=8,
@@ -2735,6 +3083,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tap-cache", type=str, default="", help="Directory or tap_cache_manifest.json with [5xH] silicon taps")
     ap.add_argument("--require-real-taps", action="store_true", help="Fail closed if --tap-cache is not supplied")
     ap.add_argument("--init-lm-head", type=str, default="", help="Frozen teacher lm_head (.npz/.npy/.jane) to align draft_vocab_ids")
+    ap.add_argument("--mask-embed", type=str, default="", help="Exact BF16 teacher mask token embeddings (.npz with mask_embed_bf16 / embed_bf16 + optional mask_token_ids)")
     ap.add_argument("--teacher-embed-tokens", type=str, default="", help="Optional full [V, H] teacher embed_tokens .npz/.npy for exact mask tokens")
     ap.add_argument("--out-jane", type=str, default="", help="Output fine-tuned `optc_dmtp_v1` .jane path")
     ap.add_argument("--work-dir", type=str, default="work_dmtp_ft", help="Working directory for checkpoints/logs")
@@ -2744,11 +3093,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lora-alpha", type=float, default=64.0, help="LoRA alpha (when --mode lora)")
     ap.add_argument("--unfreeze-fc", action="store_true", help="Also unfreeze full dmtp.fc weights in --mode lora")
     ap.add_argument("--lora-train-norms", action="store_true", help="Also unfreeze 1D norms/gamma/base_kernel in --mode lora")
-    ap.add_argument("--freeze-conditioner", action="store_true", help="Freeze mtp_prefix_conditioner weights")
+    ap.add_argument("--freeze-conditioner", action="store_true", help="Freeze mtp_prefix_conditioner weights (default when real h_mtp absent)")
+    ap.add_argument("--train-conditioner", action="store_true", help="Train mtp_prefix_conditioner (fails closed unless real d_h_mtp_ is present)")
     ap.add_argument("--polish-selector", action="store_true", help="Jointly polish candidate_selector (trilinear top-K loss)")
     ap.add_argument("--selector-loss-weight", type=float, default=0.1, help="Weight for candidate_selector polish loss")
     ap.add_argument("--block-size", type=int, default=None, help="DMTP block size override (e.g. 8 or 16; default from checkpoint)")
-    ap.add_argument("--ctx-taps", type=int, default=16, help="Causal context prefix taps fed into DMTP KV cache")
+    ap.add_argument("--ctx-taps", type=int, default=0, help="Causal context prefix taps fed into DMTP KV cache (default: 0, safe for stride>1 caches)")
     ap.add_argument("--window-stride", type=int, default=8, help="Trace window stride (must match tap cache)")
     ap.add_argument("--max-records", type=int, default=0, help="Optional cap on trace records (0 = all)")
     ap.add_argument("--val-frac", type=float, default=0.15, help="Record-level stratified validation fraction")
@@ -2772,6 +3122,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--conv-proj-fmt", type=str, default=None, choices=["mxf4_1t", "nvfp4", "h64_int6", "bf16"])
     ap.add_argument("--repack-draft-head", action="store_true", help="Repack draft_head instead of copying verbatim from --pretrained-jane")
     ap.add_argument("--target-layer-ids", type=str, default="", help="Optional comma-separated override for exported target_layer_ids")
+    ap.add_argument("--allow-retap-layers", action="store_true", help="Allow tap_cache tap_layers/tap_mode to differ from pretrained DMTP checkpoint (deliberate re-tapping)")
+    ap.add_argument("--allow-synthetic-mask-embed", action="store_true", help="Allow synthetic frozen mask embeddings when real mask token rows are absent (self-test only)")
+    ap.add_argument("--allow-synthetic-lm-head", action="store_true", help="Allow partial/unmatched frozen lm_head rows (self-test only)")
     ap.add_argument("--seed", type=int, default=20261228, help="Deterministic RNG seed")
     return ap
 
@@ -2803,6 +3156,7 @@ def main() -> None:
         work_dir=Path(args.work_dir),
         tap_cache=Path(args.tap_cache) if args.tap_cache else None,
         init_lm_head=args.init_lm_head or None,
+        mask_embed=Path(args.mask_embed) if args.mask_embed else None,
         teacher_embed_tokens=Path(args.teacher_embed_tokens) if args.teacher_embed_tokens else None,
         mode=args.mode,
         lora_rank=args.lora_rank,
@@ -2810,6 +3164,7 @@ def main() -> None:
         unfreeze_fc=args.unfreeze_fc,
         lora_train_norms=args.lora_train_norms,
         freeze_conditioner=args.freeze_conditioner,
+        train_conditioner=args.train_conditioner,
         polish_selector=args.polish_selector,
         selector_loss_weight=args.selector_loss_weight,
         block_size=args.block_size,
@@ -2837,6 +3192,9 @@ def main() -> None:
         conv_proj_fmt=args.conv_proj_fmt,
         repack_draft_head=args.repack_draft_head,
         target_layer_ids_override=tl_override,
+        allow_retap_layers=args.allow_retap_layers,
+        allow_synthetic_mask_embed=args.allow_synthetic_mask_embed,
+        allow_synthetic_lm_head=args.allow_synthetic_lm_head,
         eval_json=Path(args.eval_json) if args.eval_json else None,
         seed=args.seed,
         require_real_taps=args.require_real_taps,

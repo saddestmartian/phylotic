@@ -1130,6 +1130,11 @@ class FrozenTeacherTapExtractor:
         self.model = model
         self.tap_layers = [int(x) for x in tap_layers]
         self.tap_mode = str(tap_mode or "layer_out").strip().lower()
+        if self.tap_mode == "next_reader":
+            raise ValueError(
+                "FrozenTeacherTapExtractor does not support tap_mode='next_reader' "
+                "(Nano NEXT_READER taps require silicon extraction via --phylotic-url / PhyloticHttpTapExtractor)."
+            )
         self.n_taps = len(self.tap_layers)
         if self.n_taps <= 0:
             raise ValueError("tap_layers must be non-empty")
