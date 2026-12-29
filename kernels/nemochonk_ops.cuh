@@ -5109,8 +5109,6 @@ void gdp_prefill_wy_ct32_stage2_kernel(
         __half W[CL][DK_PAD];                                                   // 26,112 B
         struct { __nv_bfloat16 hi[CT][DK_PAD]; __nv_bfloat16 lo[CT][DK_PAD]; } Qs; // 17,408 B
         struct { __nv_bfloat16 hi[CT][CL_PAD]; __nv_bfloat16 lo[CT][CL_PAD]; } QK; // 13,312 B
-        __half Qs_f16[CT][DK_PAD];                                                 //  8,704 B (FAST_FP16_OUT)
-        __half QK_f16[CT][CL_PAD];                                                 //  6,656 B (FAST_FP16_OUT)
         __half Kn[DK][CL_PAD];                                                  // 26,624 B
     };
     __shared__ MatSmem32 sh_mat;
@@ -5890,7 +5888,8 @@ inline void gdp_prefill_chunked(
     if (nemo_pdl_supported()) {
         static const bool fast_fp16 = []() -> bool {
             const char* v = std::getenv("OPTC_NANO_GDP_S2_FAST_FP16");
-            return v && *v && v[0] != '0' && v[0] != 'f' && v[0] != 'F';
+            if (!v || !*v) return false;
+            return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
         }();
         dim3 g2(4, H);
         if (fast_fp16) {

@@ -13,6 +13,7 @@
 #include "mxfp4_ue8m0_ops.cuh"
 #include "nvfp4_dense_gemm.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
@@ -836,8 +837,20 @@ inline size_t nemo_align256(size_t n) noexcept {
     return (n + 255ULL) & ~255ULL;
 }
 
+inline bool nemo_device_supports_sm120() noexcept {
+    static const bool supported = []() -> bool {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return major >= 12;
+    }();
+    return supported;
+}
+
 inline int optc_nemo_exl3_mxfp4_prefill_mode() noexcept {
     static const int mode = []() -> int {
+        if (!nemo_device_supports_sm120()) return 0; // mxf4.m16n8k64 requires Blackwell sm_120+
         const char* v = std::getenv("OPTC_NANO_EXL3_MXFP4_PREFILL");
         if (!v || !*v) return 1; // Wave N7 default ON: fused 0-SMEM 1T MXFP4 dense prefill (TF-KLD=1.7e-5, 100% Top1, 0 B spills!)
         const int p = std::atoi(v);
@@ -1648,13 +1661,14 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
             BatchedMxfp4QuantDesc qdesc{};
             int proj_uidx[8];
             int n_uniq = 0;
+            bool batch_quant_ok = true;
             for (int i = 0; i < num_projs; ++i) {
                 int found = -1;
                 for (int u = 0; u < n_uniq; ++u) {
                     if (qdesc.suh[u] == projs[i].suh) { found = u; break; }
                 }
                 if (found < 0) {
-                    if (n_uniq >= 4) { all_ok = false; break; }
+                    if (n_uniq >= 4) { batch_quant_ok = false; break; }
                     found = n_uniq;
                     qdesc.suh[n_uniq++] = projs[i].suh;
                 }
@@ -1666,7 +1680,7 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
             const size_t xq_b       = nemo_align256(static_cast<size_t>(T) * (K >> 1));
             const size_t xsc_b      = nemo_align256(static_cast<size_t>(T) * (K >> 5));
             const size_t all_x_b    = static_cast<size_t>(n_uniq) * (xq_b + xsc_b);
-            if (all_ok && pad < workspace_bytes && (workspace_bytes - pad) > all_x_b + (2ULL << 20)) {
+            if (batch_quant_ok && pad < workspace_bytes && (workspace_bytes - pad) > all_x_b + (2ULL << 20)) {
                 uint8_t* p = reinterpret_cast<uint8_t*>(aligned);
                 size_t rem = workspace_bytes - pad;
                 qdesc.n_uniq = n_uniq;
@@ -1730,7 +1744,8 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
                     T, K, projs[i].N, projs[i].bits_x2, workspace, workspace_bytes,
                     stream, projs[i].epilogue, projs[i].epilogue_param, mxf4_pf,
                     /*skip_x_quant=*/reuse_x);
-                if (emx != cudaSuccess) { all_ok = false; break; }
+                if (emx == cudaErrorInvalidValue) { all_ok = false; break; }
+                if (emx != cudaSuccess) return emx;
                 last_suh = projs[i].suh;
                 has_quant = true;
             }
@@ -2344,13 +2359,13 @@ cudaError_t launch_nemo_i8tc_bm128(
     auto run_one = [&](auto btag) -> cudaError_t {
         constexpr int BX2 = decltype(btag)::value;
         auto kfn = nemo_exl3_moe_csr_i8tc_bm128_kernel<BX2, POST_HAD>;
-        static bool carveout_done = false;
-        if (!carveout_done) {
+        static std::atomic<bool> carveout_done{false};
+        if (!carveout_done.load(std::memory_order_relaxed)) {
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
                 cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout,
                                      cudaSharedmemCarveoutMaxShared);
-                carveout_done = true;
+                carveout_done.store(true, std::memory_order_relaxed);
             }
         }
         return kernels::exl3::detail::launch_exl3_kernel(
@@ -2415,6 +2430,8 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
     const auto w1_k  = to_exl3_expert_weights(w1_weights);
     const auto w2_k  = to_exl3_expert_weights(w2_weights);
     const auto csr_k = to_exl3_moe_csr(csr);
+    auto csr_w1_k    = csr_k;
+    csr_w1_k.out_row_ids = nullptr; // W1 always writes CSR-indexed w1_out_buf consumed by W2 quant_tile_win
     const bool enable_pdl = (dispatch_control().enable_pdl != 0);
     const bool l2_evict   = detail::optc_exl3_moe_l2_evict_first_enabled();
 
@@ -2424,7 +2441,7 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
         cudaError_t eq = detail::launch_exl3_kernel(
             enable_pdl, hgrid, dim3(128), i8_smem, stream,
             detail::exl3_moe_csr_input_had_i8_kernel<__half>,
-            X, w1_k, csr_k, x_q_buf, scale_buf, L_dim);
+            X, w1_k, csr_w1_k, x_q_buf, scale_buf, L_dim);
         if (eq != cudaSuccess) return eq;
     }
 
@@ -2433,7 +2450,7 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
         cudaError_t ew = detail::launch_exl3_kernel(
             enable_pdl, dim3(1), dim3(512), 0, stream,
             detail::build_moe_tile_worklist_kernel<128>,
-            csr_k, d_tot, d_wk, max_tiles_128,
+            csr_w1_k, d_tot, d_wk, max_tiles_128,
             w1_row_amax, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
         if (ew != cudaSuccess) return ew;
     }
@@ -2443,7 +2460,7 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
     const float inv_ep = (w1_epilogue_param > 0.0f) ? (1.0f / w1_epilogue_param) : 0.0f;
     cudaError_t e1 = launch_nemo_i8tc_bm128<true>(
         w1_bits_x2, enable_pdl, dim3(I_dim >> 7, max_tiles_128), stream,
-        x_q_buf, scale_buf, w1_k, w2_k, csr_k, d_tot, d_wk,
+        x_q_buf, scale_buf, w1_k, w2_k, csr_w1_k, d_tot, d_wk,
         w1_out_buf, L_dim, I_dim, -1, ep_k, w1_epilogue_param, inv_ep,
         w1_row_amax, l2_evict);
     if (e1 != cudaSuccess) return e1;
@@ -2493,17 +2510,20 @@ cudaError_t mxfp4_dense_gemm_f16_f16(
     const int ep_i     = (epilogue == Exl3Epilogue::CLAMPED_RELU2) ? 1 : 0;
     const float inv_ep = (epilogue_param > 0.0f) ? (1.0f / epilogue_param) : 0.0f;
 
+    const bool has_sm120 = nemo_device_supports_sm120();
     const size_t row_x_bf = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
     const size_t row_y_bf = static_cast<size_t>(N) * sizeof(__nv_bfloat16);
     const size_t row_q    = (prefill_mode == 2)
         ? (static_cast<size_t>(K) + static_cast<size_t>(K >> 5))
         : ((prefill_mode == 1 ? 2ULL : 1ULL) * (static_cast<size_t>(K >> 1) + static_cast<size_t>(K >> 5)));
-    const size_t row_tot  = row_x_bf + row_y_bf + ((T > 16) ? row_q : 0ULL) + 64ULL;
+    const size_t row_tot  = row_x_bf + row_y_bf + ((T > 16 && has_sm120) ? row_q : 0ULL) + 64ULL;
+    if (avail <= 4096ULL) return cudaErrorInvalidValue;
     int m_chunk = T;
     if (static_cast<size_t>(T) * row_tot + 4096ULL > avail) {
-        m_chunk = static_cast<int>((avail - 4096ULL) / row_tot);
+        const size_t chunk_sz = (avail - 4096ULL) / row_tot;
+        if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+        m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
         if (m_chunk > 128) m_chunk &= ~127;
-        if (m_chunk < 1) return cudaErrorInvalidValue;
     }
 
     for (int m0 = 0; m0 < T; m0 += m_chunk) {
@@ -2520,13 +2540,13 @@ cudaError_t mxfp4_dense_gemm_f16_f16(
 
         if (mc <= 16) {
             launch_mxfp4_dense_decode_gemv(x_bf, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
-        } else if ((K & 127) == 0 && prefill_mode == 0) {
+        } else if (has_sm120 && (K & 127) == 0 && prefill_mode == 0) {
             const size_t xq_b = nemo_align256(static_cast<size_t>(mc) * (K >> 1));
             uint32_t* xq = reinterpret_cast<uint32_t*>(p); p += xq_b;
             uint8_t*  xs = p;
             launch_quant_bf16_to_mxfp4_1t(x_bf, xq, xs, mc, K, stream);
             launch_mxfp4_dense_prefill_1t(xq, xs, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
-        } else if ((K & 127) == 0 && prefill_mode == 1) {
+        } else if (has_sm120 && (K & 127) == 0 && prefill_mode == 1) {
             const size_t xq_b = nemo_align256(static_cast<size_t>(mc) * (K >> 1));
             const size_t xs_b = nemo_align256(static_cast<size_t>(mc) * (K >> 5));
             uint32_t* xq0 = reinterpret_cast<uint32_t*>(p); p += xq_b;
@@ -2535,7 +2555,7 @@ cudaError_t mxfp4_dense_gemm_f16_f16(
             uint8_t*  xs1 = p;
             launch_quant_bf16_to_mxfp4_2t(x_bf, xq0, xs0, xq1, xs1, mc, K, stream);
             launch_mxfp4_dense_prefill_2t(xq0, xs0, xq1, xs1, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
-        } else if ((K & 63) == 0 && prefill_mode == 2) {
+        } else if (has_sm120 && (K & 63) == 0 && prefill_mode == 2) {
             const size_t xq_b = nemo_align256(static_cast<size_t>(mc) * K);
             uint32_t* xq = reinterpret_cast<uint32_t*>(p); p += xq_b;
             uint8_t*  xs = p;
@@ -2565,16 +2585,25 @@ cudaError_t mxfp4_dense_gemm_f16_f32(
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
     uint8_t* base = reinterpret_cast<uint8_t*>(aligned);
-    const size_t xbf_b = nemo_align256(static_cast<size_t>(T) * K * sizeof(__nv_bfloat16));
-    const size_t ybf_b = nemo_align256(static_cast<size_t>(T) * N * sizeof(__nv_bfloat16));
-    if (xbf_b + ybf_b > workspace_bytes - pad) return cudaErrorInvalidValue;
-    __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
-    __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
-    const size_t nx = static_cast<size_t>(T) * K;
-    const size_t ny = static_cast<size_t>(T) * N;
-    nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(X, x_bf, nx);
-    launch_mxfp4_dense_decode_gemv(x_bf, W_q4, W_sc, y_bf, T, N, K, 1.0f, stream);
-    nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(y_bf, Y, ny);
+    const size_t avail = workspace_bytes - pad;
+    const size_t row_b = (static_cast<size_t>(K) + static_cast<size_t>(N)) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 1024ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
+    for (int m0 = 0; m0 < T; m0 += m_chunk) {
+        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
+        const size_t xbf_b = nemo_align256(static_cast<size_t>(mc) * K * sizeof(__nv_bfloat16));
+        __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
+        __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
+        const size_t nx = static_cast<size_t>(mc) * K;
+        const size_t ny = static_cast<size_t>(mc) * N;
+        nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            X + static_cast<size_t>(m0) * K, x_bf, nx);
+        launch_mxfp4_dense_decode_gemv(x_bf, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
+        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+    }
     return cudaGetLastError();
 }
 
@@ -2590,12 +2619,20 @@ cudaError_t mxfp4_dense_gemm_bf16_f32(
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    const size_t ybf_b = nemo_align256(static_cast<size_t>(T) * N * sizeof(__nv_bfloat16));
-    if (ybf_b > workspace_bytes - pad) return cudaErrorInvalidValue;
+    const size_t avail = workspace_bytes - pad;
+    const size_t row_b = static_cast<size_t>(N) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 1024ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
     __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
-    launch_mxfp4_dense_decode_gemv(X, W_q4, W_sc, y_bf, T, N, K, 1.0f, stream);
-    const size_t ny = static_cast<size_t>(T) * N;
-    nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(y_bf, Y, ny);
+    for (int m0 = 0; m0 < T; m0 += m_chunk) {
+        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
+        launch_mxfp4_dense_decode_gemv(X + static_cast<size_t>(m0) * K, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
+        const size_t ny = static_cast<size_t>(mc) * N;
+        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+    }
     return cudaGetLastError();
 }
 
@@ -2606,7 +2643,7 @@ cudaError_t bf16_dense_gemm_f16_f16(
     Exl3Epilogue epilogue, float epilogue_param
 ) {
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
-    if (workspace == nullptr) return cudaErrorInvalidValue;
+    if ((K & 7) != 0 || workspace == nullptr) return cudaErrorInvalidValue;
     const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
@@ -2617,11 +2654,10 @@ cudaError_t bf16_dense_gemm_f16_f16(
     const float inv_ep = (epilogue_param > 0.0f) ? (1.0f / epilogue_param) : 0.0f;
 
     const size_t row_b = (static_cast<size_t>(K) + static_cast<size_t>(N)) * sizeof(__nv_bfloat16) + 64ULL;
-    int m_chunk = T;
-    if (static_cast<size_t>(T) * row_b + 1024ULL > avail) {
-        m_chunk = static_cast<int>((avail - 1024ULL) / row_b);
-        if (m_chunk < 1) return cudaErrorInvalidValue;
-    }
+    if (avail <= 1024ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
     for (int m0 = 0; m0 < T; m0 += m_chunk) {
         const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
         const size_t xbf_b = nemo_align256(static_cast<size_t>(mc) * K * sizeof(__nv_bfloat16));
@@ -2644,22 +2680,31 @@ cudaError_t bf16_dense_gemm_f16_f32(
     void* workspace, size_t workspace_bytes, cudaStream_t stream
 ) {
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
-    if (workspace == nullptr) return cudaErrorInvalidValue;
+    if ((K & 7) != 0 || workspace == nullptr) return cudaErrorInvalidValue;
     const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
     uint8_t* base = reinterpret_cast<uint8_t*>(aligned);
-    const size_t xbf_b = nemo_align256(static_cast<size_t>(T) * K * sizeof(__nv_bfloat16));
-    const size_t ybf_b = nemo_align256(static_cast<size_t>(T) * N * sizeof(__nv_bfloat16));
-    if (xbf_b + ybf_b > workspace_bytes - pad) return cudaErrorInvalidValue;
-    __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
-    __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
-    const size_t nx = static_cast<size_t>(T) * K;
-    const size_t ny = static_cast<size_t>(T) * N;
-    nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(X, x_bf, nx);
-    kernels::launch_bf16_dense_linear(x_bf, W_bf16, y_bf, T, N, K, stream);
-    nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(y_bf, Y, ny);
+    const size_t avail = workspace_bytes - pad;
+    const size_t row_b = (static_cast<size_t>(K) + static_cast<size_t>(N)) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 1024ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
+    for (int m0 = 0; m0 < T; m0 += m_chunk) {
+        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
+        const size_t xbf_b = nemo_align256(static_cast<size_t>(mc) * K * sizeof(__nv_bfloat16));
+        __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
+        __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
+        const size_t nx = static_cast<size_t>(mc) * K;
+        const size_t ny = static_cast<size_t>(mc) * N;
+        nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            X + static_cast<size_t>(m0) * K, x_bf, nx);
+        kernels::launch_bf16_dense_linear(x_bf, W_bf16, y_bf, mc, N, K, stream);
+        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+    }
     return cudaGetLastError();
 }
 
@@ -2669,17 +2714,25 @@ cudaError_t bf16_dense_gemm_bf16_f32(
     void* workspace, size_t workspace_bytes, cudaStream_t stream
 ) {
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
-    if (workspace == nullptr) return cudaErrorInvalidValue;
+    if ((K & 7) != 0 || workspace == nullptr) return cudaErrorInvalidValue;
     const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    const size_t ybf_b = nemo_align256(static_cast<size_t>(T) * N * sizeof(__nv_bfloat16));
-    if (ybf_b > workspace_bytes - pad) return cudaErrorInvalidValue;
+    const size_t avail = workspace_bytes - pad;
+    const size_t row_b = static_cast<size_t>(N) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 1024ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
+    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
     __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
-    kernels::launch_bf16_dense_linear(X, W_bf16, y_bf, T, N, K, stream);
-    const size_t ny = static_cast<size_t>(T) * N;
-    nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(y_bf, Y, ny);
+    for (int m0 = 0; m0 < T; m0 += m_chunk) {
+        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
+        kernels::launch_bf16_dense_linear(X + static_cast<size_t>(m0) * K, W_bf16, y_bf, mc, N, K, stream);
+        const size_t ny = static_cast<size_t>(mc) * N;
+        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
+            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+    }
     return cudaGetLastError();
 }
 
@@ -2725,16 +2778,17 @@ cudaError_t mxfp4_moe_csr_w1_w2_f16(
         const int32_t* exp_ids = (csr.active_exp != nullptr) ? csr.active_exp : raw_exp_t1;
         launch_mxfp4_moe_decode_gemv<2>(
             x_bf, W1_q4, W1_sc, exp_ids, nullptr, y_w1_bf, nullptr,
-            top_k, I_dim, L_dim, /*per_slot_x=*/false, clamp_scale, stream);
+            top_k, I_dim, L_dim, /*per_slot_x=*/false, clamp_scale, stream, csr.d_u_active);
         launch_mxfp4_moe_decode_gemv<0>(
             y_w1_bf, W2_q4, W2_sc, exp_ids, nullptr, y2_bf, nullptr,
-            top_k, L_dim, I_dim, /*per_slot_x=*/true, clamp_scale, stream);
+            top_k, L_dim, I_dim, /*per_slot_x=*/true, clamp_scale, stream, csr.d_u_active);
         const size_t ny2 = static_cast<size_t>(top_k) * L_dim;
         nemo_bf16_to_f16_epilogue_kernel<<<static_cast<unsigned>((ny2 + 1023ULL) / 1024ULL), 256, 0, stream>>>(
             y2_bf, Y_w2, ny2, 0, clamp_scale, 0.0f);
         return cudaGetLastError();
     }
 
+    if (!nemo_device_supports_sm120()) return cudaErrorNotSupported;
     if ((L_dim & 127) != 0 || (I_dim & 127) != 0) return cudaErrorInvalidValue;
     const int max_tiles = csr.max_active + (max_slots + 63) / 64 + 1;
     const size_t tiles_b = nemo_align256(static_cast<size_t>(max_tiles) * sizeof(Mxfp4MoeTile));

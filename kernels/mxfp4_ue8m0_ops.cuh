@@ -1635,15 +1635,18 @@ void mxfp4_moe_decode_gemv_kernel(
     float*               __restrict__ Y_scatter,  // [N] FP32 atomicAdd accumulator (nullable)
     int top_k, int N, int K,
     bool per_slot_x,
-    float clamp_scale
+    float clamp_scale,
+    const int32_t* __restrict__ d_u_active = nullptr
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n    = blockIdx.x * 4 + warp;
     const int k_id = blockIdx.y;
     if (n >= N || k_id >= top_k) return;
+    if (d_u_active != nullptr && k_id >= *d_u_active) return;
 
     const int e     = topk_ids[k_id];
+    if (e < 0) return;
     const int n_g32 = K >> 5;
     const __nv_bfloat16* x_row = per_slot_x ? (X + static_cast<size_t>(k_id) * K) : X;
     const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(N) + static_cast<size_t>(n);
@@ -1830,12 +1833,13 @@ inline void launch_mxfp4_moe_decode_gemv(
     const int32_t* topk_ids, const float* topk_wts,
     __nv_bfloat16* Y_slots, float* Y_scatter,
     int top_k, int N, int K, bool per_slot_x = false, float clamp_scale = 16.0f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const int32_t* d_u_active = nullptr
 ) {
     if (top_k <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
     dim3 grid((N + 3) / 4, top_k);
     mxfp4_moe_decode_gemv_kernel<ACT_MODE><<<grid, 128, 0, stream>>>(
-        X, W_q4, W_sc, topk_ids, topk_wts, Y_slots, Y_scatter, top_k, N, K, per_slot_x, clamp_scale);
+        X, W_q4, W_sc, topk_ids, topk_wts, Y_slots, Y_scatter, top_k, N, K, per_slot_x, clamp_scale, d_u_active);
 }
 
 } // namespace optc::kernels::mxfp4

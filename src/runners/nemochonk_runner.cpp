@@ -145,8 +145,8 @@ inline int optc_nemo_mxfp4_prefill_mode() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_NANO_MXFP4_PREFILL_MODE");
         if (!v || !*v) return 0; // 0 = 1-Term MXFP4 (823 TF), 1 = 2-Term Residual, 2 = W4A8 (FP8xFP4)
-        if (v[0] == '2' || v[0] == 'r' || v[0] == 'R') return 1;
-        if (v[0] == 'w' || v[0] == 'W' || v[0] == 'f' || v[0] == 'F') return 2;
+        if (v[0] == '1' || v[0] == 'r' || v[0] == 'R') return 1;
+        if (v[0] == '2' || v[0] == 'w' || v[0] == 'W' || v[0] == 'f' || v[0] == 'F') return 2;
         return 0;
     }();
     return val;
@@ -2378,11 +2378,24 @@ private:
             w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
             w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
         } else if (rd.has(prefix + ".q4") && rd.has(prefix + ".scales")) {
+            const OptcTensorEntry& eq = rd.entry(prefix + ".q4");
+            const OptcTensorEntry& es = rd.entry(prefix + ".scales");
+            const size_t exp_q = static_cast<size_t>(N) * static_cast<size_t>(K >> 1);
+            const size_t exp_s = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+            if (eq.format != static_cast<uint8_t>(QuantFormat::MXFP4_UE8M0_G32) ||
+                eq.nbytes != exp_q || es.nbytes != exp_s) {
+                throw std::runtime_error("NemoChonkRunner: invalid MXFP4 format/nbytes for " + prefix);
+            }
             w.kind         = WeightKind::MXFP4;
             w.mxfp4_q4     = queue_tensor<uint32_t>(rd, arena, jobs, prefix + ".q4", false, contiguous_base, contiguous_fstart);
             w.mxfp4_scales = queue_tensor<uint8_t>(rd, arena, jobs, prefix + ".scales", false, contiguous_base, contiguous_fstart);
             has_mxfp4_weights_ = true;
         } else if (rd.has(prefix + ".weight")) {
+            const OptcTensorEntry& ew = rd.entry(prefix + ".weight");
+            const size_t exp_w = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+            if (ew.format != static_cast<uint8_t>(QuantFormat::BF16) || ew.nbytes != exp_w) {
+                throw std::runtime_error("NemoChonkRunner: invalid BF16 format/nbytes for " + prefix);
+            }
             w.kind   = WeightKind::BF16;
             w.bf16_w = queue_tensor<__nv_bfloat16>(rd, arena, jobs, prefix + ".weight", false, contiguous_base, contiguous_fstart);
             has_non_exl3_weights_ = true;
@@ -2413,6 +2426,14 @@ private:
             w.trellis_expert_stride_u16 =
                 static_cast<size_t>(K >> 4) * static_cast<size_t>(N >> 4) * static_cast<size_t>(8 * w.bits_x2);
         } else if (rd.has(prefix + ".q4") && rd.has(prefix + ".scales")) {
+            const OptcTensorEntry& eq = rd.entry(prefix + ".q4");
+            const OptcTensorEntry& es = rd.entry(prefix + ".scales");
+            const size_t exp_q = static_cast<size_t>(E) * static_cast<size_t>(N) * static_cast<size_t>(K >> 1);
+            const size_t exp_s = static_cast<size_t>(E) * static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+            if (eq.format != static_cast<uint8_t>(QuantFormat::MXFP4_UE8M0_G32) ||
+                eq.nbytes != exp_q || es.nbytes != exp_s) {
+                throw std::runtime_error("NemoChonkRunner: invalid MXFP4 expert bank format/nbytes for " + prefix);
+            }
             w.kind         = WeightKind::MXFP4;
             w.mxfp4_q4     = queue_tensor<uint32_t>(rd, arena, jobs, prefix + ".q4", false, contiguous_base, contiguous_fstart);
             w.mxfp4_scales = queue_tensor<uint8_t>(rd, arena, jobs, prefix + ".scales", false, contiguous_base, contiguous_fstart);
@@ -2581,6 +2602,9 @@ private:
                 L.latent_up               = ql(pfx + "ffn.routed_expert_up_proj", latent_dim_, H_);
                 L.experts_w1              = qb(pfx + "ffn.experts_w1", E_, latent_dim_, moe_inter_);
                 L.experts_w2              = qb(pfx + "ffn.experts_w2", E_, moe_inter_, latent_dim_);
+                if (L.experts_w1.kind != L.experts_w2.kind) {
+                    throw std::runtime_error("NemoChonkRunner: mismatched W1/W2 expert bank WeightKind at " + pfx);
+                }
             }
         }
 
