@@ -940,8 +940,13 @@ if _HAS_TORCH:
             *,
             vocab: tdc.VocabTable | None = None,
             mask_embed_f32: np.ndarray | None = None,
+            allow_synthetic_mask_embed: bool = False,
         ) -> dict[str, Any]:
-            """Bind exact frozen BF16 `embed_tokens` from tap cache (or server/HF) and resolve mask token embedding."""
+            """Bind exact frozen BF16 `embed_tokens` from tap cache (or server/HF) and resolve mask token embedding.
+
+            Fails closed if `mask_token_id` cannot be resolved from `mask_embed_f32`, `vocab.local_to_target_id`,
+            or direct `embed_tokens[mask_token_id]`, unless `allow_synthetic_mask_embed=True` (self-test only).
+            """
             emb_f32 = tdc.bf16_u16_to_f32(embed_u16)
             if emb_f32.ndim != 2 or int(emb_f32.shape[1]) != self.H:
                 raise ValueError(f"embed_tokens shape {list(emb_f32.shape)} incompatible with H={self.H}")
@@ -957,8 +962,13 @@ if _HAS_TORCH:
 
             mask_source = "embed_table_direct"
             if mask_embed_f32 is not None:
-                m_arr = np.asarray(mask_embed_f32, dtype=np.float32).reshape(self.H)
-                self.mask_embed_override = torch.from_numpy(m_arr).to(device=dev, dtype=dt)
+                m_arr = np.asarray(mask_embed_f32, dtype=np.float32)
+                if m_arr.ndim == 2 and m_arr.shape[1] == self.H:
+                    m_arr = m_arr[0]
+                m_arr = m_arr.reshape(self.H)
+                if not np.all(np.isfinite(m_arr)):
+                    raise ValueError("Non-finite values detected in explicit --mask-embed vector")
+                self.mask_embed_override = torch.from_numpy(np.ascontiguousarray(m_arr)).to(device=dev, dtype=dt)
                 mask_source = "explicit_mask_embed"
             elif vocab is not None:
                 hits = np.nonzero(vocab.local_to_target_id == int(self.cfg.mask_token_id))[0]
@@ -966,17 +976,28 @@ if _HAS_TORCH:
                     self.effective_mask_token_id = int(hits[0])
                     self.mask_embed_override = None
                     mask_source = f"vocab_mapped_local_id:{self.effective_mask_token_id}"
-                else:
-                    # Fallback deterministic buffer when mask_token_id is absent from truncated tap_cache vocab
+                elif allow_synthetic_mask_embed:
                     self.mask_embed_override = torch.zeros((self.H,), device=dev, dtype=dt)
-                    mask_source = "zero_buffer_fallback"
+                    mask_source = "synthetic_zero_fallback"
+                else:
+                    raise ValueError(
+                        f"mask_token_id={self.cfg.mask_token_id} is absent from tap_cache vocab "
+                        f"(V_embed={self.V_embed}) and --mask-embed was not provided. "
+                        f"Pass --mask-embed <mask_embed_bf16.npz> (extracted from the target model's embed_tokens) "
+                        f"or pass --allow-synthetic-mask-embed for synthetic tests only."
+                    )
             elif 0 <= int(self.cfg.mask_token_id) < self.V_embed:
                 self.effective_mask_token_id = int(self.cfg.mask_token_id)
                 self.mask_embed_override = None
                 mask_source = f"embed_table_direct:{self.effective_mask_token_id}"
-            else:
+            elif allow_synthetic_mask_embed:
                 self.mask_embed_override = torch.zeros((self.H,), device=dev, dtype=dt)
-                mask_source = "zero_buffer_fallback"
+                mask_source = "synthetic_zero_fallback"
+            else:
+                raise ValueError(
+                    f"mask_token_id={self.cfg.mask_token_id} out of range for embed_tokens (V_embed={self.V_embed}) "
+                    f"and --mask-embed was not provided. Pass --mask-embed <mask_embed_bf16.npz>."
+                )
 
             return {
                 "embed_rows": self.V_embed,
@@ -1216,14 +1237,14 @@ def merge_lora_weights(model: Any) -> int:
 
 
 def build_adamw_param_groups(model: Any, weight_decay: float = 0.01) -> list[dict[str, Any]]:
-    """Build AdamW parameter groups with strictly `weight_decay=0.0` on ALL 1D norms, biases, and scalars."""
+    """Build AdamW parameter groups with strictly `weight_decay=0.0` on ALL 1D norms, biases, scalars, and `base_kernel`."""
     decay_params: list[Any] = []
     no_decay_params: list[Any] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         lname = name.lower()
-        if param.ndim < 2 or lname.endswith(".bias") or "norm" in lname:
+        if param.ndim < 2 or lname.endswith(".bias") or "norm" in lname or lname.endswith("base_kernel"):
             no_decay_params.append(param)
         else:
             decay_params.append(param)
@@ -1591,12 +1612,133 @@ def pack_dflash2_hf_to_jane(
     raise ValueError(f"Unsupported DFlash-2 family for packing: {family!r}")
 
 
+_DRAFT_HEAD_KEYS = ("draft_head.q4", "draft_head.s1", "draft_head.s2", "draft_head.vocab_ids")
+
+
+def _inject_draft_head_into_jane(
+    dst_jane: Path,
+    *,
+    preserve_from_jane: Path | None = None,
+    lm_head_f32: np.ndarray | None = None,
+    draft_vocab_ids: np.ndarray | None = None,
+    device_str: str = "cpu",
+) -> dict[str, Any]:
+    """Ensure `dst_jane` retains its NVFP4 `draft_head.{q4,s1,s2,vocab_ids}`:
+      1. If `preserve_from_jane` has `draft_head.{q4,s1,s2,vocab_ids}`, copy those 4 tensors
+         byte-for-byte verbatim into `dst_jane` (0-bit exact passthrough!).
+      2. Otherwise, if `lm_head_f32` + `draft_vocab_ids` are provided, quantize `lm_head_f32`
+         to canonical NVFP4 (`E2M1 + UE4M3 g16 + FP32 s2`) and embed `draft_head.*`.
+    """
+    dst_p = Path(dst_jane)
+    dst_meta, dst_entries = tdc.parse_jane_container(dst_p)
+    if all(k in dst_entries for k in _DRAFT_HEAD_KEYS):
+        return {"action": "already_present", "draft_head_vocab_size": int(dst_meta.get("draft_head_vocab_size", 0))}
+
+    extra_tensors: list[tuple[str, int, list[int], bytes]] = []
+    v_draft = 0
+    action = "none"
+
+    if preserve_from_jane is not None:
+        src_p = Path(preserve_from_jane)
+        src_meta, src_entries = tdc.parse_jane_container(src_p)
+        if all(k in src_entries for k in _DRAFT_HEAD_KEYS):
+            with src_p.open("rb") as sf:
+                for k in _DRAFT_HEAD_KEYS:
+                    e = src_entries[k]
+                    sf.seek(e["offset"])
+                    extra_tensors.append((k, int(e["fmt"]), [int(x) for x in e["shape"]], sf.read(e["nbytes"])))
+            v_draft = int(src_meta.get("draft_head_vocab_size", src_entries["draft_head.vocab_ids"]["shape"][0]))
+            action = "preserved_verbatim_from_pretrained_jane"
+
+    if not extra_tensors and lm_head_f32 is not None and draft_vocab_ids is not None:
+        w = np.ascontiguousarray(lm_head_f32, dtype=np.float32)
+        ids = np.ascontiguousarray(draft_vocab_ids, dtype=np.int32).reshape(-1)
+        if w.ndim == 2 and w.shape[0] == ids.size and (w.shape[1] % 16 == 0):
+            q4_b, s1_b, s2_b = pm.pack_nvfp4_2d(w, device_str=device_str)
+            ng = int(w.shape[1]) // 16
+            v_draft = int(ids.size)
+            extra_tensors = [
+                ("draft_head.q4", po.FMT_NVFP4, [v_draft, ng], q4_b),
+                ("draft_head.s1", po.FMT_NVFP4, [v_draft, ng], s1_b),
+                ("draft_head.s2", po.FMT_FP32, [1], s2_b),
+                ("draft_head.vocab_ids", po.FMT_FP32, [v_draft], ids.tobytes()),
+            ]
+            action = "packed_nvfp4_from_init_lm_head"
+
+    if not extra_tensors:
+        return {"action": "none", "draft_head_vocab_size": 0}
+
+    # Rewrite `dst_jane` atomically via temp file with all original tensors + verbatim/packed `draft_head.*`
+    wr = po.OptcContainerWriter(stream_dir=dst_p.parent)
+    with dst_p.open("rb") as df:
+        for name, e in dst_entries.items():
+            if name in _DRAFT_HEAD_KEYS:
+                continue
+            df.seek(e["offset"])
+            wr.add(name, int(e["fmt"]), [int(x) for x in e["shape"]], df.read(e["nbytes"]))
+    for name, fmt, shape, payload in extra_tensors:
+        wr.add(name, fmt, shape, payload)
+
+    new_meta = copy.deepcopy(dst_meta)
+    new_meta["has_draft_head"] = True
+    new_meta["draft_head_vocab_size"] = v_draft
+    new_meta["draft_head_format"] = "nvfp4"
+    new_meta["draft_head_vocab_ids_dtype"] = "int32"
+    if isinstance(new_meta.get("counts"), dict):
+        new_meta["counts"]["draft_head_vocab"] = v_draft
+
+    tmp_out = dst_p.with_suffix(dst_p.suffix + ".tmp_dh")
+    wr.write(tmp_out, new_meta, magic=po.JANE_MAGIC)
+    os.replace(tmp_out, dst_p)
+    return {"action": action, "draft_head_vocab_size": v_draft, "meta": new_meta}
+
+
+def _load_mask_embed_file_f32(mask_embed_path: Path, hidden_size: int) -> np.ndarray:
+    """Load `[H]` (or `[1, H]`) mask token embedding from `.npz` or `.npy` (`allow_pickle=False`).
+
+    Preferred `.npz` keys: `mask_embed_bf16`, `embed_bf16`, `mask_embed`, `embed`, `weight`.
+    """
+    mp = Path(mask_embed_path)
+    if not mp.is_file():
+        raise FileNotFoundError(f"--mask-embed file not found: {mp}")
+    suf = mp.suffix.lower()
+    if suf == ".npy":
+        arr = np.load(mp, allow_pickle=False)
+    elif suf == ".npz":
+        with np.load(mp, allow_pickle=False) as npz:
+            pref = ("mask_embed_bf16", "embed_bf16", "mask_embed", "embed", "weight")
+            key = next((k for k in pref if k in npz), None)
+            if key is None:
+                if len(npz.files) == 1:
+                    key = npz.files[0]
+                else:
+                    raise ValueError(
+                        f"--mask-embed {mp} missing expected key ({pref}); found keys={list(npz.files)}"
+                    )
+            arr = npz[key]
+    else:
+        raise ValueError(f"Unsupported --mask-embed extension {suf!r} on {mp} (expected .npz or .npy)")
+
+    f32 = tdc.bf16_u16_to_f32(arr) if arr.dtype == np.uint16 else np.asarray(arr, dtype=np.float32)
+    if f32.ndim == 2 and int(f32.shape[1]) == hidden_size and int(f32.shape[0]) >= 1:
+        f32 = f32[0]
+    if f32.ndim != 1 or int(f32.shape[0]) != hidden_size:
+        raise ValueError(f"--mask-embed {mp} shape {list(arr.shape)} incompatible with hidden_size={hidden_size}")
+    if not np.all(np.isfinite(f32)):
+        raise ValueError(f"--mask-embed {mp} contains non-finite values")
+    return np.ascontiguousarray(f32, dtype=np.float32)
+
+
 # ============================================================================
 # HBM3e GPU-Resident Window Dataset & Collation
 # ============================================================================
 
 class _DFlash2GpuWindowDataset:
-    """Preloads flat integer indices + deduplicated BF16 `[5xH]` taps directly onto GPU HBM once at startup."""
+    """Preloads flat integer indices + deduplicated BF16 `[5xH]` taps directly onto GPU HBM once at startup.
+
+    Shares ONE `tap_pool` tensor between train and validation datasets (via `shared_tap_pool`) and avoids
+    duplicating `anchor_taps` when `tap_pool` is already resident on GPU.
+    """
 
     def __init__(
         self,
@@ -1604,6 +1746,7 @@ class _DFlash2GpuWindowDataset:
         device: Any,
         *,
         tap_pool_u16: np.ndarray | None = None,
+        shared_tap_pool: Any | None = None,
         ctx_taps_len: int = 0,
     ) -> None:
         N = len(windows)
@@ -1621,21 +1764,26 @@ class _DFlash2GpuWindowDataset:
 
         if not all(w.anchor_taps_u16 is not None for w in windows):
             raise ValueError("All DFlash-2 windows require real [5 x H] anchor_taps_u16")
-        taps_u16 = np.empty((N,) + windows[0].anchor_taps_u16.shape, dtype=np.uint16)  # type: ignore[union-attr]
 
         use_prefix_pool = (
             int(ctx_taps_len) > 0
-            and tap_pool_u16 is not None
+            and (shared_tap_pool is not None or tap_pool_u16 is not None)
             and all(w.prefix_tap_indices is not None for w in windows)
         )
         prefix_idx = np.full((N, int(ctx_taps_len)), -1, dtype=np.int64) if use_prefix_pool else None
+        taps_u16 = (
+            None
+            if use_prefix_pool
+            else np.empty((N,) + windows[0].anchor_taps_u16.shape, dtype=np.uint16)  # type: ignore[union-attr]
+        )
 
         for i, w in enumerate(windows):
             step_in[i] = w.step_in_ids
             target_tok[i] = w.target_tok_ids
             top_ids[i] = w.target_top_ids
             top_probs[i] = w.target_top_probs
-            taps_u16[i] = w.anchor_taps_u16  # type: ignore[assignment]
+            if taps_u16 is not None:
+                taps_u16[i] = w.anchor_taps_u16  # type: ignore[assignment]
             if prefix_idx is not None and w.prefix_tap_indices is not None:
                 prefix_idx[i] = w.prefix_tap_indices
 
@@ -1643,15 +1791,20 @@ class _DFlash2GpuWindowDataset:
         self.target_tok_ids = torch.from_numpy(target_tok).to(device)
         self.target_top_ids = torch.from_numpy(top_ids).to(device)
         self.target_top_probs = torch.from_numpy(top_probs).to(device)
-        self.anchor_taps = tdc._u16_np_to_torch_bf16(taps_u16, device)
-        if use_prefix_pool and tap_pool_u16 is not None and prefix_idx is not None:
-            self.tap_pool = tdc._u16_np_to_torch_bf16(tap_pool_u16, device)
+        if use_prefix_pool and prefix_idx is not None:
+            self.tap_pool = (
+                shared_tap_pool
+                if shared_tap_pool is not None
+                else tdc._u16_np_to_torch_bf16(tap_pool_u16, device)  # type: ignore[arg-type]
+            )
             self.prefix_idx = torch.from_numpy(prefix_idx).to(device)
             self.prefix_mask = self.prefix_idx >= 0
+            self.anchor_taps = None
         else:
             self.tap_pool = None
             self.prefix_idx = None
             self.prefix_mask = None
+            self.anchor_taps = tdc._u16_np_to_torch_bf16(taps_u16, device)  # type: ignore[arg-type]
 
     def gather(self, idx_t: Any) -> dict[str, Any]:
         prefix_taps = None
@@ -1660,12 +1813,15 @@ class _DFlash2GpuWindowDataset:
             p_idx = self.prefix_idx.index_select(0, idx_t)
             prefix_mask = self.prefix_mask.index_select(0, idx_t)
             prefix_taps = self.tap_pool[p_idx.clamp(min=0)]
+            anchor_taps = prefix_taps[:, -1, :, :]
+        else:
+            anchor_taps = self.anchor_taps.index_select(0, idx_t)
         return {
             "step_in_ids": self.step_in_ids.index_select(0, idx_t),
             "target_tok_ids": self.target_tok_ids.index_select(0, idx_t),
             "target_top_ids": self.target_top_ids.index_select(0, idx_t),
             "target_top_probs": self.target_top_probs.index_select(0, idx_t),
-            "anchor_taps": self.anchor_taps.index_select(0, idx_t),
+            "anchor_taps": anchor_taps,
             "prefix_taps": prefix_taps,
             "prefix_mask": prefix_mask,
         }
@@ -1716,16 +1872,22 @@ def _collate_dflash2_batch(
     }
 
 
-def _estimate_preload_bytes(windows: Sequence[tdc.TraceWindow], tap_pool_u16: np.ndarray | None) -> int:
+def _estimate_preload_bytes(
+    windows: Sequence[tdc.TraceWindow],
+    tap_pool_u16: np.ndarray | None,
+    *,
+    ctx_taps_len: int = 0,
+) -> int:
     if not windows:
         return 0
     w0 = windows[0]
     n = len(windows)
     k = len(w0.step_in_ids)
     m = len(w0.target_top_ids[0])
-    tap_bytes = int(w0.anchor_taps_u16.nbytes) if w0.anchor_taps_u16 is not None else 0
+    uses_pool = int(ctx_taps_len) > 0 and tap_pool_u16 is not None and w0.prefix_tap_indices is not None
+    tap_bytes = (int(ctx_taps_len) * 9) if uses_pool else (int(w0.anchor_taps_u16.nbytes) if w0.anchor_taps_u16 is not None else 0)
     per_w = k * (8 + 8 + m * 12) + tap_bytes
-    pool_bytes = int(tap_pool_u16.nbytes) if tap_pool_u16 is not None else 0
+    pool_bytes = int(tap_pool_u16.nbytes) if (uses_pool and tap_pool_u16 is not None) else 0
     return n * per_w + pool_bytes
 
 
@@ -1735,17 +1897,27 @@ def _should_preload_gpu(
     train_windows: Sequence[tdc.TraceWindow],
     val_windows: Sequence[tdc.TraceWindow],
     tap_pool_u16: np.ndarray | None,
+    *,
+    ctx_taps_len: int = 0,
 ) -> bool:
     mode = str(preload_mode).strip().lower()
     if mode == "off" or device_str != "cuda" or not (_HAS_TORCH and torch.cuda.is_available()):
         return False
-    if mode == "on":
-        return True
-    est = _estimate_preload_bytes(train_windows, tap_pool_u16) + _estimate_preload_bytes(val_windows, None)
+    est = (
+        _estimate_preload_bytes(train_windows, tap_pool_u16, ctx_taps_len=ctx_taps_len)
+        + _estimate_preload_bytes(val_windows, None, ctx_taps_len=ctx_taps_len)
+    )
     try:
         free_b, _ = torch.cuda.mem_get_info()
     except Exception:
-        return False
+        return mode == "on"
+    if mode == "on":
+        if est >= int(free_b * 0.85):
+            raise MemoryError(
+                f"--preload-gpu on requested ~{est / (1024**3):.2f} GiB but only "
+                f"{free_b / (1024**3):.2f} GiB VRAM is free (>85% ceiling). Use --preload-gpu auto or off."
+            )
+        return True
     return est < int(free_b * 0.55)
 
 
@@ -1875,6 +2047,8 @@ def finetune_dflash2(
     preload_gpu: str = "auto",
     grad_checkpoint: bool | None = None,
     max_records: int = 0,
+    allow_synthetic_mask_embed: bool = False,
+    allow_synthetic_lm_head: bool = False,
     # Internal hooks used by `--self-test` / unit tests for synthetic in-memory fixtures
     cfg_override: DFlash2Config | None = None,
     synthetic_windows: tuple[list[tdc.TraceWindow], list[tdc.TraceWindow], tdc.VocabTable, np.ndarray, np.ndarray] | None = None,
@@ -1931,16 +2105,27 @@ def finetune_dflash2(
         if not traces or tap_cache is None:
             raise ValueError("Training requires both --traces and --tap-cache (real [5 x H] taps)")
         records = tdc.load_trace_records(traces, max_records=max_records)
+        trace_fp = tdc._compute_trace_fingerprint(traces)
         tap_manifest, embed_u16, tap_map = tdc.load_tap_cache(
             Path(tap_cache),
             expected_hidden_size=cfg.hidden_size,
             expected_n_taps=cfg.n_taps,
             expected_tap_layers=cfg.target_layer_ids,
             expected_tap_mode=cfg.tap_mode,
+            expected_target_family=cfg.family,
+            expected_trace_fingerprint=trace_fp,
         )
         vocab = tdc.VocabTable.from_dict(tap_manifest["vocab"])
         k_steps = int(tap_manifest.get("k_steps", cfg.k_pred))
         stride_eff = int(tap_manifest.get("window_stride", window_stride))
+        if int(ctx_taps_len) > 0:
+            cached_ctx = int(tap_manifest.get("eagle3_ctx_len", 0))
+            if cached_ctx < int(ctx_taps_len) and stride_eff > 1:
+                raise ValueError(
+                    f"Sparse tap_cache RoPE guard: cannot use --ctx-taps-len {ctx_taps_len} with "
+                    f"eagle3_ctx_len={cached_ctx}, window_stride={stride_eff}. "
+                    f"Pass --ctx-taps-len 0 or re-extract dense prefix taps (eagle3_ctx_len >= {ctx_taps_len} or stride=1)."
+                )
         windows = tdc.build_trace_windows(
             records,
             vocab,
@@ -1971,32 +2156,35 @@ def finetune_dflash2(
     elif pretrained_jane is not None:
         load_info = load_pretrained_jane_into_dflash2(model, Path(pretrained_jane))
 
-    # 4) Bind 100% frozen `embed_tokens` + 100% frozen teacher `lm_head`
+    # 4) Bind 100% frozen `embed_tokens` + 100% frozen teacher `lm_head` (strict fail-closed!)
     mask_embed_f32: np.ndarray | None = None
     if mask_embed_path is not None:
-        mp = Path(mask_embed_path)
-        if mp.suffix.lower() == ".npy":
-            arr = np.load(mp, allow_pickle=False)
-            mask_embed_f32 = tdc.bf16_u16_to_f32(arr) if arr.dtype == np.uint16 else arr.astype(np.float32)
-        elif mp.suffix.lower() == ".npz":
-            with np.load(mp, allow_pickle=False) as npz:
-                k0 = next(iter(npz.keys()))
-                arr = npz[k0]
-                mask_embed_f32 = tdc.bf16_u16_to_f32(arr) if arr.dtype == np.uint16 else arr.astype(np.float32)
-    embed_info = model.bind_frozen_embeddings(embed_u16, vocab=vocab, mask_embed_f32=mask_embed_f32)
+        mask_embed_f32 = _load_mask_embed_file_f32(Path(mask_embed_path), hidden_size=cfg.hidden_size)
+    embed_info = model.bind_frozen_embeddings(
+        embed_u16,
+        vocab=vocab,
+        mask_embed_f32=mask_embed_f32,
+        allow_synthetic_mask_embed=allow_synthetic_mask_embed,
+    )
 
     lm_head_info: dict[str, Any] = {"source": "random_frozen", "matched_rows": 0, "total_rows": vocab.draft_vocab_size}
+    bound_lm_head_f32: np.ndarray | None = None
+    v_dst = int(vocab.draft_vocab_size)
     if syn_lm_head is not None:
+        bound_lm_head_f32 = np.ascontiguousarray(syn_lm_head, dtype=np.float32)
         lm_head_info = {
-            **model.bind_frozen_lm_head(syn_lm_head, freeze=freeze_lm_head),
+            **model.bind_frozen_lm_head(bound_lm_head_f32, freeze=freeze_lm_head),
             "source": "synthetic",
-            "matched_rows": int(syn_lm_head.shape[0]),
-            "total_rows": int(syn_lm_head.shape[0]),
+            "matched_rows": int(bound_lm_head_f32.shape[0]),
+            "total_rows": int(bound_lm_head_f32.shape[0]),
         }
     elif init_lm_head is not None:
         src_w, src_vids = tdc._load_lm_head_source_fp32(init_lm_head, frozen_embed_u16=embed_u16)
+        if src_w.ndim != 2 or int(src_w.shape[1]) != cfg.hidden_size:
+            raise ValueError(
+                f"--init-lm-head shape {list(src_w.shape)} incompatible with hidden_size={cfg.hidden_size}"
+            )
         dst_init = model.lm_head.weight.detach().float().cpu().numpy()
-        v_dst = vocab.draft_vocab_size
         if str(init_lm_head).strip().lower() in ("embed", "tied"):
             aligned = dst_init.copy()
             nc = min(int(src_w.shape[0]), v_dst)
@@ -2013,7 +2201,17 @@ def finetune_dflash2(
                     aligned[dst_r] = src_w[int(tid)]
                     matched += 1
         else:
-            aligned, matched, _ = tdc._align_lm_head_weights(src_w, dst_init, None, vocab.draft_vocab_ids)
+            raise ValueError(
+                f"--init-lm-head {init_lm_head!r} has truncated shape {list(src_w.shape)} (<= V_draft={v_dst}) "
+                f"without `draft_vocab_ids`; refusing silent positional copy to prevent vocab misalignment."
+            )
+        if matched != v_dst and not allow_synthetic_lm_head:
+            raise ValueError(
+                f"--init-lm-head row alignment incomplete: matched {matched}/{v_dst} rows against tap_cache "
+                f"draft_vocab_ids (unmatched rows would remain frozen random noise!). "
+                f"Supply a complete teacher lm_head covering all draft_vocab_ids or pass --allow-synthetic-lm-head."
+            )
+        bound_lm_head_f32 = aligned
         lm_head_info = {
             **model.bind_frozen_lm_head(aligned, freeze=freeze_lm_head),
             "source": str(init_lm_head),
@@ -2028,15 +2226,27 @@ def finetune_dflash2(
             load_info["draft_head_vocab_ids"],
             vocab.draft_vocab_ids,
         )
+        if matched != total_r and not allow_synthetic_lm_head:
+            raise ValueError(
+                f"Pretrained .jane draft_head matched only {matched}/{total_r} rows of tap_cache draft_vocab_ids. "
+                f"Pass --init-lm-head <teacher_lm_head.npz> covering all draft_vocab_ids!"
+            )
+        bound_lm_head_f32 = aligned
         lm_head_info = {
             **model.bind_frozen_lm_head(aligned, freeze=freeze_lm_head),
             "source": "pretrained_jane_draft_head",
             "matched_rows": int(matched),
             "total_rows": int(total_r),
         }
-    else:
+    elif allow_synthetic_lm_head:
         model.lm_head.weight.requires_grad_(not freeze_lm_head)
         lm_head_info["frozen"] = bool(freeze_lm_head)
+    else:
+        raise ValueError(
+            "No teacher lm_head source provided (--init-lm-head missing and pretrained checkpoint has no draft_head). "
+            "Refusing to train against a frozen randomly-initialized lm_head! "
+            "Pass --init-lm-head <teacher_lm_head.npz> (or --allow-synthetic-lm-head for synthetic tests only)."
+        )
 
     # Strip large numpy arrays from load_info before JSON serialization
     load_info_clean = {k: v for k, v in load_info.items() if k not in ("draft_head_weight", "draft_head_vocab_ids")}
@@ -2070,14 +2280,21 @@ def finetune_dflash2(
         raise RuntimeError("No trainable parameters found in DFlash2Drafter!")
     optimizer = torch.optim.AdamW(param_groups, lr=base_lr, betas=(0.9, 0.95), eps=1e-8)
 
-    do_preload = _should_preload_gpu(preload_gpu, device_str, train_w, val_w, tap_pool_u16)
+    do_preload = _should_preload_gpu(
+        preload_gpu, device_str, train_w, val_w, tap_pool_u16, ctx_taps_len=ctx_taps_len
+    )
     gpu_train_ds = (
         _DFlash2GpuWindowDataset(train_w, device, tap_pool_u16=tap_pool_u16, ctx_taps_len=ctx_taps_len)
         if do_preload
         else None
     )
     gpu_val_ds = (
-        _DFlash2GpuWindowDataset(val_w, device, tap_pool_u16=tap_pool_u16, ctx_taps_len=ctx_taps_len)
+        _DFlash2GpuWindowDataset(
+            val_w,
+            device,
+            shared_tap_pool=(gpu_train_ds.tap_pool if gpu_train_ds is not None else None),
+            ctx_taps_len=ctx_taps_len,
+        )
         if do_preload
         else None
     )
@@ -2222,16 +2439,21 @@ def finetune_dflash2(
                 if out_ckpt is not None:
                     ckpt_p = Path(out_ckpt)
                     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
-                    torch.save(
-                        {
-                            "step": best_step,
-                            "cfg": asdict(cfg),
-                            "mode": mode,
-                            "state_dict": best_state,
-                            "val_emit": v_emit,
-                            "emp_B16": v_emp16,
-                        },
-                        ckpt_p,
+                    torch.save(best_state, ckpt_p)
+                    meta_p = ckpt_p.with_suffix(ckpt_p.suffix + ".meta.json")
+                    meta_p.write_text(
+                        json.dumps(
+                            {
+                                "step": best_step,
+                                "cfg": asdict(cfg),
+                                "mode": mode,
+                                "val_emit": v_emit,
+                                "emp_B16": v_emp16,
+                                "mask_source": embed_info.get("mask_source"),
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
                     )
             print(
                 f"  step {global_step:5d}/{total_steps} | lr={step_lr:.2e} train_loss={step_loss_accum:.4f} "
@@ -2248,6 +2470,7 @@ def finetune_dflash2(
     if out_hf_dir is not None:
         export_info["hf_export"] = export_dflash2_hf_dir(model, Path(out_hf_dir))
     if out_jane is not None:
+        explicit_dh_flags = any(x is not None for x in (target_exl3_ckpt, draft_head_48k, target_lm_head))
         if out_hf_dir is not None:
             pack_res = pack_dflash2_hf_to_jane(
                 Path(out_hf_dir),
@@ -2262,7 +2485,7 @@ def finetune_dflash2(
                 target_lm_head=target_lm_head,
                 draft_vocab_ids=draft_vocab_ids_path,
             )
-            export_info["jane_export"] = {"path": str(out_jane), "meta": pack_res.get("meta", {})}
+            jane_meta_out = pack_res.get("meta", {})
         else:
             with tempfile.TemporaryDirectory() as td:
                 tmp_hf = Path(td) / "hf_export"
@@ -2280,7 +2503,24 @@ def finetune_dflash2(
                     target_lm_head=target_lm_head,
                     draft_vocab_ids=draft_vocab_ids_path,
                 )
-                export_info["jane_export"] = {"path": str(out_jane), "meta": pack_res.get("meta", {})}
+                jane_meta_out = pack_res.get("meta", {})
+
+        dh_inject_info: dict[str, Any] = {"action": "explicit_packer_flags"}
+        if not explicit_dh_flags:
+            dh_inject_info = _inject_draft_head_into_jane(
+                Path(out_jane),
+                preserve_from_jane=(Path(pretrained_jane) if pretrained_jane is not None else None),
+                lm_head_f32=(bound_lm_head_f32 if (cfg.family in ("flash_next", "nano") and init_lm_head is not None) else None),
+                draft_vocab_ids=(vocab.draft_vocab_ids if (cfg.family in ("flash_next", "nano") and init_lm_head is not None) else None),
+                device_str=device_str,
+            )
+            if "meta" in dh_inject_info:
+                jane_meta_out = dh_inject_info.pop("meta")
+        export_info["jane_export"] = {
+            "path": str(out_jane),
+            "meta": jane_meta_out,
+            "draft_head": dh_inject_info,
+        }
 
     best_emit, best_emp_b16, best_vloss = _extract_val_scores(best_val_report)
     summary = {
@@ -2635,6 +2875,8 @@ def run_self_test() -> None:
                 out_jane=out_jane,
                 eval_json=eval_p,
                 pack_quant="nvfp4",
+                allow_synthetic_mask_embed=True,
+                allow_synthetic_lm_head=True,
                 cfg_override=cfg,
                 synthetic_windows=fixture,
             )
@@ -2648,12 +2890,12 @@ def run_self_test() -> None:
             # Reload from BOTH exported HF dir and packed NVFP4 `.jane`, compare logits!
             m_hf = DFlash2Drafter(cfg, embed_vocab_size=64, lm_head_vocab_size=64)
             load_pretrained_hf_into_dflash2(m_hf, out_hf)
-            m_hf.bind_frozen_embeddings(embed_u16, vocab=vocab)
+            m_hf.bind_frozen_embeddings(embed_u16, vocab=vocab, allow_synthetic_mask_embed=True)
             m_hf.bind_frozen_lm_head(lm_head_f32, freeze=True)
 
             m_jane = DFlash2Drafter(cfg, embed_vocab_size=64, lm_head_vocab_size=64)
             load_pretrained_jane_into_dflash2(m_jane, out_jane)
-            m_jane.bind_frozen_embeddings(embed_u16, vocab=vocab)
+            m_jane.bind_frozen_embeddings(embed_u16, vocab=vocab, allow_synthetic_mask_embed=True)
             m_jane.bind_frozen_lm_head(lm_head_f32, freeze=True)
 
             # Verify per-projection NVFP4 weight fidelity (>0.99) including split qkv & gate_up
@@ -2690,7 +2932,7 @@ def run_self_test() -> None:
                 pack_dflash2_hf_to_jane(out_hf, out_jane_bf16, fam, quant="bf16", device_str="cpu")
                 m_bf16 = DFlash2Drafter(cfg, embed_vocab_size=64, lm_head_vocab_size=64)
                 load_pretrained_jane_into_dflash2(m_bf16, out_jane_bf16)
-                m_bf16.bind_frozen_embeddings(embed_u16, vocab=vocab)
+                m_bf16.bind_frozen_embeddings(embed_u16, vocab=vocab, allow_synthetic_mask_embed=True)
                 m_bf16.bind_frozen_lm_head(lm_head_f32, freeze=True)
                 m_bf16.eval()
                 with torch.no_grad():
@@ -2702,7 +2944,7 @@ def run_self_test() -> None:
             if mode == "lora":
                 m_lora = DFlash2Drafter(cfg, embed_vocab_size=64, lm_head_vocab_size=64)
                 load_pretrained_hf_into_dflash2(m_lora, out_hf)
-                m_lora.bind_frozen_embeddings(embed_u16, vocab=vocab)
+                m_lora.bind_frozen_embeddings(embed_u16, vocab=vocab, allow_synthetic_mask_embed=True)
                 m_lora.bind_frozen_lm_head(lm_head_f32, freeze=True)
                 apply_lora_to_dflash2(m_lora, rank=8, alpha=16.0)
                 with torch.no_grad():
@@ -2749,7 +2991,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tap-cache", type=Path, default=None, help="Verified Stage-1 [5 x H] BF16 tap cache dir or manifest.json")
     ap.add_argument("--init-lm-head", type=str, default=None, help="Frozen teacher lm_head (.npz, .npy, .jane, or 'embed')")
     ap.add_argument("--unfreeze-lm-head", action="store_true", help="Allow training lm_head (default: 100% frozen)")
-    ap.add_argument("--mask-embed", type=Path, default=None, help="Optional [H] BF16/FP32 .npy/.npz mask token embedding")
+    ap.add_argument("--mask-embed", type=Path, default=None, help="Path to [H] BF16/FP32 .npz/.npy mask token embedding (keys: mask_embed_bf16 / embed_bf16)")
+    ap.add_argument("--allow-synthetic-mask-embed", action="store_true", help="Allow zero fallback when mask_token_id is absent from tap_cache (synthetic tests only)")
+    ap.add_argument("--allow-synthetic-lm-head", action="store_true", help="Allow partial/random lm_head initialization (synthetic tests only)")
     ap.add_argument("--tap-mode", type=str, default=None, help="Override tap_mode for tap cache verification (e.g. next_reader, hc_mean, layer_out)")
     ap.add_argument("--tap-layers", type=str, default="", help="Optional comma-separated override for target_layer_ids (e.g. 0,10,19,29,39)")
     ap.add_argument("--ctx-taps-len", type=int, default=0, help="Optional multi-step causal context tap prefix length (0 = single anchor tap)")
@@ -2901,6 +3145,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         preload_gpu=args.preload_gpu,
         grad_checkpoint=gc_arg,
         max_records=args.max_records,
+        allow_synthetic_mask_embed=args.allow_synthetic_mask_embed,
+        allow_synthetic_lm_head=args.allow_synthetic_lm_head,
     )
     return 0
 

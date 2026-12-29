@@ -94,7 +94,7 @@ def _parse_nemochonk_dflash2_config(
 
     block_size = int(dc.get("block_size", 16))
     mask_token_id = int(dc.get("mask_token_id", 999))
-    tap_mode = str(dc.get("tap_mode", "block_readout"))
+    tap_mode = str(dc.get("tap_mode", "next_reader"))
     raw_taps = dc.get("target_layer_ids")
     if isinstance(raw_taps, list) and len(raw_taps) > 0:
         target_layer_ids = [int(x) for x in raw_taps]
@@ -178,7 +178,7 @@ def _load_vocab_ids_from_path(path: Path, vocab_size: int) -> np.ndarray:
         finally:
             sh.close()
     if suf == ".npy":
-        return _validate_vocab_ids(np.load(path), vocab_size, str(path))
+        return _validate_vocab_ids(np.load(path, allow_pickle=False), vocab_size, str(path))
     if suf == ".json":
         obj = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(obj, dict):

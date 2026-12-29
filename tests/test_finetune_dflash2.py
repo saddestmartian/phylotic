@@ -81,7 +81,8 @@ def _build_real_tap_cache_on_disk(
     n_per_domain: int = 3,
     n_steps: int = 18,
     stride: int = 3,
-) -> tuple[Path, Path, Path, tdc.VocabTable, np.ndarray]:
+    eagle3_ctx_len: int = 0,
+) -> tuple[Path, Path, Path, Path, tdc.VocabTable, np.ndarray]:
     """Create realistic trace JSONL, verified BF16 Stage-1 tap cache, and teacher `lm_head.npz`."""
     rng = np.random.default_rng(20261229)
     trace_path = tdc.generate_synthetic_traces_jsonl(
@@ -131,6 +132,7 @@ def _build_real_tap_cache_on_disk(
         "tap_mode": cfg.tap_mode,
         "tap_payload": "both",
         "window_stride": stride,
+        "eagle3_ctx_len": int(eagle3_ctx_len),
         "k_steps": k_steps,
         "total_windows": len(windows),
         "embed_tokens_file": emb_path.name,
@@ -154,7 +156,10 @@ def _build_real_tap_cache_on_disk(
         lm_head_bf16=tdc.f32_to_bf16_u16(lm_head_f32),
         draft_vocab_ids=vocab.draft_vocab_ids,
     )
-    return trace_path, cache_dir, lm_head_path, vocab, lm_head_f32
+    mask_emb_f32 = rng.standard_normal((H,)).astype(np.float32) * 0.1
+    mask_embed_path = root / "mask_embed_bf16.npz"
+    np.savez(mask_embed_path, mask_embed_bf16=tdc.f32_to_bf16_u16(mask_emb_f32))
+    return trace_path, cache_dir, lm_head_path, mask_embed_path, vocab, lm_head_f32
 
 
 class TestFinetuneDFlash2(unittest.TestCase):
@@ -329,13 +334,13 @@ class TestFinetuneDFlash2(unittest.TestCase):
         self.assertEqual(by_name["decay"]["weight_decay"], 0.05)
         self.assertEqual(by_name["no_decay"]["weight_decay"], 0.0)
 
-        # Every 1D parameter (norms, biases, scalars) MUST live in no_decay
+        # Every 1D parameter (norms, biases, scalars) AND `base_kernel` MUST live in no_decay
         no_decay_ids = {id(p) for p in by_name["no_decay"]["params"]}
         for nm, p in m.named_parameters():
             if not p.requires_grad:
                 continue
-            if p.ndim < 2 or "norm" in nm.lower():
-                self.assertIn(id(p), no_decay_ids, f"1D/norm param {nm} erroneously placed in weight_decay group!")
+            if p.ndim < 2 or "norm" in nm.lower() or nm.lower().endswith("base_kernel"):
+                self.assertIn(id(p), no_decay_ids, f"1D/norm/base_kernel param {nm} erroneously placed in weight_decay group!")
 
         # Run 1 optimizer step and verify embed_tokens + lm_head changed by exact 0.0
         emb_before = m.embed_tokens.weight.detach().clone()
@@ -546,8 +551,8 @@ class TestFinetuneDFlash2(unittest.TestCase):
             pre_jane = td_p / "pre_nano.jane"
             ftd.pack_dflash2_hf_to_jane(pre_hf, pre_jane, "nano", quant="nvfp4", device_str="cpu")
 
-            trace_path, cache_dir, lm_head_path, _, _ = _build_real_tap_cache_on_disk(
-                td_p, cfg, draft_vocab_size=48, n_per_domain=3, n_steps=18, stride=3
+            trace_path, cache_dir, lm_head_path, mask_embed_path, _, _ = _build_real_tap_cache_on_disk(
+                td_p, cfg, draft_vocab_size=48, n_per_domain=3, n_steps=18, stride=3, eagle3_ctx_len=2
             )
 
             out_hf = td_p / "ft_hf"
@@ -563,6 +568,7 @@ class TestFinetuneDFlash2(unittest.TestCase):
                 tap_cache=cache_dir,
                 init_lm_head=lm_head_path,
                 freeze_lm_head=True,
+                mask_embed_path=mask_embed_path,
                 tap_mode_override="next_reader",
                 lora_rank=8,
                 lora_alpha=16.0,
@@ -583,18 +589,28 @@ class TestFinetuneDFlash2(unittest.TestCase):
                 pack_quant="nvfp4",
             )
             self.assertEqual(res["config"]["tap_mode"], "next_reader")
+            self.assertEqual(res["embeddings"]["mask_source"], "explicit_mask_embed")
             self.assertTrue(res["embeddings"]["frozen"])
             self.assertTrue(res["lm_head"]["frozen"])
             self.assertEqual(res["lm_head"]["matched_rows"], 48)
             self.assertTrue(out_hf.is_dir() and out_jane.is_file() and out_ckpt.is_file() and eval_json.is_file())
+            # L-4: Pure-tensor checkpoint safe with weights_only=True + sidecar meta.json
+            loaded_sd = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+            self.assertIsInstance(loaded_sd, dict)
+            self.assertTrue(out_ckpt.with_suffix(".pt.meta.json").is_file())
             ev = json.loads(eval_json.read_text(encoding="utf-8"))
             self.assertIn("overall", ev["best_val"]["report"])
             self.assertIn("by_domain", ev["best_val"]["report"])
             self.assertIn("emp_B16", ev["best_val"])
             self.assertIn("val_emit", ev["best_val"])
-            meta_out, _ = tdc.parse_jane_container(out_jane)
+            meta_out, entries_out = tdc.parse_jane_container(out_jane)
             self.assertEqual(meta_out["arch_family"], "nemochonk_dflash2")
             self.assertEqual(meta_out["tap_mode"], "next_reader")
+            # H-2: Auto-packed NVFP4 draft_head from --init-lm-head when pretrained_jane had none
+            self.assertTrue(meta_out["has_draft_head"])
+            self.assertEqual(meta_out["draft_head_vocab_size"], 48)
+            for k in ("draft_head.q4", "draft_head.s1", "draft_head.s2", "draft_head.vocab_ids"):
+                self.assertIn(k, entries_out)
 
     def test_07_candidate_selector_walk_and_aux_loss(self) -> None:
         if not _HAS_TORCH:
@@ -812,6 +828,216 @@ class TestFinetuneDFlash2(unittest.TestCase):
                 self.assertEqual(vids.size, int(meta["draft_head_vocab_size"]))
                 self.assertGreaterEqual(int(vids.min()), 0)
                 self.assertLess(int(vids.max()), cfg.vocab_size)
+
+    def test_10_fail_closed_guards_shared_pool_and_verbatim_draft_head(self) -> None:
+        """Regression suite for Two-Axis Pro Review (#219 + #220): H-1..H-4, M-1..M-3, #220 #5."""
+        if not _HAS_TORCH:
+            self.skipTest("PyTorch not installed")
+        import pack_nemochonk_dflash2 as pne_d2
+
+        # #220 #5: pack_nemochonk_dflash2 default tap_mode == "next_reader"
+        with tempfile.TemporaryDirectory() as td0:
+            p0 = Path(td0)
+            (p0 / "config.json").write_text(json.dumps({"dflash_config": {}}), encoding="utf-8")
+            parsed_cfg = pne_d2._parse_nemochonk_dflash2_config(
+                p0, 5, 3072, 12288, 262144, 24, 8, 128, 5, 4, 192, 256
+            )
+            self.assertEqual(parsed_cfg["tap_mode"], "next_reader")
+
+        cfg = ftd.DFlash2Config.from_preset(
+            "flash_next",
+            n_layers=2,
+            hidden_size=64,
+            intermediate_size=128,
+            vocab_size=96,
+            q_heads=4,
+            kv_heads=2,
+            head_dim=32,
+            block_size=5,
+            mask_token_id=90,
+            conv_kernel_size=2,
+            conv_group_size=16,
+            selector_rank=16,
+            selector_top_k=8,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            trace_path, cache_dir, lm_head_path, mask_embed_path, vocab, lm_f32 = _build_real_tap_cache_on_disk(
+                td_p, cfg, draft_vocab_size=48, n_per_domain=3, n_steps=18, stride=4, eagle3_ctx_len=0
+            )
+
+            # Build a pretrained .jane that already carries a canonical NVFP4 draft_head
+            m_init = ftd.DFlash2Drafter(cfg, embed_vocab_size=96, lm_head_vocab_size=96)
+            pre_hf = td_p / "pre_hf"
+            ftd.export_dflash2_hf_dir(m_init, pre_hf)
+            pre_jane = td_p / "pre_fn.jane"
+            ftd.pack_dflash2_hf_to_jane(pre_hf, pre_jane, "flash_next", quant="nvfp4", device_str="cpu")
+            ftd._inject_draft_head_into_jane(
+                pre_jane, lm_head_f32=lm_f32, draft_vocab_ids=vocab.draft_vocab_ids, device_str="cpu"
+            )
+            _, pre_entries = tdc.parse_jane_container(pre_jane)
+            pre_raw = pre_jane.read_bytes()
+            pre_dh_bytes = {
+                k: pre_raw[pre_entries[k]["offset"] : pre_entries[k]["offset"] + pre_entries[k]["nbytes"]]
+                for k in ftd._DRAFT_HEAD_KEYS
+            }
+
+            # H-1: Missing mask_token_id without --mask-embed MUST fail closed
+            with self.assertRaisesRegex(ValueError, "mask_token_id"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_jane,
+                    traces=[trace_path],
+                    tap_cache=cache_dir,
+                    init_lm_head=lm_head_path,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # H-1: Also verify `embed_bf16` key in --mask-embed works cleanly
+            alt_mask = td_p / "alt_mask.npz"
+            np.savez(alt_mask, embed_bf16=tdc.f32_to_bf16_u16(np.ones((1, 64), dtype=np.float32) * 0.25))
+            loaded_m = ftd._load_mask_embed_file_f32(alt_mask, hidden_size=64)
+            self.assertEqual(loaded_m.shape, (64,))
+            self.assertTrue(np.allclose(loaded_m, 0.25, atol=1e-2))
+
+            # H-4: Sparse tap_cache (stride=4, eagle3_ctx_len=0) + ctx_taps_len=2 MUST fail closed
+            with self.assertRaisesRegex(ValueError, "Sparse tap_cache RoPE guard"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_jane,
+                    traces=[trace_path],
+                    tap_cache=cache_dir,
+                    init_lm_head=lm_head_path,
+                    mask_embed_path=mask_embed_path,
+                    ctx_taps_len=2,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # H-3: Missing --init-lm-head when pretrained has no draft_head MUST fail closed
+            pre_no_dh = td_p / "pre_fn_no_dh.jane"
+            ftd.pack_dflash2_hf_to_jane(pre_hf, pre_no_dh, "flash_next", quant="nvfp4", device_str="cpu")
+            with self.assertRaisesRegex(ValueError, "No teacher lm_head source provided"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_no_dh,
+                    traces=[trace_path],
+                    tap_cache=cache_dir,
+                    mask_embed_path=mask_embed_path,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # H-3: Truncated lm_head without draft_vocab_ids MUST fail closed
+            bad_lm_no_ids = td_p / "bad_lm_no_ids.npz"
+            np.savez(bad_lm_no_ids, lm_head_bf16=tdc.f32_to_bf16_u16(lm_f32))
+            with self.assertRaisesRegex(ValueError, "without `draft_vocab_ids`"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_no_dh,
+                    traces=[trace_path],
+                    tap_cache=cache_dir,
+                    init_lm_head=bad_lm_no_ids,
+                    mask_embed_path=mask_embed_path,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # H-3: Partial row alignment (matched < total) MUST fail closed
+            bad_lm_partial = td_p / "bad_lm_partial.npz"
+            np.savez(
+                bad_lm_partial,
+                lm_head_bf16=tdc.f32_to_bf16_u16(lm_f32[:24]),
+                draft_vocab_ids=vocab.draft_vocab_ids[:24],
+            )
+            with self.assertRaisesRegex(ValueError, "row alignment incomplete"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_no_dh,
+                    traces=[trace_path],
+                    tap_cache=cache_dir,
+                    init_lm_head=bad_lm_partial,
+                    mask_embed_path=mask_embed_path,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # M-3: Mismatched trace fingerprint MUST fail closed
+            other_trace = tdc.generate_synthetic_traces_jsonl(td_p / "other_traces.jsonl", n_per_domain=2, n_steps=16)
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                ftd.finetune_dflash2(
+                    family="flash_next",
+                    mode="lora",
+                    pretrained_jane=pre_jane,
+                    traces=[other_trace],
+                    tap_cache=cache_dir,
+                    init_lm_head=lm_head_path,
+                    mask_embed_path=mask_embed_path,
+                    max_steps=2,
+                    batch_size=4,
+                    device_arg="cpu",
+                    preload_gpu="off",
+                )
+
+            # H-2: Verbatim draft_head preservation from --pretrained-jane into --out-jane (0-bit exact!)
+            out_jane = td_p / "ft_fn_preserved.jane"
+            res = ftd.finetune_dflash2(
+                family="flash_next",
+                mode="lora",
+                pretrained_jane=pre_jane,
+                traces=[trace_path],
+                tap_cache=cache_dir,
+                init_lm_head=lm_head_path,
+                mask_embed_path=mask_embed_path,
+                max_steps=4,
+                batch_size=4,
+                eval_every=4,
+                device_arg="cpu",
+                preload_gpu="off",
+                out_jane=out_jane,
+            )
+            self.assertEqual(
+                res["exports"]["jane_export"]["draft_head"]["action"],
+                "preserved_verbatim_from_pretrained_jane",
+            )
+            out_meta, out_entries = tdc.parse_jane_container(out_jane)
+            out_raw = out_jane.read_bytes()
+            self.assertTrue(out_meta["has_draft_head"])
+            self.assertEqual(out_meta["draft_head_vocab_size"], 48)
+            for k in ftd._DRAFT_HEAD_KEYS:
+                got_b = out_raw[out_entries[k]["offset"] : out_entries[k]["offset"] + out_entries[k]["nbytes"]]
+                self.assertEqual(got_b, pre_dh_bytes[k], f"draft_head tensor {k} was not preserved byte-for-byte!")
+
+            # M-1: Shared tap_pool aliasing in _DFlash2GpuWindowDataset (zero duplicate tap_pool & zero duplicate anchor_taps)
+            _, _, tap_map = tdc.load_tap_cache(cache_dir, expected_hidden_size=64, expected_n_taps=5)
+            recs = tdc.load_trace_records([trace_path])
+            ws = tdc.build_trace_windows(recs, vocab, k_steps=cfg.k_pred, stride=4)
+            tdc.attach_tap_cache_to_windows(ws, tap_map)
+            pidx = tdc.attach_prefix_taps_to_windows(ws, tap_map, 2)
+            ds_tr = ftd._DFlash2GpuWindowDataset(ws[:8], torch.device("cpu"), tap_pool_u16=pidx.tap_pool_u16, ctx_taps_len=2)
+            ds_va = ftd._DFlash2GpuWindowDataset(ws[8:12], torch.device("cpu"), shared_tap_pool=ds_tr.tap_pool, ctx_taps_len=2)
+            self.assertIs(ds_va.tap_pool, ds_tr.tap_pool)
+            self.assertIsNone(ds_tr.anchor_taps)
+            self.assertIsNone(ds_va.anchor_taps)
+            gathered = ds_va.gather(torch.tensor([0, 1], dtype=torch.long))
+            self.assertEqual(tuple(gathered["anchor_taps"].shape), (2, 5, 64))
+            self.assertEqual(tuple(gathered["prefix_taps"].shape), (2, 2, 5, 64))
 
 
 if __name__ == "__main__":
