@@ -133,22 +133,22 @@ phylotic bench --tier quick --concurrency 8 # + c=8 continuous batching aggregat
 
 Every `phylotic-server` instance serves a **zero-dependency embedded real-time dashboard** at `http://127.0.0.1:<port>/` (raw JSON at `GET /v1/telemetry`), polled concurrently on dedicated socket threads while GPU inference runs at full speed.
 
-### Embedded Telemetry Blueprint & Flagship Performance Visuals
+### v3 Architecture, Long-Context Scaling & Batching Showcase
 <p align="center">
-  <img src="docs/assets/promo/promo_01_telemetry_blueprint.png" alt="Phylotic v3 Localhost Telemetry Cockpit Blueprint on Single RTX 5090" width="96%" />
+  <img src="docs/assets/promo/promo_01_v3_architecture.jpg" alt="Phylotic v3 Blackwell sm_120a Architecture Blueprint on Single RTX 5090" width="96%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/promo/promo_02_social_launch_1953.png" alt="Phylotic v3 4-Model Flagship Performance Overview on Single RTX 5090" width="48%" />
+  <img src="docs/assets/promo/promo_02_v3_longctx_prefill.jpg" alt="Phylotic v3 Long-Context Scaling (1K to 2.09M) and Cold Prefill on Single RTX 5090" width="48%" />
   &nbsp;
-  <img src="docs/assets/promo/promo_03_agentic_split_70k.png" alt="Phylotic v3 Multi-Turn Agentic Coding Split Telemetry on Single RTX 5090" width="48%" />
+  <img src="docs/assets/promo/promo_03_v3_batch_quality.jpg" alt="Phylotic v3 Continuous Batching (c=2..64) and 154-Item Quality Ledger on Single RTX 5090" width="48%" />
 </p>
 
 - **Live Model & KV-Mode Switcher (`/v1/admin/switch-model`):** Hot-swap between cataloged models, optional pluggable vision sections, and unified 4/4 KV storage modes (`auto`, `bf16`, `fp16`, `k8v8`, `nvfp4`, `k6v4`, `k4v4`, `defect`) directly from the cockpit header with request draining, clean VRAM release, and automatic `<80 ms` IOCP/DMA `--kv-cache-dir` flush/restore (`400 MiB` NVMe→GPU in `78.39 ms` / `4.98 GB/s`, `0.0 MiB` per-switch leak).
 - **One-Click Claims, Batch Burst (`4×`), Fast Benchmark & Share Perf:** Reset rolling medians without unloading weights, test single-stream depth (`1K → 256K`), warm prefix TTFT (`2×`), `Batch Burst (4×)` continuous batching aggregate throughput, run the standardized ~10–15 s Fast Benchmark, and export a branded **`1200×630` PNG performance card**.
 - **Drop-In Multimodal & Agentic API Server:** Full native OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/tokenize`, `image_url` base64 data URIs, `response_format` `TVD=0` `json_schema`/`json_object` FSM, `max_tokens`/`max_completion_tokens`, and fast multi-token speculative `logprobs`/`top_logprobs` `0..20` in both streaming SSE and non-streaming modes) and Anthropic (`/v1/messages`, `image` base64 content blocks, streaming SSE + `tools`/`tool_calls`/`tool_use`/`tool_result`) compatibility with `P5` streaming tokenization overlap for Claude Code, OpenCode, Cursor, Continue, and custom harnesses.
 
-*(All high-resolution promotional & architecture visuals live in [`docs/assets/promo/`](docs/assets/promo): [`promo_01_telemetry_blueprint.png`](docs/assets/promo/promo_01_telemetry_blueprint.png), [`promo_02_social_launch_1953.png`](docs/assets/promo/promo_02_social_launch_1953.png), and [`promo_03_agentic_split_70k.png`](docs/assets/promo/promo_03_agentic_split_70k.png).)*
+*(High-resolution v3 architecture & benchmark visuals live in [`docs/assets/promo/`](docs/assets/promo): [`promo_01_v3_architecture.jpg`](docs/assets/promo/promo_01_v3_architecture.jpg), [`promo_02_v3_longctx_prefill.jpg`](docs/assets/promo/promo_02_v3_longctx_prefill.jpg), and [`promo_03_v3_batch_quality.jpg`](docs/assets/promo/promo_03_v3_batch_quality.jpg).)*
 
 ---
 
