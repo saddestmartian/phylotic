@@ -49,6 +49,7 @@ int cudaDeviceSynchronize(void);
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -252,9 +253,11 @@ bool resolve_confined_vision_section_path(
 
 bool parse_strict_int(const char* raw, int& out) noexcept {
     if (!raw || *raw == '\0') return false;
+    if (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') return false;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (end == raw || *end != '\0') return false;
+    if (errno == ERANGE || end == raw || *end != '\0') return false;
     if (v < -2147483647L || v > 2147483647L) return false;
     out = static_cast<int>(v);
     return true;

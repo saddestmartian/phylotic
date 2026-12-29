@@ -884,13 +884,18 @@ __global__ void moe_deterministic_reduce_kernel(
 ) {
     const int t = blockIdx.x;
     if (t >= T) return;
+    const int32_t* __restrict__ sm_t = tok_slot_map + t * K;
+    __nv_bfloat16* __restrict__ y_t  = Y + static_cast<size_t>(t) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float acc = 0.0f;
+        #pragma unroll 1
         for (int k = 0; k < K; ++k) {
-            int slot = tok_slot_map[t * K + k];
-            acc += __bfloat162float(OutSlots[static_cast<size_t>(slot) * H + i]);
+            const int slot = sm_t[k];
+            if (slot >= 0) {
+                acc += __bfloat162float(OutSlots[static_cast<size_t>(slot) * H + i]);
+            }
         }
-        Y[static_cast<size_t>(t) * H + i] = __float2bfloat16(acc);
+        y_t[i] = __float2bfloat16(acc);
     }
 }
 
@@ -960,6 +965,7 @@ __global__ void moe_reduce_shared_hc_wb_baseline_kernel(
         const int i = vi * 8;
         float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int k = 0; k < K; ++k) {
+            if (slots[k] < 0) continue;
             const uint4 raw = *reinterpret_cast<const uint4*>(OutSlots + static_cast<size_t>(slots[k]) * H + i);
             const auto* bv = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f0 = __bfloat1622float2(bv[0]);

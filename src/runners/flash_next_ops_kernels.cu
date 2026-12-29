@@ -7,6 +7,7 @@
 #include "optc/container.hpp"
 #include "optc/nemochonk_fast_loader.hpp"
 #include "optc/ple_store.hpp"
+#include "optc/tier_c_codesign.hpp"
 
 #include "flash_next_ops.cuh"
 #include "nemochonk_ops.cuh"
@@ -48,6 +49,31 @@ static_assert(sizeof(HcWeightViewPod) == sizeof(kernels::flash_next::HcWeightVie
 static_assert(alignof(HcWeightViewPod) == alignof(kernels::flash_next::HcWeightView),
               "HcWeightViewPod align mismatch");
 static_assert(offsetof(HcWeightViewPod, q8) == offsetof(kernels::flash_next::HcWeightView, q8));
+
+// B8-0 ABI parity: verify fn_launch & kernels::flash_next pods match tier_c_codesign.hpp
+static_assert(sizeof(MoeRouterPrunePod) == sizeof(optc::tier_c::MoeRouterPruneConfig),
+              "fn_launch::MoeRouterPrunePod size mismatch vs tier_c::MoeRouterPruneConfig");
+static_assert(offsetof(MoeRouterPrunePod, topp)      == offsetof(optc::tier_c::MoeRouterPruneConfig, topp));
+static_assert(offsetof(MoeRouterPrunePod, min_rel_w) == offsetof(optc::tier_c::MoeRouterPruneConfig, min_rel_w));
+static_assert(offsetof(MoeRouterPrunePod, min_k)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_k));
+static_assert(offsetof(MoeRouterPrunePod, min_t)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_t));
+
+static_assert(sizeof(kernels::flash_next::MoeRouterPrunePod) == sizeof(optc::tier_c::MoeRouterPruneConfig),
+              "kernels::flash_next::MoeRouterPrunePod size mismatch vs tier_c::MoeRouterPruneConfig");
+static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, topp)      == offsetof(optc::tier_c::MoeRouterPruneConfig, topp));
+static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_rel_w) == offsetof(optc::tier_c::MoeRouterPruneConfig, min_rel_w));
+static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_k)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_k));
+static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_t)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_t));
+
+static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(optc::tier_c::StickyRouterAccum),
+              "fn_launch::Exl3StickyRouterAccumPod size mismatch vs tier_c::StickyRouterAccum");
+static_assert(offsetof(Exl3StickyRouterAccumPod, sample_count)       == offsetof(optc::tier_c::StickyRouterAccum, sample_count));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_tokens)         == offsetof(optc::tier_c::StickyRouterAccum, sum_tokens));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_unique_experts) == offsetof(optc::tier_c::StickyRouterAccum, sum_unique_experts));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_active_slots)   == offsetof(optc::tier_c::StickyRouterAccum, sum_active_slots));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_nominal_slots)  == offsetof(optc::tier_c::StickyRouterAccum, sum_nominal_slots));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_jaccard)        == offsetof(optc::tier_c::StickyRouterAccum, sum_jaccard));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_hbm_ratio)      == offsetof(optc::tier_c::StickyRouterAccum, sum_hbm_ratio));
 static_assert(offsetof(HcWeightViewPod, sc) == offsetof(kernels::flash_next::HcWeightView, sc));
 static_assert(offsetof(HcWeightViewPod, f16) == offsetof(kernels::flash_next::HcWeightView, f16));
 static_assert(offsetof(HcWeightViewPod, bf16) == offsetof(kernels::flash_next::HcWeightView, bf16));
@@ -2483,13 +2509,13 @@ cudaError_t router_topk_csr(
                 dim3(g_topk), dim3(256), 0, stream,
                 nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,
                 logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
-                T, E, top_k, 1.0f, nm_p);
+                T, E, top_k, 1.0f, d_active_T, nm_p);
         } else {
             nemo_launch_pdl(
                 dim3(g_topk), dim3(256), 0, stream,
                 nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, false>,
                 logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
-                T, E, top_k, 1.0f, nm_p);
+                T, E, top_k, 1.0f, d_active_T, nm_p);
         }
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,

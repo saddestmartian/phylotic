@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -233,6 +234,13 @@ struct DFlash2TreeDedcParamsPod {
     float   c0_ms        = 0.0f;
     float   slope_ms     = 0.0f;
     float   margin_scale = 1.02f;
+
+    inline bool active_for(int B_verify) const noexcept {
+        return (min_nodes > 0) && (min_nodes < B_verify) &&
+               std::isfinite(c0_ms) && (c0_ms > 0.0f) &&
+               std::isfinite(slope_ms) && (slope_ms > 0.0f) &&
+               std::isfinite(margin_scale) && (margin_scale >= 0.0f);
+    }
 };
 
 struct MoeRouterPrunePod {

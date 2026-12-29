@@ -8421,7 +8421,10 @@ struct DFlash2TreeDedcParams {
     float   margin_scale = 1.02f; // 1 + relative hurdle (prevents adding flat-EV tail nodes)
 
     __host__ __device__ inline bool active_for(int B_verify) const noexcept {
-        return (min_nodes > 0) && (min_nodes < B_verify) && (c0_ms > 0.0f) && (slope_ms > 0.0f);
+        return (min_nodes > 0) && (min_nodes < B_verify) &&
+               isfinite(c0_ms) && (c0_ms > 0.0f) &&
+               isfinite(slope_ms) && (slope_ms > 0.0f) &&
+               isfinite(margin_scale) && (margin_scale >= 0.0f);
     }
 };
 
@@ -8721,8 +8724,7 @@ void dflash2_candidate_selector_tree_kernel(
                 }
                 if constexpr (DEDC_EN) {
                     const float p_cand = __expf(win_lp);
-                    if (dedc.min_nodes > 0 && cur_n >= dedc.min_nodes &&
-                        dedc.c0_ms > 0.0f && dedc.slope_ms > 0.0f) {
+                    if (dedc.active_for(B_eff) && cur_n >= dedc.min_nodes) {
                         const float cur_cost  = fmaf(dedc.slope_ms, static_cast<float>(cur_n), dedc.c0_ms);
                         const float next_cost = cur_cost + dedc.slope_ms;
                         const float cur_rate  = cur_exp_emit / cur_cost;
@@ -8825,7 +8827,9 @@ void dflash2_candidate_selector_tree_kernel(
             out_plan->conv_tap[i][0]   = -1;
             out_plan->conv_tap[i][1]   = -2;
             out_plan->conv_tap[i][2]   = -3;
-            if (out_block_toks != nullptr && i < B_eff) out_block_toks[i] = sh_node_tok[0];
+            if constexpr (DEDC_EN) {
+                if (out_block_toks != nullptr && i < B_eff) out_block_toks[i] = sh_node_tok[0];
+            }
         }
 
         // CSR child adjacency (`child_offsets[0..sz]`, `children[0..sz-2]`) + fork slot assignment

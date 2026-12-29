@@ -43,6 +43,7 @@
 #include "optc/radix_prefix_pool.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
+#include "optc/tier_c_codesign.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
@@ -690,26 +691,35 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
 inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(int B_verify) noexcept {
     nemo_launch::DFlash2TreeDedcParamsPod p{};
     if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
-    int min_nodes = 3;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MIN_NODES"); v && *v) {
-        min_nodes = std::atoi(v);
+    int32_t min_nodes = 3;
+    {
+        int32_t parsed = 0;
+        if (optc::tier_c::detail::parse_env_int32_strict("OPTC_DFLASH_TREE_DEDC_MIN_NODES", parsed)) {
+            min_nodes = parsed;
+        }
     }
     if (min_nodes < 2) min_nodes = 2;
     if (min_nodes > B_verify) min_nodes = B_verify;
     float c0_ms = 2.1f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_C0_MS"); v && *v) {
-        const float parsed = static_cast<float>(std::atof(v));
-        if (std::isfinite(parsed) && parsed > 0.0f) c0_ms = parsed;
+    {
+        float parsed = 0.0f;
+        if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_C0_MS", parsed) && parsed > 0.0f) {
+            c0_ms = parsed;
+        }
     }
     float slope_ms = 0.24f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_SLOPE_MS"); v && *v) {
-        const float parsed = static_cast<float>(std::atof(v));
-        if (std::isfinite(parsed) && parsed > 0.0f) slope_ms = parsed;
+    {
+        float parsed = 0.0f;
+        if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_SLOPE_MS", parsed) && parsed > 0.0f) {
+            slope_ms = parsed;
+        }
     }
     float margin = 0.02f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MARGIN"); v && *v) {
-        const float parsed = static_cast<float>(std::atof(v));
-        if (std::isfinite(parsed) && parsed >= 0.0f) margin = parsed;
+    {
+        float parsed = 0.0f;
+        if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_MARGIN", parsed) && parsed >= 0.0f) {
+            margin = parsed;
+        }
     }
     p.min_nodes    = min_nodes;
     p.c0_ms        = c0_ms;
@@ -718,24 +728,29 @@ inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(i
     return p;
 }
 
+inline bool optc_nemo_tree_geom_can_short(int S, int B_verify, int max_depth, int max_fanout) noexcept {
+    const int B_eff = (B_verify < 1) ? 1 : ((B_verify > 32) ? 32 : B_verify);
+    int D_eff = (max_depth > 0 && max_depth < S) ? max_depth : S;
+    if (D_eff > B_eff - 1) D_eff = B_eff - 1;
+    if (D_eff < 0) D_eff = 0;
+    int W_eff = (max_fanout > 0) ? max_fanout : 6;
+    if (W_eff > 8) W_eff = 8;
+    int64_t cap = 1;
+    int64_t lvl = 1;
+    for (int d = 0; d < D_eff && cap < B_eff; ++d) {
+        lvl *= W_eff;
+        cap += lvl;
+    }
+    return cap < B_eff;
+}
+
 inline nemo_launch::MoeRouterPrunePod optc_nemo_moe_prune_from_env() noexcept {
+    const auto cfg = optc::tier_c::moe_router_prune_config_from_env();
     nemo_launch::MoeRouterPrunePod p{};
-    if (const char* v = std::getenv("OPTC_MOE_TOPP"); v && *v) {
-        const float parsed = static_cast<float>(std::atof(v));
-        if (std::isfinite(parsed) && parsed > 0.0f && parsed <= 1.0f) p.topp = parsed;
-    }
-    if (const char* v = std::getenv("OPTC_MOE_MIN_REL_W"); v && *v) {
-        const float parsed = static_cast<float>(std::atof(v));
-        if (std::isfinite(parsed) && parsed >= 0.0f && parsed < 1.0f) p.min_rel_w = parsed;
-    }
-    if (const char* v = std::getenv("OPTC_MOE_MIN_K"); v && *v) {
-        const int parsed = std::atoi(v);
-        if (parsed >= 0) p.min_k = parsed;
-    }
-    if (const char* v = std::getenv("OPTC_MOE_PRUNE_MIN_T"); v && *v) {
-        const int parsed = std::atoi(v);
-        if (parsed >= 1) p.min_t = parsed;
-    }
+    p.topp      = cfg.topp;
+    p.min_rel_w = cfg.min_rel_w;
+    p.min_k     = cfg.min_k;
+    p.min_t     = cfg.min_t;
     return p;
 }
 
@@ -1509,10 +1524,18 @@ public:
 
         moe_prune_cfg_ = optc_nemo_moe_prune_from_env();
 #ifdef OPTC_SERVER_CONFIG_HAS_MOE_PRUNE
-        if (cfg_.moe_topp_explicit)        moe_prune_cfg_.topp      = cfg_.moe_topp;
-        if (cfg_.moe_min_rel_w_explicit)   moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
-        if (cfg_.moe_min_k_explicit)       moe_prune_cfg_.min_k     = cfg_.moe_min_k;
-        if (cfg_.moe_prune_min_t_explicit) moe_prune_cfg_.min_t     = cfg_.moe_prune_min_t;
+        if (cfg_.moe_topp_explicit || (cfg_.moe_topp > 0.0f && cfg_.moe_topp < 1.0f)) {
+            moe_prune_cfg_.topp = cfg_.moe_topp;
+        }
+        if (cfg_.moe_min_rel_w_explicit || (cfg_.moe_min_rel_w > 0.0f && cfg_.moe_min_rel_w < 1.0f)) {
+            moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
+        }
+        if (cfg_.moe_min_k_explicit || cfg_.moe_min_k > 0) {
+            moe_prune_cfg_.min_k = std::max(0, std::min(cfg_.moe_min_k, 64));
+        }
+        if (cfg_.moe_prune_min_t_explicit || cfg_.moe_prune_min_t != 2) {
+            moe_prune_cfg_.min_t = std::max(1, std::min(cfg_.moe_prune_min_t, 64));
+        }
 #endif
         sticky_router_tel_enabled_ = optc_nemo_sticky_router_telemetry();
         sticky_router_tel_per_req_ = optc_nemo_sticky_router_telemetry_per_req();
@@ -1929,6 +1952,34 @@ public:
         hooks_ = hooks;
     }
 
+    std::string router_telemetry_json_fragment() const {
+        if (!sticky_router_tel_enabled_) return {};
+        nemo_launch::Exl3StickyRouterAccumPod acc{};
+        {
+            std::lock_guard<std::mutex> rlk(router_tel_mu_);
+            acc = last_router_tel_;
+        }
+        const double mean_t = (acc.sample_count > 0)
+            ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
+        const double mean_u = (acc.sample_count > 0)
+            ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
+        const double k_eff = (acc.sum_tokens > 0)
+            ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
+        const double pruned_pct = (acc.sum_nominal_slots > 0)
+            ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
+        const double jacc = (acc.sample_count > 0)
+            ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
+        const double hbm_r = (acc.sample_count > 0)
+            ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
+        char rbuf[512];
+        std::snprintf(rbuf, sizeof(rbuf),
+            ",\"router_telemetry\":{\"enabled\":true,\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
+            "\"k_eff\":%.2f,\"nominal_top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+            static_cast<unsigned long long>(acc.sample_count),
+            mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+        return std::string(rbuf);
+    }
+
     std::string health_extra_json() const override {
         char buf[1024];
         std::snprintf(buf, sizeof(buf),
@@ -1949,7 +2000,9 @@ public:
             bayesian_spec_.config().bayesian_enabled ? "true" : "false",
             bayesian_spec_.config().sam_short_hit_enabled ? "true" : "false",
             disk_kv_cache_ ? "true" : "false");
-        return std::string(buf);
+        std::string out(buf);
+        out += router_telemetry_json_fragment();
+        return out;
     }
 
     std::string telemetry_extra_json() const override {
@@ -1997,32 +2050,7 @@ public:
             static_cast<double>(batch_kv_com_b) / 1048576.0,
             static_cast<double>(batch_cow_gdp_bytes_) / 1048576.0);
         std::string out(buf);
-        if (sticky_router_tel_enabled_) {
-            nemo_launch::Exl3StickyRouterAccumPod acc{};
-            {
-                std::lock_guard<std::mutex> rlk(router_tel_mu_);
-                acc = last_router_tel_;
-            }
-            const double mean_t = (acc.sample_count > 0)
-                ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
-            const double mean_u = (acc.sample_count > 0)
-                ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
-            const double k_eff = (acc.sum_tokens > 0)
-                ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
-            const double pruned_pct = (acc.sum_nominal_slots > 0)
-                ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
-            const double jacc = (acc.sample_count > 0)
-                ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
-            const double hbm_r = (acc.sample_count > 0)
-                ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
-            char rbuf[384];
-            std::snprintf(rbuf, sizeof(rbuf),
-                ",\"router_telemetry\":{\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
-                "\"k_eff\":%.2f,\"top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
-                static_cast<unsigned long long>(acc.sample_count),
-                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
-            out += rbuf;
-        }
+        out += router_telemetry_json_fragment();
         return out;
     }
 
@@ -4267,7 +4295,9 @@ private:
         const int  m2s_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
         const bool use_moe_2stream = (n_moe_layers_ > 0) && ((optc_nemo_moe_2stream_mask() & m2s_bit) != 0);
         const bool use_async_dsa   = ((optc_nemo_async_dsa_mask() & m2s_bit) != 0);
-        const int32_t* scatter_pos_ptr = is_tree_verify ? d_tree_plan_->kv_slot : d_pos_ids_;
+        const int32_t* scatter_pos_ptr  = is_tree_verify ? d_tree_plan_->kv_slot : d_pos_ids_;
+        const int32_t* scatter_active_T = (is_tree_verify && d_tree_plan_ != nullptr)
+                                              ? &d_tree_plan_->size : nullptr;
         const bool use_stride_kv   = (kv_retrieve_stride_ > 1) && (prefill_kv_len == 0) && !is_sam_verify &&
                                      (T <= stride_topk_cap_) && (d_dsa_topk_prev_ != nullptr);
         const bool use_cold_kv     = cold_kv_enabled_ && (cold_kv_ != nullptr);
@@ -4326,7 +4356,12 @@ private:
         bool final_norm_done = false;
 
         // 1) Hybrid Trunk `[l_beg .. l_end)` (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
-        const int32_t* moe_active_T = (is_tree_verify && drafter_enabled_ && d_tree_plan_ != nullptr)
+        // Strict 0-overhead gating: pass `moe_active_T` ONLY when DEDC or tree geometry can emit `sz < T`!
+        const bool tree_dedc_active = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+            optc_nemo_dflash_tree_dedc_params(T).active_for(T);
+        const bool tree_tau_can_prune = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+            optc_nemo_tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
+        const int32_t* moe_active_T = (tree_dedc_active || tree_tau_can_prune)
                                           ? &d_tree_plan_->size : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
@@ -4461,7 +4496,7 @@ private:
                     // newly-written self-token(s) & Tree-DFlash2 ancestors are 100% resident and scored with true q_L!
                     launch_cold_kv_v2_prepare_scatter(
                         cold_kv_.get(), L.qsa_idx, scatter_pos_ptr,
-                        /*d_req_ids=*/nullptr, /*d_req_bases=*/nullptr, T, stream);
+                        /*d_req_ids=*/nullptr, /*d_req_bases=*/nullptr, T, stream, scatter_active_T);
                 }
                 // Non-tapped Cold-KV layers (SAM burst / layers without L_tap) resolve inline on `stream` inside If(over)
                 // before scatter pins tail blocks, so serialize DSA on `stream` for those layers (0 layers on 40L Nano!).
@@ -4503,11 +4538,11 @@ private:
                     dsa_k_ln_quant_scatter_fp8(
                         d_idx_k_raw_, L.idx_k_norm_w, L.idx_k_norm_b,
                         kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
-                        d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st);
+                        d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st, scatter_active_T);
                 } else {
                     dsa_knorm_scatter(
                         d_idx_k_raw_, L.idx_k_norm_w, L.idx_k_norm_b,
-                        kv.K_idx_pages, d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st);
+                        kv.K_idx_pages, d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st, scatter_active_T);
                 }
 
                 // DSA scoring + Top-K (chunk-0 skip on prefill; cudaGraphCondTypeIf on decode/tree graphs!)
@@ -4745,45 +4780,45 @@ private:
                     }
                     if (cold_linear_pool_blks > 0) {
                         launch_cold_kv_v2_scatter_linear(
-                            cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream);
+                            cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream, scatter_active_T);
                     } else if (cold_split_scatter) {
                         launch_cold_kv_v2_scatter_prepared(
-                            cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream);
+                            cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream, scatter_active_T);
                     } else {
                         launch_cold_kv_v2_scatter(
                             cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_,
-                            scatter_pos_ptr, /*d_req_ids=*/nullptr, /*d_req_bases=*/nullptr, T, stream);
+                            scatter_pos_ptr, /*d_req_ids=*/nullptr, /*d_req_bases=*/nullptr, T, stream, scatter_active_T);
                     }
                 } else if (kv_mode_ == KvMode::FP16) {
                     nope_mqa_kv_scatter(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_f16, kv.V_pages_f16, nullptr, nullptr, nullptr, nullptr,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, scatter_active_T);
                 } else if (kv_mode_ == KvMode::K8V8) {
                     nope_mqa_kv_scatter(
                         d_qsa_k_, d_qsa_v_,
                         nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, scatter_active_T);
                 } else if (kv_mode_ == KvMode::DEFECT) {
                     nope_mqa_kv_scatter_defect(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream, kv.defect_cb_k);
+                        d_page_table_, scatter_pos_ptr, T, stream, kv.defect_cb_k, scatter_active_T);
                 } else if (kv_mode_ == KvMode::NVFP4) {
                     nope_mqa_kv_scatter_nvfp4(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, scatter_active_T);
                 } else if (kv_mode_ == KvMode::K6V4) {
                     nope_mqa_kv_scatter_k6v4(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, scatter_active_T);
                 } else {
                     nope_mqa_kv_scatter_k4v4(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, scatter_active_T);
                 }
 
                 if (layer_async_dsa) {

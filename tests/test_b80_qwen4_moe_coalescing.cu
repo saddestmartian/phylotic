@@ -31,6 +31,7 @@
 #include "moe_nvfp4_bf16tc_decode.cuh"
 #include "router_topk_sort.cuh"
 #include "moe_nvfp4_grouped.cuh"
+#include "moe_nvfp4_tc_prefill.cuh"
 
 #define CK(call)                                                               \
     do {                                                                       \
@@ -825,7 +826,49 @@ void test_part_d_down_smem_nan_and_reduce_safety() {
             REQUIRE(std::fabs(h_yf32[t * H] - expected) < 1e-5f, "det_reduce_f32 pruned mismatch");
             REQUIRE(std::fabs(__bfloat162float(h_xhc4[t * 4 * H]) - expected) < 1e-2f, "reduce_shared_hc_wb pruned mismatch");
         }
-        std::printf("    [Grouped Reduce sl<0] det_reduce_bf16 + det_reduce_f32 + reduce_shared_hc_wb PASS\n");
+
+        // P0 #2 + P1 #2 regressions: `moe_deterministic_reduce_vec_kernel`, `moe_deterministic_reduce_kernel`,
+        // `moe_reduce_shared_hc_wb_baseline_kernel`, and `moe_deterministic_reduce_stripe_bf16_kernel<8>` with `slots[k] == -1`!
+        CK(cudaMemset(d_Y, 0, T * H * sizeof(__nv_bfloat16)));
+        optc::kernels::moe_deterministic_reduce_vec_kernel<<<T, 256>>>(d_slots_bf16, d_smap, d_Y, T, K, H);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const float expected = 3.0f * (t + 1) * 0.25f + (0.0f + 0.125f + 0.25f);
+            for (int h = 0; h < H; ++h) {
+                REQUIRE(std::fabs(__bfloat162float(h_Y[t * H + h]) - expected) < 1e-2f, "det_reduce_vec pruned mismatch");
+            }
+        }
+
+        CK(cudaMemset(d_Y, 0, T * H * sizeof(__nv_bfloat16)));
+        optc::kernels::moe_deterministic_reduce_kernel<<<T, 256>>>(d_slots_bf16, d_smap, d_Y, T, K, H);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const float expected = 3.0f * (t + 1) * 0.25f + (0.0f + 0.125f + 0.25f);
+            REQUIRE(std::fabs(__bfloat162float(h_Y[t * H]) - expected) < 1e-2f, "det_reduce_scalar pruned mismatch");
+        }
+
+        CK(cudaMemset(d_xhc4, 0, T * 4 * H * sizeof(__nv_bfloat16)));
+        optc::kernels::moe_reduce_shared_hc_wb_baseline_kernel<<<dim3(T, 8), 128>>>(
+            d_slots_bf16, d_smap, d_shared, d_shared, nullptr, d_hc_inj, d_xhc4, T, K, H);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_xhc4.data(), d_xhc4, h_xhc4.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const float expected = 3.0f * (t + 1) * 0.25f + (0.0f + 0.125f + 0.25f);
+            REQUIRE(std::fabs(__bfloat162float(h_xhc4[t * 4 * H]) - expected) < 1e-2f, "reduce_shared_hc_wb_baseline pruned mismatch");
+        }
+
+        CK(cudaMemset(d_Y, 0, T * H * sizeof(__nv_bfloat16)));
+        optc::kernels::moe_deterministic_reduce_stripe_bf16_kernel<8><<<(T + 7) / 8, 256>>>(
+            d_slots_bf16, d_smap, d_Y, T, K, H, 0, H);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const float expected = 3.0f * (t + 1) * 0.25f + (0.0f + 0.125f + 0.25f);
+            REQUIRE(std::fabs(__bfloat162float(h_Y[t * H]) - expected) < 1e-2f, "det_reduce_stripe_bf16 pruned mismatch");
+        }
+        std::printf("    [Grouped Reduce sl<0] det_reduce_{bf16,f32,vec,scalar,stripe} + reduce_shared_hc_wb{,_baseline} PASS\n");
 
         cudaFree(d_slots_bf16); cudaFree(d_slots_f32); cudaFree(d_smap);
         cudaFree(d_y_f32); cudaFree(d_shared); cudaFree(d_xhc4); cudaFree(d_hc_inj);
@@ -922,6 +965,91 @@ void test_part_e_sticky_router_accum_and_graph() {
     std::printf("    [PASS] StickyRouterAccum & CUDA-Graph replay verified!\n");
 }
 
+void test_part_f_edge_bounds_and_override() {
+    std::printf("  [Part F] Verifying min_t=2 on T=1, K=1, min_k==K, and router_fused_override==0 -> i2<PRUNE_EN>...\n");
+    constexpr int H = 2048, E = 256, K = 8;
+
+    const auto h_W = make_identity_w_gate(E, H);
+    const auto h_X = make_peaked_X(4, H, E);
+    __nv_bfloat16 *d_W = nullptr, *d_X = nullptr;
+    CK(cudaMalloc(&d_W, h_W.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_X, h_X.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMemcpy(d_W, h_W.data(), h_W.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    Bf16TcWsAlloc wsa;
+    wsa.alloc();
+    int32_t* d_raw_e = nullptr;
+    float*   d_raw_w = nullptr;
+    CK(cudaMalloc(&d_raw_e, 16ULL * K * sizeof(int32_t)));
+    CK(cudaMalloc(&d_raw_w, 16ULL * K * sizeof(float)));
+
+    // F1) `min_t=2` on actual `T=1` launch: MUST NOT prune (keeps all K=8)!
+    {
+        optc::tier_c::MoeRouterPruneConfig p_mt2{0.50f, 0.25f, 2, 2};
+        optc::kernels::launch_moe_bf16tc_router_worklist(
+            d_X, d_W, nullptr, wsa.ws, 1, H, E, K, nullptr, d_raw_e, d_raw_w, -1, &p_mt2);
+        std::vector<int32_t> re(K);
+        std::vector<float>   rw(K);
+        CK(cudaMemcpy(re.data(), d_raw_e, K * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rw.data(), d_raw_w, K * sizeof(float),   cudaMemcpyDeviceToHost));
+        float sw = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            REQUIRE(re[k] >= 0, "min_t=2 on T=1 must keep all K experts");
+            sw += rw[k];
+        }
+        REQUIRE(std::fabs(sw - 1.0f) < 1e-5f, "min_t=2 on T=1 weight sum == 1.0f");
+    }
+
+    // F2) `min_k == K` on T=4: MUST keep all K=8!
+    {
+        optc::tier_c::MoeRouterPruneConfig p_eq{0.50f, 0.25f, K, 1};
+        optc::kernels::launch_moe_bf16tc_router_worklist(
+            d_X, d_W, nullptr, wsa.ws, 4, H, E, K, nullptr, d_raw_e, d_raw_w, -1, &p_eq);
+        std::vector<int32_t> re(4 * K);
+        CK(cudaMemcpy(re.data(), d_raw_e, 4 * K * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 4 * K; ++i) REQUIRE(re[i] >= 0, "min_k == K must keep all slots");
+    }
+
+    // F3) `K=1` on T=4: MUST keep all 4 slots with weight 1.0f!
+    {
+        optc::tier_c::MoeRouterPruneConfig p_k1{0.50f, 0.25f, 1, 1};
+        optc::kernels::launch_moe_bf16tc_router_worklist(
+            d_X, d_W, nullptr, wsa.ws, 4, H, E, 1, nullptr, d_raw_e, d_raw_w, -1, &p_k1);
+        std::vector<int32_t> re(4);
+        std::vector<float>   rw(4);
+        CK(cudaMemcpy(re.data(), d_raw_e, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rw.data(), d_raw_w, 4 * sizeof(float),   cudaMemcpyDeviceToHost));
+        for (int t = 0; t < 4; ++t) {
+            REQUIRE(re[t] == 0 && std::fabs(rw[t] - 1.0f) < 1e-5f, "K=1 must pick top-1 expert with weight 1.0f");
+        }
+    }
+
+    // F4) `router_fused_override == 0` with `prune_active == true` routes to `i2<PRUNE_EN>` cleanly!
+    {
+        optc::tier_c::MoeRouterPruneConfig p_on{0.90f, 0.08f, 3, 1};
+        optc::kernels::launch_moe_bf16tc_router_worklist(
+            d_X, d_W, nullptr, wsa.ws, 4, H, E, K, nullptr, d_raw_e, d_raw_w, /*router_fused_override=*/0, &p_on);
+        std::vector<int32_t> re(4 * K);
+        std::vector<float>   rw(4 * K);
+        CK(cudaMemcpy(re.data(), d_raw_e, 4 * K * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rw.data(), d_raw_w, 4 * K * sizeof(float),   cudaMemcpyDeviceToHost));
+        for (int t = 0; t < 4; ++t) {
+            int kept = 0; float sw = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                if (re[t * K + k] >= 0) { ++kept; sw += rw[t * K + k]; }
+            }
+            REQUIRE(kept >= 3 && kept < K, "override=0 i2<PRUNE_EN> must prune on peaked logits");
+            REQUIRE(std::fabs(sw - 1.0f) < 1e-5f, "override=0 i2<PRUNE_EN> weight sum == 1.0f");
+        }
+    }
+
+    wsa.free_all();
+    cudaFree(d_raw_e); cudaFree(d_raw_w);
+    cudaFree(d_W); cudaFree(d_X);
+    std::printf("    [PASS] min_t=2 on T=1, K=1, min_k==K, and router_fused_override==0 verified!\n");
+}
+
 } // namespace
 
 int main() {
@@ -931,6 +1059,7 @@ int main() {
     test_part_c_nan_inf_fail_closed();
     test_part_d_down_smem_nan_and_reduce_safety();
     test_part_e_sticky_router_accum_and_graph();
+    test_part_f_edge_bounds_and_override();
     std::printf("ALL B8-0 QWEN4 MOE COALESCING TESTS PASSED!\n");
     return 0;
 }

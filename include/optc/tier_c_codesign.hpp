@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -56,9 +57,10 @@ inline AnsibleSkipBlockConfig ansible_skip_block_config_from_env() noexcept {
     return cfg;
 }
 
+#ifdef __CUDACC__
 // Single-CTA GPU kernel computing exact `|U_T|` unique routed experts & mean consecutive
 // Jaccard stickiness from `topk_ids[T, top_k]` (supports up to E <= 512 experts, T <= 64).
-__global__ void sticky_router_telemetry_kernel(
+static __global__ void sticky_router_telemetry_kernel(
     const int32_t* __restrict__ topk_ids, // [T, top_k]
     int32_t T,
     int32_t top_k,
@@ -123,7 +125,7 @@ __global__ void sticky_router_telemetry_kernel(
 // Evaluates Ansible Skip-Block predicate per layer `l in [0..n_layers-1]` for a batch's max token entropy.
 // Writes `run_layer_pred[l] = 0` (skip!) iff block `l` is marked skippable AND `max_entropy <= threshold`,
 // else `1` (execute!). Fails CLOSED (runs all layers) on NaN/Inf entropy and supports any `n_layers`.
-__global__ void ansible_skip_block_eval_kernel(
+static __global__ void ansible_skip_block_eval_kernel(
     const float* __restrict__ token_entropies, // [T]
     int32_t T,
     uint64_t skip_block_mask,
@@ -136,7 +138,7 @@ __global__ void ansible_skip_block_eval_kernel(
         float mx = 0.0f;
         for (int t = 0; t < T; ++t) {
             const float e = token_entropies[t];
-            if (isnan(e)) { mx = INFINITY; break; }
+            if (isnan(e)) { mx = __int_as_float(0x7f800000); break; }
             if (e > mx) mx = e;
         }
         s_max_ent = mx;
@@ -149,11 +151,18 @@ __global__ void ansible_skip_block_eval_kernel(
         run_layer_pred[l] = skip_now ? 0u : 1u;
     }
 }
+#endif // __CUDACC__
 
 // ============================================================================
 // P0 Synergy #2 (`B8-0`): Opt-In Mass-Preserving MoE Dynamic Top-P / Rel-W
 // Pruning & CUDA-Graph-Safe Live Sticky-Router Accumulator (`0 B` when OFF)
 // ============================================================================
+
+#ifdef __CUDACC__
+#define OPTC_TIER_C_HD __host__ __device__
+#else
+#define OPTC_TIER_C_HD
+#endif
 
 struct MoeRouterPruneConfig {
     float   topp      = 1.0f; // (0, 1]; >= 1.0 disables Top-P pruning
@@ -161,42 +170,46 @@ struct MoeRouterPruneConfig {
     int32_t min_k     = 0;    // 0 -> auto max(1, K/2) when pruning active; clamped [1, K]
     int32_t min_t     = 2;    // Minimum T to apply pruning (default 2: keep T=1 plain untouched!)
 
-    __host__ __device__ inline bool active_for(int T, int K) const noexcept {
+    OPTC_TIER_C_HD inline bool active_for(int T, int K) const noexcept {
         if (T < min_t || K <= 1) return false;
         if (!(topp < 1.0f) && !(min_rel_w > 0.0f)) return false;
         return effective_min_k(K) < K;
     }
-    __host__ __device__ inline int effective_min_k(int K) const noexcept {
+    OPTC_TIER_C_HD inline int effective_min_k(int K) const noexcept {
         if (K <= 1) return K;
         const int mk = (min_k > 0) ? min_k : ((K >= 2) ? (K >> 1) : 1);
         return (mk < 1) ? 1 : ((mk > K) ? K : mk);
     }
 };
 
+#undef OPTC_TIER_C_HD
+
 namespace detail {
 
 inline bool parse_env_float_strict(const char* name, float& out) noexcept {
     const char* raw = std::getenv(name);
     if (raw == nullptr || raw[0] == '\0') return false;
-    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
-    if (*raw == '\0') return false;
+    if (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') return false;
+    errno = 0;
     char* end = nullptr;
     const double v = std::strtod(raw, &end);
-    if (end == raw) return false;
+    if ((errno == ERANGE && v != 0.0) || end == raw) return false;
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
     if (*end != '\0' || !std::isfinite(v)) return false;
-    out = static_cast<float>(v);
+    const float fv = static_cast<float>(v);
+    if (!std::isfinite(fv)) return false;
+    out = fv;
     return true;
 }
 
 inline bool parse_env_int32_strict(const char* name, int32_t& out) noexcept {
     const char* raw = std::getenv(name);
     if (raw == nullptr || raw[0] == '\0') return false;
-    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
-    if (*raw == '\0') return false;
+    if (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') return false;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (end == raw) return false;
+    if (errno == ERANGE || end == raw) return false;
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
     if (*end != '\0' || v < -2147483647L || v > 2147483647L) return false;
     out = static_cast<int32_t>(v);
@@ -289,16 +302,24 @@ __device__ __forceinline__ void moe_prune_softmax_topk_warp(
     const bool any_bad  = row_nonfinite || (__ballot_sync(0xffffffffu, lane_bad) != 0u)
                        || !isfinite(w_sum) || (w_sum <= 1e-12f);
 
-    const float inv_w_all = 1.0f / fmaxf(w_sum, 1e-9f);
-    const float w_norm    = (lane < K) ? (my_w * inv_w_all) : 0.0f;
-
     if (any_bad) {
+        const float safe_p = (lane < K && isfinite(my_w) && my_w >= 0.0f) ? my_w : 0.0f;
+        float safe_sum = safe_p;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            safe_sum += __shfl_xor_sync(0xffffffffu, safe_sum, off);
+        }
         keep_out = (lane < K);
         cw_out   = (lane < K)
-            ? ((isfinite(w_norm) && w_norm >= 0.0f) ? w_norm : (1.0f / static_cast<float>(K)))
+            ? ((isfinite(safe_sum) && safe_sum > 1e-20f)
+                   ? (safe_p / (safe_sum + 1e-20f))
+                   : (1.0f / static_cast<float>(K)))
             : 0.0f;
         return;
     }
+
+    const float inv_w_all = 1.0f / fmaxf(w_sum, 1e-9f);
+    const float w_norm    = (lane < K) ? (my_w * inv_w_all) : 0.0f;
 
     float cum = w_norm;
     #pragma unroll
@@ -330,7 +351,7 @@ __device__ __forceinline__ void moe_prune_softmax_topk_warp(
 
 // Single-CTA CUDA-Graph-safe accumulator kernel (`<<<1, 128>>>`, `0 B` spills, `64 B` SMEM).
 // Supports up to `E <= 512`, pruned slots (`e < 0`), and dynamic GPU `d_active_T` row counts.
-__global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void sticky_router_telemetry_accum_kernel(
     const int32_t* __restrict__ topk_ids,    // [T, top_k] (-1 for pruned slots)
     int32_t T,

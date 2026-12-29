@@ -1952,10 +1952,10 @@ public:
                     pcfg.min_rel_w = cfg_.moe_min_rel_w;
                 }
                 if (cfg_.moe_min_k_explicit || cfg_.moe_min_k > 0) {
-                    pcfg.min_k = cfg_.moe_min_k;
+                    pcfg.min_k = std::max(0, std::min(cfg_.moe_min_k, 64));
                 }
                 if (cfg_.moe_prune_min_t_explicit || cfg_.moe_prune_min_t != 2) {
-                    pcfg.min_t = cfg_.moe_prune_min_t;
+                    pcfg.min_t = std::max(1, std::min(cfg_.moe_prune_min_t, 64));
                 }
                 engine->set_moe_prune_config(pcfg);
                 if (pcfg.topp < 1.0f || pcfg.min_rel_w > 0.0f) {

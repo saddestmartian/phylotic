@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -205,6 +206,13 @@ struct DFlash2TreeDedcParamsPod {
     float   c0_ms        = 0.0f;
     float   slope_ms     = 0.0f;
     float   margin_scale = 1.02f;
+
+    inline bool active_for(int B_verify) const noexcept {
+        return (min_nodes > 0) && (min_nodes < B_verify) &&
+               std::isfinite(c0_ms) && (c0_ms > 0.0f) &&
+               std::isfinite(slope_ms) && (slope_ms > 0.0f) &&
+               std::isfinite(margin_scale) && (margin_scale >= 0.0f);
+    }
 };
 
 struct MoeRouterPrunePod {
@@ -622,12 +630,14 @@ extern void dsa_k_ln_quant_scatter_fp8(
     const __half* k_raw, const float* weight, const float* bias,
     uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream);
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void dsa_knorm_scatter(
     const __half* k_raw, const float* weight, const float* bias,
     __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream);
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void dsa_indexer_score_and_topk_fp8(
     const __half* q_idx, const __half* w_idx,
@@ -663,14 +673,16 @@ extern void nope_mqa_kv_scatter(
     int8_t* K_pages_i8, int8_t* V_pages_i8,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_kv_scatter_k4v4(
     const __half* K_in, const __half* V_in,
     uint8_t* K_pages_u4, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_k4v4_tree_plan(
     const __half* Q, const uint8_t* K_pages_u4, const uint8_t* V_pages_u4,
@@ -698,7 +710,8 @@ extern void nope_mqa_kv_scatter_nvfp4(
     uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_nvfp4_tree_plan(
     const __half* Q, const uint8_t* K_pages_nvfp4, const uint8_t* V_pages_nvfp4,
@@ -726,7 +739,8 @@ extern void nope_mqa_kv_scatter_k6v4(
     uint8_t* K_pages_k6, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_k6v4_tree_plan(
     const __half* Q, const uint8_t* K_pages_k6, const uint8_t* V_pages_u4,
@@ -755,7 +769,8 @@ extern void nope_mqa_kv_scatter_defect(
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     int T, cudaStream_t stream,
-    const __half2* cb_k = nullptr);
+    const __half2* cb_k = nullptr,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_defect_tree_plan(
     const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
@@ -1027,7 +1042,8 @@ extern const int32_t* cold_kv_v2_layer_blk_to_slot(const ColdKvV2Handle* handle,
 extern void launch_cold_kv_v2_scatter_linear(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_prefill_linear(
     ColdKvV2Handle* handle, int qi,
     const __half* Q, const int32_t* pos_ids,
@@ -1056,16 +1072,19 @@ extern void launch_cold_kv_v2_wait_io(ColdKvV2Handle* handle, int qi, cudaStream
 extern void launch_cold_kv_v2_prepare_scatter(
     ColdKvV2Handle* handle, int qi,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_scatter_prepared(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_scatter(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_score_resident_fp8(
     ColdKvV2Handle* handle, int qi,
     const __half* q_idx, const __half* w_idx,

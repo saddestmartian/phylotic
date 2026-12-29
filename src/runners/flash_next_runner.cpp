@@ -24,6 +24,7 @@
 #include "optc/radix_prefix_pool.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
 #include "optc/hydra_drafter_runtime.hpp"
+#include "optc/tier_c_codesign.hpp"
 
 #include "flash_next_launchers.hpp"
 #include "flash_next_batch_launchers.hpp"
@@ -998,10 +999,18 @@ public:
 
         moe_prune_cfg_ = parse_moe_prune_from_env();
 #ifdef OPTC_SERVER_CONFIG_HAS_MOE_PRUNE
-        if (cfg_.moe_topp_explicit)        moe_prune_cfg_.topp      = cfg_.moe_topp;
-        if (cfg_.moe_min_rel_w_explicit)   moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
-        if (cfg_.moe_min_k_explicit)       moe_prune_cfg_.min_k     = cfg_.moe_min_k;
-        if (cfg_.moe_prune_min_t_explicit) moe_prune_cfg_.min_t     = cfg_.moe_prune_min_t;
+        if (cfg_.moe_topp_explicit || (cfg_.moe_topp > 0.0f && cfg_.moe_topp < 1.0f)) {
+            moe_prune_cfg_.topp = cfg_.moe_topp;
+        }
+        if (cfg_.moe_min_rel_w_explicit || (cfg_.moe_min_rel_w > 0.0f && cfg_.moe_min_rel_w < 1.0f)) {
+            moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
+        }
+        if (cfg_.moe_min_k_explicit || cfg_.moe_min_k > 0) {
+            moe_prune_cfg_.min_k = (std::max)(0, (std::min)(cfg_.moe_min_k, 64));
+        }
+        if (cfg_.moe_prune_min_t_explicit || cfg_.moe_prune_min_t != 2) {
+            moe_prune_cfg_.min_t = (std::max)(1, (std::min)(cfg_.moe_prune_min_t, 64));
+        }
 #endif
         sticky_router_tel_enabled_ = fn_env_bool("OPTC_STICKY_ROUTER_TELEMETRY", false);
         sticky_router_tel_per_req_ = fn_env_bool("OPTC_STICKY_ROUTER_TELEMETRY_PER_REQ", true);
@@ -1327,6 +1336,34 @@ public:
 
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override { hooks_ = hooks; }
 
+    std::string router_telemetry_json_fragment() const {
+        if (!sticky_router_tel_enabled_) return {};
+        fn_launch::Exl3StickyRouterAccumPod acc{};
+        {
+            std::lock_guard<std::mutex> rlk(router_tel_mu_);
+            acc = last_router_tel_;
+        }
+        const double mean_t = (acc.sample_count > 0)
+            ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
+        const double mean_u = (acc.sample_count > 0)
+            ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
+        const double k_eff = (acc.sum_tokens > 0)
+            ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
+        const double pruned_pct = (acc.sum_nominal_slots > 0)
+            ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
+        const double jacc = (acc.sample_count > 0)
+            ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
+        const double hbm_r = (acc.sample_count > 0)
+            ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
+        char rbuf[512];
+        std::snprintf(rbuf, sizeof(rbuf),
+            ",\"router_telemetry\":{\"enabled\":true,\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
+            "\"k_eff\":%.2f,\"nominal_top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+            static_cast<unsigned long long>(acc.sample_count),
+            mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+        return std::string(rbuf);
+    }
+
     std::string health_extra_json() const override {
         const double vmm_solo_mb = static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0;
         const double vmm_bkv_mb  = qsa_kv_pool_.is_valid()
@@ -1358,7 +1395,9 @@ public:
             bayesian_spec_.config().bayesian_enabled ? "true" : "false",
             bayesian_spec_.config().sam_short_hit_enabled ? "true" : "false",
             disk_kv_cache_ ? "true" : "false");
-        return std::string(buf);
+        std::string out(buf);
+        out += router_telemetry_json_fragment();
+        return out;
     }
 
     std::string telemetry_extra_json() const override {
@@ -1413,32 +1452,7 @@ public:
             static_cast<unsigned long long>(disk_kv_hits_),
             static_cast<unsigned long long>(disk_kv_warm_loads_));
         std::string out(buf);
-        if (sticky_router_tel_enabled_) {
-            fn_launch::Exl3StickyRouterAccumPod acc{};
-            {
-                std::lock_guard<std::mutex> rlk(router_tel_mu_);
-                acc = last_router_tel_;
-            }
-            const double mean_t = (acc.sample_count > 0)
-                ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
-            const double mean_u = (acc.sample_count > 0)
-                ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
-            const double k_eff = (acc.sum_tokens > 0)
-                ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
-            const double pruned_pct = (acc.sum_nominal_slots > 0)
-                ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
-            const double jacc = (acc.sample_count > 0)
-                ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
-            const double hbm_r = (acc.sample_count > 0)
-                ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
-            char rbuf[384];
-            std::snprintf(rbuf, sizeof(rbuf),
-                ",\"router_telemetry\":{\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
-                "\"k_eff\":%.2f,\"top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
-                static_cast<unsigned long long>(acc.sample_count),
-                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
-            out += rbuf;
-        }
+        out += router_telemetry_json_fragment();
         return out;
     }
 
@@ -4340,7 +4354,11 @@ private:
                 OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
             }
 
-            const int32_t* moe_active_T = (is_tree_verify && drafter_enabled_ && d_tree_plan_ != nullptr)
+            const bool tree_dedc_active = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+                build_dflash_tree_dedc_params(T).active_for(T);
+            const bool tree_tau_can_prune = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+                tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
+            const int32_t* moe_active_T = (tree_dedc_active || tree_tau_can_prune)
                                               ? &d_tree_plan_->size : nullptr;
             run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T);
 
@@ -14262,26 +14280,54 @@ private:
     };
     PendingSoloThinkState                      pending_solo_think_{};
     std::map<int32_t, int32_t>                 pending_solo_pen_counts_;
+    static bool tree_geom_can_short(int S, int B_verify, int max_depth, int max_fanout) noexcept {
+        const int B_eff = (B_verify < 1) ? 1 : ((B_verify > 32) ? 32 : B_verify);
+        int D_eff = (max_depth > 0 && max_depth < S) ? max_depth : S;
+        if (D_eff > B_eff - 1) D_eff = B_eff - 1;
+        if (D_eff < 0) D_eff = 0;
+        int W_eff = (max_fanout > 0) ? max_fanout : 6;
+        if (W_eff > 8) W_eff = 8;
+        int64_t cap = 1;
+        int64_t lvl = 1;
+        for (int d = 0; d < D_eff && cap < B_eff; ++d) {
+            lvl *= W_eff;
+            cap += lvl;
+        }
+        return cap < B_eff;
+    }
+
     static fn_launch::DFlash2TreeDedcParamsPod build_dflash_tree_dedc_params(int B_verify) noexcept {
         fn_launch::DFlash2TreeDedcParamsPod p{};
         if (!fn_env_bool("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
-        int min_nodes = fn_env_int("OPTC_DFLASH_TREE_DEDC_MIN_NODES", 3);
+        int32_t min_nodes = 3;
+        {
+            int32_t parsed = 0;
+            if (optc::tier_c::detail::parse_env_int32_strict("OPTC_DFLASH_TREE_DEDC_MIN_NODES", parsed)) {
+                min_nodes = parsed;
+            }
+        }
         if (min_nodes < 2) min_nodes = 2;
         if (min_nodes > B_verify) min_nodes = B_verify;
         float c0_ms = 3.2f;
-        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_C0_MS"); v && *v) {
-            const float parsed = static_cast<float>(std::atof(v));
-            if (std::isfinite(parsed) && parsed > 0.0f) c0_ms = parsed;
+        {
+            float parsed = 0.0f;
+            if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_C0_MS", parsed) && parsed > 0.0f) {
+                c0_ms = parsed;
+            }
         }
         float slope_ms = 0.35f;
-        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_SLOPE_MS"); v && *v) {
-            const float parsed = static_cast<float>(std::atof(v));
-            if (std::isfinite(parsed) && parsed > 0.0f) slope_ms = parsed;
+        {
+            float parsed = 0.0f;
+            if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_SLOPE_MS", parsed) && parsed > 0.0f) {
+                slope_ms = parsed;
+            }
         }
         float margin = 0.02f;
-        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MARGIN"); v && *v) {
-            const float parsed = static_cast<float>(std::atof(v));
-            if (std::isfinite(parsed) && parsed >= 0.0f) margin = parsed;
+        {
+            float parsed = 0.0f;
+            if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_MARGIN", parsed) && parsed >= 0.0f) {
+                margin = parsed;
+            }
         }
         p.min_nodes    = min_nodes;
         p.c0_ms        = c0_ms;
@@ -14291,23 +14337,12 @@ private:
     }
 
     static fn_launch::MoeRouterPrunePod parse_moe_prune_from_env() noexcept {
+        const auto cfg = optc::tier_c::moe_router_prune_config_from_env();
         fn_launch::MoeRouterPrunePod p{};
-        if (const char* v = std::getenv("OPTC_MOE_TOPP"); v && *v) {
-            const float parsed = static_cast<float>(std::atof(v));
-            if (std::isfinite(parsed) && parsed > 0.0f && parsed <= 1.0f) p.topp = parsed;
-        }
-        if (const char* v = std::getenv("OPTC_MOE_MIN_REL_W"); v && *v) {
-            const float parsed = static_cast<float>(std::atof(v));
-            if (std::isfinite(parsed) && parsed >= 0.0f && parsed < 1.0f) p.min_rel_w = parsed;
-        }
-        if (const char* v = std::getenv("OPTC_MOE_MIN_K"); v && *v) {
-            const int parsed = std::atoi(v);
-            if (parsed >= 0) p.min_k = parsed;
-        }
-        if (const char* v = std::getenv("OPTC_MOE_PRUNE_MIN_T"); v && *v) {
-            const int parsed = std::atoi(v);
-            if (parsed >= 1) p.min_t = parsed;
-        }
+        p.topp      = cfg.topp;
+        p.min_rel_w = cfg.min_rel_w;
+        p.min_k     = cfg.min_k;
+        p.min_t     = cfg.min_t;
         return p;
     }
 

@@ -886,6 +886,325 @@ void test_dflash2_tree_dedc() {
                 p_flat_on.size, B_verify, p_peak_on.size, B_verify);
 }
 
+// ============================================================================
+// Test 7 (B8-0 P0 Regression): Nano Tree-Verify `kv_slot` Scatter Protection
+//   Dummy rows `i >= eff_T` have `kv_slot[i] == apos` (same as root node 0!).
+//   ALL Nano DSA + NoPE MQA + Cold-KV scatter kernels MUST skip `t >= eff_T`
+//   so dummy rows NEVER overwrite root slot `apos`!
+// ============================================================================
+void test_nano_tree_kv_slot_scatter_protection() {
+    constexpr int T = 8, eff_T = 3, apos = 17;
+    constexpr int page_sz = 512, D_kv = 256, D_idx = 128;
+
+    std::vector<int32_t> h_pt = {0};
+    std::vector<int32_t> h_pos(T);
+    for (int i = 0; i < eff_T; ++i) h_pos[i] = apos + i;
+    for (int i = eff_T; i < T; ++i) h_pos[i] = apos; // Exact DFlash2TreePlanDevice dummy aliasing!
+
+    int32_t *d_pt = nullptr, *d_pos = nullptr, *d_act_T = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_pt,    sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_pos,   T * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_act_T, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_pt,    h_pt.data(),  sizeof(int32_t),     cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos,   h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_act_T, &eff_T,       sizeof(int32_t),     cudaMemcpyHostToDevice));
+
+    // Root row 0 has distinct positive pattern; dummy rows 3..7 have opposite large-negative pattern!
+    // If ANY dummy row writes to slot `apos`, root slot `apos` becomes negative and fails immediately!
+    std::vector<__half> h_K(T * D_kv), h_V(T * D_kv), h_kraw(T * D_idx);
+    for (int t = 0; t < T; ++t) {
+        const float sgn = (t < eff_T) ? 1.0f : -1.0f;
+        for (int d = 0; d < D_kv; ++d) {
+            const float kv = sgn * (0.5f + 0.01f * static_cast<float>(d % 16) + 0.25f * t);
+            const float vv = sgn * (0.75f + 0.01f * static_cast<float>((d + 3) % 16) + 0.25f * t);
+            h_K[t * D_kv + d] = __float2half(kv);
+            h_V[t * D_kv + d] = __float2half(vv);
+        }
+        for (int d = 0; d < D_idx; ++d) {
+            // Non-constant vector so LayerNorm preserves sign on d >= 64 (+1 vs -1)!
+            const float base = (d < 64) ? -1.0f : 1.0f;
+            h_kraw[t * D_idx + d] = __float2half(sgn * base * (1.0f + 0.02f * t));
+        }
+    }
+    std::vector<float> h_nw(D_idx, 1.0f), h_nb(D_idx, 0.0f);
+
+    __half *d_K = nullptr, *d_V = nullptr, *d_kraw = nullptr;
+    float  *d_nw = nullptr, *d_nb = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_K,    h_K.size()    * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_V,    h_V.size()    * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_kraw, h_kraw.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_nw,   D_idx * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_nb,   D_idx * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_K,    h_K.data(),    h_K.size()    * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_V,    h_V.data(),    h_V.size()    * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kraw, h_kraw.data(), h_kraw.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nw,   h_nw.data(),   D_idx * sizeof(float),          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nb,   h_nb.data(),   D_idx * sizeof(float),          cudaMemcpyHostToDevice));
+
+    // 7a) DSA FP16 scatter (`dsa_knorm_scatter`)
+    {
+        __half* d_kidx = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_kidx, page_sz * D_idx * sizeof(__half)));
+        CUDA_CHECK(cudaMemset(d_kidx, 0, page_sz * D_idx * sizeof(__half)));
+        nk::dsa_knorm_scatter<__half>(d_kraw, d_nw, d_nb, d_kidx, d_pt, d_pos, T, 1e-6f, nullptr, d_act_T);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> h_root(D_idx);
+        CUDA_CHECK(cudaMemcpy(h_root.data(), d_kidx + apos * D_idx, D_idx * sizeof(__half), cudaMemcpyDeviceToHost));
+        CHECK(__half2float(h_root[0]) < -0.5f && __half2float(h_root[127]) > 0.5f,
+              "dsa_knorm_scatter: dummy row overwrote root slot apos! (d0=%g, d127=%g)",
+              __half2float(h_root[0]), __half2float(h_root[127]));
+        cudaFree(d_kidx);
+    }
+
+    // 7b) DSA FP8 scatter (`dsa_k_ln_quant_scatter_fp8`) — compare root slot vs exact T=eff_T baseline!
+    {
+        uint8_t *d_kfp8_ref = nullptr, *d_ksc_ref = nullptr, *d_kfp8_tst = nullptr, *d_ksc_tst = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_kfp8_ref, page_sz * D_idx));
+        CUDA_CHECK(cudaMalloc(&d_ksc_ref,  page_sz));
+        CUDA_CHECK(cudaMalloc(&d_kfp8_tst, page_sz * D_idx));
+        CUDA_CHECK(cudaMalloc(&d_ksc_tst,  page_sz));
+        CUDA_CHECK(cudaMemset(d_kfp8_ref, 0, page_sz * D_idx));
+        CUDA_CHECK(cudaMemset(d_ksc_ref,  0, page_sz));
+        CUDA_CHECK(cudaMemset(d_kfp8_tst, 0, page_sz * D_idx));
+        CUDA_CHECK(cudaMemset(d_ksc_tst,  0, page_sz));
+        nk::dsa_k_ln_quant_scatter_fp8<__half>(d_kraw, d_nw, d_nb, d_kfp8_ref, d_ksc_ref, d_pt, d_pos, eff_T, 1e-6f, nullptr, nullptr);
+        nk::dsa_k_ln_quant_scatter_fp8<__half>(d_kraw, d_nw, d_nb, d_kfp8_tst, d_ksc_tst, d_pt, d_pos, T,     1e-6f, nullptr, d_act_T);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> r_fp8(eff_T * D_idx), t_fp8(eff_T * D_idx), r_sc(eff_T), t_sc(eff_T);
+        CUDA_CHECK(cudaMemcpy(r_fp8.data(), d_kfp8_ref + apos * D_idx, r_fp8.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(t_fp8.data(), d_kfp8_tst + apos * D_idx, t_fp8.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r_sc.data(),  d_ksc_ref  + apos,         r_sc.size(),  cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(t_sc.data(),  d_ksc_tst  + apos,         t_sc.size(),  cudaMemcpyDeviceToHost));
+        CHECK(r_fp8 == t_fp8 && r_sc == t_sc, "dsa_k_ln_quant_scatter_fp8: root/active KV mismatch vs T=eff_T baseline!");
+        cudaFree(d_kfp8_ref); cudaFree(d_ksc_ref); cudaFree(d_kfp8_tst); cudaFree(d_ksc_tst);
+    }
+
+    // 7c) NoPE MQA FP16 + K8V8 scatter (`nope_mqa_kv_scatter`)
+    {
+        __half *d_Kf_ref = nullptr, *d_Vf_ref = nullptr, *d_Kf_tst = nullptr, *d_Vf_tst = nullptr;
+        int8_t *d_Ki_ref = nullptr, *d_Vi_ref = nullptr, *d_Ki_tst = nullptr, *d_Vi_tst = nullptr;
+        float  *d_Ks_ref = nullptr, *d_Vs_ref = nullptr, *d_Ks_tst = nullptr, *d_Vs_tst = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_Kf_ref, page_sz * D_kv * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_Vf_ref, page_sz * D_kv * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_Kf_tst, page_sz * D_kv * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_Vf_tst, page_sz * D_kv * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_Ki_ref, page_sz * D_kv));
+        CUDA_CHECK(cudaMalloc(&d_Vi_ref, page_sz * D_kv));
+        CUDA_CHECK(cudaMalloc(&d_Ki_tst, page_sz * D_kv));
+        CUDA_CHECK(cudaMalloc(&d_Vi_tst, page_sz * D_kv));
+        CUDA_CHECK(cudaMalloc(&d_Ks_ref, page_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_Vs_ref, page_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_Ks_tst, page_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_Vs_tst, page_sz * sizeof(float)));
+        nk::nope_mqa_kv_scatter<__half>(d_K, d_V, d_Kf_ref, d_Vf_ref, d_Ki_ref, d_Vi_ref, d_Ks_ref, d_Vs_ref, d_pt, d_pos, eff_T, nullptr, nullptr);
+        nk::nope_mqa_kv_scatter<__half>(d_K, d_V, d_Kf_tst, d_Vf_tst, d_Ki_tst, d_Vi_tst, d_Ks_tst, d_Vs_tst, d_pt, d_pos, T,     nullptr, d_act_T);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> rk(eff_T * D_kv), tk(eff_T * D_kv);
+        std::vector<int8_t> rki(eff_T * D_kv), tki(eff_T * D_kv);
+        std::vector<float>  rks(eff_T), tks(eff_T);
+        CUDA_CHECK(cudaMemcpy(rk.data(),  d_Kf_ref + apos * D_kv, rk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tk.data(),  d_Kf_tst + apos * D_kv, tk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(rki.data(), d_Ki_ref + apos * D_kv, rki.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tki.data(), d_Ki_tst + apos * D_kv, tki.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(rks.data(), d_Ks_ref + apos, rks.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tks.data(), d_Ks_tst + apos, tks.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(rk.data(), tk.data(), rk.size() * sizeof(__half)) == 0 && rki == tki && rks == tks,
+              "nope_mqa_kv_scatter (FP16+K8V8): dummy row overwrote root slot apos!");
+        CHECK(__half2float(tk[0]) > 0.0f && tki[0] > 0, "nope_mqa_kv_scatter: root value sanity");
+        cudaFree(d_Kf_ref); cudaFree(d_Vf_ref); cudaFree(d_Kf_tst); cudaFree(d_Vf_tst);
+        cudaFree(d_Ki_ref); cudaFree(d_Vi_ref); cudaFree(d_Ki_tst); cudaFree(d_Vi_tst);
+        cudaFree(d_Ks_ref); cudaFree(d_Vs_ref); cudaFree(d_Ks_tst); cudaFree(d_Vs_tst);
+    }
+
+    // 7d) NoPE MQA K4V4, NVFP4, K6V4, DEFECT, and Cold8 (K8V8 + K4V4) scatters
+    auto check_u8_scatter = [&](const char* name, int k_bpt, int v_bpt, auto launch_fn) {
+        uint8_t *dk0 = nullptr, *dv0 = nullptr, *dk1 = nullptr, *dv1 = nullptr;
+        float   *sk0 = nullptr, *sv0 = nullptr, *sk1 = nullptr, *sv1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&dk0, page_sz * k_bpt)); CUDA_CHECK(cudaMalloc(&dv0, page_sz * v_bpt));
+        CUDA_CHECK(cudaMalloc(&dk1, page_sz * k_bpt)); CUDA_CHECK(cudaMalloc(&dv1, page_sz * v_bpt));
+        CUDA_CHECK(cudaMalloc(&sk0, page_sz * sizeof(float))); CUDA_CHECK(cudaMalloc(&sv0, page_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&sk1, page_sz * sizeof(float))); CUDA_CHECK(cudaMalloc(&sv1, page_sz * sizeof(float)));
+        CUDA_CHECK(cudaMemset(dk0, 0, page_sz * k_bpt)); CUDA_CHECK(cudaMemset(dv0, 0, page_sz * v_bpt));
+        CUDA_CHECK(cudaMemset(dk1, 0, page_sz * k_bpt)); CUDA_CHECK(cudaMemset(dv1, 0, page_sz * v_bpt));
+        launch_fn(dk0, dv0, sk0, sv0, eff_T, nullptr);
+        launch_fn(dk1, dv1, sk1, sv1, T,     d_act_T);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> hk0(eff_T * k_bpt), hk1(eff_T * k_bpt), hv0(eff_T * v_bpt), hv1(eff_T * v_bpt);
+        std::vector<float>   hs0(eff_T), hs1(eff_T);
+        CUDA_CHECK(cudaMemcpy(hk0.data(), dk0 + apos * k_bpt, hk0.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hk1.data(), dk1 + apos * k_bpt, hk1.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hv0.data(), dv0 + apos * v_bpt, hv0.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hv1.data(), dv1 + apos * v_bpt, hv1.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hs0.data(), sk0 + apos, hs0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hs1.data(), sk1 + apos, hs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(hk0 == hk1 && hv0 == hv1 && hs0 == hs1, "%s: dummy row overwrote root slot apos!", name);
+        cudaFree(dk0); cudaFree(dv0); cudaFree(dk1); cudaFree(dv1);
+        cudaFree(sk0); cudaFree(sv0); cudaFree(sk1); cudaFree(sv1);
+    };
+    check_u8_scatter("nope_mqa_kv_scatter_k4v4", 128, 128, [&](uint8_t* dk, uint8_t* dv, float* sk, float* sv, int n, const int32_t* act) {
+        nk::nope_mqa_kv_scatter_k4v4<__half>(d_K, d_V, dk, dv, sk, sv, d_pt, d_pos, n, nullptr, act);
+    });
+    check_u8_scatter("nope_mqa_kv_scatter_nvfp4", 144, 144, [&](uint8_t* dk, uint8_t* dv, float* sk, float* sv, int n, const int32_t* act) {
+        nk::nope_mqa_kv_scatter_nvfp4<__half>(d_K, d_V, dk, dv, sk, sv, d_pt, d_pos, n, nullptr, act);
+    });
+    check_u8_scatter("nope_mqa_kv_scatter_k6v4", 192, 128, [&](uint8_t* dk, uint8_t* dv, float* sk, float* sv, int n, const int32_t* act) {
+        nk::nope_mqa_kv_scatter_k6v4<__half>(d_K, d_V, dk, dv, sk, sv, d_pt, d_pos, n, nullptr, act);
+    });
+    check_u8_scatter("nope_mqa_kv_scatter_defect", 64, 64, [&](uint8_t* dk, uint8_t* dv, float* sk, float* sv, int n, const int32_t* act) {
+        nk::nope_mqa_kv_scatter_defect<__half>(d_K, d_V, dk, dv, sk, sv, d_pt, d_pos, n, nullptr, nullptr, act);
+    });
+
+    // Cold8 linear scatter (K8V8 & K4V4)
+    for (bool is_k4 : {false, true}) {
+        const size_t blk_b = is_k4 ? 2048ULL : 4096ULL;
+        constexpr int n_blks = 8;
+        uint8_t *d_kv0 = nullptr, *d_kv1 = nullptr;
+        float   *d_sc0 = nullptr, *d_sc1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_kv0, n_blks * blk_b)); CUDA_CHECK(cudaMalloc(&d_kv1, n_blks * blk_b));
+        CUDA_CHECK(cudaMalloc(&d_sc0, n_blks * 16 * sizeof(float))); CUDA_CHECK(cudaMalloc(&d_sc1, n_blks * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d_kv0, 0, n_blks * blk_b)); CUDA_CHECK(cudaMemset(d_kv1, 0, n_blks * blk_b));
+        CUDA_CHECK(cudaMemset(d_sc0, 0, n_blks * 16 * sizeof(float))); CUDA_CHECK(cudaMemset(d_sc1, 0, n_blks * 16 * sizeof(float)));
+        if (is_k4) {
+            nk::nope_mqa_kv_scatter_cold8<true, __half>(d_K, d_V, d_kv0, d_sc0, nullptr, d_pos, eff_T, nullptr, nullptr);
+            nk::nope_mqa_kv_scatter_cold8<true, __half>(d_K, d_V, d_kv1, d_sc1, nullptr, d_pos, T,     nullptr, d_act_T);
+        } else {
+            nk::nope_mqa_kv_scatter_cold8<false, __half>(d_K, d_V, d_kv0, d_sc0, nullptr, d_pos, eff_T, nullptr, nullptr);
+            nk::nope_mqa_kv_scatter_cold8<false, __half>(d_K, d_V, d_kv1, d_sc1, nullptr, d_pos, T,     nullptr, d_act_T);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> h0(n_blks * blk_b), h1(n_blks * blk_b);
+        std::vector<float>   s0(n_blks * 16), s1(n_blks * 16);
+        CUDA_CHECK(cudaMemcpy(h0.data(), d_kv0, h0.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h1.data(), d_kv1, h1.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s0.data(), d_sc0, s0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s1.data(), d_sc1, s1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(h0 == h1 && s0 == s1, "nope_mqa_kv_scatter_cold8 (is_k4=%d): dummy row overwrote root slot apos!", is_k4 ? 1 : 0);
+        cudaFree(d_kv0); cudaFree(d_kv1); cudaFree(d_sc0); cudaFree(d_sc1);
+    }
+
+    cudaFree(d_pt); cudaFree(d_pos); cudaFree(d_act_T);
+    cudaFree(d_K); cudaFree(d_V); cudaFree(d_kraw); cudaFree(d_nw); cudaFree(d_nb);
+    std::printf("[PASS] Test 7: Nano tree-verify kv_slot scatter protection (all 8 DSA/MQA/Cold8 variants, 0-bit root overwrite!)\n");
+}
+
+// ============================================================================
+// Test 8 (B8-0 Edge Regressions): `d_active_T` clamping & `eff_T==1` w/ `min_t=2`,
+//         `T > 16` prefill `d_active_T` masking, and `K=1` / `min_k == K`
+// ============================================================================
+void test_edge_cases_active_t_and_k_bounds() {
+    constexpr int E = 512, K = 10;
+    RouterBufsDev dev;
+    dev.alloc(24, E, K);
+
+    std::vector<float> h_logits(24 * E, -20.0f);
+    for (int t = 0; t < 24; ++t) {
+        for (int k = 0; k < K; ++k) {
+            h_logits[t * E + (t * K + k) % E] = 8.0f - 1.5f * k;
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(dev.logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(dev.biases, 0, E * sizeof(float)));
+
+    // 8a) `d_active_T == 1` with `min_t = 2` on T = 8: row 0 MUST NOT prune (keeps all K=10), rows 1..7 masked!
+    {
+        const int T = 8, act = 1;
+        CUDA_CHECK(cudaMemcpy(dev.d_active_T, &act, sizeof(int32_t), cudaMemcpyHostToDevice));
+        nk::MoeRouterPrunePod p_min_t2{0.50f, 0.25f, 2, 2}; // aggressive pruning, but min_t=2!
+        dev.poison_outputs(T);
+        nk::nano_router_topk_per_tok_128t_kernel<nk::RouterMode::DS3_SIGMOID_SCORE_BIAS, true><<<T, 128>>>(
+            dev.logits, dev.biases, dev.raw_exp, dev.raw_w, T, E, K, 3.16f, dev.d_active_T, p_min_t2);
+        nk::nano_router_csr_compact_small_t_kernel<<<1, 512>>>(
+            dev.raw_exp, dev.raw_w, dev.d_U_active, dev.active_exp,
+            dev.tok_offsets, dev.tok_ids, dev.tok_weights, dev.tok_slot_map, T, E, K);
+        const auto r = dev.read_back(T);
+        check_csr_consistency(r, T, E, K, "active_T_1_min_t2");
+        CHECK(r.U_active == K, "eff_T==1 with min_t=2 must keep all K=%d experts (got U=%d)", K, r.U_active);
+        for (int k = 0; k < K; ++k) CHECK(r.raw_exp[k] >= 0, "row 0 must not prune when eff_T=1 < min_t=2");
+        for (int i = K; i < T * K; ++i) CHECK(r.raw_exp[i] == -1 && r.tok_slot_map[i] == -1, "rows >=1 must be masked");
+    }
+
+    // 8b) `d_active_T <= 0` clamps to 1; `d_active_T > T` clamps to T!
+    for (int raw_act : {0, -5, 99}) {
+        const int T = 8;
+        const int expected_eff = (raw_act < 1) ? 1 : ((raw_act > T) ? T : raw_act);
+        CUDA_CHECK(cudaMemcpy(dev.d_active_T, &raw_act, sizeof(int32_t), cudaMemcpyHostToDevice));
+        dev.poison_outputs(T);
+        nk::nano_router_topk_per_tok_128t_kernel<nk::RouterMode::DS3_SIGMOID_SCORE_BIAS, false><<<T, 128>>>(
+            dev.logits, dev.biases, dev.raw_exp, dev.raw_w, T, E, K, 3.16f, dev.d_active_T);
+        nk::nano_router_csr_compact_small_t_kernel<<<1, 512>>>(
+            dev.raw_exp, dev.raw_w, dev.d_U_active, dev.active_exp,
+            dev.tok_offsets, dev.tok_ids, dev.tok_weights, dev.tok_slot_map, T, E, K);
+        const auto r = dev.read_back(T);
+        check_csr_consistency(r, T, E, K, "active_T_clamp");
+        CHECK(r.tok_offsets[r.U_active] == expected_eff * K,
+              "d_active_T=%d clamp expected %d active slots, got %d", raw_act, expected_eff * K, r.tok_offsets[r.U_active]);
+    }
+
+    // 8c) `T = 24 > 16` prefill router with `d_active_T = 6` (P1 #3 fix!)
+    {
+        constexpr int T = 24, eff_T = 6;
+        CUDA_CHECK(cudaMemcpy(dev.d_active_T, &eff_T, sizeof(int32_t), cudaMemcpyHostToDevice));
+        int32_t* d_cursor = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_cursor, E * sizeof(int32_t)));
+        dev.poison_outputs(T);
+        nk::nemochonk_router_topk_prefill_kernel<nk::RouterMode::DS3_SIGMOID_SCORE_BIAS, false><<<(T + 7) / 8, 256>>>(
+            dev.logits, dev.biases, dev.raw_exp, dev.raw_w, nullptr, T, E, K, 3.16f, dev.d_active_T);
+        nk::nemochonk_router_csr_hist_scan_kernel<<<1, 512>>>(
+            dev.raw_exp, dev.d_U_active, dev.active_exp, dev.tok_offsets, d_cursor, T * K, E);
+        nk::nemochonk_router_csr_scatter_kernel<<<(T * K + 255) / 256, 256>>>(
+            dev.raw_exp, dev.raw_w, d_cursor, dev.tok_ids, dev.tok_weights, dev.tok_slot_map, T * K, K);
+        const auto r = dev.read_back(T);
+        check_csr_consistency(r, T, E, K, "prefill_t24_active_T6");
+        CHECK(r.tok_offsets[r.U_active] == eff_T * K,
+              "prefill T=24 d_active_T=6 expected %d slots, got %d", eff_T * K, r.tok_offsets[r.U_active]);
+        for (int t = eff_T; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                CHECK(r.raw_exp[t * K + k] == -1 && r.tok_slot_map[t * K + k] == -1,
+                      "prefill T=24 dummy row t=%d k=%d not masked", t, k);
+            }
+        }
+        cudaFree(d_cursor);
+    }
+
+    // 8d) `K=1` and `min_k == K` (must never prune, keep all K with exact renorm!)
+    {
+        nk::MoeRouterPrunePod p_k1{0.50f, 0.25f, 1, 1};
+        CHECK(!p_k1.active_for(4, 1), "K=1 must disable pruning");
+        nk::MoeRouterPrunePod p_mink_eq{0.50f, 0.25f, K, 1};
+        CHECK(!p_mink_eq.active_for(4, K), "min_k == K must disable pruning");
+
+        // Launch K=1 through Nano per-tok 128T and K=10 with min_k=K through PRUNE_EN=true
+        const int T = 4;
+        dev.poison_outputs(T);
+        nk::nano_router_topk_per_tok_128t_kernel<nk::RouterMode::DS3_SIGMOID_SCORE_BIAS, true><<<T, 128>>>(
+            dev.logits, dev.biases, dev.raw_exp, dev.raw_w, T, E, K, 3.16f, nullptr, p_mink_eq);
+        nk::nano_router_csr_compact_small_t_kernel<<<1, 512>>>(
+            dev.raw_exp, dev.raw_w, dev.d_U_active, dev.active_exp,
+            dev.tok_offsets, dev.tok_ids, dev.tok_weights, dev.tok_slot_map, T, E, K);
+        const auto r_eq = dev.read_back(T);
+        check_csr_consistency(r_eq, T, E, K, "min_k_eq_K");
+        CHECK(r_eq.tok_offsets[r_eq.U_active] == T * K, "min_k == K must keep all T*K slots");
+
+        RouterBufsDev dev1;
+        dev1.alloc(T, E, 1);
+        CUDA_CHECK(cudaMemcpy(dev1.logits, h_logits.data(), T * E * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(dev1.biases, 0, E * sizeof(float)));
+        dev1.poison_outputs(T);
+        nk::nano_router_topk_per_tok_128t_kernel<nk::RouterMode::DS3_SIGMOID_SCORE_BIAS, true><<<T, 128>>>(
+            dev1.logits, dev1.biases, dev1.raw_exp, dev1.raw_w, T, E, 1, 3.16f, nullptr, p_k1);
+        nk::nano_router_csr_compact_small_t_kernel<<<1, 512>>>(
+            dev1.raw_exp, dev1.raw_w, dev1.d_U_active, dev1.active_exp,
+            dev1.tok_offsets, dev1.tok_ids, dev1.tok_weights, dev1.tok_slot_map, T, E, 1);
+        const auto r_k1 = dev1.read_back(T);
+        check_csr_consistency(r_k1, T, E, 1, "K_eq_1");
+        CHECK(r_k1.tok_offsets[r_k1.U_active] == T, "K=1 must keep all T slots");
+        dev1.free_all();
+    }
+
+    dev.free_all();
+    std::printf("[PASS] Test 8: d_active_T==1/<=0/>T clamping, T=24 prefill d_active_T, K=1 & min_k==K\n");
+}
+
 } // namespace
 
 int main() {
@@ -896,6 +1215,8 @@ int main() {
     test_active_t_masking_and_reduce_safety();
     test_nan_inf_fail_closed();
     test_dflash2_tree_dedc();
+    test_nano_tree_kv_slot_scatter_protection();
+    test_edge_cases_active_t_and_k_bounds();
     std::printf("[ALL PASS] test_b80_exl3_moe_coalescing\n");
     return 0;
 }

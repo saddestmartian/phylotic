@@ -22,7 +22,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_runtime.h>
+#include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -7673,8 +7675,10 @@ inline void launch_moe_bf16tc_router_worklist(
     const int   p_mink = prune_active ? prune->effective_min_k(K) : K;
 
     // Wave V2 Target A + PR #64 Q-3: Fused TC-Direct Router for T=1..16 (H==2048, E==256)
-    const int v2_rtr = (router_fused_override == 0) ? 0 : optc_router_t16_v2_mode();
-    if ((v2_rtr > 0 || prune_active) && E == 256 && H == 2048 && ws.router_done_ctr != nullptr) {
+    // Honor explicit `router_fused_override == 0` by routing to `i2<PRUNE_EN>` instead of forcing `v2`.
+    const bool allow_v2 = (router_fused_override != 0);
+    const int v2_rtr = allow_v2 ? optc_router_t16_v2_mode() : 0;
+    if (allow_v2 && (v2_rtr > 0 || prune_active) && E == 256 && H == 2048 && ws.router_done_ctr != nullptr) {
         if (!prune_active && T <= 8 && optc_qwen4_bf16tc_router_opt()) {
             const dim3 grid_q4(16u, 8u); // 128 CTAs x 128T (2x SM fill vs 64 CTAs SK=4!)
             moe_qwen4_router_tc_sk8_ldg256_t8_kernel<<<grid_q4, 128, 0, stream>>>(
@@ -7866,6 +7870,15 @@ inline void launch_moe_bf16tc_router_worklist(
             }
         }
         return;
+    }
+
+    // Fail-closed guard: fallback router paths below do not implement Top-P pruning.
+    if (prune_active) {
+        std::fprintf(stderr,
+            "[OPTC-WARN] launch_moe_bf16tc_router_worklist: prune_active unsupported on fallback router "
+            "(T=%d, H=%d, E=%d, K=%d, router_done_ctr=%p); running unpruned fail-closed.\n",
+            T, H, E, K, static_cast<const void*>(ws.router_done_ctr));
+        assert(!prune_active && "launch_moe_bf16tc_router_worklist: prune_active hit unsupported fallback router");
     }
 
     // Wave M2: Single-Launch Fused Router TC-GEMM + Turnstile + Softmax/Top-K + O(1) Ballot

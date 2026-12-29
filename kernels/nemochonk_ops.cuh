@@ -7606,14 +7606,13 @@ void exl3_sticky_router_accum_kernel(
     if (eff_T <= 0 || top_k <= 0 || n_experts <= 0 || accum == nullptr) return;
 
     const int64_t total = static_cast<int64_t>(eff_T) * static_cast<int64_t>(top_k);
+    const int32_t e_lim = (n_experts < 512) ? n_experts : 512;
     uint32_t local_act = 0u;
     for (int64_t i = tid; i < total; i += 128) {
         const int32_t e = topk_ids[i];
-        if (e >= 0 && e < n_experts) {
+        if (e >= 0 && e < e_lim) {
             ++local_act;
-            if (e < 512) {
-                atomicOr(&s_seen[e >> 5], 1u << (e & 31));
-            }
+            atomicOr(&s_seen[e >> 5], 1u << (e & 31));
         }
     }
     #pragma unroll
@@ -7634,7 +7633,7 @@ void exl3_sticky_router_accum_kernel(
                 const int32_t* prev = topk_ids + static_cast<int64_t>(t - 1) * top_k;
                 for (int a = 0; a < top_k; ++a) {
                     const int32_t ea = cur[a];
-                    if (ea < 0) continue;
+                    if (ea < 0 || ea >= e_lim) continue;
                     bool dup = false;
                     for (int p = 0; p < a; ++p) if (cur[p] == ea) { dup = true; break; }
                     if (dup) continue;
@@ -7645,7 +7644,7 @@ void exl3_sticky_router_accum_kernel(
                 }
                 for (int b = 0; b < top_k; ++b) {
                     const int32_t eb = prev[b];
-                    if (eb < 0) continue;
+                    if (eb < 0 || eb >= e_lim) continue;
                     bool dup = false;
                     for (int p = 0; p < b; ++p) if (prev[p] == eb) { dup = true; break; }
                     if (!dup) ++u_prev;
@@ -8611,6 +8610,7 @@ void nemochonk_router_topk_prefill_kernel(
     float* __restrict__ raw_w,               // [T * K]
     int32_t* __restrict__ expert_counts,     // optional [E] (nullptr -> SMEM histogram in csr_hist_scan!)
     int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr, // optional [1] GPU active token count (tree verify T > 16)
     MoeRouterPrunePod prune = {}
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -8622,11 +8622,27 @@ void nemochonk_router_topk_prefill_kernel(
         return;
     }
 
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) {
+        if (lane < K) {
+            const int idx = t * K + lane;
+            raw_exp[idx] = -1;
+            raw_w[idx]   = 0.0f;
+        }
+        nemo_pdl_trigger();
+        return;
+    }
+
     int32_t my_e = 0;
     float   my_w = 0.0f;
     router_warp_select_topk_e512<MODE, PRUNE_EN>(
         logits + static_cast<size_t>(t) * E, router_biases, E, K, routed_scale, lane, my_e, my_w,
-        prune, prune.active_for(T, K));
+        prune, prune.active_for(eff_T, K));
 
     if (lane < K) {
         const int idx = t * K + lane;
@@ -9528,24 +9544,24 @@ inline void nemochonk_router_topk_csr(
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
-                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, prune);
+                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
             } else {
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
-                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, prune);
+                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
             }
         } else {
             if (prune_on) {
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,
-                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, prune);
+                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
             } else {
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, false>,
-                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, prune);
+                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
             }
         }
         nemo_launch_pdl(
@@ -9750,7 +9766,7 @@ inline void dsa_layernorm(
 }
 
 // Fused `indexer_k_norm` (D=128 LayerNorm) + 512-token paged `K_idx_pages` scatter!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128)
 void dsa_knorm_scatter_kernel(
     const InT* __restrict__ k_raw,         // [T, 128]
@@ -9759,11 +9775,18 @@ void dsa_knorm_scatter_kernel(
     __half* __restrict__ K_idx_pages,      // [num_pages, 512, 128] FP16
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T, float eps
+    int T, float eps,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (1 thread/dim)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -9811,16 +9834,23 @@ template <typename InT = __half>
 inline void dsa_knorm_scatter(
     const InT* k_raw, const float* weight, const float* bias,
     __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps = 1e-6f, cudaStream_t stream = nullptr
+    int T, float eps = 1e-6f, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
-    dsa_knorm_scatter_kernel<InT><<<T, 128, 0, stream>>>(
-        k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps);
+    if (T <= 0) return;
+    if (d_active_T != nullptr) {
+        dsa_knorm_scatter_kernel<InT, true><<<T, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, d_active_T);
+    } else {
+        dsa_knorm_scatter_kernel<InT, false><<<T, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, nullptr);
+    }
 }
 
 // Fused `indexer_k_norm` (D=128 LayerNorm) + upward power-of-two UE8M0 FP8 E4M3 quant + 512-token paged scatter!
 // Storage: 128 B/tok FP8 E4M3 + 1 B/tok UE8M0 exponent = 129 B/tok/layer (-1.0 GiB @ 1M vs FP16!).
 // Warp-per-token (4 warps/CTA): 0 B SMEM, 0 CTA barriers, 0 B spills, 100% coalesced 128 B cache-line writes!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128)
 void dsa_k_ln_quant_scatter_fp8_kernel(
     const InT* __restrict__ k_raw,            // [T, 128]
@@ -9830,12 +9860,19 @@ void dsa_k_ln_quant_scatter_fp8_kernel(
     uint8_t* __restrict__ K_idx_scales_ue8m0, // [num_pages, 512] UE8M0 exponent byte
     const int32_t* __restrict__ page_table,   // [max_pages]
     const int32_t* __restrict__ pos_ids,      // [T]
-    int T, float eps
+    int T, float eps,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int t    = static_cast<int>(blockIdx.x) * 4 + warp;
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int d0 = lane * 4;
     const InT* row = k_raw + static_cast<size_t>(t) * 128 + d0;
@@ -9889,11 +9926,17 @@ inline void dsa_k_ln_quant_scatter_fp8(
     const InT* k_raw, const float* weight, const float* bias,
     uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps = 1e-6f, cudaStream_t stream = nullptr
+    int T, float eps = 1e-6f, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    dsa_k_ln_quant_scatter_fp8_kernel<InT><<<(T + 3) / 4, 128, 0, stream>>>(
-        k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps);
+    if (d_active_T != nullptr) {
+        dsa_k_ln_quant_scatter_fp8_kernel<InT, true><<<(T + 3) / 4, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps, d_active_T);
+    } else {
+        dsa_k_ln_quant_scatter_fp8_kernel<InT, false><<<(T + 3) / 4, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps, nullptr);
+    }
 }
 
 // Fast short-context bypass identity index emitter (`kv_len <= topk` -> emit `0..pos_q` + `-1` padding, zero scoring!)
@@ -12177,7 +12220,7 @@ inline void dsa_indexer_score_and_topk_fp8(
 }
 
 // 5d) NoPE MQA Paged KV Scatter (Hkv=1, D=256, PAGE_SIZE=512): writes FP16 and/or per-token symmetric K8V8!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256)
 void nope_mqa_kv_scatter_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -12190,11 +12233,18 @@ void nope_mqa_kv_scatter_kernel(
     float* __restrict__ V_scales,          // optional [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..255
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos     = pos_ids[t];
     const int page_id = page_table[pos >> 9];
@@ -12255,10 +12305,17 @@ inline void nope_mqa_kv_scatter(
     int8_t* K_pages_i8, int8_t* V_pages_i8,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
-    nope_mqa_kv_scatter_kernel<InT><<<T, 256, 0, stream>>>(
-        K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T);
+    if (T <= 0) return;
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_kernel<InT, true><<<T, 256, 0, stream>>>(
+            K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_kernel<InT, false><<<T, 256, 0, stream>>>(
+            K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 // 5e) NoPE Sparse MQA Decode (`T=1..16`, `16Q/1KV, HD=256`):
@@ -14034,7 +14091,7 @@ inline void nope_mqa_prefill(
 //     Symmetric signed INT4 [-7..+7] (+8 offset), packed 2-per-byte -> 128 B/tok for D=256.
 //     Matches runner's `K_pages_u4` / `V_pages_u4` layout bit-for-bit, supports arbitrary `1 <= Hq <= 16`!
 //     Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0B spills!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_k4v4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -14045,11 +14102,18 @@ void nope_mqa_kv_scatter_k4v4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -14108,11 +14172,17 @@ inline void nope_mqa_kv_scatter_k4v4(
     uint8_t* K_pages_u4, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_k4v4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_k4v4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_k4v4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -14359,7 +14429,7 @@ inline void nope_mqa_prefill_k4v4(
 // 5g-2) Track E E8-2: NVFP4 Block-16 Paged KV Scatter + Blackwell Tensor-Core Prefill (`nope_mqa_prefill_nvfp4`)
 //       Layout: 144 B/tok (128 B E2M1 nibbles + 16 B FP8 E4M3FN block-16 scales) + 4 B/tok FP32 tensor scale.
 //       Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0 B spills, 0 [R+UR] traps!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_nvfp4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -14370,11 +14440,18 @@ void nope_mqa_kv_scatter_nvfp4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512] FP32 tensor scale
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -14454,11 +14531,17 @@ inline void nope_mqa_kv_scatter_nvfp4(
     uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_nvfp4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_nvfp4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_nvfp4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -14692,7 +14775,7 @@ inline void nope_mqa_prefill_nvfp4(
 //       K: signed 6-bit [-31..+31] (+32 offset -> 128 B lo4 + 64 B hi2 = 192 B/tok) + FP32 scale
 //       V: signed 4-bit [-7..+7]   (+8  offset -> 128 B/tok) + FP32 scale
 //       Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0 B spills, 0 [R+UR] traps!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_k6v4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -14703,11 +14786,18 @@ void nope_mqa_kv_scatter_k6v4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -14775,11 +14865,17 @@ inline void nope_mqa_kv_scatter_k6v4(
     uint8_t* K_pages_k6, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_k6v4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_k6v4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_k6v4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -15029,7 +15125,7 @@ inline void nope_mqa_prefill_k6v4(
 // 5h) Track A A3 + Track E E8-1: DEFECT-544 Paged KV Scatter + Blackwell Tensor-Core Prefill
 //     - Mode 0 (`USE_CB=false`, `cb_k==nullptr`): Zero-Cal H128*D_128 + LM2 (`28.2 KiB` prefill SMEM)
 //     - Mode 1 (`USE_CB=true`,  `cb_k!=nullptr`): NoPE (`N_ROT=0`) DKM1 2D-VQ K + H64*D_64 LM2 V (`36.2 KiB` prefill SMEM)
-template <typename InT, bool USE_CB = false>
+template <typename InT, bool USE_CB = false, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(32, 8)
 void nope_mqa_kv_scatter_defect_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -15041,11 +15137,18 @@ void nope_mqa_kv_scatter_defect_kernel(
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
     int T,
-    const __half2* __restrict__ cb_k       // optional [128, 16] __half2 (DKM1 Mode 1)
+    const __half2* __restrict__ cb_k,      // optional [128, 16] __half2 (DKM1 Mode 1)
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 0..31 (8 dims/lane)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -15124,15 +15227,24 @@ inline void nope_mqa_kv_scatter_defect(
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     int T, cudaStream_t stream = nullptr,
-    const __half2* cb_k = nullptr
+    const __half2* cb_k = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    if (cb_k != nullptr) {
-        nope_mqa_kv_scatter_defect_kernel<InT, true><<<T, 32, 0, stream>>>(
-            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k);
+    if (d_active_T != nullptr) {
+        if (cb_k != nullptr) {
+            nope_mqa_kv_scatter_defect_kernel<InT, true, true><<<T, 32, 0, stream>>>(
+                K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k, d_active_T);
+        } else {
+            nope_mqa_kv_scatter_defect_kernel<InT, false, true><<<T, 32, 0, stream>>>(
+                K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr, d_active_T);
+        }
+    } else if (cb_k != nullptr) {
+        nope_mqa_kv_scatter_defect_kernel<InT, true, false><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k, nullptr);
     } else {
-        nope_mqa_kv_scatter_defect_kernel<InT, false><<<T, 32, 0, stream>>>(
-            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+        nope_mqa_kv_scatter_defect_kernel<InT, false, false><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr, nullptr);
     }
 }
 
@@ -20880,7 +20992,7 @@ inline void gdp_commit_linear_all_layers(
 //    - 0 B spills / stack / lmem, <= 33 KiB static SMEM, 100% CUDA-Graph safe!
 // ============================================================================
 
-template <bool IS_K4V4, typename InT>
+template <bool IS_K4V4, typename InT, bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void nope_mqa_kv_scatter_cold8_kernel(
     const InT*     __restrict__ K_in,               // [T, 256]
@@ -20889,11 +21001,18 @@ void nope_mqa_kv_scatter_cold8_kernel(
     float*         __restrict__ d_hot_sc,           // [hot_cap, 16]
     const int32_t* __restrict__ d_scatter_phys_blk, // [T] physical Hot-LRU micro-page slot
     const int32_t* __restrict__ pos_ids,            // [T] logical token position
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..255 (K8V8) or 0..127 active (K4V4)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos       = __ldg(pos_ids + t);
     if (pos < 0) return;
@@ -21002,12 +21121,18 @@ inline void nope_mqa_kv_scatter_cold8(
     const InT* K_in, const InT* V_in,
     uint8_t* d_hot_kv, float* d_hot_sc,
     const int32_t* d_scatter_phys_blk, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
     const int threads = IS_K4V4 ? 128 : 256;
-    nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT><<<T, threads, 0, stream>>>(
-        K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT, true><<<T, threads, 0, stream>>>(
+            K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT, false><<<T, threads, 0, stream>>>(
+            K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T, nullptr);
+    }
 }
 
 // 8-token micro-page Split-KV FlashDecode (`IS_K4V4=false`: K8V8, `IS_K4V4=true`: K4V4; supports Hq <= 16)

@@ -14,8 +14,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
 #include "optc/tier_c_codesign.hpp"
@@ -5187,6 +5189,13 @@ inline void launch_router_topk_sort(
         if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
         if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
     } else {
+        if (prune_active) {
+            std::fprintf(stderr,
+                "[OPTC-WARN] launch_router_topk_sort: prune_active unsupported on compact fallback "
+                "(T=%d, E=%d, K=%d); running unpruned fail-closed.\n",
+                T, E, K);
+            assert(!prune_active && "launch_router_topk_sort: prune_active hit unsupported compact fallback");
+        }
         router_softmax_topk_compact_kernel<<<1, 256, 0, stream>>>(
             logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
             tok_ids, tok_weights, tok_slot_map, T, K, E, 1);
