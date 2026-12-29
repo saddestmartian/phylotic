@@ -143,7 +143,8 @@ void nemo_n7_moe_w1_blk128_i8_kernel(
     const kernels::exl3::Exl3Epilogue    epilogue,
     const float                          epilogue_param,
     const float                          inv_epilogue_param,
-    const kernels::exl3::detail::Exl3PostHadDesc post_had
+    const kernels::exl3::detail::Exl3PostHadDesc post_had,
+    const bool                           l2_evict_first = false
 ) {
     using namespace kernels::exl3;
     using namespace kernels::exl3::detail;
@@ -250,6 +251,8 @@ void nemo_n7_moe_w1_blk128_i8_kernel(
         ? (X_q + static_cast<size_t>(local_p_base + a_row1) * K + a_grp * 16)
         : nullptr;
 
+    const uint64_t trellis_l2_pol = l2_evict_first ? optc::kernels::optc_l2_evict_first_policy() : 0ULL;
+
     auto issue_stage = [&](int st_a, int st_b, int kt_idx) {
         if (kt_idx < KT) {
             cp_async_cg_16_u32(sA_wr0 + static_cast<uint32_t>(st_a * (BM * BK)), gAq0 + kt_idx * BK, valid_a0);
@@ -260,7 +263,7 @@ void nemo_n7_moe_w1_blk128_i8_kernel(
             uint4* dst = sh.k.packed[st_b][warp];
             #pragma unroll
             for (int idx = lane; idx < kWarpU4; idx += 32) {
-                cp_async_cg_16_l2_256b(dst + idx, src + idx);
+                cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
             }
         }
         cp_async_commit();
@@ -516,7 +519,8 @@ void nemo_n7_moe_w2_blk128_i8_kernel(
     const kernels::exl3::detail::MoeTileWork* __restrict__ work,
     __half*                                   __restrict__ Y,        // [max_slots, N]
     const int                                 K,
-    const int                                 N
+    const int                                 N,
+    const bool                                l2_evict_first = false
 ) {
     using namespace kernels::exl3;
     using namespace kernels::exl3::detail;
@@ -618,6 +622,8 @@ void nemo_n7_moe_w2_blk128_i8_kernel(
         ? (X_q_blk + static_cast<size_t>(local_p_base + a_row) * K + a_grp * 16)
         : nullptr;
 
+    const uint64_t trellis_l2_pol = l2_evict_first ? optc::kernels::optc_l2_evict_first_policy() : 0ULL;
+
     auto issue_stage = [&](int st_a, int st_b, int kt_idx) {
         if (kt_idx < KT) {
             cp_async_cg_16_u32(sA_wr0 + static_cast<uint32_t>(st_a * (BM * BK)), gAq_row + kt_idx * BK, valid_a);
@@ -625,7 +631,7 @@ void nemo_n7_moe_w2_blk128_i8_kernel(
             uint4* dst = sh.k.packed[st_b][warp];
             #pragma unroll
             for (int idx = lane; idx < kWarpU4; idx += 32) {
-                cp_async_cg_16_l2_256b(dst + idx, src + idx);
+                cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
             }
         }
         cp_async_commit();
@@ -1085,7 +1091,8 @@ cudaError_t exl3_mul1_moe_csr_w1_w2_blk128_i8_f16(
                     return detail::launch_exl3_kernel(
                         enable_pdl, grid_w1, dim3(256), 0, stream,
                         kfn, x_q_buf, scale_buf, w1_k, csr_k, d_tot_w1, d_wk_w1,
-                        Y_q_blk, Y_sc_blk, L_dim, I_dim, ep, w1_epilogue_param, inv_ep_p, post_had);
+                        Y_q_blk, Y_sc_blk, L_dim, I_dim, ep, w1_epilogue_param, inv_ep_p, post_had,
+                        detail::optc_exl3_moe_l2_evict_first_enabled());
                 };
                 return w1_bm128 ? launch_w1(std::integral_constant<int, 128>{})
                                 : launch_w1(std::integral_constant<int, 64>{});
@@ -1114,7 +1121,7 @@ cudaError_t exl3_mul1_moe_csr_w1_w2_blk128_i8_f16(
                 return detail::launch_exl3_kernel(
                     enable_pdl, grid_w2, dim3(256), 0, stream,
                     kfn, Y_q_blk, Y_sc_blk, w2_k, csr_k, d_tot_64, d_wk_64,
-                    Y_w2, I_dim, L_dim);
+                    Y_w2, I_dim, L_dim, detail::optc_exl3_moe_l2_evict_first_enabled());
             }
             return cudaErrorInvalidValue;
         });

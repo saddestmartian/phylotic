@@ -449,7 +449,8 @@ void fn_exl3_moe_csr_i8tc_bm128_kernel(
     const int                                           N,
     const int                                           tile_beg,
     const kernels::exl3::detail::Exl3PostHadDesc        post_had,
-    float*                                 __restrict__ out_row_amax
+    float*                                 __restrict__ out_row_amax,
+    const bool                                          l2_evict_first = false
 ) {
     using namespace kernels::exl3;
     using namespace kernels::exl3::detail;
@@ -546,6 +547,8 @@ void fn_exl3_moe_csr_i8tc_bm128_kernel(
     const int8_t* const gAq_row1 = valid_a1
         ? (X_q_win + static_cast<size_t>(local_t * BM + a_row1) * K + a_grp * 16) : nullptr;
 
+    const uint64_t trellis_l2_pol = l2_evict_first ? optc::kernels::optc_l2_evict_first_policy() : 0ULL;
+
     auto issue_a = [&](int st, int kt_idx) {
         const uint32_t dst_st = sA_wr0 + static_cast<uint32_t>(st * (BM * BK));
         cp_async_cg_16_u32(dst_st,         gAq_row0 + kt_idx * BK, valid_a0);
@@ -556,7 +559,7 @@ void fn_exl3_moe_csr_i8tc_bm128_kernel(
         uint4* dst = sh.k.packed[st][warp];
         #pragma unroll
         for (int idx = lane; idx < kWarpU4; idx += 32) {
-            cp_async_cg_16_l2_256b(dst + idx, src + idx);
+            cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
         }
     };
 
@@ -811,7 +814,8 @@ static inline cudaError_t launch_fn_moe_i8tc_bm128(
                 return kernels::exl3::detail::launch_exl3_kernel(
                     enable_pdl, grid, dim3(256), 0, stream,
                     kfn, X_q_win, row_scales, weights, csr, d_total_tiles, d_work, Y,
-                    K, N, tile_beg, post_had, out_row_amax);
+                    K, N, tile_beg, post_had, out_row_amax,
+                    kernels::exl3::detail::optc_exl3_moe_l2_evict_first_enabled());
             }
             return cudaErrorInvalidValue;
         });
@@ -1010,7 +1014,8 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
                                     kfn, x_q_win, nullptr, scale_buf, nullptr, w_use, c,
                                     d_total_tiles, d_work, Y_act, K, I, tb,
                                     kernels::exl3::Exl3Epilogue::NONE, 16.0f, 1.0f / 16.0f,
-                                    ph_use, amax_use, nullptr);
+                                    ph_use, amax_use, nullptr,
+                                    kernels::exl3::detail::optc_exl3_moe_l2_evict_first_enabled());
                             }
                             return cudaErrorInvalidValue;
                         });
