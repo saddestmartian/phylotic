@@ -1482,6 +1482,10 @@ void mxfp4_moe_grouped_prefill_bm64_bn128_bk128_kernel(
             const float r = fmaxf(v, 0.0f);
             const float sq = r * r;
             return (clamp_scale > 0.0f) ? (clamp_scale * tanhf(sq / clamp_scale)) : sq;
+        } else if constexpr (ACT_MODE == 2) {
+            if (v <= 0.0f) return 0.0f;
+            const float t = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(v / clamp_scale)) : v;
+            return t * t;
         } else {
             return v;
         }
@@ -1682,6 +1686,13 @@ void mxfp4_moe_decode_gemv_kernel(
             const float r = fmaxf(val, 0.0f);
             const float sq = r * r;
             val = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(sq / clamp_scale)) : sq;
+        } else if constexpr (ACT_MODE == 2) {
+            if (val <= 0.0f) {
+                val = 0.0f;
+            } else {
+                const float t = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(val / clamp_scale)) : val;
+                val = t * t;
+            }
         }
         const float wt = (topk_wts != nullptr && ACT_MODE == 0) ? topk_wts[k_id] : 1.0f;
         if (Y_scatter != nullptr && ACT_MODE == 0) {

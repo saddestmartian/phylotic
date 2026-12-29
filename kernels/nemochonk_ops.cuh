@@ -5109,6 +5109,8 @@ void gdp_prefill_wy_ct32_stage2_kernel(
         __half W[CL][DK_PAD];                                                   // 26,112 B
         struct { __nv_bfloat16 hi[CT][DK_PAD]; __nv_bfloat16 lo[CT][DK_PAD]; } Qs; // 17,408 B
         struct { __nv_bfloat16 hi[CT][CL_PAD]; __nv_bfloat16 lo[CT][CL_PAD]; } QK; // 13,312 B
+        __half Qs_f16[CT][DK_PAD];                                                 //  8,704 B (FAST_FP16_OUT)
+        __half QK_f16[CT][CL_PAD];                                                 //  6,656 B (FAST_FP16_OUT)
         __half Kn[DK][CL_PAD];                                                  // 26,624 B
     };
     __shared__ MatSmem32 sh_mat;
@@ -5412,7 +5414,7 @@ void gdp_prefill_wy_ct32_stage2_kernel(
 // 1-term FP16 S@W^T (2 sub-passes, uint4), exact 2-term BF16 O (coalesced float4 Qs/QK),
 // and ULTRA-FAST 2-MMA FP16 State Update (ALL 96 cols of FP16 KnT via 1 coalesced uint4 pass, 0 decode, 0 int div!).
 // Static SMEM = 47,488 B (46.375 KB <= 48 KB), 0B spills!
-template <typename GateT, typename OutT>
+template <typename GateT, typename OutT, bool FAST_FP16_OUT = false>
 __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(256, 2)
 void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
     const int16_t* __restrict__ ws_UT,    // [nc, H, 64, 96]
@@ -5484,6 +5486,8 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
         } sw;                                    // 38,144 B
         struct { __nv_bfloat16 hi[CT][DK_PAD]; __nv_bfloat16 lo[CT][DK_PAD]; } Qs; // 17,408 B
         struct { __nv_bfloat16 hi[CT][CL_PAD]; __nv_bfloat16 lo[CT][CL_PAD]; } QK; // 13,312 B
+        __half Qs_f16[CT][DK_PAD];                                                 //  8,704 B (FAST_FP16_OUT)
+        __half QK_f16[CT][CL_PAD];                                                 //  6,656 B (FAST_FP16_OUT)
         float  part32[8][DV_SLICE][33];                                            // 16,896 B
         __half Kn[DK][CL_PAD];                                                     // 26,624 B
     };
@@ -5587,69 +5591,125 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
             __syncthreads();
         }
 
-        // 3a) Coalesced float4 load of FP32 Qs[32, 128] -> 2-term BF16 sh_work.Qs.hi/lo
-        for (int idx4 = tid; idx4 < (CT * DK) / 4; idx4 += 256) {
-            const int row = idx4 >> 5;
-            const int col = (idx4 & 31) * 4;
-            load_f32x4_to_bf_hi_lo(Qs_src + idx4 * 4, &sh_work.Qs.hi[row][col], &sh_work.Qs.lo[row][col]);
-        }
-        __syncthreads();
-
-        // 4a) Compute S @ Qs^T via 2-term BF16 TC across all 32 tokens (ZERO kb loop!)
-        uint32_t s_ah0, s_al0, s_ah1, s_al1, s_ah2, s_al2, s_ah3, s_al3;
-        f32x2_to_bf16x2_hi_lo(s[0][0], s[0][1], s_ah0, s_al0);
-        f32x2_to_bf16x2_hi_lo(s[0][2], s[0][3], s_ah1, s_al1);
-        f32x2_to_bf16x2_hi_lo(s[1][0], s[1][1], s_ah2, s_al2);
-        f32x2_to_bf16x2_hi_lo(s[1][2], s[1][3], s_ah3, s_al3);
-
+        // 3a+4a+3b+4b) Compute O = S @ Qs^T + Delta^T @ QK^T
         float o_acc[4][4];
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
-            const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.hi[nt * 8 + g][k0 + tr * 2]);
-            const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.hi[nt * 8 + g][k0 + 8 + tr * 2]);
-            const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.lo[nt * 8 + g][k0 + tr * 2]);
-            const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.lo[nt * 8 + g][k0 + 8 + tr * 2]);
-            mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bh0, bh1);
-            mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bl0, bl1);
-            mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_al0, s_al1, s_al2, s_al3, bh0, bh1);
-        }
-        __syncthreads();
-
-        // 3b) Coalesced float4 load of FP32 QK[32, 96] -> 2-term BF16 sh_work.QK.hi/lo (ZERO int div!)
-        if (lane < 24) {
-            #pragma unroll
-            for (int rp = 0; rp < 4; ++rp) {
-                const int row = warp * 4 + rp;
-                const int col = lane * 4;
-                load_f32x4_to_bf_hi_lo(QK_src + row * CL + col, &sh_work.QK.hi[row][col], &sh_work.QK.lo[row][col]);
+        if constexpr (FAST_FP16_OUT) {
+            // Fast 1-term FP16 output path (matches S@W^T and Delta@K^T precision; cuts 67% of MMAs & 50% SMEM!)
+            for (int idx4 = tid; idx4 < (CT * DK) / 4; idx4 += 256) {
+                const int row = idx4 >> 5;
+                const int col = (idx4 & 31) * 4;
+                const float4 f4 = *reinterpret_cast<const float4*>(Qs_src + idx4 * 4);
+                *reinterpret_cast<__half2*>(&sh_work.Qs_f16[row][col + 0]) = __floats2half2_rn(f4.x, f4.y);
+                *reinterpret_cast<__half2*>(&sh_work.Qs_f16[row][col + 2]) = __floats2half2_rn(f4.z, f4.w);
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        // 4b) Add Delta^T @ QK^T via 2-term BF16 TC (warps 0..5 = 6 x 16 = 96 cols!)
-        if (warp < 6) {
-            const int ks = warp * 16;
-            const uint32_t ah0 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g][ks + tr * 2]);
-            const uint32_t ah1 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g + 8][ks + tr * 2]);
-            const uint32_t ah2 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g][ks + 8 + tr * 2]);
-            const uint32_t ah3 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g + 8][ks + 8 + tr * 2]);
-            const uint32_t al0 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g][ks + tr * 2]);
-            const uint32_t al1 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g + 8][ks + tr * 2]);
-            const uint32_t al2 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g][ks + 8 + tr * 2]);
-            const uint32_t al3 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g + 8][ks + 8 + tr * 2]);
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.hi[nt * 8 + g][ks + tr * 2]);
-                const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.hi[nt * 8 + g][ks + 8 + tr * 2]);
-                const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.lo[nt * 8 + g][ks + tr * 2]);
-                const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.lo[nt * 8 + g][ks + 8 + tr * 2]);
-                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], ah0, ah1, ah2, ah3, bh0, bh1);
-                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], ah0, ah1, ah2, ah3, bl0, bl1);
-                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], al0, al1, al2, al3, bh0, bh1);
+                o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs_f16[nt * 8 + g][k0 + tr * 2]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs_f16[nt * 8 + g][k0 + 8 + tr * 2]);
+                mma_m16n8k16_f16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], sf0, sf1, sf2, sf3, b0, b1);
             }
+            __syncthreads();
+
+            if (lane < 24) {
+                #pragma unroll
+                for (int rp = 0; rp < 4; ++rp) {
+                    const int row = warp * 4 + rp;
+                    const int col = lane * 4;
+                    const float4 f4 = *reinterpret_cast<const float4*>(QK_src + row * CL + col);
+                    *reinterpret_cast<__half2*>(&sh_work.QK_f16[row][col + 0]) = __floats2half2_rn(f4.x, f4.y);
+                    *reinterpret_cast<__half2*>(&sh_work.QK_f16[row][col + 2]) = __floats2half2_rn(f4.z, f4.w);
+                }
+            }
+            __syncthreads();
+
+            if (warp < 6) {
+                const int ks = warp * 16;
+                auto bf_to_f16_pair = [&](int r_i, int c_i) -> uint32_t {
+                    const uint32_t hd = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[r_i][c_i]);
+                    const uint32_t ld = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[r_i][c_i]);
+                    const float2 fh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hd));
+                    const float2 fl = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ld));
+                    return f32x2_to_f16x2_u32(fh.x + fl.x, fh.y + fl.y);
+                };
+                const uint32_t a0 = bf_to_f16_pair(g,     ks + tr * 2);
+                const uint32_t a1 = bf_to_f16_pair(g + 8, ks + tr * 2);
+                const uint32_t a2 = bf_to_f16_pair(g,     ks + 8 + tr * 2);
+                const uint32_t a3 = bf_to_f16_pair(g + 8, ks + 8 + tr * 2);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh_work.QK_f16[nt * 8 + g][ks + tr * 2]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh_work.QK_f16[nt * 8 + g][ks + 8 + tr * 2]);
+                    mma_m16n8k16_f16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            __syncthreads();
+        } else {
+            // 3a) Coalesced float4 load of FP32 Qs[32, 128] -> 2-term BF16 sh_work.Qs.hi/lo
+            for (int idx4 = tid; idx4 < (CT * DK) / 4; idx4 += 256) {
+                const int row = idx4 >> 5;
+                const int col = (idx4 & 31) * 4;
+                load_f32x4_to_bf_hi_lo(Qs_src + idx4 * 4, &sh_work.Qs.hi[row][col], &sh_work.Qs.lo[row][col]);
+            }
+            __syncthreads();
+
+            // 4a) Compute S @ Qs^T via 2-term BF16 TC across all 32 tokens (ZERO kb loop!)
+            uint32_t s_ah0, s_al0, s_ah1, s_al1, s_ah2, s_al2, s_ah3, s_al3;
+            f32x2_to_bf16x2_hi_lo(s[0][0], s[0][1], s_ah0, s_al0);
+            f32x2_to_bf16x2_hi_lo(s[0][2], s[0][3], s_ah1, s_al1);
+            f32x2_to_bf16x2_hi_lo(s[1][0], s[1][1], s_ah2, s_al2);
+            f32x2_to_bf16x2_hi_lo(s[1][2], s[1][3], s_ah3, s_al3);
+
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+                const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.hi[nt * 8 + g][k0 + tr * 2]);
+                const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.hi[nt * 8 + g][k0 + 8 + tr * 2]);
+                const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.lo[nt * 8 + g][k0 + tr * 2]);
+                const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sh_work.Qs.lo[nt * 8 + g][k0 + 8 + tr * 2]);
+                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bh0, bh1);
+                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bl0, bl1);
+                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_al0, s_al1, s_al2, s_al3, bh0, bh1);
+            }
+            __syncthreads();
+
+            // 3b) Coalesced float4 load of FP32 QK[32, 96] -> 2-term BF16 sh_work.QK.hi/lo (ZERO int div!)
+            if (lane < 24) {
+                #pragma unroll
+                for (int rp = 0; rp < 4; ++rp) {
+                    const int row = warp * 4 + rp;
+                    const int col = lane * 4;
+                    load_f32x4_to_bf_hi_lo(QK_src + row * CL + col, &sh_work.QK.hi[row][col], &sh_work.QK.lo[row][col]);
+                }
+            }
+            __syncthreads();
+
+            // 4b) Add Delta^T @ QK^T via 2-term BF16 TC (warps 0..5 = 6 x 16 = 96 cols!)
+            if (warp < 6) {
+                const int ks = warp * 16;
+                const uint32_t ah0 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g][ks + tr * 2]);
+                const uint32_t ah1 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g + 8][ks + tr * 2]);
+                const uint32_t ah2 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g][ks + 8 + tr * 2]);
+                const uint32_t ah3 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.hi[g + 8][ks + 8 + tr * 2]);
+                const uint32_t al0 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g][ks + tr * 2]);
+                const uint32_t al1 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g + 8][ks + tr * 2]);
+                const uint32_t al2 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g][ks + 8 + tr * 2]);
+                const uint32_t al3 = *reinterpret_cast<const uint32_t*>(&sh_delta.bf.lo[g + 8][ks + 8 + tr * 2]);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.hi[nt * 8 + g][ks + tr * 2]);
+                    const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.hi[nt * 8 + g][ks + 8 + tr * 2]);
+                    const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.lo[nt * 8 + g][ks + tr * 2]);
+                    const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sh_work.QK.lo[nt * 8 + g][ks + 8 + tr * 2]);
+                    mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], ah0, ah1, ah2, ah3, bh0, bh1);
+                    mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], ah0, ah1, ah2, ah3, bl0, bl1);
+                    mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], al0, al1, al2, al3, bh0, bh1);
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         // 5) Reduce ALL 32 tokens of O in ONE single pass + gate + partial ssq!
         #pragma unroll
@@ -5828,11 +5888,22 @@ inline void gdp_prefill_chunked(
         ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
         T, H, has_decay_lower_bound, decay_lower_bound);
     if (nemo_pdl_supported()) {
+        static const bool fast_fp16 = []() -> bool {
+            const char* v = std::getenv("OPTC_NANO_GDP_S2_FAST_FP16");
+            return v && *v && v[0] != '0' && v[0] != 'f' && v[0] != 'F';
+        }();
         dim3 g2(4, H);
-        gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<GateT, OutT><<<g2, 256, 0, stream>>>(
-            ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
-            z_gate, o_norm_w, S_in, S_out, out,
-            T, H, num_chunks, rms_norm_eps);
+        if (fast_fp16) {
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<GateT, OutT, true><<<g2, 256, 0, stream>>>(
+                ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
+                z_gate, o_norm_w, S_in, S_out, out,
+                T, H, num_chunks, rms_norm_eps);
+        } else {
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<GateT, OutT, false><<<g2, 256, 0, stream>>>(
+                ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
+                z_gate, o_norm_w, S_in, S_out, out,
+                T, H, num_chunks, rms_norm_eps);
+        }
     } else {
         gdp_prefill_wy_ct32_stage2_kernel<GateT, OutT><<<H, 256, 0, stream>>>(
             ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,

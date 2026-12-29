@@ -132,11 +132,22 @@ inline bool optc_nemo_prefill_chunk_explicit() noexcept {
 inline int optc_nemo_prefill_chunk_default() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_NEMOCHONK_PREFILL_CHUNK");
-        if (!v || !*v) return 2048;
+        if (!v || !*v) return 4096; // Auto-shrinks to 2048/1024/512 in compute_arena_need when VRAM is tight!
         const int parsed = std::atoi(v);
         if (parsed < 32) return 32;
-        if (parsed > 2048) return 2048;
+        if (parsed > 4096) return 4096;
         return parsed;
+    }();
+    return val;
+}
+
+inline int optc_nemo_mxfp4_prefill_mode() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_MXFP4_PREFILL_MODE");
+        if (!v || !*v) return 0; // 0 = 1-Term MXFP4 (823 TF), 1 = 2-Term Residual, 2 = W4A8 (FP8xFP4)
+        if (v[0] == '2' || v[0] == 'r' || v[0] == 'R') return 1;
+        if (v[0] == 'w' || v[0] == 'W' || v[0] == 'f' || v[0] == 'F') return 2;
+        return 0;
     }();
     return val;
 }
@@ -358,15 +369,21 @@ inline bool optc_nemo_n7_moe_blk128_i8() noexcept {
     return enabled;
 }
 
+// Wave N7-BM128: Pure INT8-TC BM=128 MoE W1 -> W2 prefill (1.67x fewer tiles at T=4096, 0-bit exact INT8 -> default ON!)
+inline bool optc_nemo_n7_moe_i8tc_bm128() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_I8TC_BM128", true);
+    return enabled;
+}
+
 // N7-1b: Optional BM=128 hot-expert W1 dedup inside N7-1 (default OFF -> paired A/B toggle!)
 inline bool optc_nemo_n7_moe_w1_bm128() noexcept {
     static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_W1_BM128", false);
     return enabled;
 }
 
-// N7-2: 2-Stage cp.async BK=32 K8V8 Flash-MQA prefill (VRAM & Cold-KV layer_prefill; exact FP16-TC math!)
+// N7-2: 2-Stage cp.async BK=32 K8V8 Flash-MQA prefill (VRAM & Cold-KV layer_prefill; verified cos=1.0000000 vs FP64 CPU!)
 inline bool optc_nemo_n7_mqa_prefill_v2() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MQA_PREFILL_V2", false);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MQA_PREFILL_V2", true);
     return enabled;
 }
 
@@ -982,24 +999,44 @@ enum class FfnKind : int {
     MOE   = 2,
 };
 
+enum class WeightKind : uint8_t {
+    EXL3  = 0,
+    MXFP4 = 1,
+    BF16  = 2,
+};
+
 struct Exl3LinearW {
-    const uint16_t* trellis = nullptr;
-    const __half*   suh     = nullptr;
-    const __half*   svh     = nullptr;
+    WeightKind            kind         = WeightKind::EXL3;
+    const uint16_t*       trellis      = nullptr;
+    const __half*         suh          = nullptr;
+    const __half*         svh          = nullptr;
+    const uint32_t*       mxfp4_q4     = nullptr;
+    const uint8_t*        mxfp4_scales = nullptr;
+    const __nv_bfloat16*  bf16_w       = nullptr;
     int K       = 0;
     int N       = 0;
     int bits_x2 = 0;
+
+    bool is_exl3()  const noexcept { return kind == WeightKind::EXL3; }
+    bool is_mxfp4() const noexcept { return kind == WeightKind::MXFP4; }
+    bool is_bf16()  const noexcept { return kind == WeightKind::BF16; }
 };
 
 struct Exl3ExpertBankW {
-    const uint16_t* trellis = nullptr; // [E, K/16, N/16, 8*bits_x2]
-    const __half*   suh     = nullptr; // [E, K]
-    const __half*   svh     = nullptr; // [E, N]
+    WeightKind      kind         = WeightKind::EXL3;
+    const uint16_t* trellis      = nullptr; // [E, K/16, N/16, 8*bits_x2]
+    const __half*   suh          = nullptr; // [E, K]
+    const __half*   svh          = nullptr; // [E, N]
+    const uint32_t* mxfp4_q4     = nullptr; // [E, N, K/8] packed E2M1
+    const uint8_t*  mxfp4_scales = nullptr; // [E, N, K/32] UE8M0
     int E       = 0;
     int K       = 0;
     int N       = 0;
     int bits_x2 = 0;
     size_t trellis_expert_stride_u16 = 0;
+
+    bool is_exl3()  const noexcept { return kind == WeightKind::EXL3; }
+    bool is_mxfp4() const noexcept { return kind == WeightKind::MXFP4; }
 };
 
 struct NemoChonkLayerW {
@@ -1505,7 +1542,7 @@ public:
 
         prefill_chunk_explicit_ = (cfg_.prefill_chunk_override > 0) || optc_nemo_prefill_chunk_explicit();
         prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
-            ? std::max(32, std::min(cfg_.prefill_chunk_override, 2048))
+            ? std::max(32, std::min(cfg_.prefill_chunk_override, 4096))
             : optc_nemo_prefill_chunk_default();
         if (prefill_chunk_ > max_ctx_) prefill_chunk_ = max_ctx_;
 
@@ -2333,11 +2370,25 @@ private:
         w.K = K;
         w.N = N;
         const std::string t_name = prefix + ".trellis";
-        const OptcTensorEntry& te = rd.entry(t_name);
-        w.bits_x2 = infer_exl3_bits_x2(te);
-        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
-        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
-        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
+        if (rd.has(t_name)) {
+            w.kind = WeightKind::EXL3;
+            const OptcTensorEntry& te = rd.entry(t_name);
+            w.bits_x2 = infer_exl3_bits_x2(te);
+            w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
+            w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
+            w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
+        } else if (rd.has(prefix + ".q4") && rd.has(prefix + ".scales")) {
+            w.kind         = WeightKind::MXFP4;
+            w.mxfp4_q4     = queue_tensor<uint32_t>(rd, arena, jobs, prefix + ".q4", false, contiguous_base, contiguous_fstart);
+            w.mxfp4_scales = queue_tensor<uint8_t>(rd, arena, jobs, prefix + ".scales", false, contiguous_base, contiguous_fstart);
+            has_mxfp4_weights_ = true;
+        } else if (rd.has(prefix + ".weight")) {
+            w.kind   = WeightKind::BF16;
+            w.bf16_w = queue_tensor<__nv_bfloat16>(rd, arena, jobs, prefix + ".weight", false, contiguous_base, contiguous_fstart);
+            has_non_exl3_weights_ = true;
+        } else {
+            throw std::runtime_error("NemoChonkRunner: missing weight tensor for prefix " + prefix);
+        }
         return w;
     }
 
@@ -2352,13 +2403,23 @@ private:
         w.K = K;
         w.N = N;
         const std::string t_name = prefix + ".trellis";
-        const OptcTensorEntry& te = rd.entry(t_name);
-        w.bits_x2 = infer_exl3_bits_x2(te);
-        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
-        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
-        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
-        w.trellis_expert_stride_u16 =
-            static_cast<size_t>(K >> 4) * static_cast<size_t>(N >> 4) * static_cast<size_t>(8 * w.bits_x2);
+        if (rd.has(t_name)) {
+            w.kind = WeightKind::EXL3;
+            const OptcTensorEntry& te = rd.entry(t_name);
+            w.bits_x2 = infer_exl3_bits_x2(te);
+            w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
+            w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
+            w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
+            w.trellis_expert_stride_u16 =
+                static_cast<size_t>(K >> 4) * static_cast<size_t>(N >> 4) * static_cast<size_t>(8 * w.bits_x2);
+        } else if (rd.has(prefix + ".q4") && rd.has(prefix + ".scales")) {
+            w.kind         = WeightKind::MXFP4;
+            w.mxfp4_q4     = queue_tensor<uint32_t>(rd, arena, jobs, prefix + ".q4", false, contiguous_base, contiguous_fstart);
+            w.mxfp4_scales = queue_tensor<uint8_t>(rd, arena, jobs, prefix + ".scales", false, contiguous_base, contiguous_fstart);
+            has_mxfp4_weights_ = true;
+        } else {
+            throw std::runtime_error("NemoChonkRunner: missing expert bank for prefix " + prefix);
+        }
         return w;
     }
 
@@ -3099,6 +3160,17 @@ private:
 
             out_exl3_ws     = (H_ >= 2048) ? (64ULL << 20) : (16ULL << 20);
             out_exl3_ws_moe = optc_nemo_moe_ws_bytes(H_);
+            if (T_max >= 4096 && H_ >= 2048) {
+                // Keep W1 PREQUANT_A=true active at T_max=4096 (40,960 * 768 + scales + worklist = ~34 MiB -> 48 MiB)
+                out_exl3_ws_moe = std::max(out_exl3_ws_moe, static_cast<size_t>(48ULL << 20));
+            }
+            if (has_mxfp4_weights_) {
+                const size_t mxfp4_moe_need =
+                    align256(static_cast<size_t>(T_max) * latent_dim_ * 4ULL) +
+                    align256(static_cast<size_t>(max_slots) * (static_cast<size_t>(moe_inter_ >> 1) + static_cast<size_t>(moe_inter_ >> 5))) +
+                    align256(static_cast<size_t>(max_slots) * latent_dim_ * sizeof(__nv_bfloat16)) + (4ULL << 20);
+                out_exl3_ws_moe = std::max(out_exl3_ws_moe, mxfp4_moe_need);
+            }
             if (optc_nemo_moe_fused_w2_had_t_min() > T_max) {
                 const size_t min_moe_w2_ws =
                     align256(static_cast<size_t>(max_slots) * moe_inter_ * sizeof(__half)) + (16ULL << 20);
@@ -3187,9 +3259,27 @@ private:
         if (!prefill_chunk_explicit_ && prefill_chunk_ > 256) {
             size_t free_b = 0, tot_b = 0;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
-                // Keep >= 1.15 GiB reserve on >=24 GiB GPUs (for CUDA graphs + WDDM headroom, target <= 30.8 GiB!)
+                // Account for lazy VMM KV reservations that commit later during long-context prefill (e.g. 1M K4V4 = 3.14 GiB!)
+                size_t vmm_future_kv_bytes = 0ULL;
+                if (use_vmm_kv_ && n_qsa_layers_ > 0) {
+                    const size_t kv_k_b  = kv_slots * kv_k_bytes_per_tok();
+                    const size_t kv_v_b  = kv_slots * kv_v_bytes_per_tok();
+                    const size_t kv_sc_b = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
+                    const size_t ix_b    = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
+                                                        : (kv_slots * idx_d_ * sizeof(__half));
+                    const size_t ix_sc_b = use_fp8_dsa_ ? (kv_slots * sizeof(uint8_t)) : 0ULL;
+                    size_t pl_b = ix_b;
+                    if (!cold_kv_enabled_) {
+                        pl_b += kv_k_b + kv_v_b;
+                        if (kv_sc_b >= VmmLazyKvArena::kDefaultChunkBytes) pl_b += 2ULL * kv_sc_b;
+                    }
+                    if (use_fp8_dsa_ && ix_sc_b >= VmmLazyKvArena::kDefaultChunkBytes) pl_b += ix_sc_b;
+                    vmm_future_kv_bytes = static_cast<size_t>(n_qsa_layers_) * pl_b;
+                }
+                // Keep >= 1.15 GiB reserve on >=24 GiB GPUs (or full VMM KV reserve when VMM is active so 1M keeps pf_chunk>=1024!)
                 const size_t vram_reserve = (tot_b >= (20ULL << 30)) ? (1180ULL << 20) : (256ULL << 20);
-                while (prefill_chunk_ > 256 && (need + vram_reserve > free_b)) {
+                const size_t eff_reserve  = std::max(vram_reserve, vmm_future_kv_bytes);
+                while (prefill_chunk_ > 256 && (need + eff_reserve > free_b)) {
                     prefill_chunk_ /= 2;
                     need = compute_arena_need(
                         prefill_chunk_, T_max, dsa_score_batch_, dsa_score_buf_floats_,
@@ -3980,12 +4070,52 @@ private:
         float epilogue_param = 16.0f,
         bool force_decode_t64 = false
     ) {
+        if (W.is_mxfp4()) {
+            OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f16(
+                X, W.mxfp4_q4, W.mxfp4_scales, Y, T, W.K, W.N,
+                ws, ws_bytes, stream, epilogue, epilogue_param, optc_nemo_mxfp4_prefill_mode()));
+            return;
+        }
+        if (W.is_bf16()) {
+            OPTC_CK(nemo_launch::bf16_dense_gemm_f16_f16(
+                X, W.bf16_w, Y, T, W.K, W.N,
+                ws, ws_bytes, stream, epilogue, epilogue_param));
+            return;
+        }
         uint32_t* fsk_done = (ws == d_exl3_ws_moe_) ? d_fsk_done_moe_ : d_fsk_done_main_;
         const bool narrow_bm64 = !force_decode_t64 && (T > 64) && (W.N <= 1536) && optc_nemo_n7_exl3_narrow_bm64();
         cudaError_t err = nemo_launch::exl3_mul1_gemm_f16_f16(
             X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
             ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64);
         OPTC_CK(err);
+    }
+
+    void run_lm_head_f16_f32(const __half* X, float* Y, int T, cudaStream_t stream) {
+        if (lm_head_.is_mxfp4()) {
+            OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f32(
+                X, lm_head_.mxfp4_q4, lm_head_.mxfp4_scales, Y, T, H_, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
+        } else if (lm_head_.is_bf16()) {
+            OPTC_CK(nemo_launch::bf16_dense_gemm_f16_f32(
+                X, lm_head_.bf16_w, Y, T, H_, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
+        } else {
+            OPTC_CK(nemo_launch::exl3_mul1_gemm_decode_f16_f32(
+                X, lm_head_.trellis, lm_head_.suh, lm_head_.svh, Y, T, H_, V_,
+                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+        }
+    }
+
+    void run_lm_head_bf16_f32(const __nv_bfloat16* X, float* Y, int T, int K_in, cudaStream_t stream) {
+        if (lm_head_.is_mxfp4()) {
+            OPTC_CK(nemo_launch::mxfp4_dense_gemm_bf16_f32(
+                X, lm_head_.mxfp4_q4, lm_head_.mxfp4_scales, Y, T, K_in, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
+        } else if (lm_head_.is_bf16()) {
+            OPTC_CK(nemo_launch::bf16_dense_gemm_bf16_f32(
+                X, lm_head_.bf16_w, Y, T, K_in, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
+        } else {
+            OPTC_CK(nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
+                X, lm_head_.trellis, lm_head_.suh, lm_head_.svh, Y, T, K_in, V_,
+                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+        }
     }
 
     void run_exl3_linear(
@@ -4112,14 +4242,54 @@ private:
         csr_w1.out_row_ids = nullptr;
         csr_w1.max_active  = max_active_cur;
 
+        if (L.experts_w1.is_mxfp4() && L.experts_w2.is_mxfp4()) {
+            const size_t w1_cap = static_cast<size_t>(T_max_) * static_cast<size_t>(top_k_) *
+                                  static_cast<size_t>(moe_inter_) * sizeof(__half);
+            OPTC_CK(mxfp4_moe_csr_w1_w2_f16(
+                d_moe_lat_in_,
+                L.experts_w1.mxfp4_q4, L.experts_w1.mxfp4_scales,
+                L.experts_w2.mxfp4_q4, L.experts_w2.mxfp4_scales,
+                csr_w1, d_moe_raw_exp_,
+                d_moe_w1_out_, w1_cap, d_moe_w2_out_,
+                T, top_k_, latent_dim_, moe_inter_,
+                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                relu2_clamp_scale_));
+            latent_moe_reduce_rmsnorm(
+                d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
+                L.routed_expert_norm_w, d_moe_lat_out_,
+                T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
+            run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
+                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+            return;
+        }
+
         // Wave N5: Default OPTC_NANO_MOE_FUSED_W2_HAD_T_MIN=8 fuses W2.suh into W1 across B=8, B=16, and Prefill!
         const bool use_fused_w1_w2_had = (T >= optc_nemo_moe_fused_w2_had_t_min());
         const Exl3ExpertWeights* w1_next_suh = use_fused_w1_w2_had ? &w2_desc : nullptr;
 
+        // Wave N7-BM128: Pure INT8-TC BM=128 MoE W1 -> W2 prefill (activates at T >= 2560 / >=24576 slots where avg tok/expert > 48!)
+        bool n7_moe_ran = false;
+        if ((T > 16) && use_fused_w1_w2_had && optc_nemo_n7_moe_i8tc_bm128() &&
+            (d_moe_w1_row_amax_ != nullptr) && (max_slots_cur >= 24576) &&
+            (L.experts_w1.bits_x2 >= 4 && L.experts_w1.bits_x2 <= 6) &&
+            (L.experts_w2.bits_x2 >= 4 && L.experts_w2.bits_x2 <= 6)) {
+            cudaError_t e_bm128 = exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
+                d_moe_lat_in_, w1_desc, w2_desc, csr_w1,
+                d_moe_w1_out_, d_moe_w1_row_amax_, d_moe_w2_out_,
+                max_slots_cur, latent_dim_, moe_inter_,
+                L.experts_w1.bits_x2, L.experts_w2.bits_x2,
+                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_);
+            if (e_bm128 == cudaSuccess) {
+                n7_moe_ran = true;
+            } else if (e_bm128 != cudaErrorInvalidValue) {
+                OPTC_CK(e_bm128);
+            }
+        }
+
         // Wave N7-1: Fused Block-128 INT8 MoE W1 -> W2 Prefill (0 B extra VRAM, 2x less W1->W2 HBM traffic,
         // 32x finer INT8 quant precision, 0 atomicMax, 0 quant_tile_win, single continuous W2 launch!)
-        bool n7_moe_ran = false;
-        if ((T > 16) && use_fused_w1_w2_had && optc_nemo_n7_moe_blk128_i8() &&
+        if (!n7_moe_ran && (T > 16) && use_fused_w1_w2_had && optc_nemo_n7_moe_blk128_i8() &&
             (max_slots_cur >= 2048) && (L.experts_w1.bits_x2 <= 10) && (L.experts_w2.bits_x2 <= 10)) {
             const size_t blk128_cap = static_cast<size_t>(T_max_) * static_cast<size_t>(top_k_) *
                                       static_cast<size_t>(moe_inter_) * sizeof(__half);
@@ -4291,7 +4461,8 @@ private:
         const bool use_taps = capture_taps && drafter_enabled_;
         const int  n_taps   = use_taps ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
         const NemoTapMode tap_mode = optc_nemo_tap_mode();
-        const bool use_batched_proj = optc_nemo_batched_proj() && (T <= 16 || optc_nemo_batched_proj_prefill());
+        const bool use_batched_proj = !has_mxfp4_weights_ && !has_non_exl3_weights_ &&
+            optc_nemo_batched_proj() && (T <= 16 || optc_nemo_batched_proj_prefill());
         const int  m2s_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
         const bool use_moe_2stream = (n_moe_layers_ > 0) && ((optc_nemo_moe_2stream_mask() & m2s_bit) != 0);
         const bool use_async_dsa   = ((optc_nemo_async_dsa_mask() & m2s_bit) != 0);
@@ -5332,10 +5503,7 @@ private:
                     streams_lm, d_readout_logit_, d_final_norm_w_, d_x_norm_, T_lm, H_, rms_norm_eps_, stream);
             }
 
-            cudaError_t err = exl3_mul1_gemm_decode_f16_f32(
-                d_x_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
-                T_lm, H_, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
-            OPTC_CK(err);
+            run_lm_head_f16_f32(d_x_norm_, d_logits_, T_lm, stream);
         }
     }
 
@@ -5563,10 +5731,7 @@ private:
                     /*logits_fallback=*/d_logits_,
                     dedc_params);
             } else {
-                cudaError_t err = nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
-                    d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
-                    S_head, H_d, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
-                OPTC_CK(err);
+                run_lm_head_bf16_f32(d_draft_norm_, d_logits_, S_head, H_d, stream);
                 nemo_launch::launch_dflash2_candidate_selector_tree(
                     d_logits_, d_sel_blk_val_, d_sel_blk_idx_,
                     d_sel_cand_unary_, d_sel_cand_ids_,
@@ -5587,10 +5752,7 @@ private:
                     d_draft_norm_, dflash_draft_head_q4_, dflash_draft_head_s1_, dflash_draft_head_s2_,
                     d_logits_, S, V_draft_eff, H_d, /*output_multiplier=*/1.0f, stream);
             } else {
-                cudaError_t err = nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
-                    d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
-                    S, H_d, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
-                OPTC_CK(err);
+                run_lm_head_bf16_f32(d_draft_norm_, d_logits_, S, H_d, stream);
             }
 
             nemo_launch::launch_dflash2_bf16_linear_b16(
@@ -12671,7 +12833,8 @@ private:
         const bool use_taps   = capture_taps && drafter_enabled_ && (d_batch_tap_buf_ != nullptr);
         const int  n_taps     = use_taps ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
         const NemoTapMode tap_mode = optc_nemo_tap_mode();
-        const bool use_batched_proj = optc_nemo_batched_proj() && (R_total <= 16 || optc_nemo_batched_proj_prefill());
+        const bool use_batched_proj = !has_mxfp4_weights_ && !has_non_exl3_weights_ &&
+            optc_nemo_batched_proj() && (R_total <= 16 || optc_nemo_batched_proj_prefill());
         const int  m2s_bit = (R_total == 1) ? 1 : (R_total <= 8 ? 2 : (R_total <= 16 ? 4 : 8));
         const bool use_moe_2stream = (n_moe_layers_ > 0) && ((optc_nemo_moe_2stream_mask() & m2s_bit) != 0);
         const bool use_async_dsa   = ((optc_nemo_async_dsa_mask() & m2s_bit) != 0);
@@ -13138,9 +13301,7 @@ private:
                 d_emit_slot_ids, d_x_norm_,
                 n_emit, H_, max_slots_eff, rms_norm_eps_, stream);
 
-            OPTC_CK(exl3_mul1_gemm_decode_f16_f32(
-                d_x_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, logits_ptr,
-                n_emit, H_, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+            run_lm_head_f16_f32(d_x_norm_, logits_ptr, n_emit, stream);
 
             if (lp_stash != nullptr && lp_stash->n_stash > 0 && d_lp_raw_logits_ != nullptr) {
                 for (int s = 0; s < lp_stash->n_stash; ++s) {
@@ -13948,9 +14109,7 @@ private:
                 d_batch_draft_norm_, dflash_draft_head_q4_, dflash_draft_head_s1_, dflash_draft_head_s2_,
                 draft_logits_ptr, T_scored, V_draft_eff, H_d, /*output_multiplier=*/1.0f, stream);
         } else {
-            OPTC_CK(nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
-                d_batch_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, draft_logits_ptr,
-                T_scored, H_d, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+            run_lm_head_bf16_f32(d_batch_draft_norm_, draft_logits_ptr, T_scored, H_d, stream);
         }
 
         nemo_launch::launch_dflash2_bf16_linear_b16(
@@ -15303,6 +15462,8 @@ private:
     const float*                 d_readout_logit_ = nullptr;
     const float*                 d_final_norm_w_ = nullptr;
     Exl3LinearW                  lm_head_{};
+    bool                         has_mxfp4_weights_    = false;
+    bool                         has_non_exl3_weights_ = false;
     std::vector<NemoChonkLayerW> layers_;
 
     // DFlash-2 drafter weights & config

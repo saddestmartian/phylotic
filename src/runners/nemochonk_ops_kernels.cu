@@ -5715,7 +5715,9 @@ void launch_n7_warmup_prefill_maxshared() {
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage1_kernel<float, __half>,
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half>,
+    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     (void)cudaGetLastError();
 }
