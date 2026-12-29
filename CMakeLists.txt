@@ -881,6 +881,16 @@ if(PHYLOTIC_BUILD_TESTS)
         )
     endif()
 
+    if(_scope_nano OR _scope_flash_next)
+        phylotic_add_cuda_test(test_b80_exl3_moe_coalescing tests/test_b80_exl3_moe_coalescing.cu inner nano)
+        target_sources(test_b80_exl3_moe_coalescing PRIVATE
+            src/runners/flash_next_ops_kernels.cu
+        )
+        set_tests_properties(test_b80_exl3_moe_coalescing PROPERTIES
+            LABELS "inner;nano;flash_next;gpu"
+        )
+    endif()
+
     if(_scope_core)
         phylotic_add_cuda_test(test_sampler_minp_z5 tests/test_sampler_minp_z5.cu outer core)
         phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)

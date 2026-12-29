@@ -8414,7 +8414,18 @@ inline int dflash2_tree_effective_steps(int S, int B_verify, int max_depth = 0) 
     return D_eff;
 }
 
-template <int MAX_K = kDFlash2MaxTopK32>
+struct DFlash2TreeDedcParams {
+    int32_t min_nodes    = 0;     // <= 0 or >= B_verify -> OFF (0-bit identical baseline!)
+    float   c0_ms        = 0.0f;  // Base round cost excl. per-token MoE slope
+    float   slope_ms     = 0.0f;  // Marginal verify cost per active tree node
+    float   margin_scale = 1.02f; // 1 + relative hurdle (prevents adding flat-EV tail nodes)
+
+    __host__ __device__ inline bool active_for(int B_verify) const noexcept {
+        return (min_nodes > 0) && (min_nodes < B_verify) && (c0_ms > 0.0f) && (slope_ms > 0.0f);
+    }
+};
+
+template <int MAX_K = kDFlash2MaxTopK32, bool DEDC_EN = false>
 static __global__ __launch_bounds__(256, 2)
 void dflash2_candidate_selector_tree_kernel(
     const int32_t*         __restrict__ d_anchor_tok,   // [1]
@@ -8428,7 +8439,8 @@ void dflash2_candidate_selector_tree_kernel(
     int32_t*               __restrict__ out_block_toks, // optional [B_verify] flat mirror (nullable)
     const float*           __restrict__ d_tau_tree,     // optional [1] device tree temperature (nullable)
     int S, int K_sel, int R, int V_global,
-    int B_verify, int max_depth, int max_fanout, float host_tau_tree
+    int B_verify, int max_depth, int max_fanout, float host_tau_tree,
+    DFlash2TreeDedcParams dedc = {}
 ) {
     static_assert(MAX_K == 16 || MAX_K == 32, "MAX_K must be 16 or 32");
     constexpr int kMaxCachedR   = 1024;
@@ -8513,6 +8525,7 @@ void dflash2_candidate_selector_tree_kernel(
                           && ((reinterpret_cast<uintptr_t>(succ_cb) & 15u) == 0u);
     const int r8_cnt = R >> 3;
     const bool fast_r256_k32 = use_vec8 && (r8_cnt == 32) && (kLanesPerCand == 8);
+    float cur_exp_emit = 1.0f;
 
     // Wave N5: fused expand + Warp-0 pool pop (collapses 5 -> 3 barriers/expansion & overlaps succ_cb w/ sh_pz!)
     while (true) {
@@ -8706,6 +8719,21 @@ void dflash2_candidate_selector_tree_kernel(
                     next_eu = -1;
                     break;
                 }
+                if constexpr (DEDC_EN) {
+                    const float p_cand = __expf(win_lp);
+                    if (dedc.min_nodes > 0 && cur_n >= dedc.min_nodes &&
+                        dedc.c0_ms > 0.0f && dedc.slope_ms > 0.0f) {
+                        const float cur_cost  = fmaf(dedc.slope_ms, static_cast<float>(cur_n), dedc.c0_ms);
+                        const float next_cost = cur_cost + dedc.slope_ms;
+                        const float cur_rate  = cur_exp_emit / cur_cost;
+                        const float next_rate = (cur_exp_emit + p_cand) / next_cost;
+                        if (next_rate <= cur_rate * dedc.margin_scale) {
+                            next_eu = -1;
+                            break;
+                        }
+                    }
+                    cur_exp_emit += p_cand;
+                }
                 if (ln == 0) {
                     sh_pool_lp[win_idx] = -1e30f; // mark popped
                     sh_node_tok[cur_n]  = sh_pool_tok[win_idx];
@@ -8797,6 +8825,7 @@ void dflash2_candidate_selector_tree_kernel(
             out_plan->conv_tap[i][0]   = -1;
             out_plan->conv_tap[i][1]   = -2;
             out_plan->conv_tap[i][2]   = -3;
+            if (out_block_toks != nullptr && i < B_eff) out_block_toks[i] = sh_node_tok[0];
         }
 
         // CSR child adjacency (`child_offsets[0..sz]`, `children[0..sz-2]`) + fork slot assignment
@@ -8867,25 +8896,45 @@ inline void launch_dflash2_candidate_selector_tree_from_topk(
     int max_depth = 0, int max_fanout = 6, float tau_tree = 1.0f,
     cudaStream_t stream = nullptr,
     int32_t* out_block_toks = nullptr,
-    const float* d_tau_tree = nullptr
+    const float* d_tau_tree = nullptr,
+    DFlash2TreeDedcParams dedc = {}
 ) {
     if (S <= 0 || K_sel <= 0 || R <= 0 || V_global <= 0 || B_verify <= 0) return;
     const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
     const bool use_pdl  = optc_muse_dflash_pdl();
-    if (k_clamped <= kDFlash2MaxTopK) {
-        dflash2_detail::launch_pdl(
-            use_pdl, dim3(1), dim3(256), 0, stream,
-            dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK>,
-            d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
-            out_plan, out_block_toks, d_tau_tree,
-            S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree);
+    const bool use_dedc = dedc.active_for(B_verify);
+    if (use_dedc) {
+        if (k_clamped <= kDFlash2MaxTopK) {
+            dflash2_detail::launch_pdl(
+                use_pdl, dim3(1), dim3(256), 0, stream,
+                dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK, true>,
+                d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+                out_plan, out_block_toks, d_tau_tree,
+                S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree, dedc);
+        } else {
+            dflash2_detail::launch_pdl(
+                use_pdl, dim3(1), dim3(256), 0, stream,
+                dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK32, true>,
+                d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+                out_plan, out_block_toks, d_tau_tree,
+                S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree, dedc);
+        }
     } else {
-        dflash2_detail::launch_pdl(
-            use_pdl, dim3(1), dim3(256), 0, stream,
-            dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK32>,
-            d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
-            out_plan, out_block_toks, d_tau_tree,
-            S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree);
+        if (k_clamped <= kDFlash2MaxTopK) {
+            dflash2_detail::launch_pdl(
+                use_pdl, dim3(1), dim3(256), 0, stream,
+                dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK, false>,
+                d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+                out_plan, out_block_toks, d_tau_tree,
+                S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree, dedc);
+        } else {
+            dflash2_detail::launch_pdl(
+                use_pdl, dim3(1), dim3(256), 0, stream,
+                dflash2_candidate_selector_tree_kernel<kDFlash2MaxTopK32, false>,
+                d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+                out_plan, out_block_toks, d_tau_tree,
+                S, k_clamped, R, V_global, B_verify, max_depth, max_fanout, tau_tree, dedc);
+        }
     }
 }
 
@@ -8910,7 +8959,8 @@ inline void launch_dflash2_candidate_selector_tree(
     const int32_t* vocab_ids = nullptr,
     int V_global = 0,
     int32_t* out_block_toks = nullptr,
-    const float* d_tau_tree = nullptr
+    const float* d_tau_tree = nullptr,
+    DFlash2TreeDedcParams dedc = {}
 ) {
     if (S <= 0 || K_sel <= 0 || R <= 0 || V_draft <= 0 || B_verify <= 0) return;
     const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
@@ -8924,7 +8974,7 @@ inline void launch_dflash2_candidate_selector_tree(
     launch_dflash2_candidate_selector_tree_from_topk(
         cand_ids, cand_unary, Z_proj, pred_cb, succ_cb, d_anchor_tok, d_anchor_pos,
         out_plan, (S_eff > 0) ? S_eff : S, k_clamped, R, V_eff, B_verify, max_depth, max_fanout, tau_tree,
-        stream, out_block_toks, d_tau_tree);
+        stream, out_block_toks, d_tau_tree, dedc);
 }
 
 // Wave N5 All-in-One Fused NVFP4 Draft Head + Top-K + Tree CandidateSelector:
@@ -8954,7 +9004,8 @@ inline void launch_dflash2_nvfp4_draft_head_selector_tree(
     int V_global = 0,
     int32_t* out_block_toks = nullptr,
     const float* d_tau_tree = nullptr,
-    float* logits_fallback = nullptr
+    float* logits_fallback = nullptr,
+    DFlash2TreeDedcParams dedc = {}
 ) {
     if (S <= 0 || K_sel <= 0 || R <= 0 || V_draft <= 0 || H <= 0 || B_verify <= 0) return;
     const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
@@ -8970,7 +9021,7 @@ inline void launch_dflash2_nvfp4_draft_head_selector_tree(
     launch_dflash2_candidate_selector_tree_from_topk(
         cand_ids, cand_unary, Z_proj, pred_cb, succ_cb, d_anchor_tok, d_anchor_pos,
         out_plan, (S_eff > 0) ? S_eff : S, k_clamped, R, V_eff, B_verify, max_depth, max_fanout, tau_tree,
-        stream, out_block_toks, d_tau_tree);
+        stream, out_block_toks, d_tau_tree, dedc);
 }
 
 // ============================================================================

@@ -1278,8 +1278,10 @@ void launch_dflash2_nvfp4_draft_head_selector_tree(
     int S, int K_sel, int R, int V_draft, int H, int B_verify,
     int max_depth, int max_fanout, float tau_tree, float output_multiplier,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback
+    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback,
+    DFlash2TreeDedcParamsPod dedc
 ) {
+    kernels::DFlash2TreeDedcParams kd{dedc.min_nodes, dedc.c0_ms, dedc.slope_ms, dedc.margin_scale};
     kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
         H_in, W_q4, W_s1, W_s2,
         blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
@@ -1288,7 +1290,7 @@ void launch_dflash2_nvfp4_draft_head_selector_tree(
         reinterpret_cast<kernels::DFlash2TreePlanDevice*>(out_plan),
         S, K_sel, R, V_draft, H, B_verify,
         max_depth, max_fanout, tau_tree, output_multiplier,
-        stream, vocab_ids, V_global, out_block_toks, d_tau_tree, logits_fallback);
+        stream, vocab_ids, V_global, out_block_toks, d_tau_tree, logits_fallback, kd);
 }
 
 void launch_dflash2_candidate_selector_tree(
@@ -1299,8 +1301,10 @@ void launch_dflash2_candidate_selector_tree(
     int S, int K_sel, int R, int V_draft, int B_verify,
     int max_depth, int max_fanout, float tau_tree,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree
+    int32_t* out_block_toks, const float* d_tau_tree,
+    DFlash2TreeDedcParamsPod dedc
 ) {
+    kernels::DFlash2TreeDedcParams kd{dedc.min_nodes, dedc.c0_ms, dedc.slope_ms, dedc.margin_scale};
     kernels::launch_dflash2_candidate_selector_tree(
         U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
         Z_proj, pred_cb, succ_cb,
@@ -1308,7 +1312,7 @@ void launch_dflash2_candidate_selector_tree(
         reinterpret_cast<kernels::DFlash2TreePlanDevice*>(out_plan),
         S, K_sel, R, V_draft, B_verify,
         max_depth, max_fanout, tau_tree,
-        stream, vocab_ids, V_global, out_block_toks, d_tau_tree);
+        stream, vocab_ids, V_global, out_block_toks, d_tau_tree, kd);
 }
 
 void launch_dflash2_nvfp4_draft_head_logits(

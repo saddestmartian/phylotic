@@ -200,6 +200,30 @@ struct alignas(16) DFlash2TreePlanDevice {
     int8_t   dfs_save_slot[32];
 };
 
+struct DFlash2TreeDedcParamsPod {
+    int32_t min_nodes    = 0;
+    float   c0_ms        = 0.0f;
+    float   slope_ms     = 0.0f;
+    float   margin_scale = 1.02f;
+};
+
+struct MoeRouterPrunePod {
+    float   topp      = 1.0f;
+    float   min_rel_w = 0.0f;
+    int32_t min_k     = 0;
+    int32_t min_t     = 2;
+};
+
+struct Exl3StickyRouterAccumPod {
+    uint64_t sample_count       = 0;
+    uint64_t sum_tokens         = 0;
+    uint64_t sum_unique_experts = 0;
+    uint64_t sum_active_slots   = 0;
+    uint64_t sum_nominal_slots  = 0;
+    double   sum_jaccard        = 0.0;
+    double   sum_hbm_ratio      = 0.0;
+};
+
 struct DFlash2Nvfp4KvSliceBatchDesc {
     int n_layers;
     const uint64_t* W_q4[kDFlash2MaxLayers];
@@ -400,7 +424,8 @@ extern void launch_dflash2_nvfp4_draft_head_selector_tree(
     int S, int K_sel, int R, int V_draft, int H, int B_verify,
     int max_depth, int max_fanout, float tau_tree, float output_multiplier,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback);
+    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback,
+    DFlash2TreeDedcParamsPod dedc = {});
 
 extern void launch_dflash2_candidate_selector_tree(
     const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
@@ -410,7 +435,8 @@ extern void launch_dflash2_candidate_selector_tree(
     int S, int K_sel, int R, int V_draft, int B_verify,
     int max_depth, int max_fanout, float tau_tree,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree);
+    int32_t* out_block_toks, const float* d_tau_tree,
+    DFlash2TreeDedcParamsPod dedc = {});
 
 extern void launch_dflash2_nvfp4_draft_head_logits(
     const __nv_bfloat16* H_in, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
@@ -457,7 +483,12 @@ extern void nemochonk_router_topk_csr(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {});
+
+extern void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccumPod* accum, cudaStream_t stream);
 
 extern void latent_moe_reduce_rmsnorm(
     const __half* expert_out, const float* raw_w, const int32_t* tok_slot_map,
@@ -1134,7 +1165,8 @@ extern void launch_n7_nemochonk_router_topk_csr_pf(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {});
 
 extern void launch_n7_cast_f32_to_bf16(
     const float* src, __nv_bfloat16* dst, size_t n_elems, cudaStream_t stream);

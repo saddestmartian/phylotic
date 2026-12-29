@@ -996,6 +996,20 @@ public:
             cold_kv_hot_blocks_ = (std::max)(min_hot, ((req_hot + 127) / 128) * 128);
         }
 
+        moe_prune_cfg_ = parse_moe_prune_from_env();
+#ifdef OPTC_SERVER_CONFIG_HAS_MOE_PRUNE
+        if (cfg_.moe_topp_explicit)        moe_prune_cfg_.topp      = cfg_.moe_topp;
+        if (cfg_.moe_min_rel_w_explicit)   moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
+        if (cfg_.moe_min_k_explicit)       moe_prune_cfg_.min_k     = cfg_.moe_min_k;
+        if (cfg_.moe_prune_min_t_explicit) moe_prune_cfg_.min_t     = cfg_.moe_prune_min_t;
+#endif
+        sticky_router_tel_enabled_ = fn_env_bool("OPTC_STICKY_ROUTER_TELEMETRY", false);
+        sticky_router_tel_per_req_ = fn_env_bool("OPTC_STICKY_ROUTER_TELEMETRY_PER_REQ", true);
+        if (sticky_router_tel_enabled_) {
+            OPTC_CK(cudaMalloc(&d_sticky_accum_, sizeof(fn_launch::Exl3StickyRouterAccumPod)));
+            OPTC_CK(cudaMemset(d_sticky_accum_, 0, sizeof(fn_launch::Exl3StickyRouterAccumPod)));
+        }
+
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
         OptcReader target_rd(cfg_.model_path);
         std::unique_ptr<OptcReader> draft_rd;
@@ -1289,6 +1303,7 @@ public:
         if (h_while_io_)      cudaFreeHost(h_while_io_);
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
         if (h_ple_io_)        cudaFreeHost(h_ple_io_);
+        if (d_sticky_accum_)  cudaFree(d_sticky_accum_);
 
         if (ev_hydra_h0_)    cudaEventDestroy(ev_hydra_h0_);
         if (ev_snap_all_)    cudaEventDestroy(ev_snap_all_);
@@ -1397,7 +1412,34 @@ public:
             static_cast<unsigned long long>(disk_kv_writes_),
             static_cast<unsigned long long>(disk_kv_hits_),
             static_cast<unsigned long long>(disk_kv_warm_loads_));
-        return std::string(buf);
+        std::string out(buf);
+        if (sticky_router_tel_enabled_) {
+            fn_launch::Exl3StickyRouterAccumPod acc{};
+            {
+                std::lock_guard<std::mutex> rlk(router_tel_mu_);
+                acc = last_router_tel_;
+            }
+            const double mean_t = (acc.sample_count > 0)
+                ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
+            const double mean_u = (acc.sample_count > 0)
+                ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
+            const double k_eff = (acc.sum_tokens > 0)
+                ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
+            const double pruned_pct = (acc.sum_nominal_slots > 0)
+                ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
+            const double jacc = (acc.sample_count > 0)
+                ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
+            const double hbm_r = (acc.sample_count > 0)
+                ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
+            char rbuf[384];
+            std::snprintf(rbuf, sizeof(rbuf),
+                ",\"router_telemetry\":{\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
+                "\"k_eff\":%.2f,\"top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+                static_cast<unsigned long long>(acc.sample_count),
+                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+            out += rbuf;
+        }
+        return out;
     }
 
     void clear_caches_and_reset_sampling() override {
@@ -3460,11 +3502,18 @@ private:
 
     // Wave F2: Wide Split-K `flash_next_router_proj` (1..2048+ tokens) + Fast `T=1` PDL `flash_next_router_topk_csr_t1`
     // + existing SM120 cluster/PDL Top-K CSR compaction for `T > 1` (zero redundant `small_fp16_proj_gemm`!).
-    void run_router_topk_csr(const __half* X, const __half* W_gate, int T, cudaStream_t stream) {
+    void run_router_topk_csr(
+        const __half* X, const __half* W_gate, int T, cudaStream_t stream,
+        const int32_t* d_active_T = nullptr
+    ) {
         OPTC_CK(fn_launch::router_topk_csr(
             X, W_gate, d_router_ws_, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
             d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
-            T, H_, E_, top_k_, stream));
+            T, H_, E_, top_k_, stream, d_active_T, moe_prune_cfg_));
+        if (d_sticky_accum_ != nullptr) {
+            fn_launch::exl3_sticky_router_accum(
+                d_moe_raw_exp_, T, top_k_, E_, d_active_T, d_sticky_accum_, stream);
+        }
     }
 
     void run_l3_prefetch_body_locked(
@@ -4291,7 +4340,9 @@ private:
                 OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
             }
 
-            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream);
+            const int32_t* moe_active_T = (is_tree_verify && drafter_enabled_ && d_tree_plan_ != nullptr)
+                                              ? &d_tree_plan_->size : nullptr;
+            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T);
 
             const int max_slots = T * top_k_;
             const int max_active = (std::min)(E_, max_slots);
@@ -4628,6 +4679,7 @@ private:
 
         if (use_tree_dflash_) {
             const int S_head = fn_launch::dflash2_tree_effective_steps(S, dflash_tree_verify_size_, dflash_tree_max_depth_);
+            const auto dedc_params = build_dflash_tree_dedc_params(dflash_tree_verify_size_);
             fn_launch::dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
             if (use_dh) {
@@ -4639,7 +4691,7 @@ private:
                     S_head, dflash_cfg_.selector_top_k, dflash_cfg_.selector_rank,
                     V_eff, H_d, dflash_tree_verify_size_,
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
-                    1.0f, stream, vocab_ids, V_, d_draft_out_tok_, d_tree_tau_, d_logits_);
+                    1.0f, stream, vocab_ids, V_, d_draft_out_tok_, d_tree_tau_, d_logits_, dedc_params);
             } else {
                 OPTC_CK(fn_launch::exl3_gemm_decode_bf16_f32(
                     d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
@@ -4651,7 +4703,7 @@ private:
                     S_head, dflash_cfg_.selector_top_k, dflash_cfg_.selector_rank,
                     V_eff, dflash_tree_verify_size_,
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
-                    stream, vocab_ids, V_, d_draft_out_tok_, d_tree_tau_);
+                    stream, vocab_ids, V_, d_draft_out_tok_, d_tree_tau_, dedc_params);
             }
         } else {
             if (use_dh) {
@@ -7315,6 +7367,13 @@ public:
     GenerateStats generate(const GenerateRequest& raw_req, TokenCallback cb) override {
         std::lock_guard<std::mutex> lk(mu_);
         bayesian_spec_.begin_new_request();
+        if (d_sticky_accum_ != nullptr && sticky_router_tel_per_req_) {
+            OPTC_CK(cudaMemsetAsync(d_sticky_accum_, 0, sizeof(fn_launch::Exl3StickyRouterAccumPod), st_main_));
+        }
+        struct RouterTelScopeFlush {
+            FlashNextRunner* self;
+            ~RouterTelScopeFlush() { if (self) self->flush_router_telemetry_locked(); }
+        } router_tel_guard{d_sticky_accum_ != nullptr ? this : nullptr};
 
         GenerateRequest req = raw_req;
         if (!req.has_temperature)        req.temperature        = cfg_.default_temperature;
@@ -11424,7 +11483,7 @@ private:
                 OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
             }
 
-            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream);
+            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, nullptr);
 
             const int max_slots_moe  = T * top_k_;
             const int max_active_moe = (std::min)(E_, max_slots_moe);
@@ -14203,8 +14262,88 @@ private:
     };
     PendingSoloThinkState                      pending_solo_think_{};
     std::map<int32_t, int32_t>                 pending_solo_pen_counts_;
+    static fn_launch::DFlash2TreeDedcParamsPod build_dflash_tree_dedc_params(int B_verify) noexcept {
+        fn_launch::DFlash2TreeDedcParamsPod p{};
+        if (!fn_env_bool("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
+        int min_nodes = fn_env_int("OPTC_DFLASH_TREE_DEDC_MIN_NODES", 3);
+        if (min_nodes < 2) min_nodes = 2;
+        if (min_nodes > B_verify) min_nodes = B_verify;
+        float c0_ms = 3.2f;
+        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_C0_MS"); v && *v) {
+            const float parsed = static_cast<float>(std::atof(v));
+            if (std::isfinite(parsed) && parsed > 0.0f) c0_ms = parsed;
+        }
+        float slope_ms = 0.35f;
+        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_SLOPE_MS"); v && *v) {
+            const float parsed = static_cast<float>(std::atof(v));
+            if (std::isfinite(parsed) && parsed > 0.0f) slope_ms = parsed;
+        }
+        float margin = 0.02f;
+        if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MARGIN"); v && *v) {
+            const float parsed = static_cast<float>(std::atof(v));
+            if (std::isfinite(parsed) && parsed >= 0.0f) margin = parsed;
+        }
+        p.min_nodes    = min_nodes;
+        p.c0_ms        = c0_ms;
+        p.slope_ms     = slope_ms;
+        p.margin_scale = 1.0f + margin;
+        return p;
+    }
+
+    static fn_launch::MoeRouterPrunePod parse_moe_prune_from_env() noexcept {
+        fn_launch::MoeRouterPrunePod p{};
+        if (const char* v = std::getenv("OPTC_MOE_TOPP"); v && *v) {
+            const float parsed = static_cast<float>(std::atof(v));
+            if (std::isfinite(parsed) && parsed > 0.0f && parsed <= 1.0f) p.topp = parsed;
+        }
+        if (const char* v = std::getenv("OPTC_MOE_MIN_REL_W"); v && *v) {
+            const float parsed = static_cast<float>(std::atof(v));
+            if (std::isfinite(parsed) && parsed >= 0.0f && parsed < 1.0f) p.min_rel_w = parsed;
+        }
+        if (const char* v = std::getenv("OPTC_MOE_MIN_K"); v && *v) {
+            const int parsed = std::atoi(v);
+            if (parsed >= 0) p.min_k = parsed;
+        }
+        if (const char* v = std::getenv("OPTC_MOE_PRUNE_MIN_T"); v && *v) {
+            const int parsed = std::atoi(v);
+            if (parsed >= 1) p.min_t = parsed;
+        }
+        return p;
+    }
+
+    void flush_router_telemetry_locked() noexcept {
+        if (d_sticky_accum_ == nullptr) return;
+        fn_launch::Exl3StickyRouterAccumPod h_acc{};
+        if (cudaStreamSynchronize(st_main_) != cudaSuccess) return;
+        if (cudaMemcpy(&h_acc, d_sticky_accum_, sizeof(h_acc), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        {
+            std::lock_guard<std::mutex> rlk(router_tel_mu_);
+            last_router_tel_ = h_acc;
+        }
+        if (h_acc.sample_count > 0) {
+            const double mean_t = static_cast<double>(h_acc.sum_tokens) / static_cast<double>(h_acc.sample_count);
+            const double mean_u = static_cast<double>(h_acc.sum_unique_experts) / static_cast<double>(h_acc.sample_count);
+            const double k_eff  = (h_acc.sum_tokens > 0)
+                ? (static_cast<double>(h_acc.sum_active_slots) / static_cast<double>(h_acc.sum_tokens)) : 0.0;
+            const double pruned_pct = (h_acc.sum_nominal_slots > 0)
+                ? (100.0 * (1.0 - static_cast<double>(h_acc.sum_active_slots) / static_cast<double>(h_acc.sum_nominal_slots))) : 0.0;
+            const double jacc  = h_acc.sum_jaccard / static_cast<double>(h_acc.sample_count);
+            const double hbm_r = h_acc.sum_hbm_ratio / static_cast<double>(h_acc.sample_count);
+            std::fprintf(stderr,
+                "[OPTC-ROUTER-TEL] samples=%llu mean_T=%.2f mean_U=%.2f k_eff=%.2f/%d pruned=%.1f%% jaccard=%.3f hbm_ratio=%.3f\n",
+                static_cast<unsigned long long>(h_acc.sample_count),
+                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+        }
+    }
+
     HydraEagleArchCRuntime                     hydra_;
     bool                                       hydra_enabled_ = false;
+    fn_launch::MoeRouterPrunePod               moe_prune_cfg_{};
+    bool                                       sticky_router_tel_enabled_ = false;
+    bool                                       sticky_router_tel_per_req_ = true;
+    fn_launch::Exl3StickyRouterAccumPod*       d_sticky_accum_            = nullptr;
+    mutable std::mutex                         router_tel_mu_;
+    fn_launch::Exl3StickyRouterAccumPod        last_router_tel_{};
 };
 
 } // namespace

@@ -1770,13 +1770,26 @@ void nemochonk_router_topk_csr(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
 ) {
+    kernels::nemochonk::MoeRouterPrunePod kp{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
     kernels::nemochonk::nemochonk_router_topk_csr<__half, __half>(
         X, W_gate, router_biases, workspace,
         raw_exp, raw_w, d_U_active, active_exp,
         tok_offsets, tok_ids, tok_weights, tok_slot_map,
-        T, H, E, K, to_router_mode(mode), routed_scale, stream);
+        T, H, E, K, to_router_mode(mode), routed_scale, stream, d_active_T, kp);
+}
+
+void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccumPod* accum, cudaStream_t stream
+) {
+    static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(kernels::nemochonk::Exl3StickyRouterAccum),
+                  "Exl3StickyRouterAccumPod ABI mismatch");
+    kernels::nemochonk::exl3_sticky_router_accum(
+        topk_ids, T, top_k, n_experts, d_active_T,
+        reinterpret_cast<kernels::nemochonk::Exl3StickyRouterAccum*>(accum), stream);
 }
 
 void latent_moe_reduce_rmsnorm(
@@ -5779,14 +5792,15 @@ void launch_n7_nemochonk_router_topk_csr_pf(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
 ) {
     if (T <= 16 || (H & 31) != 0) {
         nemochonk_router_topk_csr(
             X, W_gate, router_biases, workspace,
             raw_exp, raw_w, d_U_active, active_exp,
             tok_offsets, tok_ids, tok_weights, tok_slot_map,
-            T, H, E, K, mode, routed_scale, stream);
+            T, H, E, K, mode, routed_scale, stream, d_active_T, prune);
         return;
     }
     using namespace kernels::nemochonk;
@@ -5801,16 +5815,32 @@ void launch_n7_nemochonk_router_topk_csr_pf(
     const int g_topk = (T + 7) / 8;
     const int total  = T * K;
     const auto kmode = to_router_mode(mode);
+    const kernels::nemochonk::MoeRouterPrunePod kp{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    const bool prune_on = kp.active_for(T, K);
     if (kmode == kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-        nemo_launch_pdl(
-            dim3(g_topk), dim3(256), 0, stream,
-            nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-            logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, kp);
+        } else {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, kp);
+        }
     } else {
-        nemo_launch_pdl(
-            dim3(g_topk), dim3(256), 0, stream,
-            nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK>,
-            logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK, true>,
+                logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, kp);
+        } else {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK, false>,
+                logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, kp);
+        }
     }
     nemo_launch_pdl(
         dim3(1), dim3(512), 0, stream,

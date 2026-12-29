@@ -1144,6 +1144,7 @@ void fn_moe_csr_reduce_kernel(
         const float*   rw = raw_w        + static_cast<size_t>(t) * K;
         for (int k = 0; k < K; ++k) {
             const int slot = sm[k];
+            if (slot < 0) continue;
             const float w  = rw[k];
             const float2 v = __half22float2(*reinterpret_cast<const __half2*>(Y_down + static_cast<size_t>(slot) * H + d2));
             a0 = fmaf(w, v.x, a0);
@@ -1181,6 +1182,7 @@ void fn_moe_csr_reduce_vec8_kernel(
             #pragma unroll 1
             for (int k = 0; k < K; ++k) {
                 const int slot = sh_slot[k];
+                if (slot < 0) continue;
                 const float w  = sh_w[k];
                 const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
                     Y_down + static_cast<size_t>(slot) * H + d8));
@@ -2380,7 +2382,8 @@ cudaError_t router_topk_csr(
     const __half* X, const __half* W_gate, void* d_router_ws,
     int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active, int32_t* d_active_exp,
     int32_t* d_tok_offsets, int32_t* d_tok_ids, float* d_tok_weights, int32_t* d_slot_map,
-    int T, int H, int E, int top_k, cudaStream_t stream
+    int T, int H, int E, int top_k, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
 ) {
     using namespace kernels::flash_next;
     using namespace kernels::nemochonk;
@@ -2392,56 +2395,102 @@ cudaError_t router_topk_csr(
     cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
     if (err != cudaSuccess) return err;
 
+    const kernels::flash_next::MoeRouterPrunePod fn_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    const kernels::nemochonk::MoeRouterPrunePod  nm_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    const bool prune_on = nm_p.active_for(T, top_k);
+
     // PR #64 FN-5: Fixed PDL-safe 128T float4 warp-argmax router for T==1 AND non-cluster 1-CTA/tok B=2..16!
     if (fn_ops_fast_router_enabled() && E <= 512 && top_k <= 16) {
         if (T == 1) {
             return flash_next_router_topk_csr_t1(
                 logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
                 d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-                E, top_k, 1.0f, stream);
+                E, top_k, 1.0f, stream, fn_p);
         }
         if (T >= 2 && T <= 16 && d_raw_exp != nullptr && d_raw_w != nullptr) {
             return flash_next_router_topk_csr_decode_fast(
                 logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
                 d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-                T, E, top_k, 1.0f, stream);
+                T, E, top_k, 1.0f, stream, d_active_T, fn_p);
         }
     }
 
     if (T == 1) {
-        nemo_launch_pdl(
-            dim3(1), dim3(512), 0, stream,
-            nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
-            logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
-            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-            E, top_k, 1.0f);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(1), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                E, top_k, 1.0f, nm_p);
+        } else {
+            nemo_launch_pdl(
+                dim3(1), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                E, top_k, 1.0f, nm_p);
+        }
     } else if (T <= 4 && E <= 512 && top_k <= 16 && nemo_pdl_supported()) {
-        nemo_launch_pdl(
-            dim3(4), dim3(512), 0, stream,
-            nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4>,
-            logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
-            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-            T, E, top_k, 1.0f);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(4), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4, true>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        } else {
+            nemo_launch_pdl(
+                dim3(4), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4, false>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        }
     } else if (T <= 16 && E <= 512 && top_k <= 16 && nemo_pdl_supported()) {
-        nemo_launch_pdl(
-            dim3(8), dim3(512), 0, stream,
-            nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8>,
-            logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
-            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-            T, E, top_k, 1.0f);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(8), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8, true>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        } else {
+            nemo_launch_pdl(
+                dim3(8), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8, false>,
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        }
     } else if (T <= 16) {
-        nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK><<<1, 512, 0, stream>>>(
-            logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
-            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-            T, E, top_k, 1.0f);
+        if (prune_on) {
+            nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK, true><<<1, 512, 0, stream>>>(
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        } else {
+            nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK, false><<<1, 512, 0, stream>>>(
+                logits, nullptr, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, d_active_T, nm_p);
+        }
     } else {
         const int g_topk = (T + 7) / 8;
         const int total  = T * top_k;
-        nemo_launch_pdl(
-            dim3(g_topk), dim3(256), 0, stream,
-            nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK>,
-            logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
-            T, E, top_k, 1.0f);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
+                T, E, top_k, 1.0f, nm_p);
+        } else {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
+                T, E, top_k, 1.0f, nm_p);
+        }
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,
             nemochonk_router_csr_hist_scan_kernel,
@@ -2453,6 +2502,45 @@ cudaError_t router_topk_csr(
             total, top_k);
     }
     return cudaSuccess;
+}
+
+void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccumPod* accum, cudaStream_t stream
+) {
+    static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(kernels::nemochonk::Exl3StickyRouterAccum),
+                  "Exl3StickyRouterAccumPod ABI mismatch");
+    kernels::nemochonk::exl3_sticky_router_accum(
+        topk_ids, T, top_k, n_experts, d_active_T,
+        reinterpret_cast<kernels::nemochonk::Exl3StickyRouterAccum*>(accum), stream);
+}
+
+cudaError_t router_topk_csr_t1_fast_from_logits(
+    const float* logits, int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active,
+    int32_t* d_active_exp, int32_t* d_tok_offsets, int32_t* d_tok_ids,
+    float* d_tok_weights, int32_t* d_slot_map,
+    int E, int top_k, float routed_scale, cudaStream_t stream,
+    MoeRouterPrunePod prune
+) {
+    const kernels::flash_next::MoeRouterPrunePod fn_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    return kernels::flash_next::flash_next_router_topk_csr_t1(
+        logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+        d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+        E, top_k, routed_scale, stream, fn_p);
+}
+
+cudaError_t router_topk_csr_decode_fast_from_logits(
+    const float* logits, int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active,
+    int32_t* d_active_exp, int32_t* d_tok_offsets, int32_t* d_tok_ids,
+    float* d_tok_weights, int32_t* d_slot_map,
+    int T, int E, int top_k, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
+) {
+    const kernels::flash_next::MoeRouterPrunePod fn_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    return kernels::flash_next::flash_next_router_topk_csr_decode_fast(
+        logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+        d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+        T, E, top_k, routed_scale, stream, d_active_T, fn_p);
 }
 
 // ============================================================================

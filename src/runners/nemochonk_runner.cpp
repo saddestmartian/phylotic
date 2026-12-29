@@ -687,6 +687,68 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
     return val;
 }
 
+inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(int B_verify) noexcept {
+    nemo_launch::DFlash2TreeDedcParamsPod p{};
+    if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
+    int min_nodes = 3;
+    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MIN_NODES"); v && *v) {
+        min_nodes = std::atoi(v);
+    }
+    if (min_nodes < 2) min_nodes = 2;
+    if (min_nodes > B_verify) min_nodes = B_verify;
+    float c0_ms = 2.1f;
+    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_C0_MS"); v && *v) {
+        const float parsed = static_cast<float>(std::atof(v));
+        if (std::isfinite(parsed) && parsed > 0.0f) c0_ms = parsed;
+    }
+    float slope_ms = 0.24f;
+    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_SLOPE_MS"); v && *v) {
+        const float parsed = static_cast<float>(std::atof(v));
+        if (std::isfinite(parsed) && parsed > 0.0f) slope_ms = parsed;
+    }
+    float margin = 0.02f;
+    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MARGIN"); v && *v) {
+        const float parsed = static_cast<float>(std::atof(v));
+        if (std::isfinite(parsed) && parsed >= 0.0f) margin = parsed;
+    }
+    p.min_nodes    = min_nodes;
+    p.c0_ms        = c0_ms;
+    p.slope_ms     = slope_ms;
+    p.margin_scale = 1.0f + margin;
+    return p;
+}
+
+inline nemo_launch::MoeRouterPrunePod optc_nemo_moe_prune_from_env() noexcept {
+    nemo_launch::MoeRouterPrunePod p{};
+    if (const char* v = std::getenv("OPTC_MOE_TOPP"); v && *v) {
+        const float parsed = static_cast<float>(std::atof(v));
+        if (std::isfinite(parsed) && parsed > 0.0f && parsed <= 1.0f) p.topp = parsed;
+    }
+    if (const char* v = std::getenv("OPTC_MOE_MIN_REL_W"); v && *v) {
+        const float parsed = static_cast<float>(std::atof(v));
+        if (std::isfinite(parsed) && parsed >= 0.0f && parsed < 1.0f) p.min_rel_w = parsed;
+    }
+    if (const char* v = std::getenv("OPTC_MOE_MIN_K"); v && *v) {
+        const int parsed = std::atoi(v);
+        if (parsed >= 0) p.min_k = parsed;
+    }
+    if (const char* v = std::getenv("OPTC_MOE_PRUNE_MIN_T"); v && *v) {
+        const int parsed = std::atoi(v);
+        if (parsed >= 1) p.min_t = parsed;
+    }
+    return p;
+}
+
+inline bool optc_nemo_sticky_router_telemetry() noexcept {
+    static const bool en = optc_nemo_env_flag("OPTC_STICKY_ROUTER_TELEMETRY", false);
+    return en;
+}
+
+inline bool optc_nemo_sticky_router_telemetry_per_req() noexcept {
+    static const bool en = optc_nemo_env_flag("OPTC_STICKY_ROUTER_TELEMETRY_PER_REQ", true);
+    return en;
+}
+
 inline float optc_nemo_min_p_default() noexcept {
     static const float val = []() -> float {
         const char* v = std::getenv("OPTC_NANO_MIN_P");
@@ -1445,6 +1507,20 @@ public:
             session_sam_ = std::make_unique<SessionSam>(max_ctx_);
         }
 
+        moe_prune_cfg_ = optc_nemo_moe_prune_from_env();
+#ifdef OPTC_SERVER_CONFIG_HAS_MOE_PRUNE
+        if (cfg_.moe_topp_explicit)        moe_prune_cfg_.topp      = cfg_.moe_topp;
+        if (cfg_.moe_min_rel_w_explicit)   moe_prune_cfg_.min_rel_w = cfg_.moe_min_rel_w;
+        if (cfg_.moe_min_k_explicit)       moe_prune_cfg_.min_k     = cfg_.moe_min_k;
+        if (cfg_.moe_prune_min_t_explicit) moe_prune_cfg_.min_t     = cfg_.moe_prune_min_t;
+#endif
+        sticky_router_tel_enabled_ = optc_nemo_sticky_router_telemetry();
+        sticky_router_tel_per_req_ = optc_nemo_sticky_router_telemetry_per_req();
+        if (sticky_router_tel_enabled_) {
+            OPTC_CK(cudaMalloc(&d_sticky_accum_, sizeof(nemo_launch::Exl3StickyRouterAccumPod)));
+            OPTC_CK(cudaMemset(d_sticky_accum_, 0, sizeof(nemo_launch::Exl3StickyRouterAccumPod)));
+        }
+
         // ====================================================================
         // Wave N3 Fast Overlapped Boot Pipeline:
         //   0) Pure CPU: open target (+ optional drafter) headers & verify
@@ -1823,6 +1899,7 @@ public:
         if (h_while_io_) cudaFreeHost(h_while_io_);
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
         if (h_sam_stage_) cudaFreeHost(h_sam_stage_);
+        if (d_sticky_accum_) cudaFree(d_sticky_accum_);
         if (ev_hydra_h0_done_) cudaEventDestroy(ev_hydra_h0_done_);
         if (ev_snap_all_done_) cudaEventDestroy(ev_snap_all_done_);
         if (ev_snap_gdp_done_) cudaEventDestroy(ev_snap_gdp_done_);
@@ -1919,7 +1996,34 @@ public:
             static_cast<double>(batch_slab_com_b) / 1048576.0,
             static_cast<double>(batch_kv_com_b) / 1048576.0,
             static_cast<double>(batch_cow_gdp_bytes_) / 1048576.0);
-        return std::string(buf);
+        std::string out(buf);
+        if (sticky_router_tel_enabled_) {
+            nemo_launch::Exl3StickyRouterAccumPod acc{};
+            {
+                std::lock_guard<std::mutex> rlk(router_tel_mu_);
+                acc = last_router_tel_;
+            }
+            const double mean_t = (acc.sample_count > 0)
+                ? (static_cast<double>(acc.sum_tokens) / static_cast<double>(acc.sample_count)) : 0.0;
+            const double mean_u = (acc.sample_count > 0)
+                ? (static_cast<double>(acc.sum_unique_experts) / static_cast<double>(acc.sample_count)) : 0.0;
+            const double k_eff = (acc.sum_tokens > 0)
+                ? (static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_tokens)) : 0.0;
+            const double pruned_pct = (acc.sum_nominal_slots > 0)
+                ? (100.0 * (1.0 - static_cast<double>(acc.sum_active_slots) / static_cast<double>(acc.sum_nominal_slots))) : 0.0;
+            const double jacc = (acc.sample_count > 0)
+                ? (acc.sum_jaccard / static_cast<double>(acc.sample_count)) : 0.0;
+            const double hbm_r = (acc.sample_count > 0)
+                ? (acc.sum_hbm_ratio / static_cast<double>(acc.sample_count)) : 0.0;
+            char rbuf[384];
+            std::snprintf(rbuf, sizeof(rbuf),
+                ",\"router_telemetry\":{\"samples\":%llu,\"mean_t\":%.2f,\"mean_u\":%.2f,"
+                "\"k_eff\":%.2f,\"top_k\":%d,\"pruned_pct\":%.1f,\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+                static_cast<unsigned long long>(acc.sample_count),
+                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+            out += rbuf;
+        }
+        return out;
     }
 
     void clear_caches_and_reset_sampling() override {
@@ -3888,7 +3992,10 @@ private:
 
     // Disjoint Shortcut Routed-MoE Branch (reads ONLY `d_alt_resid_`, writes `d_ffn_out_`,
     // uses ONLY `d_exl3_ws_moe_` + MoE scratch -> 100% safe to overlap on `st_moe_` || Attention!)
-    void run_routed_moe_branch(const NemoChonkLayerW& L, int T, cudaStream_t moe_stream, bool skip_latent_down = false) {
+    void run_routed_moe_branch(
+        const NemoChonkLayerW& L, int T, cudaStream_t moe_stream,
+        bool skip_latent_down = false, const int32_t* d_active_T = nullptr
+    ) {
         using namespace nemo_launch;
 
         const int  rtr_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
@@ -3907,14 +4014,19 @@ private:
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
-                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_,
+                    d_active_T, moe_prune_cfg_);
             } else {
                 nemochonk_router_topk_csr(
                     router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
-                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_,
+                    d_active_T, moe_prune_cfg_);
+            }
+            if (d_sticky_accum_ != nullptr) {
+                exl3_sticky_router_accum(d_moe_raw_exp_, T, top_k_, E_, d_active_T, d_sticky_accum_, st_rtr_);
             }
             OPTC_CK(cudaEventRecord(ev_rtr_join_, st_rtr_));
 
@@ -3928,14 +4040,19 @@ private:
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
-                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream,
+                    d_active_T, moe_prune_cfg_);
             } else {
                 nemochonk_router_topk_csr(
                     router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
-                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
+                    T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream,
+                    d_active_T, moe_prune_cfg_);
+            }
+            if (d_sticky_accum_ != nullptr) {
+                exl3_sticky_router_accum(d_moe_raw_exp_, T, top_k_, E_, d_active_T, d_sticky_accum_, moe_stream);
             }
 
             if (!skip_latent_down) {
@@ -4209,6 +4326,8 @@ private:
         bool final_norm_done = false;
 
         // 1) Hybrid Trunk `[l_beg .. l_end)` (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
+        const int32_t* moe_active_T = (is_tree_verify && drafter_enabled_ && d_tree_plan_ != nullptr)
+                                          ? &d_tree_plan_->size : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -4217,7 +4336,7 @@ private:
             if (L.ffn == FfnKind::MOE && use_moe_2stream) {
                 OPTC_CK(cudaEventRecord(ev_fork_, stream));
                 OPTC_CK(cudaStreamWaitEvent(st_moe_, ev_fork_, 0));
-                run_routed_moe_branch(L, T, st_moe_);
+                run_routed_moe_branch(L, T, st_moe_, /*skip_latent_down=*/false, moe_active_T);
                 OPTC_CK(cudaEventRecord(ev_join_, st_moe_));
             }
 
@@ -5082,7 +5201,7 @@ private:
                             d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode));
                         run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
                                         Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                        run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/true);
+                        run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/true, moe_active_T);
                     } else {
                         // Shared expert reads POST-ATTENTION streams via `d_x_norm_`
                         run_exl3_linear(d_x_norm_, L.shared_w1, d_dense_inter_, T, stream,
@@ -5094,7 +5213,7 @@ private:
                         if (use_moe_2stream) {
                             OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
                         } else {
-                            run_routed_moe_branch(L, T, stream);
+                            run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/false, moe_active_T);
                         }
                     }
                 }
@@ -5390,6 +5509,7 @@ private:
         if (use_tree_dflash_) {
             const int S_head = nemo_launch::dflash2_tree_effective_steps(
                 S, dflash_tree_verify_size_, dflash_tree_max_depth_);
+            const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_);
             nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
 
@@ -5405,7 +5525,8 @@ private:
                     /*output_multiplier=*/1.0f, stream, draft_vocab_ids, V_,
                     /*out_block_toks=*/d_draft_out_tok_,
                     /*d_tau_tree=*/d_tree_tau_,
-                    /*logits_fallback=*/d_logits_);
+                    /*logits_fallback=*/d_logits_,
+                    dedc_params);
             } else {
                 cudaError_t err = nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
                     d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
@@ -5422,7 +5543,8 @@ private:
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
                     stream, draft_vocab_ids, V_,
                     /*out_block_toks=*/d_draft_out_tok_,
-                    /*d_tau_tree=*/d_tree_tau_);
+                    /*d_tau_tree=*/d_tree_tau_,
+                    dedc_params);
             }
         } else {
             if (use_dh48k) {
@@ -8305,6 +8427,13 @@ public:
         clear_solo_promote_cancel();
         solo_promoted_pending_ = false;
         bayesian_spec_.begin_new_request();
+        if (d_sticky_accum_ != nullptr && sticky_router_tel_per_req_) {
+            OPTC_CK(cudaMemsetAsync(d_sticky_accum_, 0, sizeof(nemo_launch::Exl3StickyRouterAccumPod), st_main_));
+        }
+        struct RouterTelScopeFlush {
+            NemoChonkRunner* self;
+            ~RouterTelScopeFlush() { if (self) self->flush_router_telemetry_locked(); }
+        } router_tel_guard{d_sticky_accum_ != nullptr ? this : nullptr};
 
         GenerateRequest req = raw_req;
         if (!req.has_temperature)        req.temperature        = cfg_.default_temperature;
@@ -15568,8 +15697,39 @@ private:
         }
     };
     PendingSoloThinkState pending_solo_think_{};
+    void flush_router_telemetry_locked() noexcept {
+        if (d_sticky_accum_ == nullptr) return;
+        nemo_launch::Exl3StickyRouterAccumPod h_acc{};
+        if (cudaStreamSynchronize(st_main_) != cudaSuccess) return;
+        if (cudaMemcpy(&h_acc, d_sticky_accum_, sizeof(h_acc), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        {
+            std::lock_guard<std::mutex> rlk(router_tel_mu_);
+            last_router_tel_ = h_acc;
+        }
+        if (h_acc.sample_count > 0) {
+            const double mean_t = static_cast<double>(h_acc.sum_tokens) / static_cast<double>(h_acc.sample_count);
+            const double mean_u = static_cast<double>(h_acc.sum_unique_experts) / static_cast<double>(h_acc.sample_count);
+            const double k_eff  = (h_acc.sum_tokens > 0)
+                ? (static_cast<double>(h_acc.sum_active_slots) / static_cast<double>(h_acc.sum_tokens)) : 0.0;
+            const double pruned_pct = (h_acc.sum_nominal_slots > 0)
+                ? (100.0 * (1.0 - static_cast<double>(h_acc.sum_active_slots) / static_cast<double>(h_acc.sum_nominal_slots))) : 0.0;
+            const double jacc  = h_acc.sum_jaccard / static_cast<double>(h_acc.sample_count);
+            const double hbm_r = h_acc.sum_hbm_ratio / static_cast<double>(h_acc.sample_count);
+            std::fprintf(stderr,
+                "[OPTC-ROUTER-TEL] samples=%llu mean_T=%.2f mean_U=%.2f k_eff=%.2f/%d pruned=%.1f%% jaccard=%.3f hbm_ratio=%.3f\n",
+                static_cast<unsigned long long>(h_acc.sample_count),
+                mean_t, mean_u, k_eff, top_k_, pruned_pct, jacc, hbm_r);
+        }
+    }
+
     HydraEagleArchCRuntime hydra_;
     bool hydra_enabled_ = false;
+    nemo_launch::MoeRouterPrunePod         moe_prune_cfg_{};
+    bool                                   sticky_router_tel_enabled_ = false;
+    bool                                   sticky_router_tel_per_req_ = true;
+    nemo_launch::Exl3StickyRouterAccumPod* d_sticky_accum_            = nullptr;
+    mutable std::mutex                     router_tel_mu_;
+    nemo_launch::Exl3StickyRouterAccumPod  last_router_tel_{};
 };
 
 } // namespace
