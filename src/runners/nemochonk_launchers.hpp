@@ -349,6 +349,69 @@ extern cudaError_t exl3_mul1_moe_csr_w1_w2_blk128_i8_f16(
     Exl3Epilogue w1_epilogue, float w1_epilogue_param,
     bool w1_bm128 = false);
 
+// Wave N7-BM128: Pure INT8-TC (`mma.s8.m16n8k32`) BM=128 Fused MoE W1 -> W2 Prefill
+// (36-38 KiB SMEM -> 2 CTAs/SM, 0 B spills, 0-bit exact INT8 parity with i8tc_bm64,
+// cuts active expert tiles 1.67x at T=4096 + eliminates all W2 quant_tile_win windows!)
+extern cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
+    const __half* X,
+    const Exl3ExpertWeights& w1_weights, const Exl3ExpertWeights& w2_weights,
+    const Exl3MoeCsrDesc& csr,
+    __half* w1_out_buf, float* w1_row_amax,
+    __half* Y_w2,
+    int max_slots, int L_dim, int I_dim,
+    int w1_bits_x2, int w2_bits_x2,
+    void* workspace, size_t workspace_bytes,
+    cudaStream_t stream,
+    Exl3Epilogue w1_epilogue, float w1_epilogue_param);
+
+// Track E5: Native Blackwell MXFP4 (`E2M1` g32 `UE8M0`, 823 TF prefill / 1,093 GB/s decode) &
+// H2-Protected BF16 Linear + Grouped MoE Launchers for Mistral 5 Nano
+extern cudaError_t mxfp4_dense_gemm_f16_f16(
+    const __half* X, const uint32_t* W_q4, const uint8_t* W_sc,
+    __half* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    Exl3Epilogue epilogue = Exl3Epilogue::NONE, float epilogue_param = 16.0f,
+    int prefill_mode = 0);
+
+extern cudaError_t mxfp4_dense_gemm_f16_f32(
+    const __half* X, const uint32_t* W_q4, const uint8_t* W_sc,
+    float* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t mxfp4_dense_gemm_bf16_f32(
+    const __nv_bfloat16* X, const uint32_t* W_q4, const uint8_t* W_sc,
+    float* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t bf16_dense_gemm_f16_f16(
+    const __half* X, const __nv_bfloat16* W_bf16,
+    __half* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    Exl3Epilogue epilogue = Exl3Epilogue::NONE, float epilogue_param = 16.0f);
+
+extern cudaError_t bf16_dense_gemm_f16_f32(
+    const __half* X, const __nv_bfloat16* W_bf16,
+    float* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t bf16_dense_gemm_bf16_f32(
+    const __nv_bfloat16* X, const __nv_bfloat16* W_bf16,
+    float* Y, int T, int K, int N,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t mxfp4_moe_csr_w1_w2_f16(
+    const __half* X_lat,
+    const uint32_t* W1_q4, const uint8_t* W1_sc,
+    const uint32_t* W2_q4, const uint8_t* W2_sc,
+    const Exl3MoeCsrDesc& csr,
+    const int32_t* raw_exp_t1,
+    void* w1_inter_buf, size_t w1_inter_bytes,
+    __half* Y_w2,
+    int T, int top_k, int L_dim, int I_dim,
+    void* workspace, size_t workspace_bytes,
+    cudaStream_t stream,
+    float clamp_scale = 16.0f);
+
 extern void launch_dflash2_nvfp4_linear(
     const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
     __nv_bfloat16* Y_bf16, int T, int N, int K, cudaStream_t stream);

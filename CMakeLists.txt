@@ -889,6 +889,14 @@ if(PHYLOTIC_BUILD_TESTS)
         set_tests_properties(test_b80_exl3_moe_coalescing PROPERTIES
             LABELS "inner;nano;flash_next;gpu"
         )
+        phylotic_add_cuda_test(test_nano_mxfp4_e2e tests/test_nano_mxfp4_e2e.cu inner nano)
+        target_sources(test_nano_mxfp4_e2e PRIVATE
+            src/runners/nemochonk_gemm_kernels.cu
+            src/runners/nemochonk_ops_kernels.cu
+        )
+        set_tests_properties(test_nano_mxfp4_e2e PROPERTIES
+            LABELS "inner;nano;gpu"
+        )
     endif()
 
     if(_scope_core)
