@@ -690,7 +690,7 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
 
 inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(int B_verify) noexcept {
     nemo_launch::DFlash2TreeDedcParamsPod p{};
-    if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
+    if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", true) || B_verify <= 2) return p;
     int32_t min_nodes = 3;
     {
         int32_t parsed = 0;

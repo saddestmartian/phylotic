@@ -25,7 +25,7 @@ Phylotic is a zero-dependency C++20/CUDA inference engine engineered for single-
 
 ## 4-Model Flagship Benchmarks
 
-All measurements below are **verified on `1× NVIDIA RTX 5090 (32 GB, sm_120a, Windows 11, CUDA 13.2)`** on **`main @ 6e4ace6`** using **out-of-the-box default `TVD=0` flags** (`--moe-topp` OFF, `OPTC_DFLASH_TREE_DEDC` OFF) with Stage 3 on-policy fine-tuned `5L` drafters and **`5/5` PTXAS/SASS gates passing** (`0 B` register spills and `0` `[R+UR]` Blackwell SASS traps across all four LLM runners + Vision ViT).
+All measurements below are **verified on `1× NVIDIA RTX 5090 (32 GB, sm_120a, Windows 11, CUDA 13.2)`** on **`main @ 6e4ace6`** using **out-of-the-box default `TVD=0` flags** (`--moe-topp` OFF; Nano `OPTC_DFLASH_TREE_DEDC` subsequently promoted default ON for an additional `+6.2%` short / `+13.7%@64K` `TVD=0` lift) with Stage 3 on-policy fine-tuned `5L` drafters and **`5/5` PTXAS/SASS gates passing** (`0 B` register spills and `0` `[R+UR]` Blackwell SASS traps across all four LLM runners + Vision ViT).
 
 | Metric (Default `TVD=0`, `1× RTX 5090 32 GB`) | `Qwen4-35B-A3B-MDD` (`5L DMTP FT`) | `Muse-Glimmer-1.5-30B` (`5L DFlash-2 FT`) | `Mistral 5 Nano 95B` (`5L DFlash-2 FT`) | `Qwen 3.8 Flash-Next 125B` (`5L DFlash-2 FT`) |
 |---|---|---|---|---|
@@ -171,7 +171,7 @@ Every `phylotic-server` instance serves a **zero-dependency embedded real-time d
   - On `Qwen4-35B-A3B-MDD`, `DeepSelect v2` Cold-KV + `StrideKV (s=2)` (`kernels/cold_kv_deepselect.cuh`) unlocks **`1M` Lossless `K8V8` in `29.84 GiB` flat VRAM** (`412.1 t/s` @ `64K`, `317.7 t/s` @ `256K`, `319.6 t/s` @ `974K`, needle PASS, **`160 MiB`** total Hot-LRU across all 10 QSA layers) via a 100% CUDA-Graph-capturable GPU CLOCK hot-cache over pinned UVA host RAM.
 - **Exact Speculation, `B8-0` MoE Verify Coalescing & Dynamic Depth Stack (`TVD=0`):**
   - **Stage 3 On-Policy Fine-Tuned `5L` Drafters:** `5L DMTP` (`Qwen4`) with **`O(1)` QSA-Guided Layer-4 Attention** (`43.1–43.8 µs` dead-flat `4K → 256K`, **`20.20×`** faster @ `256K`), `0 MiB` Tree-WY GDN, and `5L Tree-DFlash2` (`Muse`, `Nano`, `Flash-Next`).
-  - **`B8-0` MoE Verify Coalescing & Opt-In Controls:** Default-ON `B8-0` MoE verify coalescing accelerates exact `TVD=0` speculative verification across all MoE runners; opt-in `TVD=0` in-graph `dE/dC` tree pruning (`OPTC_DFLASH_TREE_DEDC=1`), opt-in non-`TVD=0` Dynamic Top-P MoE routing (`--moe-topp`), and diagnostic sticky-router telemetry (`OPTC_STICKY_ROUTER_TELEMETRY=1`) are available and **default OFF**.
+  - **`B8-0` MoE Verify Coalescing & Tree/Routing Controls:** Default-ON `B8-0` MoE verify coalescing accelerates exact `TVD=0` speculative verification across all MoE runners; strict `TVD=0` in-graph `dE/dC` tree pruning (`OPTC_DFLASH_TREE_DEDC`) is **default ON on Mistral 5 Nano 95B** (`8/8` `1K→1M` needles PASS, `TF-KLD = 0.000047`, `100%` `TF-Top1`) and opt-in default OFF on Flash-Next; opt-in non-`TVD=0` Dynamic Top-P MoE routing (`--moe-topp`) and diagnostic sticky-router telemetry (`OPTC_STICKY_ROUTER_TELEMETRY=1`) remain **default OFF**.
   - **Dynamic Per-Token Entropy/Routing Loop-2 Gate (`--loop-gate`):** Delivers Loop-2 refinement at **`91%` of Loop-1 speed** (`410.1 t/s` plain, `843.4 t/s` DMTP).
   - **Online Bayesian Speculation Controller (`OPTC_SPEC_BAYESIAN=1`) & `SAM K=63` Suffix Automaton:** Wired across all 4 models for **`1,001.5–2,358.6 t/s`** on canonical `4/4`-marker 2-edit refactors (and up to **`4,067 t/s`** on long verbatim rewrites).
   - **Track B Research & Training Infrastructure:** `Hydra-EAGLE` (`Arch C`) 8×-batched LM-head kernels (`hydra_eagle_archc.cuh`), `32K` H64-INT6 + `R=512` `DynamicCopyHead` (`drafter_v3_ar.hpp`), dynamic `nvcuda.dll` CUDA 13.2 Green-Context SM partitioning (`green_context.hpp`), and Tier C Sticky-Router telemetry (`tier_c_codesign.hpp`).
@@ -281,7 +281,7 @@ phylotic-server \
   - `--moe-min-rel-w <float>` *(opt-in MoE relative tail-expert weight floor in `[0, 1)`; `default: 0.0 = OFF`; env `OPTC_MOE_MIN_REL_W`)*
   - `--moe-min-k <int>` *(minimum kept experts per token when MoE pruning is active; `0 = auto K/2`; env `OPTC_MOE_MIN_K`)*
   - `--moe-prune-min-t <int>` *(minimum batch `T` to apply MoE pruning; `default: 2`; env `OPTC_MOE_PRUNE_MIN_T`)*
-  - `OPTC_DFLASH_TREE_DEDC=1|0` *(opt-in `TVD=0` in-graph `dE/dC` DFlash-2 tree pruning; `default: 0 = OFF`)*
+  - `OPTC_DFLASH_TREE_DEDC=1|0` *(strict `TVD=0` in-graph `dE/dC` DFlash-2 tree pruning; `default: 1 = ON` on Nano, `0 = OFF` on Flash-Next)*
   - `OPTC_STICKY_ROUTER_TELEMETRY=1|0` *(diagnostic live expert-sprawl & sticky-router telemetry; `default: 0 = OFF`)*
 
 ### Converting Models to `.jane` Format & Adding New Runners
