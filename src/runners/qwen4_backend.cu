@@ -1103,6 +1103,51 @@ void EngineProxy::set_loop_gate_draft_p1_from_dists(
     raw->set_loop_gate_draft_p1_from_dists(probs_base, stride_floats, dist_k, n_drafts, T_verify, st);
 }
 void EngineProxy::clear_loop_gate_draft_p1(int T, cudaStream_t st) { raw->clear_loop_gate_draft_p1(T, st); }
+void EngineProxy::set_moe_prune_config(const MoeRouterPruneConfigProxy& cfg) {
+    tier_c::MoeRouterPruneConfig c{};
+    c.topp      = cfg.topp;
+    c.min_rel_w = cfg.min_rel_w;
+    c.min_k     = cfg.min_k;
+    c.min_t     = cfg.min_t;
+    raw->set_moe_prune_config(c);
+}
+MoeRouterPruneConfigProxy EngineProxy::moe_prune_config() const noexcept {
+    const auto c = raw->moe_prune_config();
+    MoeRouterPruneConfigProxy out{};
+    out.topp      = c.topp;
+    out.min_rel_w = c.min_rel_w;
+    out.min_k     = c.min_k;
+    out.min_t     = c.min_t;
+    return out;
+}
+bool EngineProxy::sticky_router_telemetry_active() const noexcept {
+    return raw->sticky_router_telemetry_active();
+}
+bool EngineProxy::sticky_router_telemetry_per_req() const noexcept {
+    return tier_c::sticky_router_telemetry_per_req_enabled();
+}
+void EngineProxy::reset_router_telemetry() {
+    raw->reset_router_telemetry(raw->st_main);
+}
+StickyRouterTelemetrySummary EngineProxy::read_router_telemetry() const {
+    StickyRouterTelemetrySummary out{};
+    out.enabled = raw->sticky_router_telemetry_active();
+    int32_t nom_k = 8;
+    for (int k : raw->rt.shape.layer_top_k) {
+        if (k > 0) { nom_k = k; break; }
+    }
+    out.nominal_top_k = nom_k;
+    if (!out.enabled) return out;
+    const auto acc = raw->read_router_telemetry(raw->st_main);
+    out.sample_count       = acc.sample_count;
+    out.sum_tokens         = acc.sum_tokens;
+    out.sum_unique_experts = acc.sum_unique_experts;
+    out.sum_active_slots   = acc.sum_active_slots;
+    out.sum_nominal_slots  = acc.sum_nominal_slots;
+    out.sum_jaccard        = acc.sum_jaccard;
+    out.sum_hbm_ratio      = acc.sum_hbm_ratio;
+    return out;
+}
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
 bool EngineProxy::cold_kv_blocks_graph() const noexcept { return raw->cold_kv_blocks_graph(); }
 bool EngineProxy::cold_kv_v2_active() const noexcept { return raw->cold_kv_v2_active(); }

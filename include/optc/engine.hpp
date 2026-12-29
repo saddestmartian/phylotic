@@ -15,6 +15,7 @@
 #include "optc/tree_verify_plan.hpp"
 #include "optc/solospec_m3.hpp"
 #include "optc/loop_adapter.hpp"
+#include "optc/tier_c_codesign.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/disk_kv_cache.hpp"
 #include "optc/disk_kv_dma.hpp"
@@ -2390,6 +2391,7 @@ struct PleLayerWeights {
 //       * Draft rows `reuse_split_T .. T - 1` mask logits outside allowed set to `-inf` (strict subset guard:
 //         if `|allowed| < K`, remaining distinct slots come from `sh_active_mask_v` with exact 0.0 weight!)
 //       * GUARANTEED INVARIANT: `extra_experts == 0` across all layers!
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 2)
 void router_topk_sort_1cta_t64_kernel(
     const float* __restrict__ logits,       // [T, E] (or [T, E, split_k] if split_k > 1) FP32
@@ -2411,7 +2413,8 @@ void router_topk_sort_1cta_t64_kernel(
     int32_t* __restrict__ tile_exp   = nullptr,
     int32_t* __restrict__ tile_m_off = nullptr,
     int32_t* __restrict__ tile_m_len = nullptr,
-    int32_t* __restrict__ d_n_tiles  = nullptr
+    int32_t* __restrict__ d_n_tiles  = nullptr,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
@@ -2451,6 +2454,7 @@ void router_topk_sort_1cta_t64_kernel(
         const float* lrow = logits + static_cast<size_t>(t) * E * split_k;
         float vals[8];
         float mx = -1e30f;
+        bool local_nonfinite = false;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int e = lane + r * 32;
@@ -2462,6 +2466,9 @@ void router_topk_sort_1cta_t64_kernel(
                     const float* ep = lrow + static_cast<size_t>(e) * split_k;
                     lv = 0.0f;
                     for (int sk = 0; sk < split_k; ++sk) lv += ep[sk];
+                }
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(lv)) local_nonfinite = true;
                 }
             }
             vals[r] = isfinite(lv) ? lv : -1e30f;
@@ -2512,18 +2519,45 @@ void router_topk_sort_1cta_t64_kernel(
                 if (lane + r * 32 == be) vals[r] = -2.0f;
             }
         }
-        if (lane < K) {
-            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-            const int   idx   = t * K + lane;
-            const float cw    = my_w * inv_w;
-            sh_raw_e[idx]     = my_e;
-            sh_raw_w[idx]     = cw;
-            if (raw_exp != nullptr) raw_exp[idx] = my_e;
-            if (raw_w   != nullptr) raw_w[idx]   = cw;
-            if (t < 32) atomicOr(&sh_tok_mask_lo[my_e], 1u << t);
-            else        atomicOr(&sh_tok_mask_hi[my_e], 1u << (t - 32));
-            if (reuse_on) {
-                atomicOr(&sh_active_mask_v[my_e >> 6], 1ULL << (my_e & 63));
+        if constexpr (PRUNE_EN) {
+            const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+            bool keep = false;
+            float cw  = 0.0f;
+            tier_c::moe_prune_softmax_topk_warp(
+                lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+            if (lane < K) {
+                const int idx = t * K + lane;
+                if (keep) {
+                    sh_raw_e[idx] = my_e;
+                    sh_raw_w[idx] = cw;
+                    if (raw_exp != nullptr) raw_exp[idx] = my_e;
+                    if (raw_w   != nullptr) raw_w[idx]   = cw;
+                    if (t < 32) atomicOr(&sh_tok_mask_lo[my_e], 1u << t);
+                    else        atomicOr(&sh_tok_mask_hi[my_e], 1u << (t - 32));
+                    if (reuse_on) {
+                        atomicOr(&sh_active_mask_v[my_e >> 6], 1ULL << (my_e & 63));
+                    }
+                } else {
+                    sh_raw_e[idx] = -1;
+                    sh_raw_w[idx] = 0.0f;
+                    if (raw_exp != nullptr) raw_exp[idx] = -1;
+                    if (raw_w   != nullptr) raw_w[idx]   = 0.0f;
+                }
+            }
+        } else {
+            if (lane < K) {
+                const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+                const int   idx   = t * K + lane;
+                const float cw    = my_w * inv_w;
+                sh_raw_e[idx]     = my_e;
+                sh_raw_w[idx]     = cw;
+                if (raw_exp != nullptr) raw_exp[idx] = my_e;
+                if (raw_w   != nullptr) raw_w[idx]   = cw;
+                if (t < 32) atomicOr(&sh_tok_mask_lo[my_e], 1u << t);
+                else        atomicOr(&sh_tok_mask_hi[my_e], 1u << (t - 32));
+                if (reuse_on) {
+                    atomicOr(&sh_active_mask_v[my_e >> 6], 1ULL << (my_e & 63));
+                }
             }
         }
     }
@@ -2540,8 +2574,10 @@ void router_topk_sort_1cta_t64_kernel(
                 sh_raw_w[idx]      = cw;
                 if (raw_exp != nullptr) raw_exp[idx] = my_e;
                 if (raw_w   != nullptr) raw_w[idx]   = cw;
-                if (copy_row0_to_t < 32) atomicOr(&sh_tok_mask_lo[my_e], 1u << copy_row0_to_t);
-                else                     atomicOr(&sh_tok_mask_hi[my_e], 1u << (copy_row0_to_t - 32));
+                if (my_e >= 0) {
+                    if (copy_row0_to_t < 32) atomicOr(&sh_tok_mask_lo[my_e], 1u << copy_row0_to_t);
+                    else                     atomicOr(&sh_tok_mask_hi[my_e], 1u << (copy_row0_to_t - 32));
+                }
             }
             __syncthreads();
         }
@@ -2851,13 +2887,27 @@ void router_topk_sort_1cta_t64_kernel(
         if (lane < K) {
             const int idx  = t * K + lane;
             const int ej   = sh_raw_e[idx];
-            const int rank = (t < 32)
-                ? __popc(sh_tok_mask_lo[ej] & ((1u << t) - 1u))
-                : (__popc(sh_tok_mask_lo[ej]) + __popc(sh_tok_mask_hi[ej] & ((1u << (t - 32)) - 1u)));
-            const int dst  = sh_cur[ej] + rank;
-            tok_ids[dst]      = t;
-            tok_weights[dst]  = sh_raw_w[idx];
-            tok_slot_map[idx] = dst;
+            if constexpr (PRUNE_EN) {
+                if (ej < 0 || ej >= E) {
+                    tok_slot_map[idx] = -1;
+                } else {
+                    const int rank = (t < 32)
+                        ? __popc(sh_tok_mask_lo[ej] & ((1u << t) - 1u))
+                        : (__popc(sh_tok_mask_lo[ej]) + __popc(sh_tok_mask_hi[ej] & ((1u << (t - 32)) - 1u)));
+                    const int dst  = sh_cur[ej] + rank;
+                    tok_ids[dst]      = t;
+                    tok_weights[dst]  = sh_raw_w[idx];
+                    tok_slot_map[idx] = dst;
+                }
+            } else {
+                const int rank = (t < 32)
+                    ? __popc(sh_tok_mask_lo[ej] & ((1u << t) - 1u))
+                    : (__popc(sh_tok_mask_lo[ej]) + __popc(sh_tok_mask_hi[ej] & ((1u << (t - 32)) - 1u)));
+                const int dst  = sh_cur[ej] + rank;
+                tok_ids[dst]      = t;
+                tok_weights[dst]  = sh_raw_w[idx];
+                tok_slot_map[idx] = dst;
+            }
         }
     }
 
@@ -2917,12 +2967,17 @@ inline void launch_router_topk_sort_t64(
     int copy_row0_to_t = -1,
     const kernels::MoeSplitMTileTable* splitm = nullptr,
     bool* wrote_splitm_out = nullptr,
-    int* wrote_tile_m_out = nullptr
+    int* wrote_tile_m_out = nullptr,
+    const tier_c::MoeRouterPruneConfig* prune = nullptr
 ) {
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = false;
     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 0;
-    const bool use_ema = (ema != nullptr && ema->enabled());
-    const bool use_sm  = (!canonical_splitk && splitm != nullptr && splitm->valid());
+    const bool use_ema      = (ema != nullptr && ema->enabled());
+    const bool use_sm       = (!canonical_splitk && splitm != nullptr && splitm->valid());
+    const bool prune_active = (prune != nullptr && prune->active_for(T, K));
+    const float p_topp = prune_active ? prune->topp : 1.0f;
+    const float p_rel  = prune_active ? prune->min_rel_w : 0.0f;
+    const int   p_mink = prune_active ? prune->effective_min_k(K) : K;
     int32_t* t_exp = use_sm ? splitm->tile_exp   : nullptr;
     int32_t* t_off = use_sm ? splitm->tile_m_off : nullptr;
     int32_t* t_len = use_sm ? splitm->tile_m_len : nullptr;
@@ -2938,15 +2993,31 @@ inline void launch_router_topk_sort_t64(
         }
         if (use_ema) {
             kernels::launch_router_causal_ema_apply(logits_scratch, *ema, T, E, sk, stream);
-            router_topk_sort_1cta_t64_kernel<<<1, 256, 0, stream>>>(
-                logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                tok_ids, tok_weights, tok_slot_map, T, K, E,
-                reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t);
+            if (prune_active) {
+                router_topk_sort_1cta_t64_kernel<true><<<1, 256, 0, stream>>>(
+                    logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                    tok_ids, tok_weights, tok_slot_map, T, K, E,
+                    reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t,
+                    nullptr, nullptr, nullptr, nullptr, p_topp, p_rel, p_mink);
+            } else {
+                router_topk_sort_1cta_t64_kernel<false><<<1, 256, 0, stream>>>(
+                    logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                    tok_ids, tok_weights, tok_slot_map, T, K, E,
+                    reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t);
+            }
         } else {
-            router_topk_sort_1cta_t64_kernel<<<1, 256, 0, stream>>>(
-                logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                tok_ids, tok_weights, tok_slot_map, T, K, E,
-                reuse_split_T, draft_shared_topk, sk, d_u_stats, stats_split_T, copy_row0_to_t);
+            if (prune_active) {
+                router_topk_sort_1cta_t64_kernel<true><<<1, 256, 0, stream>>>(
+                    logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                    tok_ids, tok_weights, tok_slot_map, T, K, E,
+                    reuse_split_T, draft_shared_topk, sk, d_u_stats, stats_split_T, copy_row0_to_t,
+                    nullptr, nullptr, nullptr, nullptr, p_topp, p_rel, p_mink);
+            } else {
+                router_topk_sort_1cta_t64_kernel<false><<<1, 256, 0, stream>>>(
+                    logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                    tok_ids, tok_weights, tok_slot_map, T, K, E,
+                    reuse_split_T, draft_shared_topk, sk, d_u_stats, stats_split_T, copy_row0_to_t);
+            }
         }
         return;
     }
@@ -2988,7 +3059,7 @@ inline void launch_router_topk_sort_t64(
         kernels::launch_router_causal_ema_apply(logits_scratch, *ema, T, E, 1, stream);
     }
     const bool reuse_on = (reuse_split_T > 0 && reuse_split_T < T);
-    if (!canonical_splitk && kernels::optc_use_w9b_router() && !use_ema && reuse_on
+    if (!prune_active && !canonical_splitk && kernels::optc_use_w9b_router() && !use_ema && reuse_on
         && T >= 1 && T <= 64 && E <= 256 && K > 0 && K <= 8) {
         kernels::launch_router_duallane_reuse_fused_1cta(
             logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
@@ -2999,7 +3070,7 @@ inline void launch_router_topk_sort_t64(
         if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
         return;
     }
-    if (!canonical_splitk && kernels::optc_use_w8c1_duallane() && !use_ema
+    if (!prune_active && !canonical_splitk && kernels::optc_use_w8c1_duallane() && !use_ema
         && T >= 1 && T <= 64 && E <= 256 && K > 0 && K <= 8
         && raw_exp_scratch != nullptr && raw_w_scratch != nullptr
         && (reuse_on || T >= 16)) {
@@ -3011,11 +3082,19 @@ inline void launch_router_topk_sort_t64(
         if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
         return;
     }
-    router_topk_sort_1cta_t64_kernel<<<1, 256, 0, stream>>>(
-        logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-        tok_ids, tok_weights, tok_slot_map, T, K, E,
-        reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t,
-        t_exp, t_off, t_len, t_cnt);
+    if (prune_active) {
+        router_topk_sort_1cta_t64_kernel<true><<<1, 256, 0, stream>>>(
+            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+            tok_ids, tok_weights, tok_slot_map, T, K, E,
+            reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t,
+            t_exp, t_off, t_len, t_cnt, p_topp, p_rel, p_mink);
+    } else {
+        router_topk_sort_1cta_t64_kernel<false><<<1, 256, 0, stream>>>(
+            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+            tok_ids, tok_weights, tok_slot_map, T, K, E,
+            reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t,
+            t_exp, t_off, t_len, t_cnt);
+    }
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
 }
@@ -3293,6 +3372,57 @@ public:
     void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr) {
         if (!loop_gate_enabled()) return;
         loop_adapter->clear_gate_draft_p1(T, st ? st : st_main);
+    }
+
+    // P0 Synergy #2 (B8-0): Opt-In MoE Dynamic Top-P Pruning & Live Sticky-Router Accumulator (`0 B` when OFF!)
+    tier_c::MoeRouterPruneConfig moe_prune_cfg{};
+    tier_c::StickyRouterAccum*   d_sticky_accum = nullptr;
+
+    void set_moe_prune_config(const tier_c::MoeRouterPruneConfig& cfg) {
+        const bool changed = (moe_prune_cfg.topp != cfg.topp)
+                          || (moe_prune_cfg.min_rel_w != cfg.min_rel_w)
+                          || (moe_prune_cfg.min_k != cfg.min_k)
+                          || (moe_prune_cfg.min_t != cfg.min_t);
+        moe_prune_cfg = cfg;
+        if (changed) {
+            for (auto& kv : decode_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            decode_graphs.clear();
+            for (auto& kv : spec_verify_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            spec_verify_graphs.clear();
+            for (auto& kv : spec_verify_argmax_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            spec_verify_argmax_graphs.clear();
+            for (auto& kv : spec_verify_sampled_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            spec_verify_sampled_graphs.clear();
+            for (auto& kv : tree_verify_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            tree_verify_graphs.clear();
+            for (auto& kv : tree_verify_argmax_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            tree_verify_argmax_graphs.clear();
+            for (auto& kv : tree_verify_sampled_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+            tree_verify_sampled_graphs.clear();
+            free_decode_chain_graphs();
+        }
+    }
+
+    tier_c::MoeRouterPruneConfig moe_prune_config() const noexcept {
+        return moe_prune_cfg;
+    }
+
+    bool sticky_router_telemetry_active() const noexcept {
+        return d_sticky_accum != nullptr;
+    }
+
+    void reset_router_telemetry(cudaStream_t st = nullptr) {
+        if (d_sticky_accum == nullptr) return;
+        OPTC_CK(cudaMemsetAsync(d_sticky_accum, 0, sizeof(tier_c::StickyRouterAccum), st ? st : st_main));
+    }
+
+    tier_c::StickyRouterAccum read_router_telemetry(cudaStream_t st = nullptr) const {
+        tier_c::StickyRouterAccum out{};
+        if (d_sticky_accum == nullptr) return out;
+        cudaStream_t s = st ? st : st_main;
+        OPTC_CK(cudaMemcpyAsync(&out, d_sticky_accum, sizeof(out), cudaMemcpyDeviceToHost, s));
+        OPTC_CK(cudaStreamSynchronize(s));
+        return out;
     }
 
     int core_gdn_base0() const noexcept {
@@ -4788,6 +4918,11 @@ public:
                 h_topk_dist_fallback.resize(64);
             }
         }
+        moe_prune_cfg = tier_c::moe_router_prune_config_from_env();
+        if (tier_c::sticky_router_telemetry_enabled()) {
+            OPTC_CK(cudaMalloc(&d_sticky_accum, sizeof(tier_c::StickyRouterAccum)));
+            OPTC_CK(cudaMemset(d_sticky_accum, 0, sizeof(tier_c::StickyRouterAccum)));
+        }
     }
 
     ~OptcEngine() {
@@ -4878,6 +5013,7 @@ public:
         free_ple_vram_cache_buffers();
         if (h_chain_io_mapped) { cudaFreeHost(h_chain_io_mapped); h_chain_io_mapped = nullptr; d_chain_io_mapped = nullptr; }
         if (d_chain_ctrl)      { cudaFree(d_chain_ctrl);          d_chain_ctrl = nullptr; }
+        if (d_sticky_accum)    { cudaFree(d_sticky_accum);        d_sticky_accum = nullptr; }
         if (h_ple_ready_seq) { cudaFreeHost(h_ple_ready_seq); h_ple_ready_seq = nullptr; d_ple_ready_seq_mapped = nullptr; }
 #ifdef _WIN32
         if (z4s_wait_timer_ != nullptr) { CloseHandle(z4s_wait_timer_); z4s_wait_timer_ = nullptr; }
@@ -10966,6 +11102,8 @@ public:
         kernels::RouterCausalEmaArgs ema_args{};
         const kernels::RouterCausalEmaArgs* ema_ptr =
             fill_router_ema_args(li, spec_read_only, ema_args, parent_idx, branch_len) ? &ema_args : nullptr;
+        const tier_c::MoeRouterPruneConfig* prune_ptr = moe_prune_cfg.active_for(T, K) ? &moe_prune_cfg : nullptr;
+        const bool sticky_tel_en = (d_sticky_accum != nullptr);
 
         // 1) T == 1 Wave 3C Persistent Single-Launch Fused MoE (0-ULP exact, -40 graph nodes!)
         const bool can_w3c_t1 = use_w3c_moe_t1_persist && !canonical_prefix_invariant && (T == 1) && !use_tc_prefill
@@ -10977,7 +11115,11 @@ public:
                 dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                 rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                 rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
-                1, H, s.n_experts, K, st_main, ema_ptr);
+                1, H, s.n_experts, K, st_main, ema_ptr, prune_ptr);
+            if (sticky_tel_en && rt.scratch.raw_exp != nullptr) {
+                tier_c::launch_sticky_router_telemetry_accum(
+                    rt.scratch.raw_exp, 1, K, s.n_experts, nullptr, d_sticky_accum, st_main);
+            }
             if (!is_static_mlp) {
                 if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
                 kernels::launch_moe_nvfp4_fused_t1_persist170(
@@ -11019,7 +11161,11 @@ public:
                 dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                 rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                 rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
-                1, H, s.n_experts, K, st_main, ema_ptr);
+                1, H, s.n_experts, K, st_main, ema_ptr, prune_ptr);
+            if (sticky_tel_en && rt.scratch.raw_exp != nullptr) {
+                tier_c::launch_sticky_router_telemetry_accum(
+                    rt.scratch.raw_exp, 1, K, s.n_experts, nullptr, d_sticky_accum, st_main);
+            }
             if (fuse_shared_fp8_t1) {
                 kernels::launch_moe_nvfp4_gu_swiglu_t1_fused_shared_fp8(
                     dY_in,
@@ -11068,8 +11214,13 @@ public:
             kernels::launch_moe_bf16tc_router_worklist(
                 dY_in, lw.moe.w_gate, lw.shared_expert_gate, rt.scratch.moe_bf16tc_ws,
                 T, H, s.n_experts, K, st_main,
-                want_gate_router_stats ? rt.scratch.raw_exp : nullptr,
-                want_gate_router_stats ? rt.scratch.raw_w   : nullptr);
+                (want_gate_router_stats || sticky_tel_en) ? rt.scratch.raw_exp : nullptr,
+                want_gate_router_stats ? rt.scratch.raw_w : nullptr,
+                -1, prune_ptr);
+            if (sticky_tel_en && rt.scratch.raw_exp != nullptr) {
+                tier_c::launch_sticky_router_telemetry_accum(
+                    rt.scratch.raw_exp, T, K, s.n_experts, nullptr, d_sticky_accum, st_main);
+            }
             kernels::launch_moe_bf16tc_gu_swiglu(
                 dY_in,
                 lw.moe.wg_q4, lw.moe.wg_s1, lw.moe.wg_s2,
@@ -11132,20 +11283,24 @@ public:
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, H, s.n_experts, K, st_main, ema_ptr,
-                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m);
-            } else if (T <= 16 || (use_w5d_fast_t32 && kernels::optc_use_w5b2_router() && T <= 32)) {
+                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m, prune_ptr);
+            } else if (prune_ptr != nullptr || T <= 16 || (use_w5d_fast_t32 && kernels::optc_use_w5b2_router() && T <= 32)) {
                 kernels::launch_router_topk_sort(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, H, s.n_experts, K, st_main, false, ema_ptr,
-                    want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m);
+                    want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m, prune_ptr);
             } else {
                 kernels::launch_router_topk_sort_tidar(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, T, H, s.n_experts, K, st_main, ema_ptr);
+            }
+            if (sticky_tel_en && rt.scratch.raw_exp != nullptr) {
+                tier_c::launch_sticky_router_telemetry_accum(
+                    rt.scratch.raw_exp, T, K, s.n_experts, nullptr, d_sticky_accum, st_main);
             }
             // Deterministic non-atomic FP32 OutSlots -> exact rank-ordered FP32 k=0..K-1 reduce (zero BF16 pre-rounding, zero red_add_f32 order jitter!)
             const bool use_splitm     = want_w9b_moe && wrote_splitm;
@@ -11207,7 +11362,11 @@ public:
 
         // 4) T <= 32 Grouped Slots Fallback (canonical_prefix_invariant, OPTC_USE_W3C_MOE_DECODE_TC=0, or mini models)
         if (T <= 32) {
-            run_moe_layer_to_slots_fast(lw.moe, dY_in, T, li, st_main, ema_ptr);
+            run_moe_layer_to_slots_fast(lw.moe, dY_in, T, li, st_main, ema_ptr, prune_ptr);
+            if (sticky_tel_en && rt.scratch.raw_exp != nullptr) {
+                tier_c::launch_sticky_router_telemetry_accum(
+                    rt.scratch.raw_exp, T, K, s.n_experts, nullptr, d_sticky_accum, st_main);
+            }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (!is_static_mlp) {
                 const int red_chunks = (H >= 1024) ? 8 : 1;
@@ -11449,7 +11608,8 @@ public:
 
     void run_moe_layer_to_slots_fast(
         const Nvfp4ExpertBankView& moe, const __nv_bfloat16* X, int T, int li, cudaStream_t st,
-        const kernels::RouterCausalEmaArgs* ema = nullptr
+        const kernels::RouterCausalEmaArgs* ema = nullptr,
+        const tier_c::MoeRouterPruneConfig* prune = nullptr
     ) {
         if (use_moe_persist170 && use_streamk_170sm && !canonical_prefix_invariant && rt.decode_moe_mxf4_mode == 0 && dMoEWorkCtr != nullptr) {
             const int K = rt.shape.layer_top_k[li];
@@ -11458,7 +11618,8 @@ public:
                 X, moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                 rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                 rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
-                T, rt.shape.hidden_size, rt.shape.n_experts, K, st, false, ema);
+                T, rt.shape.hidden_size, rt.shape.n_experts, K, st, false, ema,
+                nullptr, nullptr, nullptr, prune);
             kernels::launch_moe_nvfp4_to_slots_persist170(
                 X,
                 moe.wg_q4, moe.wg_s1, moe.wg_s2,

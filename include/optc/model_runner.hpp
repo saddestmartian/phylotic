@@ -206,6 +206,8 @@ inline constexpr uint64_t kWave8BHcNvfp42TMask12L = 0x001fc0000003fULL;
 inline constexpr int kServerTreeVerifyMaxNodes = 32;
 inline constexpr int kServerMaxFastChainDepth = 16;
 
+#define OPTC_SERVER_CONFIG_HAS_MOE_PRUNE 1
+
 struct ServerConfig {
     std::string model_path;
     std::string drafter_path;
@@ -327,6 +329,16 @@ struct ServerConfig {
     // Pluggable `.jane` sections (Track D4 Vision & Track E10 generic `--section <name>=<path>`)
     std::string                                  vision_section_path;
     std::unordered_map<std::string, std::string> sections;
+
+    // P0 Synergy #2 (B8-0D): Opt-In Mass-Preserving MoE Dynamic Top-P / Relative-Weight Pruning (default OFF)
+    float   moe_topp                 = 1.0f; // (0, 1]; >= 1.0 disables Top-P pruning
+    float   moe_min_rel_w            = 0.0f; // [0, 1); <= 0.0 disables relative-weight pruning
+    int     moe_min_k                = 0;    // 0 -> auto max(1, K/2) when pruning active
+    int     moe_prune_min_t          = 2;    // Minimum T to apply pruning (default 2: keep T=1 untouched)
+    bool    moe_topp_explicit        = false;
+    bool    moe_min_rel_w_explicit   = false;
+    bool    moe_min_k_explicit       = false;
+    bool    moe_prune_min_t_explicit = false;
 };
 
 // Synchronizes `ServerConfig::requested_kv_mode` and all 5 backward-compat KV booleans cleanly.

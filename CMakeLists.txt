@@ -796,6 +796,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_b_b3_qsa_drafter_attn tests/test_track_b_b3_qsa_drafter_attn.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b6_green_ctx_shadow tests/test_track_b_b6_green_ctx_shadow.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b8_tier_c_codesign tests/test_track_b_b8_tier_c_codesign.cu inner qwen4)
+        phylotic_add_cuda_test(test_b80_qwen4_moe_coalescing tests/test_b80_qwen4_moe_coalescing.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b7_falsifiers tests/test_track_b_b7_falsifiers.cu inner qwen4)
         add_test(NAME py_train_tier_c_codesign_b8_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_tier_c_codesign_b8.py" --self-test
