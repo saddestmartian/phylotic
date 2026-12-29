@@ -51,6 +51,34 @@
 #include "nemochonk_launchers.hpp"
 #include "nemochonk_batch_launchers.hpp"
 
+// PR #64 Nano Ops internal extern launchers (implemented in `nemochonk_ops_kernels.cu`;
+// declared here to preserve strict file ownership of `nemochonk_launchers.hpp`).
+namespace optc::nemo_launch {
+extern void launch_vb1_embed_to_bf16(
+    const VocabBlockV1Handle* vb1, const int32_t* tok_ids, __nv_bfloat16* y_out,
+    int T, cudaStream_t stream);
+extern void wide_residual_write_then_read_rmsnorm_had(
+    const float* streams_in, float* streams_out, const __half* update,
+    const float* write_logit, const float* retention_logit,
+    const float* read_logit, const float* rmsnorm_weight, __half* out,
+    const __half* had_suh_a, __half* out_a_had,
+    int T, int H, float max_forget, float eps, const __half* update_add,
+    cudaStream_t stream,
+    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps);
+extern void launch_set_t1_inputs(
+    int32_t* d_tok_in, int32_t* d_pos_ids,
+    SampleParamsDevice* d_sp, int32_t* d_use_pen,
+    int32_t in_tok, int32_t pos,
+    SampleParamsDevice sp_val, int32_t use_pen,
+    cudaStream_t stream);
+extern void launch_unpack_sam_inputs(
+    const int32_t* mapped_toks, const int32_t* mapped_poss,
+    int32_t* d_tok_in, int32_t* d_pos_ids,
+    SampleParamsDevice* d_sp, int32_t* d_use_pen,
+    SampleParamsDevice sp_val, int32_t use_pen,
+    int count, cudaStream_t stream);
+} // namespace optc::nemo_launch
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -159,6 +187,27 @@ inline bool optc_nemo_sam_graphs_enabled() noexcept {
 
 inline bool optc_nemo_hydra_overlap() noexcept {
     static const bool enabled = optc_nemo_env_flag("OPTC_HYDRA_OVERLAP", true);
+    return enabled;
+}
+
+// PR #64 Paired A/B Env Flags (ALL strictly TVD=0, defaulting to 1)
+inline bool optc_nemo_hydra_vb1() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_HYDRA_VB1", true);
+    return enabled;
+}
+
+inline bool optc_nemo_n5_outgraph() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N5_OUTGRAPH", true);
+    return enabled;
+}
+
+inline bool optc_nemo_n1_batch_ffn() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N1_BATCH_FFN", true);
+    return enabled;
+}
+
+inline bool optc_nemo_fuse_wr_had() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_FUSE_WR_HAD", true);
     return enabled;
 }
 
@@ -1469,13 +1518,32 @@ public:
         cudaDeviceProp prop{};
         OPTC_CK(cudaGetDeviceProperties(&prop, 0));
         gpu_name_ = prop.name;
-        OPTC_CK(cudaStreamCreateWithFlags(&st_main_,   cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_moe_,    cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_dsa_,    cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_rtr_,    cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_snap_,   cudaStreamNonBlocking));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_hydra_,  cudaStreamNonBlocking));
+        if (optc_nemo_n5_outgraph()) {
+            int low_prio = 0, high_prio = 0;
+            if (cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio) == cudaSuccess && high_prio != low_prio) {
+                OPTC_CK(cudaStreamCreateWithPriority(&st_main_,   cudaStreamNonBlocking, high_prio));
+                OPTC_CK(cudaStreamCreateWithPriority(&st_moe_,    cudaStreamNonBlocking, high_prio));
+                OPTC_CK(cudaStreamCreateWithPriority(&st_dsa_,    cudaStreamNonBlocking, high_prio));
+                OPTC_CK(cudaStreamCreateWithPriority(&st_rtr_,    cudaStreamNonBlocking, high_prio));
+                OPTC_CK(cudaStreamCreateWithPriority(&st_hydra_,  cudaStreamNonBlocking, high_prio));
+            } else {
+                OPTC_CK(cudaStreamCreateWithFlags(&st_main_,   cudaStreamNonBlocking));
+                OPTC_CK(cudaStreamCreateWithFlags(&st_moe_,    cudaStreamNonBlocking));
+                OPTC_CK(cudaStreamCreateWithFlags(&st_dsa_,    cudaStreamNonBlocking));
+                OPTC_CK(cudaStreamCreateWithFlags(&st_rtr_,    cudaStreamNonBlocking));
+                OPTC_CK(cudaStreamCreateWithFlags(&st_hydra_,  cudaStreamNonBlocking));
+            }
+            OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_snap_,   cudaStreamNonBlocking));
+        } else {
+            OPTC_CK(cudaStreamCreateWithFlags(&st_main_,   cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_moe_,    cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_dsa_,    cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_rtr_,    cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_snap_,   cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamCreateWithFlags(&st_hydra_,  cudaStreamNonBlocking));
+        }
         OPTC_CK(cudaEventCreateWithFlags(&ev_done_,          cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_fork_,          cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_join_,          cudaEventDisableTiming));
@@ -1754,6 +1822,7 @@ public:
         if (h_mapped_io_) cudaFreeHost(h_mapped_io_);
         if (h_while_io_) cudaFreeHost(h_while_io_);
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
+        if (h_sam_stage_) cudaFreeHost(h_sam_stage_);
         if (ev_hydra_h0_done_) cudaEventDestroy(ev_hydra_h0_done_);
         if (ev_snap_all_done_) cudaEventDestroy(ev_snap_all_done_);
         if (ev_snap_gdp_done_) cudaEventDestroy(ev_snap_gdp_done_);
@@ -2366,13 +2435,18 @@ private:
         size_t contiguous_payload_bytes = 0ULL
     ) {
         if (is_hydra_archc_metadata(drd.metadata_json())) {
-            if (d_embed_w_ == nullptr) {
+            const bool have_embed = (d_embed_w_ != nullptr) || (vb1_embed_ && optc_nemo_hydra_vb1());
+            if (!have_embed) {
                 std::fprintf(stderr,
-                    "[nemochonk] WARNING: Hydra-EAGLE Arch C requires dense BF16 embed_tokens "
-                    "(incompatible with --vocab-block); disabling Hydra drafter\n");
+                    "[nemochonk] WARNING: Hydra-EAGLE Arch C requires dense BF16 or vocab-block-v1 embed_tokens "
+                    "(set OPTC_NANO_HYDRA_VB1=1 or disable --vocab-block); disabling Hydra drafter\n");
                 hydra_enabled_ = false;
                 drafter_enabled_ = false;
                 return;
+            }
+            if (d_embed_w_ == nullptr && vb1_embed_) {
+                std::fprintf(stderr,
+                    "[nemochonk] SS-4: Hydra-EAGLE Arch C wired to vocab-block-v1 decode_vb1_1tok (0-bit exact, ~500 MiB VRAM saved!)\n");
             }
             hydra_.load(drd, H_, V_, "block_readout", contiguous_base, contiguous_fstart, contiguous_payload_bytes, st_main_);
             hydra_enabled_ = true;
@@ -3692,6 +3766,10 @@ private:
         OPTC_CK(cudaHostAlloc(&h_spec_while_io_, sizeof(nemo_launch::SpecWhileIoMapped), cudaHostAllocMapped));
         OPTC_CK(cudaHostGetDevicePointer(&d_spec_while_io_, h_spec_while_io_, 0));
         std::memset(h_spec_while_io_, 0, sizeof(nemo_launch::SpecWhileIoMapped));
+
+        OPTC_CK(cudaHostAlloc(&h_sam_stage_, sizeof(SamStageMapped), cudaHostAllocMapped));
+        OPTC_CK(cudaHostGetDevicePointer(&d_sam_stage_, h_sam_stage_, 0));
+        std::memset(h_sam_stage_, 0, sizeof(SamStageMapped));
     }
 
     void reset_track_d3b_step_state_locked() {
@@ -3810,12 +3888,13 @@ private:
 
     // Disjoint Shortcut Routed-MoE Branch (reads ONLY `d_alt_resid_`, writes `d_ffn_out_`,
     // uses ONLY `d_exl3_ws_moe_` + MoE scratch -> 100% safe to overlap on `st_moe_` || Attention!)
-    void run_routed_moe_branch(const NemoChonkLayerW& L, int T, cudaStream_t moe_stream) {
+    void run_routed_moe_branch(const NemoChonkLayerW& L, int T, cudaStream_t moe_stream, bool skip_latent_down = false) {
         using namespace nemo_launch;
 
         const int  rtr_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
-        const bool use_async_router = ((optc_nemo_async_router_mask() & rtr_bit) != 0);
+        const bool use_async_router = !skip_latent_down && ((optc_nemo_async_router_mask() & rtr_bit) != 0);
         const bool use_n7_router_pf = (T > 16) && optc_nemo_n7_small_proj_pf();
+        const __half* router_x = skip_latent_down ? d_x_norm_ : d_alt_resid_;
 
         if (use_async_router) {
             // Wave N5 Async #3: Overlap router_topk_csr (st_rtr_) || latent_down (moe_stream)
@@ -3824,14 +3903,14 @@ private:
             OPTC_CK(cudaStreamWaitEvent(st_rtr_, ev_rtr_fork_, 0));
             if (use_n7_router_pf) {
                 launch_n7_nemochonk_router_topk_csr_pf(
-                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
                     T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, st_rtr_);
             } else {
                 nemochonk_router_topk_csr(
-                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
@@ -3845,22 +3924,24 @@ private:
         } else {
             if (use_n7_router_pf) {
                 launch_n7_nemochonk_router_topk_csr_pf(
-                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
                     T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
             } else {
                 nemochonk_router_topk_csr(
-                    d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
+                    router_x, L.router_gate, L.router_biases, d_router_ws_,
                     d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                     d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
                     d_moe_tok_w_, d_moe_tok_slot_map_,
                     T, H_, E_, top_k_, RouterMode::DS3_SIGMOID_SCORE_BIAS, moe_routed_scale_, moe_stream);
             }
 
-            run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
-                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+            if (!skip_latent_down) {
+                run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
+                                   d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+            }
         }
 
         const int max_slots_cur  = T * top_k_;
@@ -4983,17 +5064,38 @@ private:
                     run_exl3_linear(d_dense_inter_, L.ffn_w2, d_ffn_out_, T, stream,
                                     Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
                 } else {
-                    // Shared expert reads POST-ATTENTION streams via `d_x_norm_`
-                    run_exl3_linear(d_x_norm_, L.shared_w1, d_dense_inter_, T, stream,
-                                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
-                    run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
-                                    Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-
-                    // Join Shortcut Routed-MoE branch (`d_ffn_out_`) before fused FFN write
-                    if (use_moe_2stream) {
-                        OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
+                    // PR #64 Lever N-1: When non-shortcut MoE shares post-ffn_norm `d_x_norm_` with `latent_down`,
+                    // batch `{latent_down, shared_w1}` in ONE EXL3 batched_proj launch (strict TVD=0!).
+                    // On Nano's Shortcut-MoE layers, `latent_down` reads pre-attn `d_alt_resid_` while `shared_w1`
+                    // reads post-attn `d_x_norm_` -> keep strictly separate for TVD=0!
+                    const bool can_batch_lat_shared =
+                        optc_nemo_n1_batch_ffn() && use_batched_proj && !use_moe_2stream && !sam_exact_fp16 &&
+                        (L.shortcut_moe_read_logit == nullptr) && (L.shortcut_moe_pre_norm_w == nullptr);
+                    if (can_batch_lat_shared) {
+                        Exl3BatchedProjItemHalf ffn_items[2] = {
+                            {L.latent_down.trellis, L.latent_down.suh, L.latent_down.svh, nullptr,
+                             d_moe_lat_in_, L.latent_down.N, L.latent_down.bits_x2, Exl3Epilogue::NONE, 16.0f},
+                            {L.shared_w1.trellis,   L.shared_w1.suh,   L.shared_w1.svh,   nullptr,
+                             d_dense_inter_, L.shared_w1.N, L.shared_w1.bits_x2, Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_},
+                        };
+                        OPTC_CK(exl3_mul1_gemm_batched_proj_f16(
+                            d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode));
+                        run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                        run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/true);
                     } else {
-                        run_routed_moe_branch(L, T, stream);
+                        // Shared expert reads POST-ATTENTION streams via `d_x_norm_`
+                        run_exl3_linear(d_x_norm_, L.shared_w1, d_dense_inter_, T, stream,
+                                        Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
+                        run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+
+                        // Join Shortcut Routed-MoE branch (`d_ffn_out_`) before fused FFN write
+                        if (use_moe_2stream) {
+                            OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
+                        } else {
+                            run_routed_moe_branch(L, T, stream);
+                        }
                     }
                 }
             }
@@ -6138,24 +6240,47 @@ private:
             }
         }
 
-        OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
-
+        const bool use_n5_stage = optc_nemo_n5_outgraph() && (h_sam_stage_ != nullptr);
         if (exec != nullptr) {
             for (int i = st_in.n_verify; i < T_b; ++i) {
                 st_in.toks[i] = st_in.toks[st_in.n_verify - 1];
                 st_in.poss[i] = cur_pos_ + i;
             }
-            OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, st_main_));
-            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, st_main_));
+            if (use_n5_stage) {
+                // PR #64 Lever N-5: Zero-copy pinned mapped stage + 1-warp unpack (eliminates 4 pageable H2D WDDM bubbles!)
+                std::memcpy(h_sam_stage_->toks, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t));
+                std::memcpy(h_sam_stage_->poss, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t));
+                std::atomic_thread_fence(std::memory_order_release);
+                nemo_launch::launch_unpack_sam_inputs(
+                    d_sam_stage_->toks, d_sam_stage_->poss,
+                    d_tok_in_, d_pos_ids_, d_sp_, d_use_pen_,
+                    st_in.sp, st_in.zpen, T_b, st_main_);
+            } else {
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+            }
             OPTC_CK(cudaGraphLaunch(exec, st_main_));
         } else {
-            OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, st_main_));
-            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, st_main_));
+            if (use_n5_stage) {
+                std::memcpy(h_sam_stage_->toks, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t));
+                std::memcpy(h_sam_stage_->poss, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t));
+                std::atomic_thread_fence(std::memory_order_release);
+                nemo_launch::launch_unpack_sam_inputs(
+                    d_sam_stage_->toks, d_sam_stage_->poss,
+                    d_tok_in_, d_pos_ids_, d_sp_, d_use_pen_,
+                    st_in.sp, st_in.zpen, st_in.n_verify, st_main_);
+            } else {
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+            }
             forward_target(st_in.n_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/false,
@@ -8032,10 +8157,16 @@ private:
         sync_hydra_h0_to_main_locked();
         ensure_qsa_kv_committed_locked(cur_pos_ + 1);
         const int32_t pos = cur_pos_;
-        OPTC_CK(cudaMemcpyAsync(d_tok_in_, &in_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
+        if (optc_nemo_n5_outgraph()) {
+            // PR #64 Lever N-5: Single by-value kernel replaces 4 pageable H2D cudaMemcpyAsync WDDM bubbles!
+            nemo_launch::launch_set_t1_inputs(
+                d_tok_in_, d_pos_ids_, d_sp_, d_use_pen_, in_tok, pos, sp, use_pen, st_main_);
+        } else {
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, &in_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
+        }
         if (use_pen != 0) {
             nemo_launch::launch_record_tokens(d_tok_in_, d_token_counts_, 1, V_, st_main_);
         }
@@ -8899,7 +9030,9 @@ public:
             // OP-1/3: Overlaps `st_hydra_` (`extract_h0 + Hydra graph`) || `st_main_` (32L GDP commit), AND
             // pipelines next round's `sam_verify_launch_locked` on `st_main_` before host `emit_token` SSE callbacks!
             // Exp #4: Feeds recent context tokens into `hydra_.set_copy_context(...)` when `OPTC_HYDRA_COPY_BIAS > 0`.
-            if (hydra_enabled_ && hydra_.h0_valid() && d_embed_w_ != nullptr && greedy && !has_fsm &&
+            if (hydra_enabled_ && hydra_.h0_valid() &&
+                (d_embed_w_ != nullptr || (vb1_embed_ && optc_nemo_hydra_vb1())) &&
+                greedy && !has_fsm &&
                 use_pen == 0 && !cold_kv_tier3_active() && chunk_token_cap >= 2 &&
                 cur_pos_ + hydra_.block_size() + 2 <= max_ctx_) {
                 const bool hydra_ovl_on = optc_nemo_hydra_overlap() && (st_hydra_ != nullptr);
@@ -8911,11 +9044,18 @@ public:
                         hydra_copy_dirty = false;
                     }
                 };
+                // SS-4: Zero-copy `vocab-block-v1` 1-token BF16 decoder when dense `d_embed_w_` is freed
+                HydraEagleArchCRuntime::Embed1TokFn hydra_decode_vb1{};
+                if (d_embed_w_ == nullptr && vb1_embed_) {
+                    hydra_decode_vb1 = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
+                        nemo_launch::launch_vb1_embed_to_bf16(vb1_embed_.get(), d_tok, d_row_out, /*T=*/1, st_cb);
+                    };
+                }
 
                 int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
                 int hydra_k = 0;
                 sync_hydra_copy_ctx();
-                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, nullptr, hydra_st);
+                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, hydra_decode_vb1, hydra_st);
                 if (hydra_st == st_hydra_ && hydra_k > 0) hydra_h0_event_pending_ = false;
                 const int k_run = std::min(hydra_k, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
                 if (k_run >= 1) {
@@ -9021,7 +9161,7 @@ public:
                             sync_hydra_copy_ctx();
                             int32_t next_cands[hydra_launch::kMaxHydraHeads];
                             int next_k = 0;
-                            hydra_.draft_chain_to_host(next_anchor, next_cands, next_k, d_embed_w_, nullptr, hydra_st);
+                            hydra_.draft_chain_to_host(next_anchor, next_cands, next_k, d_embed_w_, hydra_decode_vb1, hydra_st);
                             if (hydra_st == st_hydra_ && next_k > 0) hydra_h0_event_pending_ = false;
                             const int next_k_run = std::min(next_k, std::min(rem_after - 1, max_ctx_ - cur_pos_ - 3));
                             if (next_k_run >= 1) {
@@ -9100,11 +9240,14 @@ public:
 
                 int r_idx = 0;
                 bool sam_wakeup = false;
+                uint32_t poll_spins = 0;
+                const bool n5_throttle_q = optc_nemo_n5_outgraph();
                 auto t_poll0 = std::chrono::steady_clock::now();
                 auto t_round_prev = t_poll0;
                 while (r_idx < max_rounds) {
                     const volatile int32_t ready = h_spec_while_io_->rounds[r_idx].n_commit_ready;
                     if (ready > 0) {
+                        poll_spins = 0;
                         const auto& rec = h_spec_while_io_->rounds[r_idx];
                         st.spec_rounds   += 1;
                         st.spec_drafted  += (B_spec - 1);
@@ -9165,14 +9308,18 @@ public:
                         r_idx += 1;
                         continue;
                     }
-                    if (cudaEventQuery(ev_done_) == cudaSuccess) {
-                        break;
+                    if (!n5_throttle_q || ((++poll_spins & 255u) == 0u)) {
+                        if (cudaEventQuery(ev_done_) == cudaSuccess) {
+                            break;
+                        }
                     }
                     NEMO_CPU_PAUSE();
-                    auto now = std::chrono::steady_clock::now();
-                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t_poll0).count() > 25) {
-                        std::this_thread::yield();
-                        t_poll0 = now;
+                    if ((poll_spins & 4095u) == 0u) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t_poll0).count() > 25) {
+                            std::this_thread::yield();
+                            t_poll0 = now;
+                        }
                     }
                 }
                 wddm_safe_wait_event(ev_done_);
@@ -9442,11 +9589,14 @@ public:
 
                 int s_idx = 0;
                 bool sam_wakeup = false;
+                uint32_t while_spins = 0;
+                const bool n5_throttle_while_q = optc_nemo_n5_outgraph();
                 auto t_poll0 = std::chrono::steady_clock::now();
                 auto t_step_prev = t_poll0;
                 while (s_idx < steps) {
                     const volatile int32_t tk = h_while_io_->out_ring[s_idx];
                     if (tk >= 0) {
+                        while_spins = 0;
                         next_tok = tk;
                         st.t1_tail_rounds += 1;
                         if (bayesian_on) {
@@ -9489,14 +9639,18 @@ public:
                         s_idx += 1;
                         continue;
                     }
-                    if (cudaEventQuery(ev_done_) == cudaSuccess) {
-                        break;
+                    if (!n5_throttle_while_q || ((++while_spins & 255u) == 0u)) {
+                        if (cudaEventQuery(ev_done_) == cudaSuccess) {
+                            break;
+                        }
                     }
                     NEMO_CPU_PAUSE();
-                    auto now = std::chrono::steady_clock::now();
-                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t_poll0).count() > 25) {
-                        std::this_thread::yield();
-                        t_poll0 = now;
+                    if ((while_spins & 4095u) == 0u) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t_poll0).count() > 25) {
+                            std::this_thread::yield();
+                            t_poll0 = now;
+                        }
                     }
                 }
                 wddm_safe_wait_event(ev_done_);
@@ -15190,12 +15344,18 @@ private:
     nemo_launch::DFlash2IngestTreeDesc                             dflash_ingest_tree_desc_{};
 
     // Zero-copy mapped host I/O
+    struct alignas(64) SamStageMapped {
+        int32_t toks[nemo_launch::kMaxSamTokens];
+        int32_t poss[nemo_launch::kMaxSamTokens];
+    };
     nemo_launch::MappedIoBlock*     h_mapped_io_ = nullptr;
     nemo_launch::MappedIoBlock*     d_mapped_io_ = nullptr;
     nemo_launch::WhileIoMapped*     h_while_io_ = nullptr;
     nemo_launch::WhileIoMapped*     d_while_io_ = nullptr;
     nemo_launch::SpecWhileIoMapped* h_spec_while_io_ = nullptr;
     nemo_launch::SpecWhileIoMapped* d_spec_while_io_ = nullptr;
+    SamStageMapped*                 h_sam_stage_ = nullptr;
+    SamStageMapped*                 d_sam_stage_ = nullptr;
 
     // CUDA Graphs (SS-1: raw cudaGraph_t templates destroyed immediately after cudaGraphInstantiate!)
     cudaGraphExec_t g_dec_greedy_exec_ = nullptr;

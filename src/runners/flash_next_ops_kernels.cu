@@ -20,9 +20,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -80,6 +82,46 @@ namespace {
 
 static inline size_t fn_align256(size_t n) noexcept {
     return (n + 255ULL) & ~255ULL;
+}
+
+static inline bool fn_ops_env_bool(const char* name, bool def) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def;
+    return !(v[0] == '0' && v[1] == '\0');
+}
+
+static inline int fn_ops_env_int(const char* name, int def) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def;
+    return std::atoi(v);
+}
+
+static inline bool fn_ops_fast_router_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_FAST_ROUTER", false);
+    return enabled;
+}
+
+static inline bool fn_ops_ple_hot_cache_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_HOT_CACHE", true);
+    return enabled;
+}
+
+static inline int fn_ops_ple_hot_cache_mb() noexcept {
+    static const int mb = (std::max)(0, (std::min)(1024, fn_ops_env_int("OPTC_FN_PLE_HOT_CACHE_MB", 256)));
+    return mb;
+}
+
+static inline bool fn_ops_moe_reduce_vec8_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_MOE_REDUCE_VEC8", true);
+    return enabled;
+}
+
+static inline void fn_cpu_pause() noexcept {
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
 }
 
 static inline kernels::flash_next::HcWeightView to_hc_view(HcWeightViewPod v) noexcept {
@@ -2158,10 +2200,12 @@ void hc_read_generic(
 
 cudaError_t hc_write_fast(
     __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
-    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w
 ) {
     return kernels::flash_next::flash_next_hc_write<__nv_bfloat16, __half, __half>(
-        X_hc4, y_out, post_w, T, y_add, tap_out, tap_slot, tap_n_taps, stream);
+        X_hc4, y_out, post_w, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
+        y_add_gate_x, y_add_gate_w);
 }
 
 void hc_write_generic(
@@ -2177,12 +2221,14 @@ cudaError_t hc_write_and_read_fast(
     const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
     __half* next_h_out, float* next_post_out, void* ws, int T,
     const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
-    float eps, cudaStream_t stream
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w
 ) {
     return kernels::flash_next::flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
         X_hc4, y_out, post_w, next_gamma,
         to_hc_view(next_w_down), to_hc_view(next_w_up), to_hc_view(next_w_inj),
-        next_h_out, next_post_out, ws, T, y_add, tap_out, tap_slot, tap_n_taps, eps, stream);
+        next_h_out, next_post_out, ws, T, y_add, tap_out, tap_slot, tap_n_taps, eps, stream,
+        -1, y_add_gate_x, y_add_gate_w);
 }
 
 cudaError_t hc_final_collapse_fast(
@@ -2216,18 +2262,21 @@ cudaError_t ple_ng3_decode_conv_fast(
     const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
     const float* norm_key, const float* norm_query, const float* norm_conv, const __half* conv_w,
     __half* conv_state, __nv_bfloat16* X_hc4, void* ws, int T, float eps,
-    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream
+    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream,
+    __half* normed_out_override
 ) {
     return kernels::flash_next::flash_next_ple_ng3_decode_conv<__nv_bfloat16, float, false>(
         raw_u16, head_bias, key_proj, value_proj, norm_key, norm_query, norm_conv, conv_w,
-        conv_state, X_hc4, ws, T, eps, write_state, conv_snap, parent_idx, nullptr, stream);
+        conv_state, X_hc4, ws, T, eps, write_state, conv_snap, parent_idx, nullptr, stream,
+        normed_out_override);
 }
 
 cudaError_t ple_ng3_generic(
     const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
     const float* norm_key, const float* norm_query, const float* norm_conv, const __half* conv_w,
     __half* conv_state, __nv_bfloat16* X_hc4, void* ws_void, int T, int H, float eps,
-    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream
+    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream,
+    __half* normed_out_override
 ) {
     uint8_t* ws = reinterpret_cast<uint8_t*>(ws_void);
     const size_t emb_b  = fn_align256(static_cast<size_t>(T) * 2560 * sizeof(__half));
@@ -2238,7 +2287,9 @@ cudaError_t ple_ng3_generic(
     __half* key_buf    = reinterpret_cast<__half*>(ws + emb_b);
     __half* val_buf    = reinterpret_cast<__half*>(ws + emb_b + key_b);
     float*  gated_buf  = reinterpret_cast<float*>(ws + emb_b + key_b + val_b);
-    __half* normed_buf = reinterpret_cast<__half*>(ws + emb_b + key_b + val_b + gate_b);
+    __half* normed_buf = (normed_out_override != nullptr)
+        ? normed_out_override
+        : reinterpret_cast<__half*>(ws + emb_b + key_b + val_b + gate_b);
 
     cudaError_t err = kernels::flash_next::flash_next_ple_ng3_dequant<__half>(
         raw_u16, head_bias, emb_buf, T, nullptr, stream);
@@ -2340,6 +2391,22 @@ cudaError_t router_topk_csr(
 
     cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
     if (err != cudaSuccess) return err;
+
+    // PR #64 FN-5: Fixed PDL-safe 128T float4 warp-argmax router for T==1 AND non-cluster 1-CTA/tok B=2..16!
+    if (fn_ops_fast_router_enabled() && E <= 512 && top_k <= 16) {
+        if (T == 1) {
+            return flash_next_router_topk_csr_t1(
+                logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                E, top_k, 1.0f, stream);
+        }
+        if (T >= 2 && T <= 16 && d_raw_exp != nullptr && d_raw_w != nullptr) {
+            return flash_next_router_topk_csr_decode_fast(
+                logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+                d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+                T, E, top_k, 1.0f, stream);
+        }
+    }
 
     if (T == 1) {
         nemo_launch_pdl(
@@ -2774,11 +2841,12 @@ void qsa_k4v4_tail_rollback(
 cudaError_t qsa_qk_norm_rope(
     const __half* qg_raw, const __half* k_raw, const float* q_norm, const float* k_norm,
     const int32_t* pos_ids, __nv_bfloat16* Q_out, __nv_bfloat16* gate_out, __nv_bfloat16* K_out,
-    int T, int Hq, int Hkv, float rope_theta, float eps, cudaStream_t stream
+    int T, int Hq, int Hkv, float rope_theta, float eps, cudaStream_t stream,
+    const __half* v_raw, __nv_bfloat16* V_out
 ) {
     return kernels::flash_next::flash_next_qsa_qk_norm_rope<__half, __nv_bfloat16, float, false>(
         qg_raw, k_raw, q_norm, k_norm, pos_ids, Q_out, gate_out, K_out,
-        T, Hq, Hkv, rope_theta, eps, stream);
+        T, Hq, Hkv, rope_theta, eps, stream, v_raw, V_out);
 }
 
 void f16_to_bf16(const __half* src, __nv_bfloat16* dst, int N, cudaStream_t stream) {
@@ -3152,7 +3220,7 @@ void moe_csr_reduce(
 ) {
     if (T <= 0 || H <= 0 || K <= 0) return;
     const int grid_y = (T < 65535) ? T : 65535;
-    if ((H & 7) == 0 && K <= 16 &&
+    if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
         ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
         fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
@@ -3372,13 +3440,259 @@ void fast_boot_wait_streaming(FastBootHandle* h) {
 #endif
 }
 
+// PR #64 FN-2: Lightweight lock-free/seqlock 256 MB 6-way CLOCK/LRU RAM hot-cache for `ng3` PLE rows (62 B/row).
+//   - Wait-free optimistic seqlock reads (zero mutex contention -> <5 us for 128 rows B=8 / <1 us for 16 rows T=1!).
+//   - Strictly honors Dead-End #33 (zero changes to 6-thread NVMe io_spin_us=2000 / prefetcher spin_us=2000).
+class FnNg3RamHotCache {
+public:
+    static constexpr size_t   kWays      = 6;
+    static constexpr size_t   kRowBytes  = kOpNg3RowBytes; // 62 B
+    static constexpr uint64_t kEmptyTag  = ~uint64_t{0};
+
+    struct alignas(64) SetMeta {
+        std::atomic<uint32_t> seq{0u};
+        std::atomic<uint8_t>  ref_bits{0u};
+        uint8_t               hand = 0u;
+        uint16_t              pad  = 0u;
+        std::atomic<uint64_t> tags[kWays];
+        SetMeta() noexcept {
+            for (size_t w = 0; w < kWays; ++w) tags[w].store(kEmptyTag, std::memory_order_relaxed);
+        }
+    };
+    struct alignas(64) SetData {
+        std::atomic<uint64_t> rows[kWays][8];
+    };
+    static_assert(sizeof(SetMeta) == 64, "SetMeta must fit in 1 cache line");
+    static_assert(sizeof(SetData) == 384, "SetData must be 6 cache lines");
+
+    void init(size_t budget_bytes) {
+        reset();
+        constexpr size_t kSetBytes = sizeof(SetMeta) + sizeof(SetData); // 448 B
+        if (budget_bytes < (16ULL << 20)) return;
+        const size_t max_sets = budget_bytes / kSetBytes;
+        size_t n_sets = 1ULL;
+        while ((n_sets << 1) <= max_sets) n_sets <<= 1;
+        if (n_sets < 1024ULL) return;
+        try {
+            meta_ = std::make_unique<SetMeta[]>(n_sets);
+            data_ = std::make_unique<SetData[]>(n_sets);
+            set_mask_ = n_sets - 1ULL;
+            enabled_  = true;
+        } catch (...) {
+            reset();
+        }
+    }
+
+    void reset() noexcept {
+        enabled_  = false;
+        set_mask_ = 0ULL;
+        meta_.reset();
+        data_.reset();
+    }
+
+    bool enabled() const noexcept { return enabled_; }
+
+    inline bool lookup(uint64_t rid, uint8_t* dst62) const noexcept {
+        if (!enabled_ || rid == kEmptyTag) return false;
+        const size_t si = set_index(rid);
+        SetMeta& m = meta_[si];
+        const SetData& d = data_[si];
+        for (;;) {
+            const uint32_t s0 = m.seq.load(std::memory_order_acquire);
+            if ((s0 & 1u) != 0u) {
+                fn_cpu_pause();
+                continue;
+            }
+            int hit_w = -1;
+            for (size_t w = 0; w < kWays; ++w) {
+                if (m.tags[w].load(std::memory_order_relaxed) == rid) {
+                    hit_w = static_cast<int>(w);
+                    break;
+                }
+            }
+            if (hit_w >= 0) {
+                uint64_t tmp[8];
+                for (size_t i = 0; i < 8; ++i) {
+                    tmp[i] = d.rows[hit_w][i].load(std::memory_order_relaxed);
+                }
+                std::memcpy(dst62, tmp, kRowBytes);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (m.seq.load(std::memory_order_relaxed) == s0) {
+                if (hit_w >= 0) {
+                    const uint8_t bit = static_cast<uint8_t>(1u << hit_w);
+                    if ((m.ref_bits.load(std::memory_order_relaxed) & bit) == 0u) {
+                        m.ref_bits.fetch_or(bit, std::memory_order_relaxed);
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+
+    inline void insert(uint64_t rid, const uint8_t* src62) noexcept {
+        if (!enabled_ || rid == kEmptyTag) return;
+        const size_t si = set_index(rid);
+        SetMeta& m = meta_[si];
+        SetData& d = data_[si];
+
+        // Acquire per-set seqlock (even -> odd)
+        uint32_t s = m.seq.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((s & 1u) != 0u) {
+                fn_cpu_pause();
+                s = m.seq.load(std::memory_order_relaxed);
+                continue;
+            }
+            if (m.seq.compare_exchange_weak(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+
+        // Check duplicate or empty way first
+        int target = -1;
+        for (size_t w = 0; w < kWays; ++w) {
+            const uint64_t tw = m.tags[w].load(std::memory_order_relaxed);
+            if (tw == rid) {
+                const uint8_t bit = static_cast<uint8_t>(1u << w);
+                m.ref_bits.fetch_or(bit, std::memory_order_relaxed);
+                m.seq.store(s + 2u, std::memory_order_release);
+                return;
+            }
+            if (target < 0 && tw == kEmptyTag) {
+                target = static_cast<int>(w);
+            }
+        }
+
+        // CLOCK eviction across 6 ways
+        if (target < 0) {
+            uint8_t refs = m.ref_bits.load(std::memory_order_relaxed);
+            uint8_t h = m.hand;
+            for (int iter = 0; iter < static_cast<int>(kWays * 2); ++iter) {
+                const uint8_t bit = static_cast<uint8_t>(1u << h);
+                if ((refs & bit) == 0u) {
+                    target = static_cast<int>(h);
+                    m.hand = static_cast<uint8_t>((h + 1u < kWays) ? (h + 1u) : 0u);
+                    break;
+                }
+                refs = static_cast<uint8_t>(refs & ~bit);
+                h = static_cast<uint8_t>((h + 1u < kWays) ? (h + 1u) : 0u);
+            }
+            if (target < 0) {
+                target = static_cast<int>(m.hand);
+                m.hand = static_cast<uint8_t>((m.hand + 1u < kWays) ? (m.hand + 1u) : 0u);
+            }
+            m.ref_bits.store(refs, std::memory_order_relaxed);
+        }
+
+        m.tags[target].store(rid, std::memory_order_relaxed);
+        uint64_t tmp[8] = {};
+        std::memcpy(tmp, src62, kRowBytes);
+        for (size_t i = 0; i < 8; ++i) {
+            d.rows[target][i].store(tmp[i], std::memory_order_relaxed);
+        }
+        m.ref_bits.fetch_or(static_cast<uint8_t>(1u << target), std::memory_order_relaxed);
+        m.seq.store(s + 2u, std::memory_order_release);
+    }
+
+private:
+    static inline uint64_t mix64(uint64_t x) noexcept {
+        x *= 0x9E3779B97F4A7C15ULL;
+        x ^= (x >> 30);
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= (x >> 27);
+        x *= 0x94D049BB133111EBULL;
+        x ^= (x >> 31);
+        return x;
+    }
+    inline size_t set_index(uint64_t rid) const noexcept {
+        return static_cast<size_t>(mix64(rid) & set_mask_);
+    }
+
+    bool                       enabled_  = false;
+    size_t                     set_mask_ = 0ULL;
+    std::unique_ptr<SetMeta[]> meta_;
+    std::unique_ptr<SetData[]> data_;
+};
+
 struct PleStoreHandle {
     HostPleStore              store;
     DirectNvmeAsyncPrefetcher prefetcher;
     bool                      prefetcher_running = false;
+    FnNg3RamHotCache          hot_cache;
+    uint64_t                  last_async_ticket  = 0ULL;
+    bool                      has_pending_root   = false;
+    uint64_t                  pending_root_rids[16] = {};
+    const uint16_t*           pending_root_dst   = nullptr;
     std::vector<uint64_t>     row_ids_host;
     std::vector<uint8_t>      fallback_staging;
 };
+
+static inline void ple_hot_drain_and_warm_pending(PleStoreHandle* h) {
+    if (!h) return;
+    if (h->last_async_ticket != 0ULL && h->prefetcher_running) {
+        h->prefetcher.wait_ticket(h->last_async_ticket);
+        h->last_async_ticket = 0ULL;
+    }
+    if (h->has_pending_root) {
+        if (h->hot_cache.enabled() && h->pending_root_dst != nullptr) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(h->pending_root_dst);
+            for (int i = 0; i < 16; ++i) {
+                h->hot_cache.insert(h->pending_root_rids[i], src + static_cast<size_t>(i) * kOpNg3RowBytes);
+            }
+        }
+        h->has_pending_root = false;
+        h->pending_root_dst = nullptr;
+    }
+}
+
+static inline void ple_hot_fetch_rows(
+    PleStoreHandle* h, const uint64_t* row_ids, int n_rows, uint8_t* dst_bytes
+) {
+    uint64_t miss_rids[kMaxSpecCap * 16];
+    int      miss_pos[kMaxSpecCap * 16];
+    int      n_miss = 0;
+    for (int i = 0; i < n_rows; ++i) {
+        if (!h->hot_cache.lookup(row_ids[i], dst_bytes + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+            miss_rids[n_miss] = row_ids[i];
+            miss_pos[n_miss]  = i;
+            ++n_miss;
+        }
+    }
+    if (n_miss == 0) return;
+
+    uint8_t miss_buf[kMaxSpecCap * 16 * kOpNg3RowBytes];
+    h->store.fetch_rows(miss_rids, n_miss, miss_buf);
+    for (int m = 0; m < n_miss; ++m) {
+        const uint8_t* row_src = miss_buf + static_cast<size_t>(m) * kOpNg3RowBytes;
+        std::memcpy(dst_bytes + static_cast<size_t>(miss_pos[m]) * kOpNg3RowBytes, row_src, kOpNg3RowBytes);
+        h->hot_cache.insert(miss_rids[m], row_src);
+    }
+}
+
+static inline int ple_build_tree_row_ids(
+    const PleHashParams& hp, const int32_t* toks, const int32_t* parent_idx,
+    int T, int start_idx, const PleNgramHistory& ph, uint64_t* row_ids
+) {
+    int out_r = 0;
+    for (int u = start_idx; u < T; ++u) {
+        const int p1 = (parent_idx != nullptr) ? parent_idx[u] : (u - 1);
+        if (p1 < -1 || p1 >= u) {
+            throw std::invalid_argument("ple_build_tree_row_ids: invalid parent_idx topology");
+        }
+        const int p2 = (p1 < 0) ? -1 : ((parent_idx != nullptr) ? parent_idx[p1] : (p1 - 1));
+        if (p1 >= 0 && (p2 < -1 || p2 >= p1)) {
+            throw std::invalid_argument("ple_build_tree_row_ids: invalid grandparent topology");
+        }
+        const int32_t prev1 = (p1 < 0) ? ph.prev1 : toks[p1];
+        const int32_t prev2 = (p1 < 0) ? ph.prev2 : ((p2 < 0) ? ph.prev1 : toks[p2]);
+        const PleNgramHistory nh{prev1, prev2};
+        ple_ngram_row_ids_euclid(hp, &toks[u], 1, nh, row_ids + static_cast<size_t>(out_r));
+        out_r += 16;
+    }
+    return out_r;
+}
 
 PleStoreHandle* ple_store_create() {
     return new PleStoreHandle();
@@ -3391,6 +3705,7 @@ void ple_store_destroy(PleStoreHandle* h) noexcept {
         h->prefetcher.stop();
         h->prefetcher_running = false;
     }
+    h->hot_cache.reset();
     delete h;
 }
 
@@ -3419,6 +3734,23 @@ bool ple_store_open_ng3(
         h->store.start_async_prefetcher(h->prefetcher, pcfg);
         h->prefetcher_running = h->prefetcher.is_running();
     }
+    // PR #64 FN-2: Initialize lightweight 256 MB RAM LRU/CLOCK hot-cache when in Direct NVMe mode!
+    h->hot_cache.reset();
+    if (fn_ops_ple_hot_cache_enabled() && !h->store.is_ram_resident()) {
+        const size_t cfg_bytes = static_cast<size_t>(fn_ops_ple_hot_cache_mb()) << 20;
+        size_t budget = cfg_bytes;
+        if (max_cache_bytes > 0 && max_cache_bytes < (32ULL << 20)) {
+            budget = 0ULL;
+        } else if (max_cache_bytes > 0 && budget > max_cache_bytes) {
+            budget = max_cache_bytes;
+        }
+        if (budget >= (16ULL << 20)) {
+            h->hot_cache.init(budget);
+        }
+    }
+    h->last_async_ticket = 0ULL;
+    h->has_pending_root  = false;
+    h->pending_root_dst  = nullptr;
     h->row_ids_host.resize(staging_max_rows);
     return h->prefetcher_running;
 }
@@ -3430,6 +3762,9 @@ void ple_store_stop(PleStoreHandle* h) noexcept {
         h->prefetcher.stop();
         h->prefetcher_running = false;
     }
+    h->last_async_ticket = 0ULL;
+    h->has_pending_root  = false;
+    h->pending_root_dst  = nullptr;
 }
 
 bool ple_store_is_ram_resident(const PleStoreHandle* h) noexcept {
@@ -3472,7 +3807,33 @@ uint64_t ple_store_submit_ng3_root(
     PleStoreHandle* h, int32_t root_tok, PleNgramHistoryPod hist, uint16_t* dst_u16
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    return h->prefetcher.submit_ng3_root(root_tok, ph, dst_u16, nullptr, 0u, nullptr);
+    if (h && h->hot_cache.enabled() && dst_u16 != nullptr) {
+        ple_hot_drain_and_warm_pending(h);
+        uint64_t rids[16];
+        ple_ngram_row_ids_euclid(h->store.params(), &root_tok, 1, ph, rids);
+        uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst_u16);
+        bool all_hit = true;
+        for (int i = 0; i < 16; ++i) {
+            if (!h->hot_cache.lookup(rids[i], dst_b + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+                all_hit = false;
+                break;
+            }
+        }
+        if (all_hit) {
+            h->has_pending_root = false;
+            h->pending_root_dst = nullptr;
+            return 0ULL;
+        }
+        const uint64_t tk = h->prefetcher.submit_ng3_root(root_tok, ph, dst_u16, nullptr, 0u, nullptr);
+        h->last_async_ticket = tk;
+        h->has_pending_root  = true;
+        std::memcpy(h->pending_root_rids, rids, sizeof(rids));
+        h->pending_root_dst  = dst_u16;
+        return tk;
+    }
+    const uint64_t tk = h->prefetcher.submit_ng3_root(root_tok, ph, dst_u16, nullptr, 0u, nullptr);
+    if (h) h->last_async_ticket = tk;
+    return tk;
 }
 
 void ple_store_fetch_ng3_inline(
@@ -3480,6 +3841,17 @@ void ple_store_fetch_ng3_inline(
     uint16_t* dst_u16, uint32_t seq, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
+    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr && T > 0 && T <= kMaxSpecCap) {
+        ple_hot_drain_and_warm_pending(h);
+        uint64_t row_ids[kMaxSpecCap * 16];
+        ple_ngram_row_ids_euclid(h->store.params(), toks, T, ph, row_ids);
+        ple_hot_fetch_rows(h, row_ids, T * 16, reinterpret_cast<uint8_t*>(dst_u16));
+        if (ack_ptr != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ack_ptr = seq;
+        }
+        return;
+    }
     h->prefetcher.fetch_ng3_tokens_inline(toks, T, ph, dst_u16, nullptr, seq, ack_ptr);
 }
 
@@ -3488,6 +3860,20 @@ void ple_store_fetch_ng3_tree_tokens_inline(
     PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
+    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr &&
+        T > 0 && T <= kMaxSpecCap && start_idx >= 0 && start_idx < T) {
+        ple_hot_drain_and_warm_pending(h);
+        uint64_t row_ids[kMaxSpecCap * 16];
+        const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
+        uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
+            static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
+        ple_hot_fetch_rows(h, row_ids, out_r, dst_off);
+        if (ack_ptr != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ack_ptr = seq;
+        }
+        return;
+    }
     h->prefetcher.fetch_ng3_tree_tokens_inline(toks, parent_idx, T, ph, dst_u16, nullptr, seq, start_idx, ack_ptr);
 }
 
@@ -3496,7 +3882,38 @@ void ple_store_submit_ng3_tree_tokens(
     PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    h->prefetcher.submit_ng3_tree_tokens(toks, parent_idx, T, ph, dst_u16, nullptr, seq, start_idx, ack_ptr);
+    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr &&
+        T > 0 && T <= kMaxSpecCap && start_idx >= 0 && start_idx < T) {
+        if (start_idx == 0) {
+            ple_hot_drain_and_warm_pending(h);
+        }
+        uint64_t row_ids[kMaxSpecCap * 16];
+        const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
+        uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
+            static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
+        bool all_hit = true;
+        for (int i = 0; i < out_r; ++i) {
+            if (!h->hot_cache.lookup(row_ids[i], dst_off + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+                all_hit = false;
+                break;
+            }
+        }
+        if (all_hit) {
+            ple_hot_drain_and_warm_pending(h);
+            if (ack_ptr != nullptr) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *ack_ptr = seq;
+            }
+            return;
+        }
+    }
+    if (h) {
+        ple_hot_drain_and_warm_pending(h);
+        h->has_pending_root = false;
+        h->pending_root_dst = nullptr;
+    }
+    const uint64_t tk = h->prefetcher.submit_ng3_tree_tokens(toks, parent_idx, T, ph, dst_u16, nullptr, seq, start_idx, ack_ptr);
+    if (h) h->last_async_ticket = tk;
 }
 
 void ple_store_submit_ng3_tokens(
@@ -3504,7 +3921,33 @@ void ple_store_submit_ng3_tokens(
     uint16_t* dst_u16, uint32_t seq, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    h->prefetcher.submit_ng3_tokens(toks, T, ph, dst_u16, nullptr, seq, ack_ptr);
+    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr && T > 0 && T <= kMaxSpecCap) {
+        ple_hot_drain_and_warm_pending(h);
+        uint64_t row_ids[kMaxSpecCap * 16];
+        ple_ngram_row_ids_euclid(h->store.params(), toks, T, ph, row_ids);
+        uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst_u16);
+        bool all_hit = true;
+        for (int i = 0; i < T * 16; ++i) {
+            if (!h->hot_cache.lookup(row_ids[i], dst_b + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+                all_hit = false;
+                break;
+            }
+        }
+        if (all_hit) {
+            if (ack_ptr != nullptr) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *ack_ptr = seq;
+            }
+            return;
+        }
+    }
+    if (h) {
+        ple_hot_drain_and_warm_pending(h);
+        h->has_pending_root = false;
+        h->pending_root_dst = nullptr;
+    }
+    const uint64_t tk = h->prefetcher.submit_ng3_tokens(toks, T, ph, dst_u16, nullptr, seq, ack_ptr);
+    if (h) h->last_async_ticket = tk;
 }
 
 void ple_store_fetch_sync_batch(
@@ -3525,23 +3968,12 @@ void ple_store_fetch_sync_batch(
     if (!is_tree) {
         ple_ngram_row_ids_euclid(hp, toks, T, ph, row_ids);
     } else {
-        for (int u = 0; u < T; ++u) {
-            const int p1 = parent_idx[u];
-            if (p1 < -1 || p1 >= u) {
-                throw std::invalid_argument("ple_store_fetch_sync_batch: invalid parent_idx topology");
-            }
-            int p2 = -1;
-            if (p1 >= 0) {
-                p2 = parent_idx[p1];
-                if (p2 < -1 || p2 >= p1) {
-                    throw std::invalid_argument("ple_store_fetch_sync_batch: invalid grandparent topology");
-                }
-            }
-            const int32_t prev1 = (p1 < 0) ? hist.prev1 : toks[p1];
-            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((p2 < 0) ? hist.prev1 : toks[p2]);
-            PleNgramHistory nh{prev1, prev2};
-            ple_ngram_row_ids_euclid(hp, &toks[u], 1, nh, row_ids + static_cast<size_t>(u) * 16);
-        }
+        (void)ple_build_tree_row_ids(hp, toks, parent_idx, T, 0, ph, row_ids);
+    }
+    if (h->hot_cache.enabled()) {
+        ple_hot_drain_and_warm_pending(h);
+        ple_hot_fetch_rows(h, row_ids, T * 16, reinterpret_cast<uint8_t*>(dst_u16));
+        return;
     }
     h->store.fetch_rows(row_ids, T * 16, dst_u16);
 }

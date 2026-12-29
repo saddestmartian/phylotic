@@ -3159,6 +3159,19 @@ __global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k4v4_y3_g1_kernel(
         T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
 }
 
+// PR #64 Lever Q-5a (`SG-Y4-2`, `OPTC_QWEN4_K4V4_PREFILL_Y3`, default ON = 1):
+//   Extends the Wave Y3 direct-LDG.256 zero-KV-SMEM K4V4 prefill kernel to ALL idx_group in {1, 2, 4}
+//   (closing the idx_group == 1 && !EMIT_MXF4_1T gap that fell back to SMEM-heavy s3_g1).
+inline bool optc_qwen4_k4v4_prefill_y3() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_K4V4_PREFILL_Y3");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
 template <int D = 256, bool FUSE_H64_ROT = true, bool EMIT_MXF4_1T = false, bool ROUND_BF16 = true>
 inline void launch_qsa_flash_sparse_k4v4_prefill(
     const __nv_bfloat16* Q,
@@ -3181,7 +3194,8 @@ inline void launch_qsa_flash_sparse_k4v4_prefill(
     if (T <= 0 || Hq <= 0 || Hkv <= 0) return;
     const int gqa      = Hq / Hkv;
     const int n_hq_grp = (gqa + 7) / 8;
-    const bool use_z1  = (D == 256) && (optc_qsa_k4v4_prefill_z1() || EMIT_MXF4_1T);
+    const bool y3_all  = optc_qwen4_k4v4_prefill_y3();
+    const bool use_z1  = (D == 256) && (y3_all || optc_qsa_k4v4_prefill_z1() || EMIT_MXF4_1T);
     if (use_z1) {
         if (idx_group == 2) {
             const int n_t = (T + 1) / 2;
@@ -3199,7 +3213,7 @@ inline void launch_qsa_flash_sparse_k4v4_prefill(
                 sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
                 T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
             return;
-        } else if (EMIT_MXF4_1T) {
+        } else if (y3_all || EMIT_MXF4_1T) {
             dim3 grid(T * n_hq_grp, Hkv, 1);
             qsa_flash_sparse_k4v4_y3_g1_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16><<<grid, 128, 0, stream>>>(
                 Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,

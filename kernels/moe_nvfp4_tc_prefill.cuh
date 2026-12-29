@@ -160,16 +160,7 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_
 #endif
 }
 
-__device__ __forceinline__ void cp_async_cg_16_stream(void* smem_dst, const void* gmem_src, uint64_t pol) {
-#if OPTC_ENABLE_L2_EVICT_FIRST && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 :: "r"(smem_addr), "l"(gmem_src), "l"(pol) : "memory");
-#else
-    (void)pol;
-    cp_async_cg_16(smem_dst, gmem_src);
-#endif
-}
+// `cp_async_cg_16_stream` is provided by `ptx_cache_hints.cuh` (single source of truth).
 
 __device__ __forceinline__ void cp_async_ca_16_pred(void* smem_dst, const void* gmem_src, bool pred) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)

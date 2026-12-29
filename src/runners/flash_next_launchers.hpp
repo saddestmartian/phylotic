@@ -458,7 +458,8 @@ extern void hc_read_generic(
 
 extern cudaError_t hc_write_fast(
     __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
-    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream);
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x = nullptr, const __half* y_add_gate_w = nullptr);
 
 extern void hc_write_generic(
     __nv_bfloat16* X_hc4, const __half* y_out, const __half* y_add, const float* post_w,
@@ -469,7 +470,8 @@ extern cudaError_t hc_write_and_read_fast(
     const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
     __half* next_h_out, float* next_post_out, void* ws, int T,
     const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
-    float eps, cudaStream_t stream);
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x = nullptr, const __half* y_add_gate_w = nullptr);
 
 extern cudaError_t hc_final_collapse_fast(
     const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
@@ -484,13 +486,15 @@ extern cudaError_t ple_ng3_decode_conv_fast(
     const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
     const float* norm_key, const float* norm_query, const float* norm_conv, const __half* conv_w,
     __half* conv_state, __nv_bfloat16* X_hc4, void* ws, int T, float eps,
-    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream);
+    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream,
+    __half* normed_out_override = nullptr);
 
 extern cudaError_t ple_ng3_generic(
     const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
     const float* norm_key, const float* norm_query, const float* norm_conv, const __half* conv_w,
     __half* conv_state, __nv_bfloat16* X_hc4, void* ws, int T, int H, float eps,
-    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream);
+    bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream,
+    __half* normed_out_override = nullptr);
 
 extern cudaError_t ple_ng3_pre_conv(
     const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
@@ -602,7 +606,8 @@ extern void qsa_k4v4_tail_rollback(
 extern cudaError_t qsa_qk_norm_rope(
     const __half* qg_raw, const __half* k_raw, const float* q_norm, const float* k_norm,
     const int32_t* pos_ids, __nv_bfloat16* Q_out, __nv_bfloat16* gate_out, __nv_bfloat16* K_out,
-    int T, int Hq, int Hkv, float rope_theta, float eps, cudaStream_t stream);
+    int T, int Hq, int Hkv, float rope_theta, float eps, cudaStream_t stream,
+    const __half* v_raw = nullptr, __nv_bfloat16* V_out = nullptr);
 
 extern void f16_to_bf16(const __half* src, __nv_bfloat16* dst, int N, cudaStream_t stream);
 

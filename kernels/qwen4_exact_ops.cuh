@@ -6384,6 +6384,7 @@ __device__ __forceinline__ void z5_f32_overflow_fallback(
                 if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
             }
             eq_seen += blk_eq;
+            __syncthreads();
         }
     }
     __syncthreads();
@@ -6592,6 +6593,471 @@ qsa_topk_f32_z5_radix11_1cta_kernel(
     if constexpr (USE_PDL) qsa_topk_z1_pdl_trigger();
 }
 
+// ============================================================================
+// PR #64 Levers Q-5a (`OPTC_QWEN4_TOPK_SHORT_BYPASS=1`) & Q-5b (`OPTC_QWEN4_TOPK_1PASS=1`):
+//   - `OPTC_QWEN4_TOPK_SHORT_BYPASS`: Bypass radix Top-K whenever `n_blocks <= B_budget`
+//     (and skip QSA scoring+Top-K for eager short-context `<2K` prompts in `engine.hpp`).
+//   - `OPTC_QWEN4_TOPK_1PASS`: Single-launch 1-pass sample-threshold + warp-ballot compaction
+//     replacing 2-pass/3-pass/4-pass global rescans at long context (`64K..2M`), with exact
+//     in-SMEM radix + ascending block-ID tie-breaking and guaranteed TVD=0 global fallback.
+// ============================================================================
+inline bool optc_qwen4_topk_short_bypass() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_TOPK_SHORT_BYPASS");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
+inline bool optc_qwen4_topk_1pass() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_TOPK_1PASS");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
+static constexpr int kQ4Topk1PMaxT    = 32;
+static constexpr int kQ4Topk1PMaxCand = 8192;
+static __device__ uint32_t g_q4_1p_cand_k[kQ4Topk1PMaxT][kQ4Topk1PMaxCand]; // 1.0 MiB L2-hot
+static __device__ int32_t  g_q4_1p_cand_b[kQ4Topk1PMaxT][kQ4Topk1PMaxCand]; // 1.0 MiB L2-hot
+static __device__ uint32_t g_q4_1p_cnt[kQ4Topk1PMaxT];                      // 128 B self-resetting
+static __device__ uint32_t g_q4_1p_ovf[kQ4Topk1PMaxT];                      // 128 B self-resetting
+static __device__ uint32_t g_q4_1p_done[kQ4Topk1PMaxT];                     // 128 B self-resetting
+
+__device__ __forceinline__ uint32_t q4_1p_atom_acqrel_add_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n"
+                 : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(ptr, val);
+#endif
+}
+
+__device__ __forceinline__ uint32_t q4_1p_ld_cg_u32(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t v;
+    asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int32_t q4_1p_ld_cg_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    int32_t v;
+    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+// 1-Pass Sample-Threshold + Warp-Ballot Exact Top-B Selector for FP32 scores (`n_blocks > 32768`, TVD=0)
+__global__ void __launch_bounds__(256, 3) qsa_topk_f32_qwen4_1pass_kernel(
+    const float*   __restrict__ scores,
+    const int32_t* __restrict__ pos_ids,
+    int32_t*       __restrict__ sparse_blocks,
+    int T, int n_blocks, int B_budget, int S
+) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T || s >= S) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..255
+    const int warp = tid >> 5;                      // 0..7
+    const int lane = tid & 31;                      // 0..31
+
+    const int max_blk = max(0, min(n_blocks, (pos_ids[t] >> 2) + 1));
+    int32_t* out = sparse_blocks + static_cast<size_t>(t) * B_budget;
+    if (max_blk <= B_budget) {
+        if (s == 0) {
+            for (int i = tid; i < B_budget; i += 256) out[i] = (i < max_blk) ? i : max_blk;
+        }
+        return;
+    }
+
+    const float* srow = scores + static_cast<size_t>(t) * n_blocks;
+    constexpr int kBins11 = 2048;
+
+    union alignas(16) Q4F32Sh {
+        uint32_t hist11[kBins11]; // 8,192 B
+        struct {
+            uint32_t loc_k[512];  // 2,048 B
+            int32_t  loc_b[512];  // 2,048 B
+            int32_t  tie[1024];   // 4,096 B
+        } buf;
+    };
+    __shared__ alignas(16) Q4F32Sh  sh_u;
+    __shared__ alignas(16) int32_t  sh_win_id[512]; // 2,048 B
+    __shared__ alignas(16) uint32_t sh_hist7[128];  //   512 B
+    __shared__ uint32_t sh_w_sum[8];
+    __shared__ uint32_t sh_w_exc[8];
+    __shared__ uint32_t sh_loc_cnt;
+    __shared__ uint32_t sh_tau_bin;
+    __shared__ uint32_t sh_flush_base;
+    __shared__ uint32_t sh_cnt_win;
+    __shared__ uint32_t sh_cnt_tie;
+    __shared__ uint32_t sh_pref;
+    __shared__ uint32_t sh_krem;
+    __shared__ uint32_t sh_eq_cnt;
+    __shared__ uint32_t sh_need_rem;
+    __shared__ int      sh_is_last;
+
+    // Phase 0: Deterministic 2048-point strided sample (identical across all S CTAs -> 0 global sync!)
+    for (int i = tid; i < kBins11; i += 256) sh_u.hist11[i] = 0u;
+    if (tid == 0) sh_tau_bin = 0u;
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int si = tid + r * 256;
+        const int bi = static_cast<int>((static_cast<uint64_t>(si) * static_cast<uint64_t>(max_blk)) >> 11);
+        const uint32_t k = qsa_float_to_sortable_u32(__ldg(srow + bi));
+        atomicAdd(&sh_u.hist11[k >> 21], 1u);
+    }
+    __syncthreads();
+
+    const uint32_t r_samp = static_cast<uint32_t>(
+        min(2047, max(12, static_cast<int>((1.75f * 2048.0f * static_cast<float>(B_budget)) / static_cast<float>(max_blk) + 12.0f))));
+    {
+        const int dbase = tid * 8;
+        uint32_t c[8];
+        uint32_t s8 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            c[j] = sh_u.hist11[(kBins11 - 1) - (dbase + j)];
+            s8 += c[j];
+        }
+        uint32_t exc = 0u;
+        z5_block_prefix_u32<256>(s8, sh_w_sum, sh_w_exc, warp, lane, exc);
+        if (exc < r_samp && exc + s8 >= r_samp) {
+            uint32_t run = exc;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (run + c[j] >= r_samp) {
+                    sh_tau_bin = static_cast<uint32_t>((kBins11 - 1) - (dbase + j));
+                    break;
+                }
+                run += c[j];
+            }
+        }
+    }
+    __syncthreads();
+    const uint32_t tau_lo = sh_tau_bin << 21;
+
+    // Phase 1: 1-Pass LDG.256 Scan over slice [beg_s, end_s) + Warp-Ballot CTA-local staging
+    if (tid == 0) sh_loc_cnt = 0u;
+    __syncthreads();
+
+    auto flush_local = [&]() {
+        const uint32_t raw_n = sh_loc_cnt;
+        if (raw_n == 0u) return;
+        const uint32_t n = min(raw_n, 512u);
+        if (tid == 0) {
+            if (raw_n > 512u) g_q4_1p_ovf[t] = 1u;
+            const uint32_t base = atomicAdd(&g_q4_1p_cnt[t], n);
+            sh_flush_base = base;
+            if (base + n > static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+                g_q4_1p_ovf[t] = 1u;
+            }
+        }
+        __syncthreads();
+        const uint32_t base = sh_flush_base;
+        if (base + n <= static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+            for (uint32_t i = static_cast<uint32_t>(tid); i < n; i += 256u) {
+                g_q4_1p_cand_k[t][base + i] = sh_u.buf.loc_k[i];
+                g_q4_1p_cand_b[t][base + i] = sh_u.buf.loc_b[i];
+            }
+        }
+        __syncthreads();
+        if (tid == 0) sh_loc_cnt = 0u;
+        __syncthreads();
+    };
+
+    auto push_cand = [&](bool hit, uint32_t k, int32_t b) {
+        const unsigned m = __ballot_sync(0xffffffffu, hit);
+        if (m) {
+            uint32_t wbase = 0u;
+            if (lane == 0) wbase = atomicAdd(&sh_loc_cnt, static_cast<uint32_t>(__popc(m)));
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            if (hit) {
+                const uint32_t pos = wbase + static_cast<uint32_t>(__popc(m & ((1u << lane) - 1u)));
+                if (pos < 512u) {
+                    sh_u.buf.loc_k[pos] = k;
+                    sh_u.buf.loc_b[pos] = b;
+                } else {
+                    g_q4_1p_ovf[t] = 1u;
+                }
+            }
+        }
+    };
+
+    const int chunk = (max_blk + S - 1) / S;
+    const int beg_s = min(max_blk, s * chunk);
+    const int end_s = min(max_blk, beg_s + chunk);
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(srow) & 31u) == 0u);
+    const int aligned_beg = aligned8 ? ((beg_s + 7) & ~7) : end_s;
+    const int aligned_end = aligned8 ? (end_s & ~7) : end_s;
+
+    for (int b0 = beg_s; b0 < min(end_s, aligned_beg); b0 += 256) {
+        const int b = b0 + tid;
+        uint32_t k = 0u;
+        bool hit = false;
+        if (b < min(end_s, aligned_beg)) {
+            k = qsa_float_to_sortable_u32(__ldg(srow + b));
+            hit = (k >= tau_lo);
+        }
+        push_cand(hit, k, b);
+    }
+
+    const int n8_beg = aligned_beg >> 3;
+    const int n8_end = aligned_end >> 3;
+    const z5_f32x8_t* p8 = reinterpret_cast<const z5_f32x8_t*>(srow);
+    for (int i8_base = n8_beg; i8_base < n8_end; i8_base += 256) {
+        const int i8 = i8_base + tid;
+        uint32_t ks[8];
+        uint32_t mx = 0u;
+        const bool valid = (i8 < n8_end);
+        if (valid) {
+            const z5_f32x8_t v = z5_ldg256_f32x8(p8 + i8);
+            ks[0] = qsa_float_to_sortable_u32(v.a.x); mx = max(mx, ks[0]);
+            ks[1] = qsa_float_to_sortable_u32(v.a.y); mx = max(mx, ks[1]);
+            ks[2] = qsa_float_to_sortable_u32(v.a.z); mx = max(mx, ks[2]);
+            ks[3] = qsa_float_to_sortable_u32(v.a.w); mx = max(mx, ks[3]);
+            ks[4] = qsa_float_to_sortable_u32(v.b.x); mx = max(mx, ks[4]);
+            ks[5] = qsa_float_to_sortable_u32(v.b.y); mx = max(mx, ks[5]);
+            ks[6] = qsa_float_to_sortable_u32(v.b.z); mx = max(mx, ks[6]);
+            ks[7] = qsa_float_to_sortable_u32(v.b.w); mx = max(mx, ks[7]);
+        }
+        if (__any_sync(0xffffffffu, valid && (mx >= tau_lo))) {
+            const int b0 = i8 << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                push_cand(valid && (ks[j] >= tau_lo), ks[j], b0 + j);
+            }
+        }
+        __syncthreads();
+        if (sh_loc_cnt >= 256u) flush_local();
+    }
+
+    for (int b0 = max(beg_s, aligned_end); b0 < end_s; b0 += 256) {
+        const int b = b0 + tid;
+        uint32_t k = 0u;
+        bool hit = false;
+        if (b < end_s) {
+            k = qsa_float_to_sortable_u32(__ldg(srow + b));
+            hit = (k >= tau_lo);
+        }
+        push_cand(hit, k, b);
+    }
+    __syncthreads();
+    flush_local();
+
+    // Phase 2: Self-resetting `atom.acq_rel.gpu` turnstile
+    if (tid == 0) {
+        const uint32_t prev = q4_1p_atom_acqrel_add_u32(&g_q4_1p_done[t], 1u);
+        sh_is_last = (prev + 1u == static_cast<uint32_t>(S)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!sh_is_last) return;
+
+    const uint32_t total_cand = q4_1p_ld_cg_u32(&g_q4_1p_cnt[t]);
+    const uint32_t ovf        = q4_1p_ld_cg_u32(&g_q4_1p_ovf[t]);
+    __syncthreads();
+    if (tid == 0) {
+        g_q4_1p_cnt[t]  = 0u;
+        g_q4_1p_ovf[t]  = 0u;
+        g_q4_1p_done[t] = 0u;
+    }
+
+    const uint32_t B_u32 = static_cast<uint32_t>(B_budget);
+
+    if (ovf == 0u && total_cand >= B_u32 && total_cand <= static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+        // Fast Exact Path: 4-pass radix (11+7+7+7 bits) on L2-hot candidates [0..total_cand-1] -> 100% TVD=0!
+        for (int i = tid; i < kBins11; i += 256) sh_u.hist11[i] = 0u;
+        if (tid == 0) { sh_cnt_win = 0u; sh_cnt_tie = 0u; sh_pref = 0u; sh_krem = B_u32; sh_eq_cnt = 0u; }
+        __syncthreads();
+
+        for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+            const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+            atomicAdd(&sh_u.hist11[k >> 21], 1u);
+        }
+        __syncthreads();
+
+        {
+            const int dbase = tid * 8;
+            uint32_t c[8];
+            uint32_t s8 = 0u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                c[j] = sh_u.hist11[(kBins11 - 1) - (dbase + j)];
+                s8 += c[j];
+            }
+            uint32_t exc = 0u;
+            z5_block_prefix_u32<256>(s8, sh_w_sum, sh_w_exc, warp, lane, exc);
+            if (exc < B_u32 && exc + s8 >= B_u32) {
+                uint32_t run = exc;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (run + c[j] >= B_u32) {
+                        sh_pref = static_cast<uint32_t>((kBins11 - 1) - (dbase + j)) << 21;
+                        sh_krem = B_u32 - run;
+                        break;
+                    }
+                    run += c[j];
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift     = 14 - pass * 7;
+            const uint32_t mask = 0xFFFFFFFFu << (shift + 7);
+            const uint32_t pref = sh_pref;
+            if (tid < 128) sh_hist7[tid] = 0u;
+            __syncthreads();
+            for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+                const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+                if ((k & mask) == pref) atomicAdd(&sh_hist7[(k >> shift) & 0x7Fu], 1u);
+            }
+            __syncthreads();
+            if (warp == 0) {
+                const int dbase = lane * 4;
+                const uint32_t c0 = sh_hist7[127 - (dbase + 0)];
+                const uint32_t c1 = sh_hist7[127 - (dbase + 1)];
+                const uint32_t c2 = sh_hist7[127 - (dbase + 2)];
+                const uint32_t c3 = sh_hist7[127 - (dbase + 3)];
+                const uint32_t s4 = c0 + c1 + c2 + c3;
+                uint32_t inc4 = s4;
+                #pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const uint32_t u = __shfl_up_sync(0xffffffffu, inc4, o);
+                    if (lane >= o) inc4 += u;
+                }
+                const uint32_t exc4 = inc4 - s4;
+                const uint32_t krem = sh_krem;
+                if (exc4 < krem && inc4 >= krem) {
+                    uint32_t b7, acc_b, cnt_b;
+                    if (exc4 + c0 >= krem) { b7 = static_cast<uint32_t>(127 - (dbase + 0)); acc_b = exc4; cnt_b = c0; }
+                    else if (exc4 + c0 + c1 >= krem) { b7 = static_cast<uint32_t>(127 - (dbase + 1)); acc_b = exc4 + c0; cnt_b = c1; }
+                    else if (exc4 + c0 + c1 + c2 >= krem) { b7 = static_cast<uint32_t>(127 - (dbase + 2)); acc_b = exc4 + c0 + c1; cnt_b = c2; }
+                    else { b7 = static_cast<uint32_t>(127 - (dbase + 3)); acc_b = exc4 + c0 + c1 + c2; cnt_b = c3; }
+                    sh_pref = pref | (b7 << shift);
+                    sh_krem = krem - acc_b;
+                    if (pass == 2) sh_eq_cnt = cnt_b;
+                }
+            }
+            __syncthreads();
+        }
+
+        const uint32_t thresh  = sh_pref;
+        const uint32_t eq_need = sh_krem;
+        const uint32_t eq_cnt  = sh_eq_cnt;
+        const uint32_t gt_tot  = B_u32 - eq_need;
+        const bool tie_fits_smem = (eq_cnt <= 1024u);
+
+        for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+            const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+            if (k > thresh) {
+                const int32_t b = q4_1p_ld_cg_i32(&g_q4_1p_cand_b[t][i]);
+                const uint32_t pos = atomicAdd(&sh_cnt_win, 1u);
+                if (pos < gt_tot) sh_win_id[pos] = b;
+            } else if (k == thresh && tie_fits_smem) {
+                const int32_t b = q4_1p_ld_cg_i32(&g_q4_1p_cand_b[t][i]);
+                const uint32_t tpos = atomicAdd(&sh_cnt_tie, 1u);
+                if (tpos < 1024u) sh_u.buf.tie[tpos] = b;
+            }
+        }
+        __syncthreads();
+
+        if (eq_need > 0u) {
+            if (tie_fits_smem) {
+                const int n_tie = static_cast<int>(min(sh_cnt_tie, 1024u));
+                z5_bitonic_sort_i32_smem<256>(sh_u.buf.tie, n_tie, tid);
+                for (uint32_t i = static_cast<uint32_t>(tid); i < eq_need && i < static_cast<uint32_t>(n_tie); i += 256u) {
+                    sh_win_id[gt_tot + i] = sh_u.buf.tie[i];
+                }
+                __syncthreads();
+            } else {
+                uint32_t eq_seen = 0u;
+                for (int base = 0; base < max_blk && eq_seen < eq_need; base += 256) {
+                    const int b = base + tid;
+                    const bool is_eq = (b < max_blk) && (qsa_float_to_sortable_u32(__ldg(srow + b)) == thresh);
+                    uint32_t eq_exc = 0u;
+                    z5_block_prefix_u32<256>(is_eq ? 1u : 0u, sh_w_sum, sh_w_exc, warp, lane, eq_exc);
+                    const uint32_t blk_eq = sh_w_exc[7] + sh_w_sum[7];
+                    if (is_eq) {
+                        const uint32_t ep = eq_seen + eq_exc;
+                        if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
+                    }
+                    eq_seen += blk_eq;
+                    __syncthreads();
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        // Guaranteed Exact TVD=0 Global Fallback
+        for (int i = tid; i < kBins11; i += 256) sh_u.hist11[i] = 0u;
+        if (tid == 0) { sh_tau_bin = 0u; sh_need_rem = B_u32; sh_cnt_win = 0u; }
+        __syncthreads();
+        for (int b = tid; b < max_blk; b += 256) {
+            atomicAdd(&sh_u.hist11[qsa_float_to_sortable_u32(__ldg(srow + b)) >> 21], 1u);
+        }
+        __syncthreads();
+        {
+            const int dbase = tid * 8;
+            uint32_t c[8];
+            uint32_t s8 = 0u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                c[j] = sh_u.hist11[(kBins11 - 1) - (dbase + j)];
+                s8 += c[j];
+            }
+            uint32_t exc = 0u;
+            z5_block_prefix_u32<256>(s8, sh_w_sum, sh_w_exc, warp, lane, exc);
+            if (exc < B_u32 && exc + s8 >= B_u32) {
+                uint32_t run = exc;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (run + c[j] >= B_u32) {
+                        sh_tau_bin  = static_cast<uint32_t>((kBins11 - 1) - (dbase + j));
+                        sh_need_rem = B_u32 - run;
+                        break;
+                    }
+                    run += c[j];
+                }
+            }
+        }
+        __syncthreads();
+        z5_f32_overflow_fallback<256>(
+            srow, max_blk, sh_tau_bin, sh_need_rem, B_u32,
+            sh_win_id, sh_hist7, sh_w_sum, sh_w_exc, &sh_cnt_win,
+            sh_pref, sh_krem, tid, warp, lane);
+    }
+
+    z5_bitonic_sort_i32_smem<256>(sh_win_id, B_budget, tid);
+    const bool vec4_ok = ((B_budget & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (vec4_ok) {
+        const int B4 = B_budget >> 2;
+        const int4* src4 = reinterpret_cast<const int4*>(sh_win_id);
+        int4* dst4       = reinterpret_cast<int4*>(out);
+        for (int i = tid; i < B4; i += 256) dst4[i] = src4[i];
+    } else {
+        for (int i = tid; i < B_budget; i += 256) out[i] = sh_win_id[i];
+    }
+}
+
 inline void launch_qsa_indexer_topk_blocks_impl(
     const float* scores,
     const int32_t* pos_ids,
@@ -6606,8 +7072,15 @@ inline void launch_qsa_indexer_topk_blocks_impl(
 ) {
     if (T <= 0 || B_budget <= 0) return;
     const int z1_bypass = (bypass_z1_override >= 0) ? bypass_z1_override : optc_qsa_topk_bypass_z1();
-    if (z1_bypass != 0 && n_blocks <= B_budget) {
+    if ((optc_qwen4_topk_short_bypass() || z1_bypass != 0) && n_blocks <= B_budget) {
         qsa_topk_z1_fill_trivial_kernel<<<T, 128, 0, st>>>(pos_ids, sparse_blocks, T, n_blocks, B_budget);
+        return;
+    }
+    if (optc_qwen4_topk_1pass() && !canonical && T <= kQ4Topk1PMaxT && B_budget <= 512 && n_blocks > 32768) {
+        const int max_s = max(1, n_blocks / 2048);
+        const int S     = min(170, min(max_s, max(1, 340 / T)));
+        qsa_topk_f32_qwen4_1pass_kernel<<<dim3(S, T), 256, 0, st>>>(
+            scores, pos_ids, sparse_blocks, T, n_blocks, B_budget, S);
         return;
     }
     const int z5_mode = (z5_mode_override >= 0) ? z5_mode_override : optc_qsa_topk_z5_mode();
@@ -10174,6 +10647,351 @@ static __global__ void __launch_bounds__(512, 2) qsa_topk_fp16_z5_1pass_512_kern
     z2_store_i32_row<512>(out, sh_win_id, B_budget, tid);
 }
 
+// PR #64 Lever Q-5b (`SG-Y4-4`): 1-Pass Sample-Threshold + Warp-Ballot Exact Top-B Selector for FP16 (`n_blocks > 16384`, TVD=0)
+__global__ void __launch_bounds__(256, 4) qsa_topk_fp16_qwen4_1pass_kernel(
+    const __half*  __restrict__ scores,
+    const int32_t* __restrict__ pos_ids,
+    int32_t*       __restrict__ sparse_blocks,
+    int T, int n_blocks, int B_budget, int S
+) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T || s >= S) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..255
+    const int warp = tid >> 5;                      // 0..7
+    const int lane = tid & 31;                      // 0..31
+
+    const int max_blk = max(0, min(n_blocks, (pos_ids[t] >> 2) + 1));
+    int32_t* out = sparse_blocks + static_cast<size_t>(t) * B_budget;
+    if (max_blk <= B_budget) {
+        if (s == 0) {
+            for (int i = tid; i < B_budget; i += 256) out[i] = (i < max_blk) ? i : max_blk;
+        }
+        return;
+    }
+
+    const __half* srow = scores + static_cast<size_t>(t) * n_blocks;
+    const uint16_t* srow_u16 = reinterpret_cast<const uint16_t*>(srow);
+
+    __shared__ uint32_t sh_hist[256];               // 1,024 B
+    __shared__ uint32_t sh_loc_k[512];              // 2,048 B
+    __shared__ int32_t  sh_loc_b[512];              // 2,048 B
+    __shared__ alignas(16) int32_t sh_win_id[512];  // 2,048 B
+    __shared__ alignas(16) int32_t sh_tie[1024];    // 4,096 B
+    __shared__ uint32_t sh_w_sum[8];
+    __shared__ uint32_t sh_w_exc[8];
+    __shared__ uint32_t sh_loc_cnt;
+    __shared__ uint32_t sh_flush_base;
+    __shared__ uint32_t sh_t_bin;
+    __shared__ uint32_t sh_t_cnt;
+    __shared__ uint32_t sh_above;
+    __shared__ uint32_t sh_cnt_win;
+    __shared__ uint32_t sh_cnt_tie;
+    __shared__ int      sh_is_last;
+
+    auto find_bucket_256_desc = [&](uint32_t bin_cnt, uint32_t need) {
+        uint32_t exc = 0u;
+        z5_block_prefix_u32<256>(bin_cnt, sh_w_sum, sh_w_exc, warp, lane, exc);
+        if (exc < need && exc + bin_cnt >= need) {
+            sh_t_bin = static_cast<uint32_t>(255 - tid);
+            sh_above = exc;
+            sh_t_cnt = bin_cnt;
+        }
+        __syncthreads();
+    };
+
+    // Phase 0: Deterministic 2048-point strided sample (identical across all S CTAs -> 0 barrier!)
+    sh_hist[tid] = 0u;
+    if (tid == 0) sh_t_bin = 0u;
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int si = tid + r * 256;
+        const int bi = static_cast<int>((static_cast<uint64_t>(si) * static_cast<uint64_t>(max_blk)) >> 11);
+        const uint32_t hi = static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + bi))) >> 8;
+        atomicAdd(&sh_hist[hi], 1u);
+    }
+    __syncthreads();
+
+    const uint32_t r_samp = static_cast<uint32_t>(
+        min(2047, max(12, static_cast<int>((1.75f * 2048.0f * static_cast<float>(B_budget)) / static_cast<float>(max_blk) + 12.0f))));
+    find_bucket_256_desc(sh_hist[255 - tid], r_samp);
+    const uint32_t tau_lo = sh_t_bin << 8;
+
+    // Phase 1: 1-Pass LDG.256 Scan (16 FP16/thread) + Warp-Ballot CTA-local staging
+    if (tid == 0) sh_loc_cnt = 0u;
+    __syncthreads();
+
+    auto flush_local = [&]() {
+        const uint32_t raw_n = sh_loc_cnt;
+        if (raw_n == 0u) return;
+        const uint32_t n = min(raw_n, 512u);
+        if (tid == 0) {
+            if (raw_n > 512u) g_q4_1p_ovf[t] = 1u;
+            const uint32_t base = atomicAdd(&g_q4_1p_cnt[t], n);
+            sh_flush_base = base;
+            if (base + n > static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+                g_q4_1p_ovf[t] = 1u;
+            }
+        }
+        __syncthreads();
+        const uint32_t base = sh_flush_base;
+        if (base + n <= static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+            for (uint32_t i = static_cast<uint32_t>(tid); i < n; i += 256u) {
+                g_q4_1p_cand_k[t][base + i] = sh_loc_k[i];
+                g_q4_1p_cand_b[t][base + i] = sh_loc_b[i];
+            }
+        }
+        __syncthreads();
+        if (tid == 0) sh_loc_cnt = 0u;
+        __syncthreads();
+    };
+
+    auto push_cand = [&](bool hit, uint32_t k, int32_t b) {
+        const unsigned m = __ballot_sync(0xffffffffu, hit);
+        if (m) {
+            uint32_t wbase = 0u;
+            if (lane == 0) wbase = atomicAdd(&sh_loc_cnt, static_cast<uint32_t>(__popc(m)));
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            if (hit) {
+                const uint32_t pos = wbase + static_cast<uint32_t>(__popc(m & ((1u << lane) - 1u)));
+                if (pos < 512u) {
+                    sh_loc_k[pos] = k;
+                    sh_loc_b[pos] = b;
+                } else {
+                    g_q4_1p_ovf[t] = 1u;
+                }
+            }
+        }
+    };
+
+    const int chunk = (max_blk + S - 1) / S;
+    const int beg_s = min(max_blk, s * chunk);
+    const int end_s = min(max_blk, beg_s + chunk);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(srow) & 31u) == 0u);
+    const int aligned_beg = aligned16 ? ((beg_s + 15) & ~15) : end_s;
+    const int aligned_end = aligned16 ? (end_s & ~15) : end_s;
+
+    for (int b0 = beg_s; b0 < min(end_s, aligned_beg); b0 += 256) {
+        const int b = b0 + tid;
+        uint32_t k = 0u;
+        bool hit = false;
+        if (b < min(end_s, aligned_beg)) {
+            k = static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b)));
+            hit = (k >= tau_lo);
+        }
+        push_cand(hit, k, b);
+    }
+
+    const int n16_beg = aligned_beg >> 4;
+    const int n16_end = aligned_end >> 4;
+    const z2_u256_t* p16 = reinterpret_cast<const z2_u256_t*>(srow);
+    for (int i16_base = n16_beg; i16_base < n16_end; i16_base += 256) {
+        const int i16 = i16_base + tid;
+        const bool valid = (i16 < n16_end);
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+        bool has_hit = false;
+        if (valid) {
+            const z2_u256_t v = z2_ldg256(p16 + i16);
+            a0 = qsa_half2_bits_to_sortable_u16x2(v.a.x);
+            a1 = qsa_half2_bits_to_sortable_u16x2(v.a.y);
+            a2 = qsa_half2_bits_to_sortable_u16x2(v.a.z);
+            a3 = qsa_half2_bits_to_sortable_u16x2(v.a.w);
+            b0 = qsa_half2_bits_to_sortable_u16x2(v.b.x);
+            b1 = qsa_half2_bits_to_sortable_u16x2(v.b.y);
+            b2 = qsa_half2_bits_to_sortable_u16x2(v.b.z);
+            b3 = qsa_half2_bits_to_sortable_u16x2(v.b.w);
+            const uint32_t ma = z2_vmaxu2(z2_vmaxu2(a0, a1), z2_vmaxu2(a2, a3));
+            const uint32_t mb = z2_vmaxu2(z2_vmaxu2(b0, b1), z2_vmaxu2(b2, b3));
+            has_hit = (z2_hmax_u16x2(z2_vmaxu2(ma, mb)) >= tau_lo);
+        }
+        if (__any_sync(0xffffffffu, has_hit)) {
+            const int blk0 = i16 << 4;
+            const uint32_t ws[8] = {a0, a1, a2, a3, b0, b1, b2, b3};
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t klo = ws[w] & 0xFFFFu;
+                const uint32_t khi = ws[w] >> 16;
+                push_cand(has_hit && (klo >= tau_lo), klo, blk0 + w * 2 + 0);
+                push_cand(has_hit && (khi >= tau_lo), khi, blk0 + w * 2 + 1);
+            }
+        }
+        __syncthreads();
+        if (sh_loc_cnt >= 256u) flush_local();
+    }
+
+    for (int b0 = max(beg_s, aligned_end); b0 < end_s; b0 += 256) {
+        const int b = b0 + tid;
+        uint32_t k = 0u;
+        bool hit = false;
+        if (b < end_s) {
+            k = static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b)));
+            hit = (k >= tau_lo);
+        }
+        push_cand(hit, k, b);
+    }
+    __syncthreads();
+    flush_local();
+
+    // Phase 2: Self-resetting `atom.acq_rel.gpu` turnstile
+    if (tid == 0) {
+        const uint32_t prev = q4_1p_atom_acqrel_add_u32(&g_q4_1p_done[t], 1u);
+        sh_is_last = (prev + 1u == static_cast<uint32_t>(S)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!sh_is_last) return;
+
+    const uint32_t total_cand = q4_1p_ld_cg_u32(&g_q4_1p_cnt[t]);
+    const uint32_t ovf        = q4_1p_ld_cg_u32(&g_q4_1p_ovf[t]);
+    __syncthreads();
+    if (tid == 0) {
+        g_q4_1p_cnt[t]  = 0u;
+        g_q4_1p_ovf[t]  = 0u;
+        g_q4_1p_done[t] = 0u;
+    }
+
+    const uint32_t B_u32 = static_cast<uint32_t>(B_budget);
+
+    if (ovf == 0u && total_cand >= B_u32 && total_cand <= static_cast<uint32_t>(kQ4Topk1PMaxCand)) {
+        // Fast Exact Path: 2-pass hi8 -> lo8 SMEM radix on L2-hot candidates -> 100% TVD=0!
+        sh_hist[tid] = 0u;
+        if (tid == 0) { sh_cnt_win = 0u; sh_cnt_tie = 0u; }
+        __syncthreads();
+
+        for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+            const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+            atomicAdd(&sh_hist[k >> 8], 1u);
+        }
+        __syncthreads();
+        find_bucket_256_desc(sh_hist[255 - tid], B_u32);
+        const uint32_t t_hi = sh_t_bin;
+        const uint32_t rem1 = B_u32 - sh_above;
+
+        sh_hist[tid] = 0u;
+        __syncthreads();
+        for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+            const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+            if ((k >> 8) == t_hi) atomicAdd(&sh_hist[k & 0xFFu], 1u);
+        }
+        __syncthreads();
+        find_bucket_256_desc(sh_hist[255 - tid], rem1);
+        const uint32_t t_lo    = sh_t_bin;
+        const uint32_t eq_need = rem1 - sh_above;
+        const uint32_t eq_cnt  = sh_t_cnt;
+        const uint32_t thresh  = (t_hi << 8) | t_lo;
+        const uint32_t gt_tot  = B_u32 - eq_need;
+        const bool tie_fits    = (eq_cnt <= 1024u);
+
+        for (uint32_t i = static_cast<uint32_t>(tid); i < total_cand; i += 256u) {
+            const uint32_t k = q4_1p_ld_cg_u32(&g_q4_1p_cand_k[t][i]);
+            if (k > thresh) {
+                const int32_t b = q4_1p_ld_cg_i32(&g_q4_1p_cand_b[t][i]);
+                const uint32_t pos = atomicAdd(&sh_cnt_win, 1u);
+                if (pos < gt_tot) sh_win_id[pos] = b;
+            } else if (k == thresh && tie_fits) {
+                const int32_t b = q4_1p_ld_cg_i32(&g_q4_1p_cand_b[t][i]);
+                const uint32_t tpos = atomicAdd(&sh_cnt_tie, 1u);
+                if (tpos < 1024u) sh_tie[tpos] = b;
+            }
+        }
+        __syncthreads();
+
+        if (eq_need > 0u) {
+            if (tie_fits) {
+                const int n_tie = static_cast<int>(min(sh_cnt_tie, 1024u));
+                z2_bitonic_sort_smem_i32<256>(sh_tie, n_tie, tid);
+                for (uint32_t i = static_cast<uint32_t>(tid); i < eq_need && i < static_cast<uint32_t>(n_tie); i += 256u) {
+                    sh_win_id[gt_tot + i] = sh_tie[i];
+                }
+                __syncthreads();
+            } else {
+                uint32_t eq_seen = 0u;
+                for (int base = 0; base < max_blk && eq_seen < eq_need; base += 256) {
+                    const int b = base + tid;
+                    const bool is_eq = (b < max_blk) &&
+                        (static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b))) == thresh);
+                    uint32_t eq_exc = 0u;
+                    z5_block_prefix_u32<256>(is_eq ? 1u : 0u, sh_w_sum, sh_w_exc, warp, lane, eq_exc);
+                    const uint32_t blk_eq = sh_w_exc[7] + sh_w_sum[7];
+                    if (is_eq) {
+                        const uint32_t ep = eq_seen + eq_exc;
+                        if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
+                    }
+                    eq_seen += blk_eq;
+                    __syncthreads();
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        // Guaranteed Exact TVD=0 Global Fallback
+        sh_hist[tid] = 0u;
+        if (tid == 0) sh_cnt_win = 0u;
+        __syncthreads();
+        for (int b = tid; b < max_blk; b += 256) {
+            atomicAdd(&sh_hist[static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b))) >> 8], 1u);
+        }
+        __syncthreads();
+        find_bucket_256_desc(sh_hist[255 - tid], B_u32);
+        const uint32_t t_hi = sh_t_bin;
+        const uint32_t rem1 = B_u32 - sh_above;
+
+        sh_hist[tid] = 0u;
+        __syncthreads();
+        for (int b = tid; b < max_blk; b += 256) {
+            const uint32_t k = static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b)));
+            if ((k >> 8) == t_hi) atomicAdd(&sh_hist[k & 0xFFu], 1u);
+        }
+        __syncthreads();
+        find_bucket_256_desc(sh_hist[255 - tid], rem1);
+        const uint32_t t_lo    = sh_t_bin;
+        const uint32_t eq_need = rem1 - sh_above;
+        const uint32_t thresh  = (t_hi << 8) | t_lo;
+        const uint32_t gt_tot  = B_u32 - eq_need;
+
+        uint32_t eq_seen = 0u;
+        for (int base = 0; base < max_blk; base += 256) {
+            const int b = base + tid;
+            bool is_gt = false, is_eq = false;
+            if (b < max_blk) {
+                const uint32_t k = static_cast<uint32_t>(qsa_half_bits_to_sortable_u16(__ldg(srow_u16 + b)));
+                is_gt = (k > thresh);
+                is_eq = (k == thresh);
+            }
+            if (is_gt) {
+                const uint32_t pos = atomicAdd(&sh_cnt_win, 1u);
+                if (pos < gt_tot) sh_win_id[pos] = b;
+            }
+            if (eq_seen < eq_need) {
+                uint32_t eq_exc = 0u;
+                z5_block_prefix_u32<256>(is_eq ? 1u : 0u, sh_w_sum, sh_w_exc, warp, lane, eq_exc);
+                const uint32_t blk_eq = sh_w_exc[7] + sh_w_sum[7];
+                if (is_eq) {
+                    const uint32_t ep = eq_seen + eq_exc;
+                    if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
+                }
+                eq_seen += blk_eq;
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+    }
+
+    z2_bitonic_sort_smem_i32<256>(sh_win_id, B_budget, tid);
+    const bool vec4_ok = ((B_budget & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (vec4_ok) {
+        const int B4 = B_budget >> 2;
+        const int4* src4 = reinterpret_cast<const int4*>(sh_win_id);
+        int4* dst4       = reinterpret_cast<int4*>(out);
+        for (int i = tid; i < B4; i += 256) dst4[i] = src4[i];
+    } else {
+        for (int i = tid; i < B_budget; i += 256) out[i] = sh_win_id[i];
+    }
+}
+
 inline void launch_qsa_indexer_topk_blocks_fp16_2pass_impl(
     const __half* scores,
     const int32_t* pos_ids,
@@ -10188,8 +11006,15 @@ inline void launch_qsa_indexer_topk_blocks_fp16_2pass_impl(
 ) {
     if (T <= 0 || B_budget <= 0) return;
     const int z1_bypass = (bypass_z1_override >= 0) ? bypass_z1_override : optc_qsa_topk_bypass_z1();
-    if (z1_bypass != 0 && n_blocks <= B_budget) {
+    if ((optc_qwen4_topk_short_bypass() || z1_bypass != 0) && n_blocks <= B_budget) {
         qsa_topk_z1_fill_trivial_kernel<<<T, 128, 0, st>>>(pos_ids, sparse_blocks, T, n_blocks, B_budget);
+        return;
+    }
+    if (optc_qwen4_topk_1pass() && T <= kQ4Topk1PMaxT && B_budget <= 512 && n_blocks > 16384 && n_blocks <= 0x00FFFFFF) {
+        const int max_s = max(1, n_blocks / 2048);
+        const int S     = min(170, min(max_s, max(1, 340 / T)));
+        qsa_topk_fp16_qwen4_1pass_kernel<<<dim3(S, T), 256, 0, st>>>(
+            scores, pos_ids, sparse_blocks, T, n_blocks, B_budget, S);
         return;
     }
     const int s3_mode = optc_qsa_topk_s3_mode();
@@ -11437,6 +12262,10 @@ inline void launch_qsa_indexer_topk_blocks_grouped_fp16_2pass_impl(
     int z2_prefill_override = -1
 ) {
     if (T <= 0 || B_budget <= 0) return;
+    if (optc_qwen4_topk_short_bypass() && n_blocks <= B_budget) {
+        qsa_topk_z1_fill_trivial_kernel<<<T, 128, 0, st>>>(pos_ids, sparse_blocks, T, n_blocks, B_budget);
+        return;
+    }
     const int pf_z2 = (z2_prefill_override >= 0) ? z2_prefill_override : optc_qsa_topk_prefill_z2_mode();
     const int T_grp = (T + G - 1) / G;
     if (pf_z2 != 0 && B_budget <= 512 && n_blocks <= 0x00FFFFFF) {

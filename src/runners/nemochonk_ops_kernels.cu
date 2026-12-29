@@ -1821,6 +1821,22 @@ void wide_residual_write_then_read_rmsnorm(
         stream, tap_out, tap_read_logit, tap_slot, tap_n_taps);
 }
 
+// PR #64 Lever N-4: Optional fused H128 (`suh` + warp H128) epilogue mode (`OPTC_NANO_FUSE_WR_HAD=1`)
+void wide_residual_write_then_read_rmsnorm_had(
+    const float* streams_in, float* streams_out, const __half* update,
+    const float* write_logit, const float* retention_logit,
+    const float* read_logit, const float* rmsnorm_weight, __half* out,
+    const __half* had_suh_a, __half* out_a_had,
+    int T, int H, float max_forget, float eps, const __half* update_add,
+    cudaStream_t stream,
+    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps
+) {
+    kernels::nemochonk::wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+        streams_in, streams_out, update, write_logit, retention_logit,
+        read_logit, rmsnorm_weight, out, T, H, max_forget, eps, update_add,
+        stream, tap_out, tap_read_logit, tap_slot, tap_n_taps, had_suh_a, out_a_had);
+}
+
 void wide_residual_write_then_dual_read_rmsnorm(
     const float* streams_in, float* streams_out, const __half* update,
     const float* write_logit, const float* retention_logit,
@@ -4140,6 +4156,83 @@ void launch_vb1_embed_expand_3stream(
 ) {
     if (!vb1 || T <= 0) return;
     optc::kernels::vocab_block::launch_vb1_embed_to_wide_f32(tok_ids, vb1->owner.view(), streams, T, 3, stream);
+}
+
+// PR #64 Lever SS-4: 0-bit exact BF16 row decode from `vocab-block-v1` (enables Nano Hydra without dense BF16 embed copy!)
+void launch_vb1_embed_to_bf16(
+    const VocabBlockV1Handle* vb1, const int32_t* tok_ids, __nv_bfloat16* y_out,
+    int T, cudaStream_t stream
+) {
+    if (!vb1 || T <= 0) return;
+    optc::kernels::vocab_block::launch_vb1_embed_to_bf16(tok_ids, vb1->owner.view(), y_out, T, stream);
+}
+
+// PR #64 Lever N-5: Zero-WDDM-DMA-bubble by-value / zero-copy mapped input staging kernels
+namespace {
+__global__ __launch_bounds__(32)
+void nemo_set_t1_inputs_kernel(
+    int32_t* __restrict__ d_tok_in,
+    int32_t* __restrict__ d_pos_ids,
+    SampleParamsDevice* __restrict__ d_sp,
+    int32_t* __restrict__ d_use_pen,
+    int32_t in_tok,
+    int32_t pos,
+    SampleParamsDevice sp_val,
+    int32_t use_pen
+) {
+    if (threadIdx.x == 0) {
+        *d_tok_in  = in_tok;
+        *d_pos_ids = pos;
+        *d_sp      = sp_val;
+        *d_use_pen = use_pen;
+    }
+}
+
+__global__ __launch_bounds__(64)
+void nemo_unpack_sam_inputs_kernel(
+    const int32_t* __restrict__ mapped_toks,
+    const int32_t* __restrict__ mapped_poss,
+    int32_t* __restrict__ d_tok_in,
+    int32_t* __restrict__ d_pos_ids,
+    SampleParamsDevice* __restrict__ d_sp,
+    int32_t* __restrict__ d_use_pen,
+    SampleParamsDevice sp_val,
+    int32_t use_pen,
+    int count
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < count; i += 64) {
+        d_tok_in[i]  = mapped_toks[i];
+        d_pos_ids[i] = mapped_poss[i];
+    }
+    if (tid == 0) {
+        *d_sp      = sp_val;
+        *d_use_pen = use_pen;
+    }
+}
+} // namespace
+
+void launch_set_t1_inputs(
+    int32_t* d_tok_in, int32_t* d_pos_ids,
+    SampleParamsDevice* d_sp, int32_t* d_use_pen,
+    int32_t in_tok, int32_t pos,
+    SampleParamsDevice sp_val, int32_t use_pen,
+    cudaStream_t stream
+) {
+    nemo_set_t1_inputs_kernel<<<1, 32, 0, stream>>>(
+        d_tok_in, d_pos_ids, d_sp, d_use_pen, in_tok, pos, sp_val, use_pen);
+}
+
+void launch_unpack_sam_inputs(
+    const int32_t* mapped_toks, const int32_t* mapped_poss,
+    int32_t* d_tok_in, int32_t* d_pos_ids,
+    SampleParamsDevice* d_sp, int32_t* d_use_pen,
+    SampleParamsDevice sp_val, int32_t use_pen,
+    int count, cudaStream_t stream
+) {
+    if (count <= 0) return;
+    nemo_unpack_sam_inputs_kernel<<<1, 64, 0, stream>>>(
+        mapped_toks, mapped_poss, d_tok_in, d_pos_ids, d_sp, d_use_pen, sp_val, use_pen, count);
 }
 
 void launch_vb1_dflash2_prepare_embed_norm0(

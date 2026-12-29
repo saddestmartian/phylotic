@@ -106,4 +106,20 @@ __device__ __forceinline__ int4 ldg_stream_i4(const int4* ptr, uint64_t pol) {
 #endif
 }
 
+__device__ __forceinline__ void cp_async_cg_16_stream(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
+#if OPTC_ENABLE_L2_EVICT_FIRST && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(gmem_ptr), "l"(pol) : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    (void)pol;
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
+                 :: "r"(s), "l"(gmem_ptr) : "memory");
+#else
+    (void)pol;
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
 } // namespace optc::kernels
