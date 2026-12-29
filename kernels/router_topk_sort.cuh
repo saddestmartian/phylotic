@@ -1022,7 +1022,7 @@ void router_t1_fused_turnstile_u1_kernel(
 inline bool optc_qwen4_moe_router_opt() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_MOE_ROUTER_OPT");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-0.14% plain / -6.04% DMTP)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();

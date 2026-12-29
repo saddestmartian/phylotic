@@ -4025,6 +4025,7 @@ public:
     cudaStream_t st_early_tap4         = nullptr;
     cudaEvent_t  ev_early_tap4_fork    = nullptr;
     cudaEvent_t  ev_early_tap4_done    = nullptr;
+    bool         early_tap4_active_    = false; // Axis 1 H-1: suppress 170-CTA spin-wait HC while st_early_tap4 overlaps
     std::function<void(const __nv_bfloat16*, int, cudaStream_t)> early_tap4_hook;
     int  early_tap4_hook_max_T         = 0;
     void set_early_tap4_hook(
@@ -4657,7 +4658,7 @@ public:
         use_short_prefill_y1         = optc_env_bool("OPTC_SHORT_PREFILL_Y1",          true);
         use_short_ttft_z1            = optc_env_bool("OPTC_SHORT_TTFT_Z1",             true);
         use_qwen4_single_graph_decode = optc_env_bool("OPTC_QWEN4_SINGLE_GRAPH_DECODE", true);
-        use_qwen4_l35_aux_overlap     = optc_env_bool("OPTC_QWEN4_L35_AUX_OVERLAP",     true);
+        use_qwen4_l35_aux_overlap     = optc_env_bool("OPTC_QWEN4_L35_AUX_OVERLAP",     false);
         use_outgraph_z3              = optc_env_bool("OPTC_OUTGRAPH_Z3",               true);
         use_z3_mapped_in             = use_outgraph_z3 && optc_env_bool("OPTC_Z3_MAPPED_IN",   true);
         use_z4a_decode_mapped_in     = use_qwen4_single_graph_decode && use_z3_mapped_in && optc_env_bool("OPTC_Z4A_DECODE_MAPPED_IN", true);
@@ -10535,14 +10536,15 @@ public:
                 const bool use_hc_u1 = !canonical_prefix_invariant && !emit_fp8 && !emit_mxf4
                                     && !fp8_fuses_deferred_moe
                                     && (T >= 1 && T <= 16) && (H == 2048) && (R == 256)
-                                    && (kernels::optc_hc_wb_down_u1() || (T == 1 && kernels::optc_qwen4_hc_t1_fused_u1()));
+                                    && (kernels::optc_hc_wb_down_u1() || (T == 1 && !early_tap4_active_ && kernels::optc_qwen4_hc_t1_fused_u1()));
                 if (!use_hc_u1 || !kernels::launch_hc_dynamic_fp8_u1<DO_WB>(
                         dX, DO_WB ? dY : nullptr, DO_WB ? wb_dyn_inj : nullptr,
                         hc_gamma, hc_down, hc_up, hc_inj,
                         dHcNorm, dHcDown, inj_dst, dY_in,
                         emit_rot ? dAttnRot : nullptr,
                         T, H, R, st_main,
-                        reinterpret_cast<float*>(dHcGate), dHcSplitkDone)) {
+                        reinterpret_cast<float*>(dHcGate), dHcSplitkDone,
+                        1e-6f, false, -1, -1, !early_tap4_active_)) {
                     kernels::launch_hc_dynamic_fp8_fused<DO_WB>(
                         dX, DO_WB ? dY : nullptr, DO_WB ? wb_dyn_inj : nullptr,
                         hc_gamma, hc_down, hc_up, hc_inj,
@@ -10835,13 +10837,14 @@ public:
             if (final_hc_down.is_fp8() && final_hc_up.is_fp8()) {
                 const bool use_hc_u1 = !canonical_prefix_invariant
                                     && (T_fin >= 1 && T_fin <= 16) && (H == 2048) && (R == 256)
-                                    && (kernels::optc_hc_wb_down_u1() || (T_fin == 1 && kernels::optc_qwen4_hc_t1_fused_u1()));
+                                    && (kernels::optc_hc_wb_down_u1() || (T_fin == 1 && !early_tap4_active_ && kernels::optc_qwen4_hc_t1_fused_u1()));
                 if (!use_hc_u1 || !kernels::launch_hc_dynamic_fp8_u1<false>(
                         dX_src, nullptr, nullptr, final_hc_gamma,
                         final_hc_down, final_hc_up, nullptr,
                         dHcNorm, dHcDown, nullptr, dY, nullptr,
                         T_fin, H, R, st_main,
-                        reinterpret_cast<float*>(dHcGate), dHcSplitkDone)) {
+                        reinterpret_cast<float*>(dHcGate), dHcSplitkDone,
+                        1e-6f, false, -1, -1, !early_tap4_active_)) {
                     kernels::launch_hc_dynamic_fp8_fused<false>(
                         dX_src, nullptr, nullptr, final_hc_gamma,
                         final_hc_down, final_hc_up, nullptr,
@@ -12169,6 +12172,7 @@ public:
         }
 
         bool early_tap4_launched = false;
+        early_tap4_active_ = false;
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
         auto run_layer = [&](int li, int gi, int qi, int pass, bool capture_taps, int precompute_next_mixer_li = -1) {
@@ -12304,6 +12308,7 @@ public:
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
                             OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
                             early_tap4_launched = true;
+                            early_tap4_active_ = true;
                         }
                     }
                 }
@@ -13987,6 +13992,7 @@ public:
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
                             OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
                             early_tap4_launched = true;
+                            early_tap4_active_ = true;
                         }
                     }
                 }
@@ -14209,6 +14215,7 @@ public:
                 // PR #64 Lever Q-4 (Dead-End #6): STRICT fence BEFORE LM_HEAD — ZERO LM_HEAD co-residency!
                 OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
                 early_tap4_launched = false;
+                early_tap4_active_ = false;
             }
             if (!skip_head) {
                 const bool run_tail_hook = spec_read_only && static_cast<bool>(tail_draft_hook)
@@ -14230,6 +14237,7 @@ public:
         } else if (early_tap4_launched) {
             OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
             early_tap4_launched = false;
+            early_tap4_active_ = false;
         }
         // Fixed-Origin No-Straddle non-speculative path: commit full 16-token boundary state on GPU ONLY when (pos_end+1)%16==0!
         if (!spec_read_only && !use_tc_prefill && fixed_origin_gdn && !force_serial_gdn && fo_gdn_K_all != nullptr && T <= 16 && !gdn_S.empty()) {
@@ -16490,6 +16498,7 @@ public:
         launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         bool early_tap4_launched_tree = false;
+        early_tap4_active_ = false;
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
         auto run_layer = [&](int li, int gi, int qi, int pass, bool capture_taps, int precompute_next_mixer_li = -1) {
@@ -16568,6 +16577,7 @@ public:
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
                             OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
                             early_tap4_launched_tree = true;
+                            early_tap4_active_ = true;
                         }
                     }
                 }
@@ -16972,6 +16982,7 @@ public:
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
                             OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
                             early_tap4_launched_tree = true;
+                            early_tap4_active_ = true;
                         }
                     }
                 }
@@ -17037,6 +17048,7 @@ public:
             // PR #64 Lever Q-4 (Dead-End #6): STRICT fence BEFORE LM_HEAD — ZERO LM_HEAD co-residency!
             OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
             early_tap4_launched_tree = false;
+            early_tap4_active_ = false;
         }
         const bool run_tail_hook = static_cast<bool>(tail_draft_hook)
                                 && use_dual && (dTapBuf != nullptr) && (T <= tap_buf_cap)

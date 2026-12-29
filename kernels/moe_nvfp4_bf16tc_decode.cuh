@@ -7046,7 +7046,7 @@ inline void optc_set_moe_t16_v2_mode(int mode) noexcept {
 inline bool optc_qwen4_bf16tc_router_opt() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_MOE_ROUTER_OPT");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
@@ -7056,7 +7056,7 @@ inline bool optc_qwen4_bf16tc_router_opt() noexcept {
 inline bool optc_qwen4_bf16tc_down_opt() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_MOE_DOWN_OPT");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-1.32% DMTP)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
@@ -7954,8 +7954,9 @@ inline void launch_moe_bf16tc_down_combine_hc(
     }
 
     const dim3 grid(static_cast<unsigned int>(H / 16));
+    // M-5/L-7 invariant: `down_partials` holds 256*2*16*16 = 131,072 floats = (2048/16)*8*8*16; strictly requires H <= 2048 & T <= 8!
     if (optc_qwen4_bf16tc_down_opt() && optc_use_moe_dec_q1() && I == 512
-        && H >= 16 && H <= 2048 && ((H % 16) == 0)
+        && T >= 1 && T <= 8 && H >= 16 && H <= 2048 && ((H % 16) == 0)
         && ws.down_partials != nullptr && ws.down_tile_done != nullptr) {
         const dim3 grid_q4(static_cast<unsigned int>(H / 16), 2u); // 256 CTAs x 256T -> 100% SM saturation!
         if (T <= 4) {

@@ -5858,7 +5858,7 @@ void moe_nvfp4_down_v3_kernel(
 inline bool optc_qwen4_moe_shared_fuse() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_MOE_SHARED_FUSE");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-2.68% plain)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
@@ -5868,7 +5868,7 @@ inline bool optc_qwen4_moe_shared_fuse() noexcept {
 inline bool optc_qwen4_moe_down_opt() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_MOE_DOWN_OPT");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-0.44% plain)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
@@ -6070,7 +6070,7 @@ void moe_nvfp4_down_reduce_t1_q8_wb_fused_shared_fp8_kernel(
 
     int U = (d_U_active != nullptr) ? __ldg(d_U_active) : K_fallback;
     if (U > 8) U = 8;
-    if (U <= 0) return;
+    if (U < 0) U = 0;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int k    = tid >> 5;

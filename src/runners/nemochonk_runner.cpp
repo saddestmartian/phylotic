@@ -5069,7 +5069,7 @@ private:
                     // On Nano's Shortcut-MoE layers, `latent_down` reads pre-attn `d_alt_resid_` while `shared_w1`
                     // reads post-attn `d_x_norm_` -> keep strictly separate for TVD=0!
                     const bool can_batch_lat_shared =
-                        optc_nemo_n1_batch_ffn() && use_batched_proj && !use_moe_2stream &&
+                        optc_nemo_n1_batch_ffn() && use_batched_proj && !use_moe_2stream && !sam_exact_fp16 &&
                         (L.shortcut_moe_read_logit == nullptr) && (L.shortcut_moe_pre_norm_w == nullptr);
                     if (can_batch_lat_shared) {
                         Exl3BatchedProjItemHalf ffn_items[2] = {

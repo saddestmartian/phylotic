@@ -205,8 +205,8 @@ static inline bool fn_ple_early_publish_enabled() noexcept {
 }
 
 static inline bool fn_ple_fast_t1_enabled() noexcept {
-    // PR #64 FN-2: Enable `PLE_FAST` (`LDG.E.128.STRONG.SYS` wait+copy) on T=1 decode too (TVD=0)!
-    static const bool enabled = fn_env_bool("OPTC_FN_PLE_FAST_T1", true);
+    // PR #64 FN-2: Opt-in `PLE_FAST` on T=1 (default OFF per RTX 5090 ablation: -0.72% vs baseline).
+    static const bool enabled = fn_env_bool("OPTC_FN_PLE_FAST_T1", false);
     return enabled;
 }
 
@@ -217,14 +217,14 @@ static inline bool fn_ple_no_norm_copy_enabled() noexcept {
 }
 
 static inline bool fn_fuse_qsa_v_cast_enabled() noexcept {
-    // PR #64 FN-3: Fuse `f16_to_bf16(d_qsa_v_raw_)` into `qsa_qk_norm_rope` (-12 launches/r, TVD=0)!
-    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_QSA_V_CAST", true);
+    // PR #64 FN-3: Opt-in fused QSA V cast (default OFF per RTX 5090 ablation: -3.80% on DFlash-2).
+    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_QSA_V_CAST", false);
     return enabled;
 }
 
 static inline bool fn_fuse_shared_gate_enabled() noexcept {
-    // PR #64 FN-3: Fuse `fn_shared_expert_gate_scale` into HC writeback epilogue (-48 launches/r, TVD=0)!
-    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_SHARED_GATE", true);
+    // PR #64 FN-3: Opt-in fused shared_gate_scale (default OFF per RTX 5090 ablation: -5.11% on DFlash-2).
+    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_SHARED_GATE", false);
     return enabled;
 }
 
@@ -302,13 +302,13 @@ static inline bool fn_short_pf_graphs_enabled() noexcept {
 }
 
 static inline int fn_gdn_commit_max_ctas() noexcept {
-    // PR #64 FN-5: Sweepable GDN persistent commit width (`OPTC_FN_GDN_COMMIT_MAX_CTAS`, default 160 when
-    // `OPTC_FN_EARLY_PLE_PUBLISH=1` runs commit uncontested after draft, else 64 for concurrent draft+commit).
+    // PR #64 FN-5: Sweepable GDN persistent commit width (`OPTC_FN_GDN_COMMIT_MAX_CTAS`, default 64!
+    // Paired RTX 5090 A/B verified 64 beats 160 by +18.1% (+8.41% vs -9.70% vs control) with 4/4 TVD=0).
     const char* v_new = std::getenv("OPTC_FN_GDN_COMMIT_MAX_CTAS");
     if (v_new && v_new[0]) return (std::max)(0, std::atoi(v_new));
     const char* v_old = std::getenv("OPTC_FLASH_NEXT_GDN_COMMIT_CTAS");
     if (v_old && v_old[0]) return (std::max)(0, std::atoi(v_old));
-    return fn_ple_early_publish_enabled() ? 160 : 64;
+    return 64;
 }
 
 static inline bool fn_prewarm_graphs_enabled() noexcept {

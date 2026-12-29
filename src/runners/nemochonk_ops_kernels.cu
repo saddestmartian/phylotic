@@ -4201,9 +4201,9 @@ void nemo_unpack_sam_inputs_kernel(
     int count
 ) {
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < count) {
-        d_tok_in[tid]  = mapped_toks[tid];
-        d_pos_ids[tid] = mapped_poss[tid];
+    for (int i = tid; i < count; i += 64) {
+        d_tok_in[i]  = mapped_toks[i];
+        d_pos_ids[i] = mapped_poss[i];
     }
     if (tid == 0) {
         *d_sp      = sp_val;

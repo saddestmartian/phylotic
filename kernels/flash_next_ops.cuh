@@ -11032,7 +11032,7 @@ inline cudaError_t flash_next_gdn_ab_proj(
                         ((H & 7) == 0);
     if (T <= 8) {
         if constexpr (std::is_same_v<ActT, __half> && std::is_same_v<WeightT, __half>) {
-            if (detail::fn_wide_small_proj_enabled() && H == kHiddenSize &&
+            if (T <= 2 && detail::fn_wide_small_proj_enabled() && H == kHiddenSize &&
                 (Na + Nb) <= 100 && detail::pdl_supported()) {
                 // PR #64 FN-3: Widen `g(96x1)` (43.5% SMs idle) -> `g(192x1)` (<6% idle) via Cluster-2 SK=2!
                 const dim3 grid(static_cast<unsigned int>((Na + Nb) * 2));
@@ -11121,7 +11121,7 @@ inline cudaError_t flash_next_router_proj(
                         ((H & 7) == 0);
     if (T <= 8) {
         if constexpr (std::is_same_v<ActT, __half> && std::is_same_v<WeightT, __half>) {
-            if (detail::fn_wide_small_proj_enabled() && H == kHiddenSize &&
+            if (T <= 2 && detail::fn_wide_small_proj_enabled() && H == kHiddenSize &&
                 N <= 100 && detail::pdl_supported()) {
                 const dim3 grid(static_cast<unsigned int>(N * 2));
                 if (T == 1) {

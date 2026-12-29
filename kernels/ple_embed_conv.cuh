@@ -3317,7 +3317,7 @@ __global__ void __launch_bounds__(128, 6) gdn_ab_gemv_gate_q2_tc_sk16_kernel(
 inline bool optc_qwen4_gdn_ab_t1_fix() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_GDN_AB_T1_FIX");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-0.10%)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();

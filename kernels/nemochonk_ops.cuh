@@ -8764,7 +8764,7 @@ void nano_router_topk_per_tok_128t_kernel(
 }
 
 // Non-cluster 1-CTA L2-hot SMEM-histogram CSR compactor (`T <= 16, T*K <= 256, E <= 512`, 0 global atomics, PDL!)
-__global__ __launch_bounds__(512)
+static __global__ __launch_bounds__(512)
 void nano_router_csr_compact_small_t_kernel(
     const int32_t* __restrict__ raw_exp,     // [T * K]
     const float*   __restrict__ raw_w,       // [T * K]
@@ -8796,7 +8796,7 @@ void nano_router_csr_compact_small_t_kernel(
         const int32_t e = raw_exp[tid];
         sh_raw_e[tid] = e;
         sh_raw_w[tid] = raw_w[tid];
-        atomicAdd(&sh_cnt[e], 1);
+        if (e >= 0 && e < E) atomicAdd(&sh_cnt[e], 1);
     }
     __syncthreads();
 

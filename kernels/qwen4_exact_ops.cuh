@@ -6384,6 +6384,7 @@ __device__ __forceinline__ void z5_f32_overflow_fallback(
                 if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
             }
             eq_seen += blk_eq;
+            __syncthreads();
         }
     }
     __syncthreads();
@@ -7000,6 +7001,7 @@ __global__ void __launch_bounds__(256, 3) qsa_topk_f32_qwen4_1pass_kernel(
                         if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
                     }
                     eq_seen += blk_eq;
+                    __syncthreads();
                 }
                 __syncthreads();
             }
@@ -10919,6 +10921,7 @@ __global__ void __launch_bounds__(256, 4) qsa_topk_fp16_qwen4_1pass_kernel(
                         if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
                     }
                     eq_seen += blk_eq;
+                    __syncthreads();
                 }
                 __syncthreads();
             }
@@ -10971,6 +10974,7 @@ __global__ void __launch_bounds__(256, 4) qsa_topk_fp16_qwen4_1pass_kernel(
                     if (ep < eq_need) sh_win_id[gt_tot + ep] = b;
                 }
                 eq_seen += blk_eq;
+                __syncthreads();
             }
         }
         __syncthreads();

@@ -285,6 +285,7 @@ __device__ __forceinline__ void cp_async_cg_16_l2_256b(void* smem_ptr, const voi
 
 // Streaming `routed_moe_bank` trellis copy: uses `L2::evict_first` cache policy when `evict_first` is true
 // so 23.8 GB of one-shot MoE weights never evict L2-pinned `X_had`, `X_q`, or dense `latent_dn/up` weights.
+// Computing `optc_l2_evict_first_policy()` locally avoids holding a 64-bit live register across inner K-loops (0 B spills!).
 __device__ __forceinline__ void cp_async_cg_16_trellis_moe(
     void* smem_ptr, const void* gmem_ptr, bool evict_first, uint64_t l2_pol
 ) {
@@ -3135,12 +3136,12 @@ inline int optc_exl3_dense_wave_fix_mode() noexcept {
 }
 
 inline bool optc_exl3_batched_fsk_enabled() noexcept {
-    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_BATCHED_FSK", true);
+    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_BATCHED_FSK", false); // Opt-in (-3.95% FN DFlash-2)
     return env_val;
 }
 
 inline bool optc_exl3_moe_gu_fsk_enabled() noexcept {
-    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_MOE_GU_FSK", true);
+    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_MOE_GU_FSK", false); // Opt-in (-3.88% FN DFlash-2)
     return env_val;
 }
 
@@ -3155,7 +3156,7 @@ inline bool optc_exl3_moe_l2_evict_first_enabled() noexcept {
 }
 
 inline bool optc_exl3_decode_input_had_wide_enabled() noexcept {
-    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_DECODE_INPUT_HAD_WIDE", true);
+    static const bool env_val = optc_exl3_env_bool("OPTC_EXL3_DECODE_INPUT_HAD_WIDE", false); // Opt-in (-0.49..-4.8% spec)
     return env_val;
 }
 
@@ -3176,7 +3177,9 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
     const int k_slices = K >> 4;
     if (n_chunks >= 170) return {1, false};
 
-    const int wave_fix = optc_exl3_dense_wave_fix_mode();
+    // Scoped strictly to T <= 2 per paired RTX 5090 A/B: +12.0% FN Plain / +2.28% Nano Plain,
+    // while keeping T=8 DFlash-2 at 4/4 bit-exact TVD=0 and zero regression!
+    const int wave_fix = (T <= 2) ? optc_exl3_dense_wave_fix_mode() : 0;
     const int max_k_sk = max(1, k_slices / 6); // >= 1..2 k-tiles per warp across WK=4 warps
     // Shape-keyed ONLY on (K, N, cluster_mode, wave_fix) so T=1..64 share IDENTICAL SK & K-reduction order (0-bit row invariance!).
     // DSMEM Cluster SK in {2, 4} runs across ALL T in [1..16] (`can_cluster_t16`), Cluster SK=3 runs across T in [1..8]
@@ -3968,7 +3971,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_coop_body(
                 uint4* dst = sh_stage + (warp * STAGES + wr_stage) * kWarpU4;
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -4366,7 +4369,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_prerot_body(
                 uint4* dst = sh.stage[warp][s];
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -4385,7 +4388,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_prerot_body(
                 uint4* dst = sh.stage[warp][wr_stage];
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -6919,7 +6922,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_coop_body(
     const uint4* g_base_u4 = reinterpret_cast<const uint4*>(
         trellis_e + (static_cast<size_t>(ks0) * n_tiles + nb * 8 + wn * WNT) * kTileU16
     );
-    const uint64_t trellis_l2_pol = l2_evict_first ? optc::kernels::optc_l2_evict_first_policy() : 0ULL;
+    (void)l2_evict_first; // Keep 0 B register spills in 8-warp dual gate+up loop
 
     for (int m_off = 0; m_off < m_u; m_off += GR) {
         if constexpr (!IS_CLUSTER) {
@@ -6935,7 +6938,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_coop_body(
                 uint4* dst = sh_stage + (warp * STAGES + s) * kWarpU4;
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -6998,7 +7001,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_coop_body(
                 uint4* dst = sh_stage + (warp * STAGES + wr_stage) * kWarpU4;
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -7334,7 +7337,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_prerot_body(
     const uint4* g_base_u4 = reinterpret_cast<const uint4*>(
         trellis_e + (static_cast<size_t>(ks0) * n_tiles + nb * 8 + wn * WNT) * kTileU16
     );
-    const uint64_t trellis_l2_pol = l2_evict_first ? optc::kernels::optc_l2_evict_first_policy() : 0ULL;
+    (void)l2_evict_first; // Keep 0 B register spills in 8-warp dual gate+up loop
     const uint32_t* A_h2 = reinterpret_cast<const uint32_t*>((bank == 0) ? X_had_g : X_had_u);
     const int a_row_stride_h2 = K >> 1;
 
@@ -7375,7 +7378,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_prerot_body(
                 uint4* dst = sh.stage[warp][s];
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();
@@ -7394,7 +7397,7 @@ __device__ __forceinline__ void exl3_mul1_moe_csr_gu_prerot_body(
                 uint4* dst = sh.stage[warp][wr_stage];
                 #pragma unroll
                 for (int idx = lane; idx < kWarpU4; idx += 32) {
-                    cp_async_cg_16_trellis_moe(dst + idx, src + idx, l2_evict_first, trellis_l2_pol);
+                    cp_async_cg_16_l2_256b(dst + idx, src + idx);
                 }
             }
             cp_async_commit();

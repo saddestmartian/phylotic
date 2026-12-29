@@ -38,7 +38,7 @@ inline bool optc_hc_wb_down_u1() {
 inline bool optc_qwen4_hc_t1_fused_u1() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_HC_T1_FUSED_U1");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false; // Default OFF per RTX 5090 ablation (-2.14% & 0/4 TVD=0)
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
@@ -2544,9 +2544,13 @@ void hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel(
         w1 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col + 16);
     }
 
-    // Zero-nanosleep relaxed poll + acquire fence (formal PTX-MCM happens-before)
+    // Relaxed poll + nanosleep + acquire fence (formal PTX-MCM happens-before; yields warp slot cleanly)
     if (tid == 0) {
-        while (hc_z5_ld_relaxed_u32(&sk_done[18]) < 4u) {}
+        while (hc_z5_ld_relaxed_u32(&sk_done[18]) < 4u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            __nanosleep(64);
+#endif
+        }
         (void)hc_u1_ld_acq_u32(&sk_done[18]);
     }
     __syncthreads();
@@ -2718,7 +2722,8 @@ inline bool launch_hc_dynamic_fp8_u1(
     float eps = 1e-6f,
     bool allow_t1 = false,
     int z5_t1_override = -1,
-    int z5_dec_override = -1
+    int z5_dec_override = -1,
+    bool allow_q4_t1_spin = true
 ) {
     if (T < 1 || T > 16 || H != 2048 || R != 256) return false;
     if (sk_done_buf == nullptr) return false;
@@ -2809,7 +2814,7 @@ inline bool launch_hc_dynamic_fp8_u1(
                 reinterpret_cast<__half*>(M_down_tmp), has_inj ? Inj_out : nullptr);
             hc_z5_launch_pdl(dim3(256u), dim3(256u), st, hc_up_mix_fp8_t1_z5_256_pdl_kernel,
                 reinterpret_cast<__half*>(M_down_tmp), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out);
-        } else if (z5_t1 == 0 && optc_qwen4_hc_t1_fused_u1()) {
+        } else if (z5_t1 == 0 && allow_q4_t1_spin && optc_qwen4_hc_t1_fused_u1()) {
             const int grid = 4 + 162 + (has_inj ? 4 : 0); // 170 (with inj) or 166 (final) — exact 1.00 wave!
             if (hc_u1_max_resident_ctas(hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel<DO_WRITEBACK>, 256) < grid) {
                 return false;

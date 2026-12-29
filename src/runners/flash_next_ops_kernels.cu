@@ -97,7 +97,7 @@ static inline int fn_ops_env_int(const char* name, int def) noexcept {
 }
 
 static inline bool fn_ops_fast_router_enabled() noexcept {
-    static const bool enabled = fn_ops_env_bool("OPTC_FN_FAST_ROUTER", true);
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_FAST_ROUTER", false);
     return enabled;
 }
 
@@ -3454,10 +3454,13 @@ public:
         std::atomic<uint8_t>  ref_bits{0u};
         uint8_t               hand = 0u;
         uint16_t              pad  = 0u;
-        uint64_t              tags[kWays] = {kEmptyTag, kEmptyTag, kEmptyTag, kEmptyTag, kEmptyTag, kEmptyTag};
+        std::atomic<uint64_t> tags[kWays];
+        SetMeta() noexcept {
+            for (size_t w = 0; w < kWays; ++w) tags[w].store(kEmptyTag, std::memory_order_relaxed);
+        }
     };
     struct alignas(64) SetData {
-        uint8_t rows[kWays][64];
+        std::atomic<uint64_t> rows[kWays][8];
     };
     static_assert(sizeof(SetMeta) == 64, "SetMeta must fit in 1 cache line");
     static_assert(sizeof(SetData) == 384, "SetData must be 6 cache lines");
@@ -3502,13 +3505,17 @@ public:
             }
             int hit_w = -1;
             for (size_t w = 0; w < kWays; ++w) {
-                if (m.tags[w] == rid) {
+                if (m.tags[w].load(std::memory_order_relaxed) == rid) {
                     hit_w = static_cast<int>(w);
                     break;
                 }
             }
             if (hit_w >= 0) {
-                std::memcpy(dst62, d.rows[hit_w], kRowBytes);
+                uint64_t tmp[8];
+                for (size_t i = 0; i < 8; ++i) {
+                    tmp[i] = d.rows[hit_w][i].load(std::memory_order_relaxed);
+                }
+                std::memcpy(dst62, tmp, kRowBytes);
             }
             std::atomic_thread_fence(std::memory_order_acquire);
             if (m.seq.load(std::memory_order_relaxed) == s0) {
@@ -3546,13 +3553,14 @@ public:
         // Check duplicate or empty way first
         int target = -1;
         for (size_t w = 0; w < kWays; ++w) {
-            if (m.tags[w] == rid) {
+            const uint64_t tw = m.tags[w].load(std::memory_order_relaxed);
+            if (tw == rid) {
                 const uint8_t bit = static_cast<uint8_t>(1u << w);
                 m.ref_bits.fetch_or(bit, std::memory_order_relaxed);
                 m.seq.store(s + 2u, std::memory_order_release);
                 return;
             }
-            if (target < 0 && m.tags[w] == kEmptyTag) {
+            if (target < 0 && tw == kEmptyTag) {
                 target = static_cast<int>(w);
             }
         }
@@ -3578,8 +3586,12 @@ public:
             m.ref_bits.store(refs, std::memory_order_relaxed);
         }
 
-        m.tags[target] = rid;
-        std::memcpy(d.rows[target], src62, kRowBytes);
+        m.tags[target].store(rid, std::memory_order_relaxed);
+        uint64_t tmp[8] = {};
+        std::memcpy(tmp, src62, kRowBytes);
+        for (size_t i = 0; i < 8; ++i) {
+            d.rows[target][i].store(tmp[i], std::memory_order_relaxed);
+        }
         m.ref_bits.fetch_or(static_cast<uint8_t>(1u << target), std::memory_order_relaxed);
         m.seq.store(s + 2u, std::memory_order_release);
     }
@@ -3896,6 +3908,7 @@ void ple_store_submit_ng3_tree_tokens(
         }
     }
     if (h) {
+        ple_hot_drain_and_warm_pending(h);
         h->has_pending_root = false;
         h->pending_root_dst = nullptr;
     }
@@ -3929,6 +3942,7 @@ void ple_store_submit_ng3_tokens(
         }
     }
     if (h) {
+        ple_hot_drain_and_warm_pending(h);
         h->has_pending_root = false;
         h->pending_root_dst = nullptr;
     }
