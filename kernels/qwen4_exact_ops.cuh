@@ -6614,7 +6614,8 @@ inline bool optc_qwen4_topk_short_bypass() noexcept {
 inline bool optc_qwen4_topk_1pass() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("OPTC_QWEN4_TOPK_1PASS");
-        if (!v || !*v) return true;
+        // Default OFF (opt-in via OPTC_QWEN4_TOPK_1PASS=1): 2-mantissa-bit coarse bin overflows kQ4Topk1PMaxCand=8192 at >=256K ctx, falling back to 1-CTA serial scan (+3.72 ms/r @ 1M / +8.04 ms/r @ 2.09M).
+        if (!v || !*v) return false;
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
         return true;
     }();
