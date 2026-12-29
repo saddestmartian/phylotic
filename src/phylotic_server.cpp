@@ -49,6 +49,7 @@ int cudaDeviceSynchronize(void);
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -252,9 +253,11 @@ bool resolve_confined_vision_section_path(
 
 bool parse_strict_int(const char* raw, int& out) noexcept {
     if (!raw || *raw == '\0') return false;
+    if (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') return false;
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (end == raw || *end != '\0') return false;
+    if (errno == ERANGE || end == raw || *end != '\0') return false;
     if (v < -2147483647L || v > 2147483647L) return false;
     out = static_cast<int>(v);
     return true;
@@ -896,6 +899,30 @@ static void init_env_defaults(ServerConfig& cfg) {
     if (const std::string env_kvg = get_env_str("OPTC_KV_CACHE_MAX_GB"); !env_kvg.empty()) {
         cfg.kv_cache_max_gb = static_cast<size_t>((std::max)(1ULL, static_cast<unsigned long long>(std::strtoull(env_kvg.c_str(), nullptr, 10))));
     }
+    if (const std::string env_topp = get_env_str("OPTC_MOE_TOPP"); !env_topp.empty()) {
+        double v = 1.0;
+        if (parse_strict_double(env_topp.c_str(), v) && v > 0.0 && v <= 1.0) {
+            cfg.moe_topp = static_cast<float>(v);
+        }
+    }
+    if (const std::string env_rel = get_env_str("OPTC_MOE_MIN_REL_W"); !env_rel.empty()) {
+        double v = 0.0;
+        if (parse_strict_double(env_rel.c_str(), v) && v >= 0.0 && v < 1.0) {
+            cfg.moe_min_rel_w = static_cast<float>(v);
+        }
+    }
+    if (const std::string env_mk = get_env_str("OPTC_MOE_MIN_K"); !env_mk.empty()) {
+        int v = 0;
+        if (parse_strict_int(env_mk.c_str(), v) && v >= 0 && v <= 64) {
+            cfg.moe_min_k = v;
+        }
+    }
+    if (const std::string env_mt = get_env_str("OPTC_MOE_PRUNE_MIN_T"); !env_mt.empty()) {
+        int v = 2;
+        if (parse_strict_int(env_mt.c_str(), v) && v >= 1 && v <= 64) {
+            cfg.moe_prune_min_t = v;
+        }
+    }
 }
 
 static void print_cli_usage(const char* prog) {
@@ -960,6 +987,10 @@ static void print_cli_usage(const char* prog) {
         "\n"
         "Speculation & Self-Test:\n"
         "  --sam / --no-sam               Enable or disable Suffix Automaton speculative drafting (--sam-max-k <K>)\n"
+        "  --moe-topp <float>             Opt-in MoE Dynamic Top-P nucleus threshold in (0, 1] (default: 1.0 = OFF; env: OPTC_MOE_TOPP)\n"
+        "  --moe-min-rel-w <float>        Opt-in MoE relative tail-expert weight floor in [0, 1) (default: 0.0 = OFF; env: OPTC_MOE_MIN_REL_W)\n"
+        "  --moe-min-k <int>              Minimum kept experts per token when MoE pruning is active (0 = auto K/2; env: OPTC_MOE_MIN_K)\n"
+        "  --moe-prune-min-t <int>        Minimum batch T to apply MoE pruning (default: 2; env: OPTC_MOE_PRUNE_MIN_T)\n"
         "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
@@ -1239,6 +1270,58 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) cfg.loop_gate_mode = ascii_lower_str(argv[++i]);
         else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--moe-topp") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --moe-topp requires a finite float in (0.0, 1.0]\n");
+                return false;
+            }
+            double v = 0.0;
+            if (!parse_strict_double(argv[++i], v) || !(v > 0.0 && v <= 1.0)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --moe-topp '%s' (expected finite float in (0.0, 1.0])\n", argv[i]);
+                return false;
+            }
+            cfg.moe_topp = static_cast<float>(v);
+            cfg.moe_topp_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--moe-min-rel-w") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --moe-min-rel-w requires a finite float in [0.0, 1.0)\n");
+                return false;
+            }
+            double v = 0.0;
+            if (!parse_strict_double(argv[++i], v) || !(v >= 0.0 && v < 1.0)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --moe-min-rel-w '%s' (expected finite float in [0.0, 1.0))\n", argv[i]);
+                return false;
+            }
+            cfg.moe_min_rel_w = static_cast<float>(v);
+            cfg.moe_min_rel_w_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--moe-min-k") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --moe-min-k requires an integer in [0, 64]\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 0 || v > 64) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --moe-min-k '%s' (expected integer in [0, 64])\n", argv[i]);
+                return false;
+            }
+            cfg.moe_min_k = v;
+            cfg.moe_min_k_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--moe-prune-min-t") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --moe-prune-min-t requires an integer in [1, 64]\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 1 || v > 64) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --moe-prune-min-t '%s' (expected integer in [1, 64])\n", argv[i]);
+                return false;
+            }
+            cfg.moe_prune_min_t = v;
+            cfg.moe_prune_min_t_explicit = true;
+        }
         else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) {
             if (cfg.defect_kv || cfg.nvfp4_kv ||
                 (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::K8v8 &&

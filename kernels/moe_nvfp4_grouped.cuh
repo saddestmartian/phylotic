@@ -884,13 +884,18 @@ __global__ void moe_deterministic_reduce_kernel(
 ) {
     const int t = blockIdx.x;
     if (t >= T) return;
+    const int32_t* __restrict__ sm_t = tok_slot_map + t * K;
+    __nv_bfloat16* __restrict__ y_t  = Y + static_cast<size_t>(t) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float acc = 0.0f;
+        #pragma unroll 1
         for (int k = 0; k < K; ++k) {
-            int slot = tok_slot_map[t * K + k];
-            acc += __bfloat162float(OutSlots[static_cast<size_t>(slot) * H + i]);
+            const int slot = sm_t[k];
+            if (slot >= 0) {
+                acc += __bfloat162float(OutSlots[static_cast<size_t>(slot) * H + i]);
+            }
         }
-        Y[static_cast<size_t>(t) * H + i] = __float2bfloat16(acc);
+        y_t[i] = __float2bfloat16(acc);
     }
 }
 
@@ -960,6 +965,7 @@ __global__ void moe_reduce_shared_hc_wb_baseline_kernel(
         const int i = vi * 8;
         float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int k = 0; k < K; ++k) {
+            if (slots[k] < 0) continue;
             const uint4 raw = *reinterpret_cast<const uint4*>(OutSlots + static_cast<size_t>(slots[k]) * H + i);
             const auto* bv = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f0 = __bfloat1622float2(bv[0]);
@@ -1025,8 +1031,8 @@ void moe_reduce_shared_hc_wb_kernel(
     if (tid < 4) {
         sh_ws[tid] = 2.0f / (1.0f + __expf(-__ldg(hc_inj + static_cast<size_t>(t) * 4 + tid)));
     }
-    if (tid < K && tid < 8) {
-        sh_slots[tid] = __ldg(tok_slot_map + t * K + tid);
+    if (tid < 8) {
+        sh_slots[tid] = (tid < K) ? __ldg(tok_slot_map + t * K + tid) : 0;
     }
 
     if (W_sh_gate != nullptr) {
@@ -1072,7 +1078,10 @@ void moe_reduce_shared_hc_wb_kernel(
     const int p_beg = chunk * p_per_chunk;
     const int p_end = min(n_pairs, p_beg + p_per_chunk);
 
-    if (K == 8) {
+    const int k_fast = ((sh_slots[0] | sh_slots[1] | sh_slots[2] | sh_slots[3] |
+                         sh_slots[4] | sh_slots[5] | sh_slots[6] | sh_slots[7]) >= 0) ? K : 0;
+
+    if (k_fast == 8) {
         const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
         const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
         const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1105,7 +1114,7 @@ void moe_reduce_shared_hc_wb_kernel(
             };
             upd(0, ws0); upd(1, ws1); upd(2, ws2); upd(3, ws3);
         }
-    } else if (K == 6) {
+    } else if (k_fast == 6) {
         const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
         const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
         const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1134,7 +1143,7 @@ void moe_reduce_shared_hc_wb_kernel(
             };
             upd(0, ws0); upd(1, ws1); upd(2, ws2); upd(3, ws3);
         }
-    } else if (K == 4) {
+    } else if (k_fast == 4) {
         const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
         const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
         const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1165,6 +1174,7 @@ void moe_reduce_shared_hc_wb_kernel(
             float a0 = 0.0f, a1 = 0.0f;
             for (int k = 0; k < K; ++k) {
                 const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + t * K + k);
+                if (sl < 0) continue;
                 const float2 f = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(OutSlots + static_cast<size_t>(sl) * H + i)));
                 a0 += f.x;
                 a1 += f.y;
@@ -1226,6 +1236,13 @@ void moe_deterministic_reduce_fast_kernel(
     }
     __syncthreads();
 
+    bool any_pruned = false;
+    const int k_sh = (K < 8) ? K : 8;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < k_sh && sh_slots[k] < 0) any_pruned = true;
+    }
+
     if constexpr (IN_F32) {
         const float* OutSlots_f32 = reinterpret_cast<const float*>(OutSlots_raw);
         auto write_vec4 = [&](int i, float a0, float a1, float a2, float a3) {
@@ -1247,7 +1264,7 @@ void moe_deterministic_reduce_fast_kernel(
                 const uint4 u = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots_f32 + off), l2_pol);
                 return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
             };
-            if (K == 8) {
+            if (K == 8 && !any_pruned) {
                 const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
                 const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
                 const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1279,7 +1296,7 @@ void moe_deterministic_reduce_fast_kernel(
                     a3 = (((a3 + r4.w) + r5.w) + r6.w) + r7.w;
                     write_vec4(i, a0, a1, a2, a3);
                 }
-            } else if (K == 6) {
+            } else if (K == 6 && !any_pruned) {
                 const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
                 const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
                 const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1303,7 +1320,7 @@ void moe_deterministic_reduce_fast_kernel(
                     a3 = (((a3 + r2.w) + r3.w) + r4.w) + r5.w;
                     write_vec4(i, a0, a1, a2, a3);
                 }
-            } else if (K == 4) {
+            } else if (K == 4 && !any_pruned) {
                 const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
                 const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
                 const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1324,6 +1341,7 @@ void moe_deterministic_reduce_fast_kernel(
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                     for (int k = 0; k < K; ++k) {
                         const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                        if (sl < 0) continue;
                         const float4 r = ld_f4(static_cast<size_t>(sl) * H + i);
                         a0 += r.x; a1 += r.y; a2 += r.z; a3 += r.w;
                     }
@@ -1335,6 +1353,7 @@ void moe_deterministic_reduce_fast_kernel(
                 float acc = 0.0f;
                 for (int k = 0; k < K; ++k) {
                     const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                    if (sl < 0) continue;
                     acc += __ldg(OutSlots_f32 + static_cast<size_t>(sl) * H + i);
                 }
                 if constexpr (OUT_F32) {
@@ -1367,7 +1386,7 @@ void moe_deterministic_reduce_fast_kernel(
 
     if ((H & 7) == 0) {
         const uint64_t l2_pol = optc_l2_evict_first_policy();
-        if (K == 8) {
+        if (K == 8 && !any_pruned) {
             const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
             const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
             const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1417,7 +1436,7 @@ void moe_deterministic_reduce_fast_kernel(
                 add_u4(r7);
                 write_vec8(i, a0, a1, a2, a3, a4, a5, a6, a7);
             }
-        } else if (K == 6) {
+        } else if (K == 6 && !any_pruned) {
             const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
             const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
             const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1458,7 +1477,7 @@ void moe_deterministic_reduce_fast_kernel(
                 add_u4(r5);
                 write_vec8(i, a0, a1, a2, a3, a4, a5, a6, a7);
             }
-        } else if (K == 4) {
+        } else if (K == 4 && !any_pruned) {
             const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
             const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
             const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
@@ -1485,6 +1504,7 @@ void moe_deterministic_reduce_fast_kernel(
                 float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
                 for (int k = 0; k < K; ++k) {
                     const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                    if (sl < 0) continue;
                     const uint4 raw = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + static_cast<size_t>(sl) * H + i), l2_pol);
                     a0 += __uint_as_float(raw.x << 16);
                     a1 += __uint_as_float(raw.x & 0xFFFF0000u);
@@ -1503,6 +1523,7 @@ void moe_deterministic_reduce_fast_kernel(
             float acc = 0.0f;
             for (int k = 0; k < K; ++k) {
                 const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                if (sl < 0) continue;
                 acc += __bfloat162float(__ldg(OutSlots + static_cast<size_t>(sl) * H + i));
             }
             if constexpr (OUT_F32) {

@@ -789,6 +789,7 @@ __global__ void moe_deterministic_reduce_vec_kernel(
     for (int i = threadIdx.x * 8; i < H; i += blockDim.x * 8) {
         float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
         for (int k = 0; k < K; ++k) {
+            if (slots[k] < 0) continue;
             const uint4 raw = *reinterpret_cast<const uint4*>(OutSlots + static_cast<size_t>(slots[k]) * H + i);
             const auto* bv = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f0 = __bfloat1622float2(bv[0]);
@@ -4931,6 +4932,7 @@ void moe_deterministic_reduce_stripe_bf16_kernel(
 
     const int K_eff = (K_FIXED > 0) ? K_FIXED : K;
     const int sl_lane = (lane < K_eff) ? __ldg(tok_slot_map + static_cast<size_t>(t) * K_eff + lane) : 0;
+    const bool any_pruned = (__ballot_sync(0xffffffffu, (lane < K_eff) && (sl_lane < 0)) != 0u);
     const uint64_t l2_pol = optc_l2_evict_first_policy();
     __nv_bfloat16* dst_row = Y_bf16 + static_cast<size_t>(t) * H + h_beg;
 
@@ -4943,6 +4945,35 @@ void moe_deterministic_reduce_stripe_bf16_kernel(
         bv[3] = __floats2bfloat162_rn(a6, a7);
         *reinterpret_cast<uint4*>(dst_row + i) = out_u4;
     };
+
+    if (any_pruned) {
+        int sk[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            sk[k] = (k < K_eff) ? __shfl_sync(0xffffffffu, sl_lane, k) : -1;
+        }
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (sk[k] >= 0) {
+                    const uint4 raw = ldg_stream_u4(
+                        reinterpret_cast<const uint4*>(OutSlots + static_cast<size_t>(sk[k]) * H_stripe + i), l2_pol);
+                    a0 += __uint_as_float(raw.x << 16);
+                    a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                    a2 += __uint_as_float(raw.y << 16);
+                    a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                    a4 += __uint_as_float(raw.z << 16);
+                    a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                    a6 += __uint_as_float(raw.w << 16);
+                    a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+                }
+            }
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        return;
+    }
 
     if constexpr (K_FIXED == 8) {
         const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;

@@ -1943,6 +1943,30 @@ public:
                 engine->set_loop_gate_config(cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target);
                 engine->load_loop_adapter(loop_dir, loop_depth);
             }
+            {
+                q4::MoeRouterPruneConfigProxy pcfg = engine->moe_prune_config();
+                if (cfg_.moe_topp_explicit || (cfg_.moe_topp > 0.0f && cfg_.moe_topp < 1.0f)) {
+                    pcfg.topp = cfg_.moe_topp;
+                }
+                if (cfg_.moe_min_rel_w_explicit || (cfg_.moe_min_rel_w > 0.0f && cfg_.moe_min_rel_w < 1.0f)) {
+                    pcfg.min_rel_w = cfg_.moe_min_rel_w;
+                }
+                if (cfg_.moe_min_k_explicit || cfg_.moe_min_k > 0) {
+                    pcfg.min_k = std::max(0, std::min(cfg_.moe_min_k, 64));
+                }
+                if (cfg_.moe_prune_min_t_explicit || cfg_.moe_prune_min_t != 2) {
+                    pcfg.min_t = std::max(1, std::min(cfg_.moe_prune_min_t, 64));
+                }
+                engine->set_moe_prune_config(pcfg);
+                if (pcfg.topp < 1.0f || pcfg.min_rel_w > 0.0f) {
+                    printf("[OPTC-SERVER] MoE Router Pruning (B8-0D): topp=%.4f min_rel_w=%.4f min_k=%d min_t=%d\n",
+                           pcfg.topp, pcfg.min_rel_w, pcfg.min_k, pcfg.min_t);
+                }
+                if (engine->sticky_router_telemetry_active()) {
+                    printf("[OPTC-SERVER] Sticky-Router Telemetry (B8-0C): ON (per_req=%d)\n",
+                           engine->sticky_router_telemetry_per_req() ? 1 : 0);
+                }
+            }
             if (!drafter_dmtp_path.empty()) {
                 // Keep dTapBuf <= 2048 rows (40 MiB on 35B) even when tc_chunk=8192 via unified tail tap capture!
                 const int tap_cap_want = std::max(64, std::min(try_chunk, (dmtp_w_tail > 0) ? dmtp_w_tail : 2048));
@@ -2788,6 +2812,16 @@ public:
             batch_ready_ ? "true" : "false",
             batch_max_slots_configured_);
         health_extra_json_ = hbuf;
+        if (engine) {
+            const auto pcfg = engine->moe_prune_config();
+            if (pcfg.topp < 1.0f || pcfg.min_rel_w > 0.0f) {
+                char pb[256];
+                std::snprintf(pb, sizeof(pb),
+                    ",\"moe_prune\":{\"topp\":%.4f,\"min_rel_w\":%.4f,\"min_k\":%d,\"min_t\":%d}",
+                    pcfg.topp, pcfg.min_rel_w, pcfg.min_k, pcfg.min_t);
+                health_extra_json_ += pb;
+            }
+        }
     }
 
     ~Qwen4Runner() override {
@@ -2818,7 +2852,26 @@ public:
 
     RunnerInfo info() const override { return info_; }
 
-    std::string health_extra_json() const override { return health_extra_json_; }
+    std::string health_extra_json() const override {
+        if (!engine || !engine->sticky_router_telemetry_active()) {
+            return health_extra_json_;
+        }
+        q4::StickyRouterTelemetrySummary rtel{};
+        {
+            std::lock_guard<std::mutex> rlk(router_tel_mu_);
+            rtel = last_router_telemetry_;
+            rtel.enabled = true;
+        }
+        char rb[512];
+        std::snprintf(rb, sizeof(rb),
+            ",\"router_telemetry\":{\"enabled\":true,\"samples\":%llu,\"mean_t\":%.2f,"
+            "\"mean_u\":%.2f,\"k_eff\":%.2f,\"nominal_top_k\":%d,\"pruned_pct\":%.1f,"
+            "\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+            static_cast<unsigned long long>(rtel.sample_count),
+            rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
+            rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
+        return health_extra_json_ + rb;
+    }
 
     std::string telemetry_extra_json() const override {
         size_t free_b = 0, total_b = 0;
@@ -2846,7 +2899,25 @@ public:
             batch_vmm_mib, batch_kv_mib,
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             !cfg_.kv_cache_dir.empty() ? "true" : "false");
-        return std::string(tb);
+        std::string out(tb);
+        if (engine && engine->sticky_router_telemetry_active()) {
+            q4::StickyRouterTelemetrySummary rtel{};
+            {
+                std::lock_guard<std::mutex> rlk(router_tel_mu_);
+                rtel = last_router_telemetry_;
+                rtel.enabled = true;
+            }
+            char rb[512];
+            std::snprintf(rb, sizeof(rb),
+                ",\"router_telemetry\":{\"enabled\":true,\"samples\":%llu,\"mean_t\":%.2f,"
+                "\"mean_u\":%.2f,\"k_eff\":%.2f,\"nominal_top_k\":%d,\"pruned_pct\":%.1f,"
+                "\"jaccard\":%.3f,\"hbm_ratio\":%.3f}",
+                static_cast<unsigned long long>(rtel.sample_count),
+                rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
+                rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
+            out += rb;
+        }
+        return out;
     }
 
     size_t flush_prefix_cache_to_disk() override {
@@ -3103,6 +3174,9 @@ public:
         std::lock_guard<std::mutex> lk(eng_mu);
             solo_promoted_pending_ = false;
             spec_ctrl_.begin_new_request();
+            if (engine && engine->sticky_router_telemetry_active() && engine->sticky_router_telemetry_per_req()) {
+                engine->reset_router_telemetry();
+            }
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
             auto normalize_tok_id = [&](int32_t id) -> int32_t {
@@ -7853,6 +7927,19 @@ public:
                        st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
                        st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed));
             }
+            if (engine && engine->sticky_router_telemetry_active()) {
+                const auto rtel = engine->read_router_telemetry();
+                {
+                    std::lock_guard<std::mutex> rlk(router_tel_mu_);
+                    last_router_telemetry_ = rtel;
+                }
+                if (rtel.sample_count > 0ULL) {
+                    printf("[OPTC-ROUTER-TEL] samples=%llu mean_T=%.2f mean_U=%.2f k_eff=%.2f/%d pruned=%.1f%% jaccard=%.3f hbm_ratio=%.3f\n",
+                           static_cast<unsigned long long>(rtel.sample_count),
+                           rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
+                           rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
+                }
+            }
             fflush(stdout);
             return st;
     }
@@ -10821,6 +10908,8 @@ private:
     cudaDeviceProp prop_{};
     RunnerInfo info_;
     std::string health_extra_json_;
+    mutable std::mutex router_tel_mu_;
+    q4::StickyRouterTelemetrySummary last_router_telemetry_{};
     LiveTelemetryHooks hooks_;
 
     // Config mirrors matching original local names in Qwen4 hot paths

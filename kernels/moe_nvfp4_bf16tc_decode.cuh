@@ -22,11 +22,14 @@
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_runtime.h>
+#include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
+#include "optc/tier_c_codesign.hpp"
 
 namespace optc::kernels {
 
@@ -736,7 +739,7 @@ inline cudaError_t init_moe_bf16tc_workspace(
 //     * E_PER_CTA=1 (optional OPTC_MOE_ROUTER_DEC_I2_E1=1): 256+1 CTAs across all 170 SMs.
 //   - Self-resetting turnstile on ws.router_done_ctr: 100% CUDA-Graph capture safe!
 // ============================================================================
-template <int MAX_T, int E_PER_CTA, bool H_IS_2048>
+template <int MAX_T, int E_PER_CTA, bool H_IS_2048, bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 4)
 void moe_bf16tc_router_i2_kernel(
     const __nv_bfloat16* __restrict__ X,                // [T, H] BF16
@@ -754,7 +757,8 @@ void moe_bf16tc_router_i2_kernel(
     float*               __restrict__ tok_weights,      // [MAX_T * 8] padded [MAX_T, 8]
     int32_t*             __restrict__ raw_exp_out,      // optional [T * K]
     float*               __restrict__ raw_w_out,        // optional [T * K]
-    int T, int H, int E, int K
+    int T, int H, int E, int K,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     using namespace moe_bf16tc_detail;
     static_assert(MAX_T == 8 || MAX_T == 16, "MAX_T must be 8 or 16");
@@ -1045,6 +1049,7 @@ void moe_bf16tc_router_i2_kernel(
             const float* trow = logits_buf + static_cast<size_t>(t) * E;
             float vals[8];
             float mx = -1e30f;
+            bool local_nonfinite = false;
 
             // 2x 512B coalesced L2-CG float4 loads per warp (ZERO SK reduction shuffles!)
             // Lane `lane` owns experts {lane*4+0..3, 128+lane*4+0..3} (strictly increasing!)
@@ -1052,6 +1057,9 @@ void moe_bf16tc_router_i2_kernel(
             const int e_hi = 128 + lane * 4;
             if (e_lo < E) {
                 const float4 v0 = ld_cg_f4(trow + e_lo);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(v0.x) || !isfinite(v0.y) || !isfinite(v0.z) || !isfinite(v0.w)) local_nonfinite = true;
+                }
                 vals[0] = isfinite(v0.x) ? v0.x : -1e30f;
                 vals[1] = isfinite(v0.y) ? v0.y : -1e30f;
                 vals[2] = isfinite(v0.z) ? v0.z : -1e30f;
@@ -1061,6 +1069,9 @@ void moe_bf16tc_router_i2_kernel(
             }
             if (e_hi < E) {
                 const float4 v1 = ld_cg_f4(trow + e_hi);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(v1.x) || !isfinite(v1.y) || !isfinite(v1.z) || !isfinite(v1.w)) local_nonfinite = true;
+                }
                 vals[4] = isfinite(v1.x) ? v1.x : -1e30f;
                 vals[5] = isfinite(v1.y) ? v1.y : -1e30f;
                 vals[6] = isfinite(v1.z) ? v1.z : -1e30f;
@@ -1130,18 +1141,44 @@ void moe_bf16tc_router_i2_kernel(
                 }
             }
 
-            if (lane < 8) {
-                const int slot = t * 8 + lane;
-                if (lane < K) {
-                    const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-                    const float cw    = my_w * inv_w;
-                    sh.bal.slot_exp[slot] = my_e;
-                    atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
-                    tok_weights[slot] = cw;
-                    if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
-                    if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
-                } else {
-                    tok_weights[slot] = 0.0f;
+            if constexpr (PRUNE_EN) {
+                const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+                bool keep = false;
+                float cw  = 0.0f;
+                optc::tier_c::moe_prune_softmax_topk_warp(
+                    lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+                if (lane < 8) {
+                    const int slot = t * 8 + lane;
+                    if (lane < K) {
+                        if (keep) {
+                            sh.bal.slot_exp[slot] = my_e;
+                            atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                            tok_weights[slot] = cw;
+                            if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                            if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                        } else {
+                            tok_weights[slot] = 0.0f;
+                            if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = -1;
+                            if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = 0.0f;
+                        }
+                    } else {
+                        tok_weights[slot] = 0.0f;
+                    }
+                }
+            } else {
+                if (lane < 8) {
+                    const int slot = t * 8 + lane;
+                    if (lane < K) {
+                        const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+                        const float cw    = my_w * inv_w;
+                        sh.bal.slot_exp[slot] = my_e;
+                        atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                        tok_weights[slot] = cw;
+                        if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                        if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                    } else {
+                        tok_weights[slot] = 0.0f;
+                    }
                 }
             }
         } else {
@@ -4369,7 +4406,10 @@ void moe_bf16tc_down_combine_hc_kernel(
 
         float acc = 0.0f;
         for (int k = 0; k < K_topk; ++k) {
-            acc = fmaf(__ldg(tok_weights + n * 8 + k), ybuf[n][k][r], acc);
+            const float tw = __ldg(tok_weights + n * 8 + k);
+            if (tw != 0.0f) {
+                acc = fmaf(tw, ybuf[n][k][r], acc);
+            }
         }
 
         // Match `optc` moe_reduce_shared_hc_wb_kernel exact BF16 rounding boundaries!
@@ -4646,7 +4686,10 @@ void moe_bf16tc_down_combine_hc_t16_kernel(
 
         float acc = 0.0f;
         for (int k = 0; k < K_topk; ++k) {
-            acc = fmaf(__ldg(tok_weights + n * 8 + k), ybuf[n][k][r], acc);
+            const float tw = __ldg(tok_weights + n * 8 + k);
+            if (tw != 0.0f) {
+                acc = fmaf(tw, ybuf[n][k][r], acc);
+            }
         }
 
         const float m = __bfloat162float(__float2bfloat16_rn(acc));
@@ -5332,15 +5375,21 @@ void moe_q1_down_128_nobar_kernel(
         if (K_topk == 8) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         } else {
             for (int k = 0; k < K_topk; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         }
 
@@ -5526,15 +5575,21 @@ void moe_s1_down_128_nobar_l1s1_kernel(
         if (K_topk == 8) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         } else {
             for (int k = 0; k < K_topk; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         }
 
@@ -5705,8 +5760,11 @@ void moe_q1_combine_shared_hc_t16_kernel(
 
     float acc = 0.0f;
     for (int k = 0; k < K_topk; ++k) {
-        acc = fmaf(__ldg(tok_weights + n * 8 + k),
-                   __half2float(out_slots_f16[(static_cast<size_t>(n) * 8 + k) * H + ch]), acc);
+        const float tw = __ldg(tok_weights + n * 8 + k);
+        if (tw != 0.0f) {
+            acc = fmaf(tw,
+                       __half2float(out_slots_f16[(static_cast<size_t>(n) * 8 + k) * H + ch]), acc);
+        }
     }
 
     const float m = __bfloat162float(__float2bfloat16_rn(acc));
@@ -5736,6 +5794,7 @@ void moe_q1_combine_shared_hc_t16_kernel(
 // Target A Mode 1 (T<=8): 64-CTA (16 x 4) x 256T Register-Direct LDG.256 TC (SK=4, 0 W/X SMEM, 0 cp.async)
 //   - 8 warps x 64 cols/warp = 512 cols = H/4 via 128B-coalesced LDG.256!
 //   - Only 4.6 KiB SMEM, 8-warp reduction, atom.acq_rel.gpu turnstile, 8-warp 1-pass Phase 2 (0 shuffles)!
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 4)
 void moe_v2_router_tc_sk4_ldg256_t8_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -5752,7 +5811,8 @@ void moe_v2_router_tc_sk4_ldg256_t8_kernel(
     float*               __restrict__ tok_weights,
     int32_t*             __restrict__ raw_exp_out,
     float*               __restrict__ raw_w_out,
-    int T, int H, int E, int K
+    int T, int H, int E, int K,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     using namespace moe_bf16tc_detail;
     const int e_tile = static_cast<int>(blockIdx.x); // 0..15
@@ -5868,12 +5928,16 @@ void moe_v2_router_tc_sk4_ldg256_t8_kernel(
         const float* pbase = logits_partials + static_cast<size_t>(t) * 256 * 4;
         float vals[8];
         float mx = -1e30f;
+        bool local_nonfinite = false;
         #pragma unroll
         for (int r = 0; r < 8; r += 2) {
             const float4 v0 = ld_cg_f4(pbase + ((r + 0) * 32 + lane) * 4);
             const float4 v1 = ld_cg_f4(pbase + ((r + 1) * 32 + lane) * 4);
             const float lv0 = (v0.x + v0.y) + (v0.z + v0.w);
             const float lv1 = (v1.x + v1.y) + (v1.z + v1.w);
+            if constexpr (PRUNE_EN) {
+                if (!isfinite(lv0) || !isfinite(lv1)) local_nonfinite = true;
+            }
             vals[r + 0] = isfinite(lv0) ? lv0 : -1e30f;
             vals[r + 1] = isfinite(lv1) ? lv1 : -1e30f;
             mx = fmaxf(mx, fmaxf(vals[r + 0], vals[r + 1]));
@@ -5919,18 +5983,45 @@ void moe_v2_router_tc_sk4_ldg256_t8_kernel(
                 }
             }
         }
-        if (lane < 8) {
-            const int slot = t * 8 + lane;
-            if (lane < K) {
-                if (my_e < 0 || my_e >= E) my_e = 0;
-                const float cw = my_w / fmaxf(w_sum, 1e-9f);
-                sh.bal.slot_exp[slot] = my_e;
-                atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
-                tok_weights[slot] = cw;
-                if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
-                if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
-            } else {
-                tok_weights[slot] = 0.0f;
+        if constexpr (PRUNE_EN) {
+            const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+            bool keep = false;
+            float cw  = 0.0f;
+            optc::tier_c::moe_prune_softmax_topk_warp(
+                lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+            if (lane < 8) {
+                const int slot = t * 8 + lane;
+                if (lane < K) {
+                    if (keep) {
+                        if (my_e < 0 || my_e >= E) my_e = 0;
+                        sh.bal.slot_exp[slot] = my_e;
+                        atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                        tok_weights[slot] = cw;
+                        if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                        if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                    } else {
+                        tok_weights[slot] = 0.0f;
+                        if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = -1;
+                        if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = 0.0f;
+                    }
+                } else {
+                    tok_weights[slot] = 0.0f;
+                }
+            }
+        } else {
+            if (lane < 8) {
+                const int slot = t * 8 + lane;
+                if (lane < K) {
+                    if (my_e < 0 || my_e >= E) my_e = 0;
+                    const float cw = my_w / fmaxf(w_sum, 1e-9f);
+                    sh.bal.slot_exp[slot] = my_e;
+                    atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                    tok_weights[slot] = cw;
+                    if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                    if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                } else {
+                    tok_weights[slot] = 0.0f;
+                }
             }
         }
     } else {
@@ -5956,7 +6047,7 @@ void moe_v2_router_tc_sk4_ldg256_t8_kernel(
 
 // Target A Mode 1 (T=9..16): 64-CTA (16 x 4) x 512T Register-Direct uint4 TC (SK=4, 0 W/X SMEM, 0 cp.async)
 //   + st.global.cg + atom.acq_rel.gpu turnstile + 16-warp 1-pass Phase 2 (0 shuffles, redux.sync Top-K, O(1) ballot)
-template <int MAX_T>
+template <int MAX_T, bool PRUNE_EN = false>
 __global__ __launch_bounds__(512, 2)
 void moe_v2_router_tc_sk4_512t_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -5975,7 +6066,8 @@ void moe_v2_router_tc_sk4_512t_kernel(
     float*               __restrict__ tok_weights,
     int32_t*             __restrict__ raw_exp_out,
     float*               __restrict__ raw_w_out,
-    int T, int H, int E, int K
+    int T, int H, int E, int K,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     using namespace moe_bf16tc_detail;
     static_assert(MAX_T == 8 || MAX_T == 16, "MAX_T must be 8 or 16");
@@ -6125,12 +6217,16 @@ void moe_v2_router_tc_sk4_512t_kernel(
             const float* pbase = logits_partials + static_cast<size_t>(t) * 256 * 4;
             float vals[8];
             float mx = -1e30f;
+            bool local_nonfinite = false;
             #pragma unroll
             for (int r = 0; r < 8; r += 2) {
                 const float4 v0 = ld_cg_f4(pbase + ((r + 0) * 32 + lane) * 4);
                 const float4 v1 = ld_cg_f4(pbase + ((r + 1) * 32 + lane) * 4);
                 const float lv0 = (v0.x + v0.y) + (v0.z + v0.w);
                 const float lv1 = (v1.x + v1.y) + (v1.z + v1.w);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(lv0) || !isfinite(lv1)) local_nonfinite = true;
+                }
                 vals[r + 0] = isfinite(lv0) ? lv0 : -1e30f;
                 vals[r + 1] = isfinite(lv1) ? lv1 : -1e30f;
                 mx = fmaxf(mx, fmaxf(vals[r + 0], vals[r + 1]));
@@ -6176,18 +6272,45 @@ void moe_v2_router_tc_sk4_512t_kernel(
                     }
                 }
             }
-            if (lane < 8) {
-                const int slot = t * 8 + lane;
-                if (lane < K) {
-                    if (my_e < 0 || my_e >= E) my_e = 0;
-                    const float cw = my_w / fmaxf(w_sum, 1e-9f);
-                    sh.bal.slot_exp[slot] = my_e;
-                    atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
-                    tok_weights[slot] = cw;
-                    if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
-                    if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
-                } else {
-                    tok_weights[slot] = 0.0f;
+            if constexpr (PRUNE_EN) {
+                const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+                bool keep = false;
+                float cw  = 0.0f;
+                optc::tier_c::moe_prune_softmax_topk_warp(
+                    lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+                if (lane < 8) {
+                    const int slot = t * 8 + lane;
+                    if (lane < K) {
+                        if (keep) {
+                            if (my_e < 0 || my_e >= E) my_e = 0;
+                            sh.bal.slot_exp[slot] = my_e;
+                            atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                            tok_weights[slot] = cw;
+                            if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                            if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                        } else {
+                            tok_weights[slot] = 0.0f;
+                            if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = -1;
+                            if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = 0.0f;
+                        }
+                    } else {
+                        tok_weights[slot] = 0.0f;
+                    }
+                }
+            } else {
+                if (lane < 8) {
+                    const int slot = t * 8 + lane;
+                    if (lane < K) {
+                        if (my_e < 0 || my_e >= E) my_e = 0;
+                        const float cw = my_w / fmaxf(w_sum, 1e-9f);
+                        sh.bal.slot_exp[slot] = my_e;
+                        atomicOr(&sh.bal.em[t >> 2][my_e], 1u << ((t & 3) * 8 + lane));
+                        tok_weights[slot] = cw;
+                        if (raw_exp_out != nullptr) raw_exp_out[t * K + lane] = my_e;
+                        if (raw_w_out   != nullptr) raw_w_out[t * K + lane]   = cw;
+                    } else {
+                        tok_weights[slot] = 0.0f;
+                    }
                 }
             }
         } else {
@@ -6765,15 +6888,21 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
         if (K_topk == 8) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         } else {
             for (int k = 0; k < K_topk; ++k) {
-                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
-                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                      + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         }
         const float m = __bfloat162float(__float2bfloat16_rn(total));
@@ -7489,17 +7618,23 @@ void moe_qwen4_down_256_nobar_l1s1_kernel(
         if (K_topk == 8) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const float e_val = ((nm >> k) & 1u)
-                    ? ((ybuf[0][k][idx] + ybuf[1][k][idx]) + (ybuf[2][k][idx] + ybuf[3][k][idx]))
-                    : ld_cg_f32(tile_part + (static_cast<size_t>(n) * 8 + k) * TILE + r);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = ((nm >> k) & 1u)
+                        ? ((ybuf[0][k][idx] + ybuf[1][k][idx]) + (ybuf[2][k][idx] + ybuf[3][k][idx]))
+                        : ld_cg_f32(tile_part + (static_cast<size_t>(n) * 8 + k) * TILE + r);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         } else {
             for (int k = 0; k < K_topk; ++k) {
-                const float e_val = ((nm >> k) & 1u)
-                    ? ((ybuf[0][k][idx] + ybuf[1][k][idx]) + (ybuf[2][k][idx] + ybuf[3][k][idx]))
-                    : ld_cg_f32(tile_part + (static_cast<size_t>(n) * 8 + k) * TILE + r);
-                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+                const float tw = sh_tw[n * 8 + k];
+                if (tw != 0.0f) {
+                    const float e_val = ((nm >> k) & 1u)
+                        ? ((ybuf[0][k][idx] + ybuf[1][k][idx]) + (ybuf[2][k][idx] + ybuf[3][k][idx]))
+                        : ld_cg_f32(tile_part + (static_cast<size_t>(n) * 8 + k) * TILE + r);
+                    total = fmaf(tw, e_val, total);
+                }
             }
         }
 
@@ -7529,14 +7664,22 @@ inline void launch_moe_bf16tc_router_worklist(
     cudaStream_t stream = nullptr,
     int32_t* raw_exp_out = nullptr,
     float*   raw_w_out   = nullptr,
-    int router_fused_override = -1
+    int router_fused_override = -1,
+    const optc::tier_c::MoeRouterPruneConfig* prune = nullptr
 ) {
     if (T <= 0 || T > kMoeBf16TcMaxT || K <= 0 || K > kMoeBf16TcMaxK) return;
 
+    const bool prune_active = (prune != nullptr && prune->active_for(T, K));
+    const float p_topp = prune_active ? prune->topp : 1.0f;
+    const float p_rel  = prune_active ? prune->min_rel_w : 0.0f;
+    const int   p_mink = prune_active ? prune->effective_min_k(K) : K;
+
     // Wave V2 Target A + PR #64 Q-3: Fused TC-Direct Router for T=1..16 (H==2048, E==256)
-    const int v2_rtr = (router_fused_override == 0) ? 0 : optc_router_t16_v2_mode();
-    if (v2_rtr > 0 && E == 256 && H == 2048 && ws.router_done_ctr != nullptr) {
-        if (T <= 8 && optc_qwen4_bf16tc_router_opt()) {
+    // Honor explicit `router_fused_override == 0` by routing to `i2<PRUNE_EN>` instead of forcing `v2`.
+    const bool allow_v2 = (router_fused_override != 0);
+    const int v2_rtr = allow_v2 ? optc_router_t16_v2_mode() : 0;
+    if (allow_v2 && (v2_rtr > 0 || prune_active) && E == 256 && H == 2048 && ws.router_done_ctr != nullptr) {
+        if (!prune_active && T <= 8 && optc_qwen4_bf16tc_router_opt()) {
             const dim3 grid_q4(16u, 8u); // 128 CTAs x 128T (2x SM fill vs 64 CTAs SK=4!)
             moe_qwen4_router_tc_sk8_ldg256_t8_kernel<<<grid_q4, 128, 0, stream>>>(
                 X, W_gate, W_sh_gate,
@@ -7548,31 +7691,123 @@ inline void launch_moe_bf16tc_router_worklist(
         }
         const dim3 grid_v2(16u, 4u);
         if (T <= 8) {
-            moe_v2_router_tc_sk4_ldg256_t8_kernel<<<grid_v2, 256, 0, stream>>>(
-                X, W_gate, W_sh_gate,
-                ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
-                ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
-                ws.slot_mask_lo, ws.slot_mask_hi,
-                ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K);
+            if (prune_active) {
+                moe_v2_router_tc_sk4_ldg256_t8_kernel<true><<<grid_v2, 256, 0, stream>>>(
+                    X, W_gate, W_sh_gate,
+                    ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
+                    ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                    ws.slot_mask_lo, ws.slot_mask_hi,
+                    ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                    p_topp, p_rel, p_mink);
+            } else {
+                moe_v2_router_tc_sk4_ldg256_t8_kernel<false><<<grid_v2, 256, 0, stream>>>(
+                    X, W_gate, W_sh_gate,
+                    ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
+                    ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                    ws.slot_mask_lo, ws.slot_mask_hi,
+                    ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K);
+            }
         } else {
-            moe_v2_router_tc_sk4_512t_kernel<16><<<grid_v2, 512, 0, stream>>>(
-                X, W_gate, W_sh_gate,
-                ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
-                ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
-                ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
-                ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K);
+            if (prune_active) {
+                moe_v2_router_tc_sk4_512t_kernel<16, true><<<grid_v2, 512, 0, stream>>>(
+                    X, W_gate, W_sh_gate,
+                    ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
+                    ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                    ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                    ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                    p_topp, p_rel, p_mink);
+            } else {
+                moe_v2_router_tc_sk4_512t_kernel<16, false><<<grid_v2, 512, 0, stream>>>(
+                    X, W_gate, W_sh_gate,
+                    ws.logits_partials, ws.sh_gate_partials, ws.sh_gate,
+                    ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                    ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                    ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K);
+            }
         }
         return;
     }
 
     // Wave I2: Single-launch SK=1 fused router GEMM + W_sh_gate + L2-CG softmax/Top-K + O(1) ballot
-    if (moe_bf16tc_router_dec_i2_enabled() &&
+    if ((moe_bf16tc_router_dec_i2_enabled() || prune_active) &&
         (E > 0) && (E <= kMoeBf16TcMaxRouterE) && ((E & 15) == 0) &&
         (H > 0) && ((H & 7) == 0) &&
         (ws.router_done_ctr != nullptr)) {
         const int extra_sh = (W_sh_gate != nullptr) ? 1 : 0;
         const bool use_e1  = moe_bf16tc_router_dec_i2_e1_enabled();
         const int n_ctas   = (use_e1 ? E : (E / 2)) + extra_sh;
+        if (prune_active) {
+            if (T <= 8) {
+                if (use_e1) {
+                    if (H == 2048) {
+                        moe_bf16tc_router_i2_kernel<8, 1, true, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        moe_bf16tc_router_i2_kernel<8, 1, false, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    }
+                } else {
+                    if (H == 2048) {
+                        moe_bf16tc_router_i2_kernel<8, 2, true, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        moe_bf16tc_router_i2_kernel<8, 2, false, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    }
+                }
+            } else {
+                if (use_e1) {
+                    if (H == 2048) {
+                        moe_bf16tc_router_i2_kernel<16, 1, true, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        moe_bf16tc_router_i2_kernel<16, 1, false, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    }
+                } else {
+                    if (H == 2048) {
+                        moe_bf16tc_router_i2_kernel<16, 2, true, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        moe_bf16tc_router_i2_kernel<16, 2, false, true><<<n_ctas, 256, 0, stream>>>(
+                            X, W_gate, W_sh_gate, ws.logits_partials, ws.sh_gate,
+                            ws.router_done_ctr, ws.d_u_active, ws.unique_exp,
+                            ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
+                            ws.tok_weights, raw_exp_out, raw_w_out, T, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    }
+                }
+            }
+            return;
+        }
         if (T <= 8) {
             if (use_e1) {
                 if (H == 2048) {
@@ -7635,6 +7870,15 @@ inline void launch_moe_bf16tc_router_worklist(
             }
         }
         return;
+    }
+
+    // Fail-closed guard: fallback router paths below do not implement Top-P pruning.
+    if (prune_active) {
+        std::fprintf(stderr,
+            "[OPTC-WARN] launch_moe_bf16tc_router_worklist: prune_active unsupported on fallback router "
+            "(T=%d, H=%d, E=%d, K=%d, router_done_ctr=%p); running unpruned fail-closed.\n",
+            T, H, E, K, static_cast<const void*>(ws.router_done_ctr));
+        assert(!prune_active && "launch_moe_bf16tc_router_worklist: prune_active hit unsupported fallback router");
     }
 
     // Wave M2: Single-Launch Fused Router TC-GEMM + Turnstile + Softmax/Top-K + O(1) Ballot
@@ -8054,11 +8298,12 @@ inline void launch_moe_nvfp4_bf16tc_decode(
     int T, int K, int H, int I, int E,
     cudaStream_t stream = nullptr,
     int32_t* raw_exp_out = nullptr,
-    float*   raw_w_out   = nullptr
+    float*   raw_w_out   = nullptr,
+    const optc::tier_c::MoeRouterPruneConfig* prune = nullptr
 ) {
     if (T <= 0 || T > kMoeBf16TcMaxT || K <= 0 || K > kMoeBf16TcMaxK) return;
     launch_moe_bf16tc_router_worklist(
-        X, W_gate, W_sh_gate, ws, T, H, E, K, stream, raw_exp_out, raw_w_out);
+        X, W_gate, W_sh_gate, ws, T, H, E, K, stream, raw_exp_out, raw_w_out, -1, prune);
     launch_moe_bf16tc_gu_swiglu(
         X, Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2, ws, T, K, H, I, E, stream);
     launch_moe_bf16tc_down_combine_hc(

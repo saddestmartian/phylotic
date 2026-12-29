@@ -6027,8 +6027,10 @@ void latent_moe_reduce_rmsnorm_kernel(
     if (D == 768) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
         for (int k = 0; k < K; ++k) {
+            const int32_t slot = sh_slot[k];
+            if (slot < 0) continue;
             const float w = sh_w[k];
-            const ExpOutT* er = expert_out + static_cast<size_t>(sh_slot[k]) * 768;
+            const ExpOutT* er = expert_out + static_cast<size_t>(slot) * 768;
             a0 = fmaf(w, to_f32(er[tid]),       a0);
             a1 = fmaf(w, to_f32(er[tid + 256]), a1);
             a2 = fmaf(w, to_f32(er[tid + 512]), a2);
@@ -6056,7 +6058,9 @@ void latent_moe_reduce_rmsnorm_kernel(
     for (int d = tid; d < D; d += 256) {
         float acc = 0.0f;
         for (int k = 0; k < K; ++k) {
-            acc = fmaf(sh_w[k], to_f32(expert_out[static_cast<size_t>(sh_slot[k]) * D + d]), acc);
+            const int32_t slot = sh_slot[k];
+            if (slot < 0) continue;
+            acc = fmaf(sh_w[k], to_f32(expert_out[static_cast<size_t>(slot) * D + d]), acc);
         }
         ss = fmaf(acc, acc, ss);
     }
@@ -6075,7 +6079,9 @@ void latent_moe_reduce_rmsnorm_kernel(
     for (int d = tid; d < D; d += 256) {
         float acc = 0.0f;
         for (int k = 0; k < K; ++k) {
-            acc = fmaf(sh_w[k], to_f32(expert_out[static_cast<size_t>(sh_slot[k]) * D + d]), acc);
+            const int32_t slot = sh_slot[k];
+            if (slot < 0) continue;
+            acc = fmaf(sh_w[k], to_f32(expert_out[static_cast<size_t>(slot) * D + d]), acc);
         }
         row_out[d] = from_f32<OutT>(acc * inv * norm_weight[d]);
     }
@@ -6124,8 +6130,10 @@ void latent_moe_reduce_rmsnorm_cluster4_kernel(
 
     float a0 = 0.0f, a1 = 0.0f;
     for (int k = 0; k < K; ++k) {
+        const int32_t slot = sh_slot[k];
+        if (slot < 0) continue;
         const float w = sh_w[k];
-        const ExpOutT* er = expert_out + static_cast<size_t>(sh_slot[k]) * 768 + d0;
+        const ExpOutT* er = expert_out + static_cast<size_t>(slot) * 768 + d0;
         if constexpr (std::is_same_v<ExpOutT, __half>) {
             const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(er));
             a0 = fmaf(w, vf.x, a0);
@@ -7543,28 +7551,248 @@ inline void small_fp16_proj_triple(
     }
 }
 
-// Warp-level Top-K helper for E <= 512, K <= 16 (cached per-lane max: only 1 winning lane rescans per step!)
+// ============================================================================
+// B8-0: Opt-In Mass-Preserving Dynamic Top-P / Min-Rel-W Router Pruning Pod
+//       + CUDA-Graph-Safe Sticky-Router `|U_T|` Accumulator Telemetry Kernel
+// ============================================================================
+struct MoeRouterPrunePod {
+    float   topp      = 1.0f; // (0, 1]; >= 1.0 disables Top-P pruning
+    float   min_rel_w = 0.0f; // [0, 1); <= 0.0 disables relative-weight pruning
+    int32_t min_k     = 0;    // 0 -> auto max(1, K/2) when pruning active; clamped [1, K]
+    int32_t min_t     = 2;    // Minimum T to apply pruning (default 2: keep T=1 plain untouched!)
+
+    __host__ __device__ inline bool active_for(int T, int K) const noexcept {
+        if (T < min_t || K <= 1) return false;
+        if (!(topp < 1.0f) && !(min_rel_w > 0.0f)) return false;
+        return effective_min_k(K) < K;
+    }
+    __host__ __device__ inline int effective_min_k(int K) const noexcept {
+        if (K <= 1) return K;
+        const int mk = (min_k > 0) ? min_k : ((K >= 2) ? (K >> 1) : 1);
+        return (mk < 1) ? 1 : ((mk > K) ? K : mk);
+    }
+};
+
+struct Exl3StickyRouterAccum {
+    uint64_t sample_count;        // Total (forward, layer) invocations recorded
+    uint64_t sum_tokens;          // Total active tokens T_eff recorded
+    uint64_t sum_unique_experts;  // Sum of |U_T|
+    uint64_t sum_active_slots;    // Sum of non-pruned slots (topk_ids[i] >= 0)
+    uint64_t sum_nominal_slots;   // Sum of T_eff * top_k
+    double   sum_jaccard;         // Sum of per-invocation mean consecutive-token Jaccard
+    double   sum_hbm_ratio;       // Sum of |U_T| / min(E, T_eff * top_k)
+};
+
+static __global__ __launch_bounds__(128)
+void exl3_sticky_router_accum_kernel(
+    const int32_t* __restrict__ topk_ids,  // [T, top_k]
+    int32_t T,
+    int32_t top_k,
+    int32_t n_experts,
+    const int32_t* __restrict__ d_active_T, // optional [1] dynamic active token count
+    Exl3StickyRouterAccum* __restrict__ accum
+) {
+    __shared__ uint32_t s_seen[16]; // 512-bit expert presence bitmap (64 B)
+    __shared__ uint32_t s_active_slots;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 16) s_seen[tid] = 0u;
+    if (tid == 0) s_active_slots = 0u;
+    __syncthreads();
+
+    int32_t eff_T = (d_active_T != nullptr) ? __ldg(d_active_T) : T;
+    if (eff_T < 0) eff_T = 0;
+    if (eff_T > T) eff_T = T;
+    if (eff_T <= 0 || top_k <= 0 || n_experts <= 0 || accum == nullptr) return;
+
+    const int64_t total = static_cast<int64_t>(eff_T) * static_cast<int64_t>(top_k);
+    const int32_t e_lim = (n_experts < 512) ? n_experts : 512;
+    uint32_t local_act = 0u;
+    for (int64_t i = tid; i < total; i += 128) {
+        const int32_t e = topk_ids[i];
+        if (e >= 0 && e < e_lim) {
+            ++local_act;
+            atomicOr(&s_seen[e >> 5], 1u << (e & 31));
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) local_act += __shfl_down_sync(0xffffffffu, local_act, o);
+    if ((tid & 31) == 0 && local_act > 0u) atomicAdd(&s_active_slots, local_act);
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t uniq = 0ULL;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) uniq += static_cast<uint64_t>(__popc(s_seen[w]));
+
+        double j_sum = 0.0;
+        if (eff_T > 1) {
+            for (int t = 1; t < eff_T; ++t) {
+                int inter = 0, u_cur = 0, u_prev = 0;
+                const int32_t* cur  = topk_ids + static_cast<int64_t>(t) * top_k;
+                const int32_t* prev = topk_ids + static_cast<int64_t>(t - 1) * top_k;
+                for (int a = 0; a < top_k; ++a) {
+                    const int32_t ea = cur[a];
+                    if (ea < 0 || ea >= e_lim) continue;
+                    bool dup = false;
+                    for (int p = 0; p < a; ++p) if (cur[p] == ea) { dup = true; break; }
+                    if (dup) continue;
+                    ++u_cur;
+                    for (int b = 0; b < top_k; ++b) {
+                        if (prev[b] == ea) { ++inter; break; }
+                    }
+                }
+                for (int b = 0; b < top_k; ++b) {
+                    const int32_t eb = prev[b];
+                    if (eb < 0 || eb >= e_lim) continue;
+                    bool dup = false;
+                    for (int p = 0; p < b; ++p) if (prev[p] == eb) { dup = true; break; }
+                    if (!dup) ++u_prev;
+                }
+                const int uni = u_cur + u_prev - inter;
+                j_sum += (uni > 0) ? (static_cast<double>(inter) / static_cast<double>(uni)) : 0.0;
+            }
+        }
+        const double mean_j = (eff_T > 1) ? (j_sum / static_cast<double>(eff_T - 1)) : 1.0;
+        const int64_t denom = (static_cast<int64_t>(n_experts) < total) ? static_cast<int64_t>(n_experts) : total;
+        const double hbm_r  = (denom > 0) ? (static_cast<double>(uniq) / static_cast<double>(denom)) : 0.0;
+
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sample_count), 1ULL);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_tokens), static_cast<unsigned long long>(eff_T));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_unique_experts), static_cast<unsigned long long>(uniq));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_active_slots), static_cast<unsigned long long>(s_active_slots));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_nominal_slots), static_cast<unsigned long long>(total));
+        atomicAdd(&accum->sum_jaccard, mean_j);
+        atomicAdd(&accum->sum_hbm_ratio, hbm_r);
+    }
+}
+
+inline void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccum* accum, cudaStream_t stream = nullptr
+) {
+    if (accum == nullptr || topk_ids == nullptr || T <= 0 || top_k <= 0 || n_experts <= 0) return;
+    exl3_sticky_router_accum_kernel<<<1, 128, 0, stream>>>(topk_ids, T, top_k, n_experts, d_active_T, accum);
+}
+
+// Warp-0 mass-preserving Top-P + min_rel_w + min_k pruning helper (0 SMEM, fail-closed on NaN/Inf!)
+//   - DS3_SIGMOID_SCORE_BIAS: ranks & computes exclusive cumulative mass strictly by UNBIASED sc = sigmoid(logit)
+//     (tie-break by lower lane m < lane), NOT biased sel, and renormalizes kept weights to routed_scale!
+//   - SOFTMAX_TOPK: uses strictly descending lane order 0..K-1 with warp prefix-sum.
 template <RouterMode MODE>
+__device__ __forceinline__ void router_warp_prune_and_renorm(
+    int32_t& my_e,
+    float&   my_w,
+    float    my_s,
+    float    w_sum,
+    int      K,
+    float    routed_scale,
+    int      lane,
+    MoeRouterPrunePod prune,
+    bool     had_nonfinite
+) {
+    const float w_u = (lane < K) ? my_s : 0.0f;
+    // Broadcast w_sum from lane 0 so lanes 16..31 (which only reduced half-warp 16..31!) see the exact same w_sum!
+    const float w_sum_all = __shfl_sync(0xffffffffu, w_sum, 0);
+    const bool lane_bad = (lane < K) && (!isfinite(w_u) || w_u < 0.0f);
+    const bool any_bad  = (__any_sync(0xffffffffu, had_nonfinite || lane_bad) != 0) ||
+                          !isfinite(w_sum_all) || (w_sum_all <= 1e-12f);
+    if (any_bad) {
+        const float safe_u = (lane < K && isfinite(w_u) && w_u >= 0.0f) ? w_u : 0.0f;
+        float safe_sum = safe_u;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) safe_sum += __shfl_xor_sync(0xffffffffu, safe_sum, o);
+        my_w = (lane < K) ? ((safe_u / (safe_sum + 1e-20f)) * routed_scale) : 0.0f;
+        return;
+    }
+
+    const int eff_min_k = prune.effective_min_k(K);
+    const float w_j = (lane < K) ? (w_u / w_sum_all) : 0.0f;
+
+    bool keep = false;
+    if constexpr (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
+        int sc_rank = 0;
+        float cum_prev_sc = 0.0f;
+        float w_max = 0.0f;
+        for (int m = 0; m < K; ++m) {
+            const float wm = __shfl_sync(0xffffffffu, w_j, m);
+            w_max = fmaxf(w_max, wm);
+            if (wm > w_j || (wm == w_j && m < lane)) {
+                ++sc_rank;
+                cum_prev_sc += wm;
+            }
+        }
+        if (lane < K) {
+            const bool keep_topp = !(prune.topp < 1.0f) || (cum_prev_sc < prune.topp);
+            const bool keep_rel  = !(prune.min_rel_w > 0.0f) || (w_j >= prune.min_rel_w * w_max);
+            keep = (sc_rank < eff_min_k) || (keep_topp && keep_rel);
+        }
+    } else {
+        const float w_max = __shfl_sync(0xffffffffu, w_j, 0);
+        float cum_j = w_j;
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const float up = __shfl_up_sync(0xffffffffu, cum_j, o);
+            if (lane >= o) cum_j += up;
+        }
+        const float cum_prev_j = (lane > 0) ? (cum_j - w_j) : 0.0f;
+        if (lane < K) {
+            const bool keep_topp = !(prune.topp < 1.0f) || (cum_prev_j < prune.topp);
+            const bool keep_rel  = !(prune.min_rel_w > 0.0f) || (w_j >= prune.min_rel_w * w_max);
+            keep = (lane < eff_min_k) || (keep_topp && keep_rel);
+        }
+    }
+
+    const float kept_u = keep ? w_u : 0.0f;
+    float s_keep = kept_u;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s_keep += __shfl_xor_sync(0xffffffffu, s_keep, o);
+
+    if (!isfinite(s_keep) || s_keep <= 1e-12f) {
+        my_w = (lane < K) ? ((w_u / (w_sum_all + 1e-20f)) * routed_scale) : 0.0f;
+        return;
+    }
+    if (lane < K) {
+        if (keep) {
+            my_w = (w_u / (s_keep + 1e-20f)) * routed_scale;
+        } else {
+            my_e = -1;
+            my_w = 0.0f;
+        }
+    }
+}
+
+// Warp-level Top-K helper for E <= 512, K <= 16 (cached per-lane max: only 1 winning lane rescans per step!)
+template <RouterMode MODE, bool PRUNE_EN = false>
 __device__ __forceinline__ void router_warp_select_topk_e512(
     const float* __restrict__ lrow,          // [E] FP32
     const float* __restrict__ router_biases, // optional [E] FP32 (DS3 score bias)
     int E, int K, float routed_scale,
     int lane,
     int32_t& out_my_e,                       // valid for lane < K
-    float& out_my_w                          // valid for lane < K
+    float& out_my_w,                         // valid for lane < K
+    MoeRouterPrunePod prune = {},
+    bool do_prune = false
 ) {
     float sel[16];
     float mx = -1e30f;
+    bool local_nf = false;
 
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int e = lane + r * 32;
         float lv = (e < E) ? lrow[e] : -1e30f;
-        if (!isfinite(lv)) lv = -1e30f;
+        if (e < E && !isfinite(lv)) {
+            if constexpr (PRUNE_EN) local_nf = true;
+            lv = -1e30f;
+        }
         if constexpr (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
             if (e < E) {
                 const float sc = sigmoid_f32(lv);
-                const float b  = (router_biases != nullptr) ? router_biases[e] : 0.0f;
+                float b = (router_biases != nullptr) ? router_biases[e] : 0.0f;
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(b)) { local_nf = true; b = 0.0f; }
+                }
                 sel[r] = sc + b;
             } else {
                 sel[r] = -1e30f;
@@ -7633,7 +7861,8 @@ __device__ __forceinline__ void router_warp_select_topk_e512(
     float w_unnorm = 0.0f;
     if (lane < K) {
         if constexpr (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            w_unnorm = sigmoid_f32(lrow[my_e]);
+            const float raw_l = lrow[my_e];
+            w_unnorm = isfinite(raw_l) ? sigmoid_f32(raw_l) : 0.0f;
         } else {
             w_unnorm = my_w;
         }
@@ -7644,6 +7873,13 @@ __device__ __forceinline__ void router_warp_select_topk_e512(
 
     out_my_e = my_e;
     out_my_w = (lane < K) ? ((w_unnorm / (w_sum + 1e-20f)) * routed_scale) : 0.0f;
+    if constexpr (PRUNE_EN) {
+        if (do_prune) {
+            const bool had_nf = (__any_sync(0xffffffffu, local_nf) != 0);
+            router_warp_prune_and_renorm<MODE>(
+                out_my_e, out_my_w, w_unnorm, w_sum, K, routed_scale, lane, prune, had_nf);
+        }
+    }
 }
 
 // Warp-32 descending bitonic sort on (val, idx, score) with exact lowest-index tie-breaking (15 shuffles, 0 barriers!)
@@ -7669,12 +7905,16 @@ __device__ __forceinline__ void router_warp32_bitonic_desc(
 }
 
 // Single-warp 16-way merge of 16 pre-sorted descending lists (length K <= 16) -> exact Top-K + normalized weights!
+template <RouterMode MODE = RouterMode::SOFTMAX_TOPK, bool PRUNE_EN = false>
 __device__ __forceinline__ void router_warp16_merge_topk(
     const float sh_v[16][16],
     const int32_t sh_e[16][16],
     const float sh_s[16][16],
     int E, int K, float routed_scale, int lane,
-    int32_t& out_e, float& out_w
+    int32_t& out_e, float& out_w,
+    MoeRouterPrunePod prune = {},
+    bool do_prune = false,
+    bool had_nonfinite = false
 ) {
     int cur = 0;
     float   cv = (lane < 16) ? sh_v[lane][0] : -1e31f;
@@ -7723,11 +7963,17 @@ __device__ __forceinline__ void router_warp16_merge_topk(
 
     out_e = my_e;
     out_w = (lane < K) ? ((w_u / (w_sum + 1e-20f)) * routed_scale) : 0.0f;
+    if constexpr (PRUNE_EN) {
+        if (do_prune) {
+            router_warp_prune_and_renorm<MODE>(
+                out_e, out_w, my_s, w_sum, K, routed_scale, lane, prune, had_nonfinite);
+        }
+    }
 }
 
 // Stage B (Decode T == 1): 1-Barrier 512-thread Warp-Bitonic + 16-Way Merge Top-K + Register Rank-Sort CSR + PDL!
 // Cuts CTA barriers from 20 -> 1 (zero iterative warp-0 sync loop!) with 100% bit-exact tie-breaking.
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __global__ __launch_bounds__(512)
 void nemochonk_router_topk_csr_t1_kernel(
     const float* __restrict__ logits,        // [1, E] FP32
@@ -7740,15 +7986,16 @@ void nemochonk_router_topk_csr_t1_kernel(
     int32_t* __restrict__ tok_ids,           // [K]
     float* __restrict__ tok_weights,         // [K]
     int32_t* __restrict__ tok_slot_map,      // [K]
-    int E, int K, float routed_scale
+    int E, int K, float routed_scale,
+    MoeRouterPrunePod prune = {}
 ) {
     const int tid  = static_cast<int>(threadIdx.x); // 0..511 (1 thread per expert!)
     const int warp = tid >> 5;                      // 0..15
     const int lane = tid & 31;                      // 0..31
 
     // Preload read-only router_biases BEFORE pdl_wait()!
-    const float bias_v = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && tid < E)
-                             ? router_biases[tid] : 0.0f;
+    float bias_v = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && tid < E)
+                       ? router_biases[tid] : 0.0f;
     nemo_pdl_wait();
 
     __shared__ float   sh_v[16][16];
@@ -7756,8 +8003,15 @@ void nemochonk_router_topk_csr_t1_kernel(
     __shared__ float   sh_s[16][16];
     __shared__ float   sh_wv[16];
 
+    bool local_nf = false;
     float lv = (tid < E) ? logits[tid] : -1e30f;
-    if (!isfinite(lv)) lv = -1e30f;
+    if (tid < E && !isfinite(lv)) {
+        if constexpr (PRUNE_EN) local_nf = true;
+        lv = -1e30f;
+    }
+    if constexpr (PRUNE_EN && MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
+        if (tid < E && !isfinite(bias_v)) { local_nf = true; bias_v = 0.0f; }
+    }
     float my_sel   = -1e30f;
     float my_score = 0.0f;
 
@@ -7804,31 +8058,69 @@ void nemochonk_router_topk_csr_t1_kernel(
         sh_e[warp][lane] = my_idx;
         sh_s[warp][lane] = my_score;
     }
+    if constexpr (PRUNE_EN) {
+        const bool w_nf = (__any_sync(0xffffffffu, local_nf) != 0);
+        if (lane == 0) sh_wv[warp] = w_nf ? 1.0f : 0.0f;
+    }
     __syncthreads();
 
     // Warp 0: 16-way merge + normalize + register rank-sort CSR (0 extra barriers!)
     if (warp == 0) {
+        bool had_nf = false;
+        if constexpr (PRUNE_EN) {
+            had_nf = (__any_sync(0xffffffffu, (lane < 16) && (sh_wv[lane] != 0.0f)) != 0);
+        }
         int32_t my_e = 0;
         float   my_w = 0.0f;
-        router_warp16_merge_topk(sh_v, sh_e, sh_s, E, K, routed_scale, lane, my_e, my_w);
+        router_warp16_merge_topk<MODE, PRUNE_EN>(
+            sh_v, sh_e, sh_s, E, K, routed_scale, lane, my_e, my_w,
+            prune, prune.active_for(1, K), had_nf);
 
-        int32_t rank = 0;
-        for (int j = 0; j < K; ++j) {
-            const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
-            if (ej < my_e || (ej == my_e && j < lane)) ++rank;
-        }
-        if (lane < K) {
-            if (raw_exp != nullptr) raw_exp[lane] = my_e;
-            if (raw_w   != nullptr) raw_w[lane]   = my_w;
-            active_exp[rank]   = my_e;
-            tok_offsets[rank]  = rank;
-            tok_ids[rank]      = 0;
-            tok_weights[rank]  = my_w;
-            tok_slot_map[lane] = rank;
-        }
-        if (lane == 0) {
-            *d_U_active    = K;
-            tok_offsets[K] = K;
+        if constexpr (PRUNE_EN) {
+            const bool valid_lane = (lane < K) && (my_e >= 0);
+            const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid_lane);
+            const int32_t k_keep = __popc(valid_mask);
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (valid_lane && ej >= 0 && (ej < my_e || (ej == my_e && j < lane))) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                if (valid_lane) {
+                    active_exp[rank]   = my_e;
+                    tok_offsets[rank]  = rank;
+                    tok_ids[rank]      = 0;
+                    tok_weights[rank]  = my_w;
+                    tok_slot_map[lane] = rank;
+                } else {
+                    tok_slot_map[lane] = -1;
+                }
+            }
+            if (lane == 0) {
+                *d_U_active         = k_keep;
+                tok_offsets[k_keep] = k_keep;
+            }
+        } else {
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (ej < my_e || (ej == my_e && j < lane)) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = my_w;
+                tok_slot_map[lane] = rank;
+            }
+            if (lane == 0) {
+                *d_U_active    = K;
+                tok_offsets[K] = K;
+            }
         }
     }
     nemo_pdl_trigger();
@@ -7838,7 +8130,7 @@ void nemochonk_router_topk_csr_t1_kernel(
 // - `CLUSTER_SZ == 4` (`T = 2..4`):  1 token/CTA (512 threads/token = 1 thread/expert, 1 CTA barrier!)
 // - `CLUSTER_SZ == 8` (`T = 5..16`): 2 tokens/CTA (256 threads/token = 8 warps x 2 experts, 1 CTA barrier!)
 // CTA 0 gathers all `T * K <= 160` (e, w) via DSMEM in 1 cluster.sync() and builds deterministic CSR with PDL!
-template <RouterMode MODE, int CLUSTER_SZ>
+template <RouterMode MODE, int CLUSTER_SZ, bool PRUNE_EN = false>
 __global__ __cluster_dims__(CLUSTER_SZ, 1, 1) __launch_bounds__(512)
 void nemochonk_router_topk_csr_cluster_kernel(
     const float* __restrict__ logits,        // [T, E] FP32
@@ -7851,7 +8143,9 @@ void nemochonk_router_topk_csr_cluster_kernel(
     int32_t* __restrict__ tok_ids,           // [T * K]
     float* __restrict__ tok_weights,         // [T * K]
     int32_t* __restrict__ tok_slot_map,      // [T * K]
-    int T, int E, int K, float routed_scale
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr,
+    MoeRouterPrunePod prune = {}
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(CLUSTER_SZ == 4 || CLUSTER_SZ == 8, "Supported router cluster sizes: 4 (T<=4) or 8 (T<=16)");
@@ -7877,14 +8171,23 @@ void nemochonk_router_topk_csr_cluster_kernel(
     __shared__ int32_t sh_warp_s[16];
 
     if constexpr (CLUSTER_SZ == 4) {
-        const float bias_v = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && tid < E)
-                                 ? router_biases[tid] : 0.0f;
+        float bias_v = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && tid < E)
+                           ? router_biases[tid] : 0.0f;
         nemo_pdl_wait();
 
-        if (rank < T) {
+        const int eff_T = (d_active_T != nullptr) ? min(T, max(1, __ldg(d_active_T))) : T;
+
+        if (rank < eff_T) {
+            bool local_nf = false;
             const float* lrow = logits + static_cast<size_t>(rank) * E;
             float lv = (tid < E) ? lrow[tid] : -1e30f;
-            if (!isfinite(lv)) lv = -1e30f;
+            if (tid < E && !isfinite(lv)) {
+                if constexpr (PRUNE_EN) local_nf = true;
+                lv = -1e30f;
+            }
+            if constexpr (PRUNE_EN && MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
+                if (tid < E && !isfinite(bias_v)) { local_nf = true; bias_v = 0.0f; }
+            }
             float my_sel   = -1e30f;
             float my_score = 0.0f;
             if constexpr (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
@@ -7929,12 +8232,22 @@ void nemochonk_router_topk_csr_cluster_kernel(
                 sh_e[0][warp][lane] = my_idx;
                 sh_s[0][warp][lane] = my_score;
             }
+            if constexpr (PRUNE_EN) {
+                const bool w_nf = (__any_sync(0xffffffffu, local_nf) != 0);
+                if (lane == 0) sh_sm[0][warp] = w_nf ? 1.0f : 0.0f;
+            }
         }
         __syncthreads();
-        if (rank < T && warp == 0) {
+        if (rank < eff_T && warp == 0) {
+            bool had_nf = false;
+            if constexpr (PRUNE_EN) {
+                had_nf = (__any_sync(0xffffffffu, (lane < 16) && (sh_sm[0][lane] != 0.0f)) != 0);
+            }
             int32_t my_e = 0;
             float   my_w = 0.0f;
-            router_warp16_merge_topk(sh_v[0], sh_e[0], sh_s[0], E, K, routed_scale, lane, my_e, my_w);
+            router_warp16_merge_topk<MODE, PRUNE_EN>(
+                sh_v[0], sh_e[0], sh_s[0], E, K, routed_scale, lane, my_e, my_w,
+                prune, prune.active_for(eff_T, K), had_nf);
             if (lane < K) {
                 sh_out_e[0][lane] = my_e;
                 sh_out_w[0][lane] = my_w;
@@ -7942,6 +8255,12 @@ void nemochonk_router_topk_csr_cluster_kernel(
                 if (raw_exp != nullptr) raw_exp[idx] = my_e;
                 if (raw_w   != nullptr) raw_w[idx]   = my_w;
             }
+        } else if (rank < T && warp == 0 && lane < K) {
+            sh_out_e[0][lane] = -1;
+            sh_out_w[0][lane] = 0.0f;
+            const int idx = rank * K + lane;
+            if (raw_exp != nullptr) raw_exp[idx] = -1;
+            if (raw_w   != nullptr) raw_w[idx]   = 0.0f;
         }
     } else {
         // CLUSTER_SZ == 8: 2 tokens/CTA, 8 warps (256 threads)/token, 2 experts/thread!
@@ -7951,18 +8270,25 @@ void nemochonk_router_topk_csr_cluster_kernel(
         const int e1      = e0 + 256;          // 256..511
         const int t       = rank * 2 + tok_loc;
 
-        const float b0 = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && e0 < E)
-                             ? router_biases[e0] : 0.0f;
-        const float b1 = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && e1 < E)
-                             ? router_biases[e1] : 0.0f;
+        float b0 = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && e0 < E)
+                       ? router_biases[e0] : 0.0f;
+        float b1 = (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS && router_biases != nullptr && e1 < E)
+                       ? router_biases[e1] : 0.0f;
         nemo_pdl_wait();
 
-        if (t < T) {
+        const int eff_T = (d_active_T != nullptr) ? min(T, max(1, __ldg(d_active_T))) : T;
+
+        if (t < eff_T) {
+            bool local_nf = false;
             const float* lrow = logits + static_cast<size_t>(t) * E;
             float lv0 = (e0 < E) ? lrow[e0] : -1e30f;
             float lv1 = (e1 < E) ? lrow[e1] : -1e30f;
-            if (!isfinite(lv0)) lv0 = -1e30f;
-            if (!isfinite(lv1)) lv1 = -1e30f;
+            if (e0 < E && !isfinite(lv0)) { if constexpr (PRUNE_EN) local_nf = true; lv0 = -1e30f; }
+            if (e1 < E && !isfinite(lv1)) { if constexpr (PRUNE_EN) local_nf = true; lv1 = -1e30f; }
+            if constexpr (PRUNE_EN && MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
+                if (e0 < E && !isfinite(b0)) { local_nf = true; b0 = 0.0f; }
+                if (e1 < E && !isfinite(b1)) { local_nf = true; b1 = 0.0f; }
+            }
 
             float sel0 = -1e30f, sc0 = 0.0f;
             float sel1 = -1e30f, sc1 = 0.0f;
@@ -8014,18 +8340,28 @@ void nemochonk_router_topk_csr_cluster_kernel(
                 sh_e[tok_loc][w_loc * 2 + 1][lane] = idx1;
                 sh_s[tok_loc][w_loc * 2 + 1][lane] = sc1;
             }
+            if constexpr (PRUNE_EN) {
+                const bool w_nf = (__any_sync(0xffffffffu, local_nf) != 0);
+                if (lane == 0) sh_sm[tok_loc][w_loc] = w_nf ? 1.0f : 0.0f;
+            }
         } else if constexpr (MODE == RouterMode::SOFTMAX_TOPK) {
-            // Keep CTA barriers aligned when rank*2+1 >= T in SOFTMAX_TOPK mode!
+            // Keep CTA barriers aligned when rank*2+1 >= eff_T in SOFTMAX_TOPK mode!
             __syncthreads();
             __syncthreads();
             __syncthreads();
             __syncthreads();
         }
         __syncthreads();
-        if (t < T && w_loc == 0) {
+        if (t < eff_T && w_loc == 0) {
+            bool had_nf = false;
+            if constexpr (PRUNE_EN) {
+                had_nf = (__any_sync(0xffffffffu, (lane < 8) && (sh_sm[tok_loc][lane] != 0.0f)) != 0);
+            }
             int32_t my_e = 0;
             float   my_w = 0.0f;
-            router_warp16_merge_topk(sh_v[tok_loc], sh_e[tok_loc], sh_s[tok_loc], E, K, routed_scale, lane, my_e, my_w);
+            router_warp16_merge_topk<MODE, PRUNE_EN>(
+                sh_v[tok_loc], sh_e[tok_loc], sh_s[tok_loc], E, K, routed_scale, lane, my_e, my_w,
+                prune, prune.active_for(eff_T, K), had_nf);
             if (lane < K) {
                 sh_out_e[tok_loc][lane] = my_e;
                 sh_out_w[tok_loc][lane] = my_w;
@@ -8033,6 +8369,12 @@ void nemochonk_router_topk_csr_cluster_kernel(
                 if (raw_exp != nullptr) raw_exp[idx] = my_e;
                 if (raw_w   != nullptr) raw_w[idx]   = my_w;
             }
+        } else if (t < T && w_loc == 0 && lane < K) {
+            sh_out_e[tok_loc][lane] = -1;
+            sh_out_w[tok_loc][lane] = 0.0f;
+            const int idx = t * K + lane;
+            if (raw_exp != nullptr) raw_exp[idx] = -1;
+            if (raw_w   != nullptr) raw_w[idx]   = 0.0f;
         }
     }
 
@@ -8053,7 +8395,7 @@ void nemochonk_router_topk_csr_cluster_kernel(
             const float   w = cluster.map_shared_rank(&sh_out_w[0][0], src_rank)[loc_t * 16 + k];
             sh_raw_e[tid] = e;
             sh_raw_w[tid] = w;
-            atomicAdd(&sh_cnt[e], 1);
+            if (e >= 0 && e < E) atomicAdd(&sh_cnt[e], 1);
         }
         __syncthreads();
 
@@ -8108,14 +8450,18 @@ void nemochonk_router_topk_csr_cluster_kernel(
 
         if (tid < total) {
             const int ej = sh_raw_e[tid];
-            int rank_i = 0;
-            if (sh_cnt[ej] > 1) {
-                for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+            if (ej < 0 || ej >= E) {
+                tok_slot_map[tid] = -1;
+            } else {
+                int rank_i = 0;
+                if (sh_cnt[ej] > 1) {
+                    for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+                }
+                const int dst = sh_cur[ej] + rank_i;
+                tok_ids[dst]      = tid / K;
+                tok_weights[dst]  = sh_raw_w[tid];
+                tok_slot_map[tid] = dst;
             }
-            const int dst = sh_cur[ej] + rank_i;
-            tok_ids[dst]      = tid / K;
-            tok_weights[dst]  = sh_raw_w[tid];
-            tok_slot_map[tid] = dst;
         }
     }
     nemo_pdl_trigger();
@@ -8124,7 +8470,7 @@ void nemochonk_router_topk_csr_cluster_kernel(
 }
 
 // Stage B (Decode T = 2..16): Single 512-thread CTA (16 warps) performs Top-K + Fast SMEM-Histogram CSR!
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __global__ __launch_bounds__(512)
 void nemochonk_router_topk_csr_decode_kernel(
     const float* __restrict__ logits,        // [T, E] FP32
@@ -8137,7 +8483,9 @@ void nemochonk_router_topk_csr_decode_kernel(
     int32_t* __restrict__ tok_ids,           // [T * K]
     float* __restrict__ tok_weights,         // [T * K]
     int32_t* __restrict__ tok_slot_map,      // [T * K]
-    int T, int E, int K, float routed_scale
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr,
+    MoeRouterPrunePod prune = {}
 ) {
     const int tid  = static_cast<int>(threadIdx.x); // 0..511
     const int warp = tid >> 5;                      // 0..15
@@ -8150,12 +8498,15 @@ void nemochonk_router_topk_csr_decode_kernel(
     __shared__ int32_t sh_warp_u[16];
     __shared__ int32_t sh_warp_s[16];
 
+    const int eff_T = (d_active_T != nullptr) ? min(T, max(1, __ldg(d_active_T))) : T;
+
     sh_cnt[tid] = 0;
-    if (warp < T) {
+    if (warp < eff_T) {
         int32_t my_e = 0;
         float   my_w = 0.0f;
-        router_warp_select_topk_e512<MODE>(
-            logits + static_cast<size_t>(warp) * E, router_biases, E, K, routed_scale, lane, my_e, my_w);
+        router_warp_select_topk_e512<MODE, PRUNE_EN>(
+            logits + static_cast<size_t>(warp) * E, router_biases, E, K, routed_scale, lane, my_e, my_w,
+            prune, prune.active_for(eff_T, K));
         if (lane < K) {
             const int idx = warp * K + lane;
             sh_raw_e[idx] = my_e;
@@ -8163,13 +8514,20 @@ void nemochonk_router_topk_csr_decode_kernel(
             if (raw_exp != nullptr) raw_exp[idx] = my_e;
             if (raw_w   != nullptr) raw_w[idx]   = my_w;
         }
+    } else if (warp < T && lane < K) {
+        const int idx = warp * K + lane;
+        sh_raw_e[idx] = -1;
+        sh_raw_w[idx] = 0.0f;
+        if (raw_exp != nullptr) raw_exp[idx] = -1;
+        if (raw_w   != nullptr) raw_w[idx]   = 0.0f;
     }
     __syncthreads();
 
     // O(1) per-slot SMEM histogram instead of O(T*K) linear scan per expert!
     const int total = T * K;
     if (tid < total) {
-        atomicAdd(&sh_cnt[sh_raw_e[tid]], 1);
+        const int32_t e = sh_raw_e[tid];
+        if (e >= 0 && e < E) atomicAdd(&sh_cnt[e], 1);
     }
     __syncthreads();
 
@@ -8225,21 +8583,25 @@ void nemochonk_router_topk_csr_decode_kernel(
     // Deterministic parallel rank scatter (O(1) fast path when sh_cnt[ej] == 1!)
     if (tid < total) {
         const int ej = sh_raw_e[tid];
-        int rank = 0;
-        if (sh_cnt[ej] > 1) {
-            for (int j = 0; j < tid; ++j) rank += (sh_raw_e[j] == ej);
+        if (ej < 0 || ej >= E) {
+            tok_slot_map[tid] = -1;
+        } else {
+            int rank = 0;
+            if (sh_cnt[ej] > 1) {
+                for (int j = 0; j < tid; ++j) rank += (sh_raw_e[j] == ej);
+            }
+            const int dst = sh_cur[ej] + rank;
+            tok_ids[dst]      = tid / K;
+            tok_weights[dst]  = sh_raw_w[tid];
+            tok_slot_map[tid] = dst;
         }
-        const int dst = sh_cur[ej] + rank;
-        tok_ids[dst]      = tid / K;
-        tok_weights[dst]  = sh_raw_w[tid];
-        tok_slot_map[tid] = dst;
     }
 }
 
 // Stage B (Prefill T > 16): Zero-sync, zero-cudaMemsetAsync 3-kernel Top-K + SMEM-Histogram CSR + PDL!
 // `expert_counts` may be nullptr (default Wave N5 path: eliminates 28x cudaMemsetAsync & 20K global atomics/layer;
 // `nemochonk_router_csr_hist_scan_kernel` builds the 512-bin histogram in SMEM directly from L2-hot `raw_exp`!).
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __global__ __launch_bounds__(256)
 void nemochonk_router_topk_prefill_kernel(
     const float* __restrict__ logits,        // [T, E] FP32
@@ -8247,7 +8609,9 @@ void nemochonk_router_topk_prefill_kernel(
     int32_t* __restrict__ raw_exp,           // [T * K]
     float* __restrict__ raw_w,               // [T * K]
     int32_t* __restrict__ expert_counts,     // optional [E] (nullptr -> SMEM histogram in csr_hist_scan!)
-    int T, int E, int K, float routed_scale
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr, // optional [1] GPU active token count (tree verify T > 16)
+    MoeRouterPrunePod prune = {}
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -8258,16 +8622,33 @@ void nemochonk_router_topk_prefill_kernel(
         return;
     }
 
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) {
+        if (lane < K) {
+            const int idx = t * K + lane;
+            raw_exp[idx] = -1;
+            raw_w[idx]   = 0.0f;
+        }
+        nemo_pdl_trigger();
+        return;
+    }
+
     int32_t my_e = 0;
     float   my_w = 0.0f;
-    router_warp_select_topk_e512<MODE>(
-        logits + static_cast<size_t>(t) * E, router_biases, E, K, routed_scale, lane, my_e, my_w);
+    router_warp_select_topk_e512<MODE, PRUNE_EN>(
+        logits + static_cast<size_t>(t) * E, router_biases, E, K, routed_scale, lane, my_e, my_w,
+        prune, prune.active_for(eff_T, K));
 
     if (lane < K) {
         const int idx = t * K + lane;
         raw_exp[idx] = my_e;
         raw_w[idx]   = my_w;
-        if (expert_counts != nullptr) {
+        if (expert_counts != nullptr && my_e >= 0 && my_e < E) {
             atomicAdd(&expert_counts[my_e], 1);
         }
     }
@@ -8301,13 +8682,14 @@ void nemochonk_router_csr_hist_scan_kernel(
     const int n4 = aligned16 ? (total >> 2) : 0;
     for (int i4 = tid; i4 < n4; i4 += 512) {
         const int4 v = *reinterpret_cast<const int4*>(raw_exp + i4 * 4);
-        atomicAdd(&sh_cnt[v.x], 1);
-        atomicAdd(&sh_cnt[v.y], 1);
-        atomicAdd(&sh_cnt[v.z], 1);
-        atomicAdd(&sh_cnt[v.w], 1);
+        if (v.x >= 0 && v.x < E) atomicAdd(&sh_cnt[v.x], 1);
+        if (v.y >= 0 && v.y < E) atomicAdd(&sh_cnt[v.y], 1);
+        if (v.z >= 0 && v.z < E) atomicAdd(&sh_cnt[v.z], 1);
+        if (v.w >= 0 && v.w < E) atomicAdd(&sh_cnt[v.w], 1);
     }
     for (int i = (n4 << 2) + tid; i < total; i += 512) {
-        atomicAdd(&sh_cnt[raw_exp[i]], 1);
+        const int32_t e = raw_exp[i];
+        if (e >= 0 && e < E) atomicAdd(&sh_cnt[e], 1);
     }
     __syncthreads();
 
@@ -8443,10 +8825,14 @@ void nemochonk_router_csr_scatter_kernel(
         return;
     }
     const int e   = raw_exp[idx];
-    const int dst = atomicAdd(&expert_cursor[e], 1);
-    tok_ids[dst]      = idx / K;
-    tok_weights[dst]  = raw_w[idx];
-    tok_slot_map[idx] = dst;
+    if (e < 0) {
+        tok_slot_map[idx] = -1;
+    } else {
+        const int dst = atomicAdd(&expert_cursor[e], 1);
+        tok_ids[dst]      = idx / K;
+        tok_weights[dst]  = raw_w[idx];
+        tok_slot_map[idx] = dst;
+    }
     nemo_pdl_trigger();
 }
 
@@ -8481,7 +8867,7 @@ __device__ __forceinline__ void nano_router_warp_argmax_f32(float& v, int32_t& i
     }
 }
 
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __device__ __forceinline__ void nano_router_128t_select_tok_topk(
     const float* __restrict__ lrow,
     const float* __restrict__ router_biases,
@@ -8491,13 +8877,16 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
     float   sh_s[4][16],
     float   sh_tmp[4],
     int32_t& out_my_e,
-    float&   out_my_w
+    float&   out_my_w,
+    MoeRouterPrunePod prune = {},
+    bool do_prune = false
 ) {
     const int tid  = static_cast<int>(threadIdx.x); // 0..127 (4 warps)
     const int warp = tid >> 5;                      // 0..3
     const int lane = tid & 31;                      // 0..31
     const int e0   = tid * 4;
 
+    bool local_nf = false;
     float bv_bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool bias_aligned = (router_biases != nullptr) && ((reinterpret_cast<uintptr_t>(router_biases) & 15u) == 0u);
     if constexpr (MODE == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
@@ -8509,6 +8898,12 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (e0 + i < E) bv_bias[i] = __ldg(router_biases + e0 + i);
+                }
+            }
+            if constexpr (PRUNE_EN) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (e0 + i < E && !isfinite(bv_bias[i])) { local_nf = true; bv_bias[i] = 0.0f; }
                 }
             }
         }
@@ -8525,6 +8920,9 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
     const bool lrow_aligned = ((reinterpret_cast<uintptr_t>(lrow) & 15u) == 0u);
     if (lrow_aligned && e0 + 4 <= E) {
         const float4 fv = __ldg(reinterpret_cast<const float4*>(lrow + e0));
+        if constexpr (PRUNE_EN) {
+            if (!isfinite(fv.x) || !isfinite(fv.y) || !isfinite(fv.z) || !isfinite(fv.w)) local_nf = true;
+        }
         lv[0] = isfinite(fv.x) ? fv.x : -1e30f; le[0] = e0 + 0;
         lv[1] = isfinite(fv.y) ? fv.y : -1e30f; le[1] = e0 + 1;
         lv[2] = isfinite(fv.z) ? fv.z : -1e30f; le[2] = e0 + 2;
@@ -8534,6 +8932,9 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
         for (int i = 0; i < 4; ++i) {
             if (e0 + i < E) {
                 const float v = __ldg(lrow + e0 + i);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(v)) local_nf = true;
+                }
                 lv[i] = isfinite(v) ? v : -1e30f;
                 le[i] = e0 + i;
             }
@@ -8610,6 +9011,10 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
             }
         }
     }
+    if constexpr (PRUNE_EN) {
+        const bool w_nf = (__any_sync(0xffffffffu, local_nf) != 0);
+        if (lane == 0) sh_tmp[warp] = w_nf ? 1.0f : 0.0f;
+    }
     __syncthreads();
 
     // Warp 0: exact 4-way merge (only 2 shuffles/step!) + exact normalized weight match with `router_warp16_merge_topk`
@@ -8670,10 +9075,17 @@ __device__ __forceinline__ void nano_router_128t_select_tok_topk(
 
         out_my_e = my_e;
         out_my_w = (lane < K) ? ((w_u / (w_sum + 1e-20f)) * routed_scale) : 0.0f;
+        if constexpr (PRUNE_EN) {
+            if (do_prune) {
+                const bool had_nf = ((sh_tmp[0] + sh_tmp[1] + sh_tmp[2] + sh_tmp[3]) > 0.0f);
+                router_warp_prune_and_renorm<MODE>(
+                    out_my_e, out_my_w, my_s, w_sum, K, routed_scale, lane, prune, had_nf);
+            }
+        }
     }
 }
 
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __global__ __launch_bounds__(128, 4)
 void nano_router_topk_csr_t1_128t_kernel(
     const float* __restrict__ logits,        // [1, E] FP32
@@ -8686,7 +9098,8 @@ void nano_router_topk_csr_t1_128t_kernel(
     int32_t* __restrict__ tok_ids,           // [K]
     float* __restrict__ tok_weights,         // [K]
     int32_t* __restrict__ tok_slot_map,      // [K]
-    int E, int K, float routed_scale
+    int E, int K, float routed_scale,
+    MoeRouterPrunePod prune = {}
 ) {
     __shared__ float   sh_v[4][16];
     __shared__ int32_t sh_e[4][16];
@@ -8695,30 +9108,59 @@ void nano_router_topk_csr_t1_128t_kernel(
 
     int32_t my_e = 0;
     float   my_w = 0.0f;
-    nano_router_128t_select_tok_topk<MODE>(
-        logits, router_biases, E, K, routed_scale, sh_v, sh_e, sh_s, sh_tmp, my_e, my_w);
+    nano_router_128t_select_tok_topk<MODE, PRUNE_EN>(
+        logits, router_biases, E, K, routed_scale, sh_v, sh_e, sh_s, sh_tmp, my_e, my_w,
+        prune, prune.active_for(1, K));
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     if (warp == 0) {
-        int32_t rank = 0;
-        for (int j = 0; j < K; ++j) {
-            const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
-            if (ej < my_e || (ej == my_e && j < lane)) ++rank;
-        }
-        if (lane < K) {
-            if (raw_exp != nullptr) raw_exp[lane] = my_e;
-            if (raw_w   != nullptr) raw_w[lane]   = my_w;
-            active_exp[rank]   = my_e;
-            tok_offsets[rank]  = rank;
-            tok_ids[rank]      = 0;
-            tok_weights[rank]  = my_w;
-            tok_slot_map[lane] = rank;
-        }
-        if (lane == 0) {
-            *d_U_active    = K;
-            tok_offsets[K] = K;
+        if constexpr (PRUNE_EN) {
+            const bool valid_lane = (lane < K) && (my_e >= 0);
+            const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid_lane);
+            const int32_t k_keep = __popc(valid_mask);
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (valid_lane && ej >= 0 && (ej < my_e || (ej == my_e && j < lane))) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                if (valid_lane) {
+                    active_exp[rank]   = my_e;
+                    tok_offsets[rank]  = rank;
+                    tok_ids[rank]      = 0;
+                    tok_weights[rank]  = my_w;
+                    tok_slot_map[lane] = rank;
+                } else {
+                    tok_slot_map[lane] = -1;
+                }
+            }
+            if (lane == 0) {
+                *d_U_active         = k_keep;
+                tok_offsets[k_keep] = k_keep;
+            }
+        } else {
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (ej < my_e || (ej == my_e && j < lane)) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = my_w;
+                tok_slot_map[lane] = rank;
+            }
+            if (lane == 0) {
+                *d_U_active    = K;
+                tok_offsets[K] = K;
+            }
         }
     }
     __syncthreads();
@@ -8726,18 +9168,34 @@ void nano_router_topk_csr_t1_128t_kernel(
 }
 
 // Non-cluster 1-CTA-per-token `128T` `float4` warp-argmax Top-K (`T = 2..16`, `E <= 512`, `K <= 16`)
-template <RouterMode MODE>
+template <RouterMode MODE, bool PRUNE_EN = false>
 __global__ __launch_bounds__(128, 4)
 void nano_router_topk_per_tok_128t_kernel(
     const float* __restrict__ logits,        // [T, E] FP32
     const float* __restrict__ router_biases, // optional [E] FP32
     int32_t* __restrict__ raw_exp,           // [T * K]
     float* __restrict__ raw_w,               // [T * K]
-    int T, int E, int K, float routed_scale
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr,
+    MoeRouterPrunePod prune = {}
 ) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) {
         nemo_pdl_wait();
+        nemo_pdl_trigger();
+        return;
+    }
+
+    const int eff_T = (d_active_T != nullptr) ? min(T, max(1, __ldg(d_active_T))) : T;
+    if (t >= eff_T) {
+        nemo_pdl_wait();
+        const int tid = static_cast<int>(threadIdx.x);
+        if (tid < K) {
+            const int idx = t * K + tid;
+            raw_exp[idx] = -1;
+            raw_w[idx]   = 0.0f;
+        }
+        __syncthreads();
         nemo_pdl_trigger();
         return;
     }
@@ -8749,9 +9207,9 @@ void nano_router_topk_per_tok_128t_kernel(
 
     int32_t my_e = 0;
     float   my_w = 0.0f;
-    nano_router_128t_select_tok_topk<MODE>(
+    nano_router_128t_select_tok_topk<MODE, PRUNE_EN>(
         logits + static_cast<size_t>(t) * E, router_biases, E, K, routed_scale,
-        sh_v, sh_e, sh_s, sh_tmp, my_e, my_w);
+        sh_v, sh_e, sh_s, sh_tmp, my_e, my_w, prune, prune.active_for(eff_T, K));
 
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < K) {
@@ -8851,14 +9309,18 @@ void nano_router_csr_compact_small_t_kernel(
 
     if (tid < total) {
         const int ej = sh_raw_e[tid];
-        int rank_i = 0;
-        if (sh_cnt[ej] > 1) {
-            for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+        if (ej < 0 || ej >= E) {
+            tok_slot_map[tid] = -1;
+        } else {
+            int rank_i = 0;
+            if (sh_cnt[ej] > 1) {
+                for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+            }
+            const int dst = sh_cur[ej] + rank_i;
+            tok_ids[dst]      = tid / K;
+            tok_weights[dst]  = sh_raw_w[tid];
+            tok_slot_map[tid] = dst;
         }
-        const int dst = sh_cur[ej] + rank_i;
-        tok_ids[dst]      = tid / K;
-        tok_weights[dst]  = sh_raw_w[tid];
-        tok_slot_map[tid] = dst;
     }
     nemo_pdl_trigger();
 }
@@ -8880,7 +9342,9 @@ inline void nemochonk_router_topk_csr(
     int T, int H, int E, int K,
     RouterMode mode = RouterMode::DS3_SIGMOID_SCORE_BIAS,
     float routed_scale = 3.16f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr,
+    MoeRouterPrunePod prune = {}
 ) {
     float* logits = reinterpret_cast<float*>(workspace);
     int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E);
@@ -8888,35 +9352,67 @@ inline void nemochonk_router_topk_csr(
 
     small_fp16_proj_gemm<ActT, WeightT, float>(X, W_gate, logits, T, E, H, stream);
 
+    const bool prune_on = prune.active_for(T, K);
+
     if (optc_nano_n3_router() && T <= 16 && E <= 512 && K <= 16) {
         if (T == 1) {
             if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-                nemo_launch_pdl(
-                    dim3(1), dim3(128), 0, stream,
-                    nano_router_topk_csr_t1_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
-                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale);
+                if (prune_on) {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(128), 0, stream,
+                        nano_router_topk_csr_t1_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                        logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                        tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+                } else {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(128), 0, stream,
+                        nano_router_topk_csr_t1_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                        logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                        tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+                }
             } else {
-                nemo_launch_pdl(
-                    dim3(1), dim3(128), 0, stream,
-                    nano_router_topk_csr_t1_128t_kernel<RouterMode::SOFTMAX_TOPK>,
-                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
-                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale);
+                if (prune_on) {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(128), 0, stream,
+                        nano_router_topk_csr_t1_128t_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                        logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                        tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+                } else {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(128), 0, stream,
+                        nano_router_topk_csr_t1_128t_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                        logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                        tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+                }
             }
             return;
         }
         int32_t* tmp_exp = (raw_exp != nullptr) ? raw_exp : counts;
         float*   tmp_w   = (raw_w   != nullptr) ? raw_w   : reinterpret_cast<float*>(cursor);
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemo_launch_pdl(
-                dim3(T), dim3(128), 0, stream,
-                nano_router_topk_per_tok_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-                logits, router_biases, tmp_exp, tmp_w, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(T), dim3(128), 0, stream,
+                    nano_router_topk_per_tok_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                    logits, router_biases, tmp_exp, tmp_w, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(T), dim3(128), 0, stream,
+                    nano_router_topk_per_tok_128t_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                    logits, router_biases, tmp_exp, tmp_w, T, E, K, routed_scale, d_active_T, prune);
+            }
         } else {
-            nemo_launch_pdl(
-                dim3(T), dim3(128), 0, stream,
-                nano_router_topk_per_tok_128t_kernel<RouterMode::SOFTMAX_TOPK>,
-                logits, nullptr, tmp_exp, tmp_w, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(T), dim3(128), 0, stream,
+                    nano_router_topk_per_tok_128t_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                    logits, nullptr, tmp_exp, tmp_w, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(T), dim3(128), 0, stream,
+                    nano_router_topk_per_tok_128t_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                    logits, nullptr, tmp_exp, tmp_w, T, E, K, routed_scale, d_active_T, prune);
+            }
         }
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,
@@ -8928,55 +9424,115 @@ inline void nemochonk_router_topk_csr(
 
     if (T == 1) {
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemo_launch_pdl(
-                dim3(1), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-                logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(1), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(1), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+            }
         } else {
-            nemo_launch_pdl(
-                dim3(1), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
-                logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(1), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(1), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, E, K, routed_scale, prune);
+            }
         }
     } else if (T <= 4 && E <= 512 && K <= 16 && nemo_pdl_supported()) {
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemo_launch_pdl(
-                dim3(4), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4>,
-                logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(4), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4, true>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(4), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4, false>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         } else {
-            nemo_launch_pdl(
-                dim3(4), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4>,
-                logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(4), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4, true>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(4), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4, false>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         }
     } else if (T <= 16 && E <= 512 && K <= 16 && nemo_pdl_supported()) {
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemo_launch_pdl(
-                dim3(8), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8>,
-                logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(8), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8, true>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(8), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8, false>,
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         } else {
-            nemo_launch_pdl(
-                dim3(8), dim3(512), 0, stream,
-                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8>,
-                logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(8), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8, true>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(8), dim3(512), 0, stream,
+                    nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8, false>,
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         }
     } else if (T <= 16) {
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512, 0, stream>>>(
-                logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true><<<1, 512, 0, stream>>>(
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false><<<1, 512, 0, stream>>>(
+                    logits, router_biases, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         } else {
-            nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK><<<1, 512, 0, stream>>>(
-                logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
-                tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale);
+            if (prune_on) {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK, true><<<1, 512, 0, stream>>>(
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK, false><<<1, 512, 0, stream>>>(
+                    logits, nullptr, raw_exp, raw_w, d_U_active, active_exp,
+                    tok_offsets, tok_ids, tok_weights, tok_slot_map, T, E, K, routed_scale, d_active_T, prune);
+            }
         }
     } else {
         // Wave N5: ZERO cudaMemsetAsync! `topk_prefill` writes `raw_exp` without global atomics,
@@ -8984,15 +9540,29 @@ inline void nemochonk_router_topk_csr(
         const int g_topk = (T + 7) / 8;
         const int total  = T * K;
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            nemo_launch_pdl(
-                dim3(g_topk), dim3(256), 0, stream,
-                nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-                logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
+            }
         } else {
-            nemo_launch_pdl(
-                dim3(g_topk), dim3(256), 0, stream,
-                nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK>,
-                logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+            if (prune_on) {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,
+                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
+            } else {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, false>,
+                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
+            }
         }
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,
@@ -9196,7 +9766,7 @@ inline void dsa_layernorm(
 }
 
 // Fused `indexer_k_norm` (D=128 LayerNorm) + 512-token paged `K_idx_pages` scatter!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128)
 void dsa_knorm_scatter_kernel(
     const InT* __restrict__ k_raw,         // [T, 128]
@@ -9205,11 +9775,18 @@ void dsa_knorm_scatter_kernel(
     __half* __restrict__ K_idx_pages,      // [num_pages, 512, 128] FP16
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T, float eps
+    int T, float eps,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (1 thread/dim)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -9257,16 +9834,23 @@ template <typename InT = __half>
 inline void dsa_knorm_scatter(
     const InT* k_raw, const float* weight, const float* bias,
     __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps = 1e-6f, cudaStream_t stream = nullptr
+    int T, float eps = 1e-6f, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
-    dsa_knorm_scatter_kernel<InT><<<T, 128, 0, stream>>>(
-        k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps);
+    if (T <= 0) return;
+    if (d_active_T != nullptr) {
+        dsa_knorm_scatter_kernel<InT, true><<<T, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, d_active_T);
+    } else {
+        dsa_knorm_scatter_kernel<InT, false><<<T, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, nullptr);
+    }
 }
 
 // Fused `indexer_k_norm` (D=128 LayerNorm) + upward power-of-two UE8M0 FP8 E4M3 quant + 512-token paged scatter!
 // Storage: 128 B/tok FP8 E4M3 + 1 B/tok UE8M0 exponent = 129 B/tok/layer (-1.0 GiB @ 1M vs FP16!).
 // Warp-per-token (4 warps/CTA): 0 B SMEM, 0 CTA barriers, 0 B spills, 100% coalesced 128 B cache-line writes!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128)
 void dsa_k_ln_quant_scatter_fp8_kernel(
     const InT* __restrict__ k_raw,            // [T, 128]
@@ -9276,12 +9860,19 @@ void dsa_k_ln_quant_scatter_fp8_kernel(
     uint8_t* __restrict__ K_idx_scales_ue8m0, // [num_pages, 512] UE8M0 exponent byte
     const int32_t* __restrict__ page_table,   // [max_pages]
     const int32_t* __restrict__ pos_ids,      // [T]
-    int T, float eps
+    int T, float eps,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int t    = static_cast<int>(blockIdx.x) * 4 + warp;
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int d0 = lane * 4;
     const InT* row = k_raw + static_cast<size_t>(t) * 128 + d0;
@@ -9335,11 +9926,17 @@ inline void dsa_k_ln_quant_scatter_fp8(
     const InT* k_raw, const float* weight, const float* bias,
     uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps = 1e-6f, cudaStream_t stream = nullptr
+    int T, float eps = 1e-6f, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    dsa_k_ln_quant_scatter_fp8_kernel<InT><<<(T + 3) / 4, 128, 0, stream>>>(
-        k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps);
+    if (d_active_T != nullptr) {
+        dsa_k_ln_quant_scatter_fp8_kernel<InT, true><<<(T + 3) / 4, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps, d_active_T);
+    } else {
+        dsa_k_ln_quant_scatter_fp8_kernel<InT, false><<<(T + 3) / 4, 128, 0, stream>>>(
+            k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0, page_table, pos_ids, T, eps, nullptr);
+    }
 }
 
 // Fast short-context bypass identity index emitter (`kv_len <= topk` -> emit `0..pos_q` + `-1` padding, zero scoring!)
@@ -11623,7 +12220,7 @@ inline void dsa_indexer_score_and_topk_fp8(
 }
 
 // 5d) NoPE MQA Paged KV Scatter (Hkv=1, D=256, PAGE_SIZE=512): writes FP16 and/or per-token symmetric K8V8!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256)
 void nope_mqa_kv_scatter_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -11636,11 +12233,18 @@ void nope_mqa_kv_scatter_kernel(
     float* __restrict__ V_scales,          // optional [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..255
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos     = pos_ids[t];
     const int page_id = page_table[pos >> 9];
@@ -11701,10 +12305,17 @@ inline void nope_mqa_kv_scatter(
     int8_t* K_pages_i8, int8_t* V_pages_i8,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
-    nope_mqa_kv_scatter_kernel<InT><<<T, 256, 0, stream>>>(
-        K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T);
+    if (T <= 0) return;
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_kernel<InT, true><<<T, 256, 0, stream>>>(
+            K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_kernel<InT, false><<<T, 256, 0, stream>>>(
+            K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 // 5e) NoPE Sparse MQA Decode (`T=1..16`, `16Q/1KV, HD=256`):
@@ -13480,7 +14091,7 @@ inline void nope_mqa_prefill(
 //     Symmetric signed INT4 [-7..+7] (+8 offset), packed 2-per-byte -> 128 B/tok for D=256.
 //     Matches runner's `K_pages_u4` / `V_pages_u4` layout bit-for-bit, supports arbitrary `1 <= Hq <= 16`!
 //     Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0B spills!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_k4v4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -13491,11 +14102,18 @@ void nope_mqa_kv_scatter_k4v4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -13554,11 +14172,17 @@ inline void nope_mqa_kv_scatter_k4v4(
     uint8_t* K_pages_u4, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_k4v4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_k4v4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_k4v4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -13805,7 +14429,7 @@ inline void nope_mqa_prefill_k4v4(
 // 5g-2) Track E E8-2: NVFP4 Block-16 Paged KV Scatter + Blackwell Tensor-Core Prefill (`nope_mqa_prefill_nvfp4`)
 //       Layout: 144 B/tok (128 B E2M1 nibbles + 16 B FP8 E4M3FN block-16 scales) + 4 B/tok FP32 tensor scale.
 //       Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0 B spills, 0 [R+UR] traps!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_nvfp4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -13816,11 +14440,18 @@ void nope_mqa_kv_scatter_nvfp4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512] FP32 tensor scale
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -13900,11 +14531,17 @@ inline void nope_mqa_kv_scatter_nvfp4(
     uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_nvfp4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_nvfp4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_nvfp4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -14138,7 +14775,7 @@ inline void nope_mqa_prefill_nvfp4(
 //       K: signed 6-bit [-31..+31] (+32 offset -> 128 B lo4 + 64 B hi2 = 192 B/tok) + FP32 scale
 //       V: signed 4-bit [-7..+7]   (+8  offset -> 128 B/tok) + FP32 scale
 //       Static SMEM = 28.2 KB (<= 48 KB), 128 threads, 0 B spills, 0 [R+UR] traps!
-template <typename InT>
+template <typename InT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(128, 4)
 void nope_mqa_kv_scatter_k6v4_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -14149,11 +14786,18 @@ void nope_mqa_kv_scatter_k6v4_kernel(
     float* __restrict__ V_scales,          // [num_pages, 512]
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (pair 2*tid, 2*tid+1)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -14221,11 +14865,17 @@ inline void nope_mqa_kv_scatter_k6v4(
     uint8_t* K_pages_k6, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_k6v4_kernel<InT><<<T, 128, 0, stream>>>(
-        K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_k6v4_kernel<InT, true><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_k6v4_kernel<InT, false><<<T, 128, 0, stream>>>(
+            K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
 template <typename QInT, typename OutT>
@@ -14475,7 +15125,7 @@ inline void nope_mqa_prefill_k6v4(
 // 5h) Track A A3 + Track E E8-1: DEFECT-544 Paged KV Scatter + Blackwell Tensor-Core Prefill
 //     - Mode 0 (`USE_CB=false`, `cb_k==nullptr`): Zero-Cal H128*D_128 + LM2 (`28.2 KiB` prefill SMEM)
 //     - Mode 1 (`USE_CB=true`,  `cb_k!=nullptr`): NoPE (`N_ROT=0`) DKM1 2D-VQ K + H64*D_64 LM2 V (`36.2 KiB` prefill SMEM)
-template <typename InT, bool USE_CB = false>
+template <typename InT, bool USE_CB = false, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(32, 8)
 void nope_mqa_kv_scatter_defect_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
@@ -14487,11 +15137,18 @@ void nope_mqa_kv_scatter_defect_kernel(
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
     int T,
-    const __half2* __restrict__ cb_k       // optional [128, 16] __half2 (DKM1 Mode 1)
+    const __half2* __restrict__ cb_k,      // optional [128, 16] __half2 (DKM1 Mode 1)
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 0..31 (8 dims/lane)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos        = pos_ids[t];
     const int page_id    = page_table[pos >> 9];
@@ -14570,15 +15227,24 @@ inline void nope_mqa_kv_scatter_defect(
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     int T, cudaStream_t stream = nullptr,
-    const __half2* cb_k = nullptr
+    const __half2* cb_k = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    if (cb_k != nullptr) {
-        nope_mqa_kv_scatter_defect_kernel<InT, true><<<T, 32, 0, stream>>>(
-            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k);
+    if (d_active_T != nullptr) {
+        if (cb_k != nullptr) {
+            nope_mqa_kv_scatter_defect_kernel<InT, true, true><<<T, 32, 0, stream>>>(
+                K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k, d_active_T);
+        } else {
+            nope_mqa_kv_scatter_defect_kernel<InT, false, true><<<T, 32, 0, stream>>>(
+                K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr, d_active_T);
+        }
+    } else if (cb_k != nullptr) {
+        nope_mqa_kv_scatter_defect_kernel<InT, true, false><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k, nullptr);
     } else {
-        nope_mqa_kv_scatter_defect_kernel<InT, false><<<T, 32, 0, stream>>>(
-            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+        nope_mqa_kv_scatter_defect_kernel<InT, false, false><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr, nullptr);
     }
 }
 
@@ -20326,7 +20992,7 @@ inline void gdp_commit_linear_all_layers(
 //    - 0 B spills / stack / lmem, <= 33 KiB static SMEM, 100% CUDA-Graph safe!
 // ============================================================================
 
-template <bool IS_K4V4, typename InT>
+template <bool IS_K4V4, typename InT, bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void nope_mqa_kv_scatter_cold8_kernel(
     const InT*     __restrict__ K_in,               // [T, 256]
@@ -20335,11 +21001,18 @@ void nope_mqa_kv_scatter_cold8_kernel(
     float*         __restrict__ d_hot_sc,           // [hot_cap, 16]
     const int32_t* __restrict__ d_scatter_phys_blk, // [T] physical Hot-LRU micro-page slot
     const int32_t* __restrict__ pos_ids,            // [T] logical token position
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..255 (K8V8) or 0..127 active (K4V4)
-    if (t >= T) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) return;
 
     const int pos       = __ldg(pos_ids + t);
     if (pos < 0) return;
@@ -20448,12 +21121,18 @@ inline void nope_mqa_kv_scatter_cold8(
     const InT* K_in, const InT* V_in,
     uint8_t* d_hot_kv, float* d_hot_sc,
     const int32_t* d_scatter_phys_blk, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
     const int threads = IS_K4V4 ? 128 : 256;
-    nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT><<<T, threads, 0, stream>>>(
-        K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T);
+    if (d_active_T != nullptr) {
+        nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT, true><<<T, threads, 0, stream>>>(
+            K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T, d_active_T);
+    } else {
+        nope_mqa_kv_scatter_cold8_kernel<IS_K4V4, InT, false><<<T, threads, 0, stream>>>(
+            K_in, V_in, d_hot_kv, d_hot_sc, d_scatter_phys_blk, pos_ids, T, nullptr);
+    }
 }
 
 // 8-token micro-page Split-KV FlashDecode (`IS_K4V4=false`: K8V8, `IS_K4V4=true`: K4V4; supports Hq <= 16)

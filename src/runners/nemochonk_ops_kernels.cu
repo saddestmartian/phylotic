@@ -10,6 +10,7 @@
 
 #include "optc/container.hpp"
 #include "optc/nemochonk_fast_loader.hpp"
+#include "optc/tier_c_codesign.hpp"
 
 #include "nemochonk_ops.cuh"
 #include "vocab_block_v1.cuh"
@@ -46,6 +47,41 @@ static_assert(static_cast<int>(RouterMode::DS3_SIGMOID_SCORE_BIAS) ==
               static_cast<int>(kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS));
 static_assert(static_cast<int>(RouterMode::SOFTMAX_TOPK) ==
               static_cast<int>(kernels::nemochonk::RouterMode::SOFTMAX_TOPK));
+
+// B8-0 ABI parity: verify MoeRouterPrunePod & Exl3StickyRouterAccumPod match tier_c_codesign.hpp
+static_assert(sizeof(MoeRouterPrunePod) == sizeof(optc::tier_c::MoeRouterPruneConfig),
+              "nemo_launch::MoeRouterPrunePod size mismatch vs tier_c::MoeRouterPruneConfig");
+static_assert(offsetof(MoeRouterPrunePod, topp)      == offsetof(optc::tier_c::MoeRouterPruneConfig, topp));
+static_assert(offsetof(MoeRouterPrunePod, min_rel_w) == offsetof(optc::tier_c::MoeRouterPruneConfig, min_rel_w));
+static_assert(offsetof(MoeRouterPrunePod, min_k)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_k));
+static_assert(offsetof(MoeRouterPrunePod, min_t)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_t));
+
+static_assert(sizeof(kernels::nemochonk::MoeRouterPrunePod) == sizeof(optc::tier_c::MoeRouterPruneConfig),
+              "kernels::nemochonk::MoeRouterPrunePod size mismatch vs tier_c::MoeRouterPruneConfig");
+static_assert(offsetof(kernels::nemochonk::MoeRouterPrunePod, topp)      == offsetof(optc::tier_c::MoeRouterPruneConfig, topp));
+static_assert(offsetof(kernels::nemochonk::MoeRouterPrunePod, min_rel_w) == offsetof(optc::tier_c::MoeRouterPruneConfig, min_rel_w));
+static_assert(offsetof(kernels::nemochonk::MoeRouterPrunePod, min_k)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_k));
+static_assert(offsetof(kernels::nemochonk::MoeRouterPrunePod, min_t)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_t));
+
+static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(optc::tier_c::StickyRouterAccum),
+              "nemo_launch::Exl3StickyRouterAccumPod size mismatch vs tier_c::StickyRouterAccum");
+static_assert(offsetof(Exl3StickyRouterAccumPod, sample_count)       == offsetof(optc::tier_c::StickyRouterAccum, sample_count));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_tokens)         == offsetof(optc::tier_c::StickyRouterAccum, sum_tokens));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_unique_experts) == offsetof(optc::tier_c::StickyRouterAccum, sum_unique_experts));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_active_slots)   == offsetof(optc::tier_c::StickyRouterAccum, sum_active_slots));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_nominal_slots)  == offsetof(optc::tier_c::StickyRouterAccum, sum_nominal_slots));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_jaccard)        == offsetof(optc::tier_c::StickyRouterAccum, sum_jaccard));
+static_assert(offsetof(Exl3StickyRouterAccumPod, sum_hbm_ratio)      == offsetof(optc::tier_c::StickyRouterAccum, sum_hbm_ratio));
+
+static_assert(sizeof(kernels::nemochonk::Exl3StickyRouterAccum) == sizeof(optc::tier_c::StickyRouterAccum),
+              "kernels::nemochonk::Exl3StickyRouterAccum size mismatch vs tier_c::StickyRouterAccum");
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sample_count)       == offsetof(optc::tier_c::StickyRouterAccum, sample_count));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_tokens)         == offsetof(optc::tier_c::StickyRouterAccum, sum_tokens));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_unique_experts) == offsetof(optc::tier_c::StickyRouterAccum, sum_unique_experts));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_active_slots)   == offsetof(optc::tier_c::StickyRouterAccum, sum_active_slots));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_nominal_slots)  == offsetof(optc::tier_c::StickyRouterAccum, sum_nominal_slots));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_jaccard)        == offsetof(optc::tier_c::StickyRouterAccum, sum_jaccard));
+static_assert(offsetof(kernels::nemochonk::Exl3StickyRouterAccum, sum_hbm_ratio)      == offsetof(optc::tier_c::StickyRouterAccum, sum_hbm_ratio));
 
 using KernelGdpCommitCache = kernels::nemochonk::GdpTreeCommitCache<float, __nv_bfloat16>;
 static_assert(sizeof(GdpTreeCommitCache)  == sizeof(KernelGdpCommitCache),  "GdpTreeCommitCache size mismatch");
@@ -1770,13 +1806,26 @@ void nemochonk_router_topk_csr(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
 ) {
+    kernels::nemochonk::MoeRouterPrunePod kp{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
     kernels::nemochonk::nemochonk_router_topk_csr<__half, __half>(
         X, W_gate, router_biases, workspace,
         raw_exp, raw_w, d_U_active, active_exp,
         tok_offsets, tok_ids, tok_weights, tok_slot_map,
-        T, H, E, K, to_router_mode(mode), routed_scale, stream);
+        T, H, E, K, to_router_mode(mode), routed_scale, stream, d_active_T, kp);
+}
+
+void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccumPod* accum, cudaStream_t stream
+) {
+    static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(kernels::nemochonk::Exl3StickyRouterAccum),
+                  "Exl3StickyRouterAccumPod ABI mismatch");
+    kernels::nemochonk::exl3_sticky_router_accum(
+        topk_ids, T, top_k, n_experts, d_active_T,
+        reinterpret_cast<kernels::nemochonk::Exl3StickyRouterAccum*>(accum), stream);
 }
 
 void latent_moe_reduce_rmsnorm(
@@ -2018,20 +2067,22 @@ void dsa_k_ln_quant_scatter_fp8(
     const __half* k_raw, const float* weight, const float* bias,
     uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::dsa_k_ln_quant_scatter_fp8<__half>(
         k_raw, weight, bias, K_idx_pages_fp8, K_idx_scales_ue8m0,
-        page_table, pos_ids, T, eps, stream);
+        page_table, pos_ids, T, eps, stream, d_active_T);
 }
 
 void dsa_knorm_scatter(
     const __half* k_raw, const float* weight, const float* bias,
     __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::dsa_knorm_scatter<__half>(
-        k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, stream);
+        k_raw, weight, bias, K_idx_pages, page_table, pos_ids, T, eps, stream, d_active_T);
 }
 
 void dsa_indexer_score_and_topk_fp8(
@@ -2093,11 +2144,12 @@ void nope_mqa_kv_scatter(
     int8_t* K_pages_i8, int8_t* V_pages_i8,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter<__half>(
         K_in, V_in, K_pages_f16, V_pages_f16, K_pages_i8, V_pages_i8,
-        K_scales, V_scales, page_table, pos_ids, T, stream);
+        K_scales, V_scales, page_table, pos_ids, T, stream, d_active_T);
 }
 
 void nope_mqa_kv_scatter_k4v4(
@@ -2105,11 +2157,12 @@ void nope_mqa_kv_scatter_k4v4(
     uint8_t* K_pages_u4, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter_k4v4<__half>(
         K_in, V_in, K_pages_u4, V_pages_u4, K_scales, V_scales,
-        page_table, pos_ids, T, stream);
+        page_table, pos_ids, T, stream, d_active_T);
 }
 
 void nope_mqa_decode_k4v4_tree_plan(
@@ -2157,11 +2210,12 @@ void nope_mqa_kv_scatter_defect(
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     int T, cudaStream_t stream,
-    const __half2* cb_k
+    const __half2* cb_k,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter_defect<__half>(
         K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales,
-        page_table, pos_ids, T, stream, cb_k);
+        page_table, pos_ids, T, stream, cb_k, d_active_T);
 }
 
 void nope_mqa_decode_defect_tree_plan(
@@ -2211,11 +2265,12 @@ void nope_mqa_kv_scatter_nvfp4(
     uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter_nvfp4<__half>(
         K_in, V_in, K_pages_nvfp4, V_pages_nvfp4, K_scales, V_scales,
-        page_table, pos_ids, T, stream);
+        page_table, pos_ids, T, stream, d_active_T);
 }
 
 void nope_mqa_decode_nvfp4_tree_plan(
@@ -2262,11 +2317,12 @@ void nope_mqa_kv_scatter_k6v4(
     uint8_t* K_pages_k6, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter_k6v4<__half>(
         K_in, V_in, K_pages_k6, V_pages_u4, K_scales, V_scales,
-        page_table, pos_ids, T, stream);
+        page_table, pos_ids, T, stream, d_active_T);
 }
 
 void nope_mqa_decode_k6v4_tree_plan(
@@ -3716,16 +3772,17 @@ void cold_kv_v2_restore_default_slices(ColdKvV2Handle* handle) noexcept {
 void launch_cold_kv_v2_scatter_linear(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
     const auto& ls = handle->layers[static_cast<size_t>(qi)];
     if (handle->is_k4v4) {
         kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
-            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream);
+            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream, d_active_T);
     } else {
         kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
-            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream);
+            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream, d_active_T);
     }
 }
 
@@ -3867,27 +3924,29 @@ void launch_cold_kv_v2_wait_io(ColdKvV2Handle* handle, int qi, cudaStream_t st_c
 void launch_cold_kv_v2_prepare_scatter(
     ColdKvV2Handle* handle, int qi,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
     const auto desc = handle->make_desc(qi);
     kernels::deepselect::launch_deepselect_v2_prepare_scatter(
-        desc, d_pos_ids, d_req_ids, d_req_bases, handle->d_scatter_phys, T, stream);
+        desc, d_pos_ids, d_req_ids, d_req_bases, handle->d_scatter_phys, T, stream, d_active_T);
 }
 
 void launch_cold_kv_v2_scatter_prepared(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
     const auto desc = handle->make_desc(qi);
     if (handle->is_k4v4) {
         kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
-            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream);
+            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream, d_active_T);
     } else {
         kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
-            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream);
+            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream, d_active_T);
     }
 }
 
@@ -3895,27 +3954,29 @@ void launch_cold_kv_v2_scatter(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
     const auto desc = handle->make_desc(qi);
     const int chunk_cap = std::max(1, std::min(handle->max_scatter_T, std::max(64, handle->hot_cap * 4)));
     for (int t0 = 0; t0 < T; t0 += chunk_cap) {
         const int nt = (t0 + chunk_cap <= T) ? chunk_cap : (T - t0);
+        const int32_t* chunk_active_T = (t0 == 0 && nt == T) ? d_active_T : nullptr;
         kernels::deepselect::launch_deepselect_v2_prepare_scatter(
             desc, d_pos_ids + t0,
             (d_req_ids != nullptr) ? (d_req_ids + t0) : nullptr,
-            d_req_bases, handle->d_scatter_phys, nt, stream);
+            d_req_bases, handle->d_scatter_phys, nt, stream, chunk_active_T);
         if (handle->is_k4v4) {
             kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
                 K_in + static_cast<size_t>(t0) * 256ULL,
                 V_in + static_cast<size_t>(t0) * 256ULL,
-                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream);
+                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream, chunk_active_T);
         } else {
             kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
                 K_in + static_cast<size_t>(t0) * 256ULL,
                 V_in + static_cast<size_t>(t0) * 256ULL,
-                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream);
+                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream, chunk_active_T);
         }
     }
 }
@@ -5779,14 +5840,15 @@ void launch_n7_nemochonk_router_topk_csr_pf(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T, MoeRouterPrunePod prune
 ) {
     if (T <= 16 || (H & 31) != 0) {
         nemochonk_router_topk_csr(
             X, W_gate, router_biases, workspace,
             raw_exp, raw_w, d_U_active, active_exp,
             tok_offsets, tok_ids, tok_weights, tok_slot_map,
-            T, H, E, K, mode, routed_scale, stream);
+            T, H, E, K, mode, routed_scale, stream, d_active_T, prune);
         return;
     }
     using namespace kernels::nemochonk;
@@ -5801,16 +5863,32 @@ void launch_n7_nemochonk_router_topk_csr_pf(
     const int g_topk = (T + 7) / 8;
     const int total  = T * K;
     const auto kmode = to_router_mode(mode);
+    const kernels::nemochonk::MoeRouterPrunePod kp{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
+    const bool prune_on = kp.active_for(T, K);
     if (kmode == kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-        nemo_launch_pdl(
-            dim3(g_topk), dim3(256), 0, stream,
-            nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS>,
-            logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
+                logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, kp);
+        } else {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::DS3_SIGMOID_SCORE_BIAS, false>,
+                logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, kp);
+        }
     } else {
-        nemo_launch_pdl(
-            dim3(g_topk), dim3(256), 0, stream,
-            nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK>,
-            logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale);
+        if (prune_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK, true>,
+                logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, kp);
+        } else {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<kernels::nemochonk::RouterMode::SOFTMAX_TOPK, false>,
+                logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, kp);
+        }
     }
     nemo_launch_pdl(
         dim3(1), dim3(512), 0, stream,

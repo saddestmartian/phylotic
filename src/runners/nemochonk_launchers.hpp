@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -198,6 +199,37 @@ struct alignas(16) DFlash2TreePlanDevice {
     int32_t  dfs_order[32];
     int8_t   dfs_load_slot[32];
     int8_t   dfs_save_slot[32];
+};
+
+struct DFlash2TreeDedcParamsPod {
+    int32_t min_nodes    = 0;
+    float   c0_ms        = 0.0f;
+    float   slope_ms     = 0.0f;
+    float   margin_scale = 1.02f;
+
+    inline bool active_for(int B_verify) const noexcept {
+        return (min_nodes > 0) && (min_nodes < B_verify) &&
+               std::isfinite(c0_ms) && (c0_ms > 0.0f) &&
+               std::isfinite(slope_ms) && (slope_ms > 0.0f) &&
+               std::isfinite(margin_scale) && (margin_scale >= 0.0f);
+    }
+};
+
+struct MoeRouterPrunePod {
+    float   topp      = 1.0f;
+    float   min_rel_w = 0.0f;
+    int32_t min_k     = 0;
+    int32_t min_t     = 2;
+};
+
+struct Exl3StickyRouterAccumPod {
+    uint64_t sample_count       = 0;
+    uint64_t sum_tokens         = 0;
+    uint64_t sum_unique_experts = 0;
+    uint64_t sum_active_slots   = 0;
+    uint64_t sum_nominal_slots  = 0;
+    double   sum_jaccard        = 0.0;
+    double   sum_hbm_ratio      = 0.0;
 };
 
 struct DFlash2Nvfp4KvSliceBatchDesc {
@@ -400,7 +432,8 @@ extern void launch_dflash2_nvfp4_draft_head_selector_tree(
     int S, int K_sel, int R, int V_draft, int H, int B_verify,
     int max_depth, int max_fanout, float tau_tree, float output_multiplier,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback);
+    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback,
+    DFlash2TreeDedcParamsPod dedc = {});
 
 extern void launch_dflash2_candidate_selector_tree(
     const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
@@ -410,7 +443,8 @@ extern void launch_dflash2_candidate_selector_tree(
     int S, int K_sel, int R, int V_draft, int B_verify,
     int max_depth, int max_fanout, float tau_tree,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree);
+    int32_t* out_block_toks, const float* d_tau_tree,
+    DFlash2TreeDedcParamsPod dedc = {});
 
 extern void launch_dflash2_nvfp4_draft_head_logits(
     const __nv_bfloat16* H_in, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
@@ -457,7 +491,12 @@ extern void nemochonk_router_topk_csr(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {});
+
+extern void exl3_sticky_router_accum(
+    const int32_t* topk_ids, int32_t T, int32_t top_k, int32_t n_experts,
+    const int32_t* d_active_T, Exl3StickyRouterAccumPod* accum, cudaStream_t stream);
 
 extern void latent_moe_reduce_rmsnorm(
     const __half* expert_out, const float* raw_w, const int32_t* tok_slot_map,
@@ -591,12 +630,14 @@ extern void dsa_k_ln_quant_scatter_fp8(
     const __half* k_raw, const float* weight, const float* bias,
     uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream);
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void dsa_knorm_scatter(
     const __half* k_raw, const float* weight, const float* bias,
     __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
-    int T, float eps, cudaStream_t stream);
+    int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void dsa_indexer_score_and_topk_fp8(
     const __half* q_idx, const __half* w_idx,
@@ -632,14 +673,16 @@ extern void nope_mqa_kv_scatter(
     int8_t* K_pages_i8, int8_t* V_pages_i8,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_kv_scatter_k4v4(
     const __half* K_in, const __half* V_in,
     uint8_t* K_pages_u4, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_k4v4_tree_plan(
     const __half* Q, const uint8_t* K_pages_u4, const uint8_t* V_pages_u4,
@@ -667,7 +710,8 @@ extern void nope_mqa_kv_scatter_nvfp4(
     uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_nvfp4_tree_plan(
     const __half* Q, const uint8_t* K_pages_nvfp4, const uint8_t* V_pages_nvfp4,
@@ -695,7 +739,8 @@ extern void nope_mqa_kv_scatter_k6v4(
     uint8_t* K_pages_k6, uint8_t* V_pages_u4,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_k6v4_tree_plan(
     const __half* Q, const uint8_t* K_pages_k6, const uint8_t* V_pages_u4,
@@ -724,7 +769,8 @@ extern void nope_mqa_kv_scatter_defect(
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     int T, cudaStream_t stream,
-    const __half2* cb_k = nullptr);
+    const __half2* cb_k = nullptr,
+    const int32_t* d_active_T = nullptr);
 
 extern void nope_mqa_decode_defect_tree_plan(
     const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
@@ -996,7 +1042,8 @@ extern const int32_t* cold_kv_v2_layer_blk_to_slot(const ColdKvV2Handle* handle,
 extern void launch_cold_kv_v2_scatter_linear(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_prefill_linear(
     ColdKvV2Handle* handle, int qi,
     const __half* Q, const int32_t* pos_ids,
@@ -1025,16 +1072,19 @@ extern void launch_cold_kv_v2_wait_io(ColdKvV2Handle* handle, int qi, cudaStream
 extern void launch_cold_kv_v2_prepare_scatter(
     ColdKvV2Handle* handle, int qi,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_scatter_prepared(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
-    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+    const int32_t* d_pos_ids, int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_scatter(
     ColdKvV2Handle* handle, int qi,
     const __half* K_in, const __half* V_in,
     const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 extern void launch_cold_kv_v2_score_resident_fp8(
     ColdKvV2Handle* handle, int qi,
     const __half* q_idx, const __half* w_idx,
@@ -1134,7 +1184,8 @@ extern void launch_n7_nemochonk_router_topk_csr_pf(
     const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
     int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
     int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
-    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {});
 
 extern void launch_n7_cast_f32_to_bf16(
     const float* src, __nv_bfloat16* dst, size_t n_elems, cudaStream_t stream);

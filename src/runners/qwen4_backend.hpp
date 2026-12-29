@@ -601,6 +601,46 @@ struct LoopGateStatsProxy {
     }
 };
 
+struct MoeRouterPruneConfigProxy {
+    float   topp      = 1.0f;
+    float   min_rel_w = 0.0f;
+    int32_t min_k     = 0;
+    int32_t min_t     = 2;
+};
+
+struct StickyRouterTelemetrySummary {
+    bool     enabled            = false;
+    uint64_t sample_count       = 0;
+    uint64_t sum_tokens         = 0;
+    uint64_t sum_unique_experts = 0;
+    uint64_t sum_active_slots   = 0;
+    uint64_t sum_nominal_slots  = 0;
+    double   sum_jaccard        = 0.0;
+    double   sum_hbm_ratio      = 0.0;
+    int32_t  nominal_top_k      = 8;
+
+    double mean_t() const noexcept {
+        return (sample_count > 0ULL) ? (static_cast<double>(sum_tokens) / static_cast<double>(sample_count)) : 0.0;
+    }
+    double mean_u() const noexcept {
+        return (sample_count > 0ULL) ? (static_cast<double>(sum_unique_experts) / static_cast<double>(sample_count)) : 0.0;
+    }
+    double k_eff() const noexcept {
+        return (sum_tokens > 0ULL) ? (static_cast<double>(sum_active_slots) / static_cast<double>(sum_tokens)) : 0.0;
+    }
+    double pruned_pct() const noexcept {
+        if (sum_nominal_slots == 0ULL) return 0.0;
+        const double kept = static_cast<double>(sum_active_slots) / static_cast<double>(sum_nominal_slots);
+        return (kept < 1.0) ? ((1.0 - kept) * 100.0) : 0.0;
+    }
+    double mean_jaccard() const noexcept {
+        return (sample_count > 0ULL) ? (sum_jaccard / static_cast<double>(sample_count)) : 0.0;
+    }
+    double mean_hbm_ratio() const noexcept {
+        return (sample_count > 0ULL) ? (sum_hbm_ratio / static_cast<double>(sample_count)) : 0.0;
+    }
+};
+
 struct EngineProxy {
     OptcEngine* raw = nullptr;
 
@@ -724,6 +764,12 @@ struct EngineProxy {
     void reset_loop_gate_stats();
     void set_loop_gate_draft_p1_from_dists(const float* probs_base, int stride_floats, int dist_k, int n_drafts, int T_verify, cudaStream_t st = nullptr);
     void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr);
+    void set_moe_prune_config(const MoeRouterPruneConfigProxy& cfg);
+    MoeRouterPruneConfigProxy moe_prune_config() const noexcept;
+    bool sticky_router_telemetry_active() const noexcept;
+    bool sticky_router_telemetry_per_req() const noexcept;
+    void reset_router_telemetry();
+    StickyRouterTelemetrySummary read_router_telemetry() const;
     void set_defect_kidx_codebook(const std::string& path);
     bool cold_kv_blocks_graph() const noexcept;
     bool cold_kv_v2_active() const noexcept;

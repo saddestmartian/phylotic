@@ -9029,6 +9029,85 @@ __device__ __forceinline__ void router_warp_argmax_f32(float& v, int32_t& idx) {
     }
 }
 
+struct MoeRouterPrunePod {
+    float   topp      = 1.0f; // (0, 1]; >= 1.0 disables Top-P pruning
+    float   min_rel_w = 0.0f; // [0, 1); <= 0.0 disables relative-weight pruning
+    int32_t min_k     = 0;    // 0 -> auto max(1, K/2) when pruning active; clamped [1, K]
+    int32_t min_t     = 2;    // Minimum T to apply pruning (default 2: keep T=1 plain untouched!)
+
+    __host__ __device__ inline bool active_for(int T, int K) const noexcept {
+        if (T < min_t || K <= 1) return false;
+        if (!(topp < 1.0f) && !(min_rel_w > 0.0f)) return false;
+        return effective_min_k(K) < K;
+    }
+    __host__ __device__ inline int effective_min_k(int K) const noexcept {
+        if (K <= 1) return K;
+        const int mk = (min_k > 0) ? min_k : ((K >= 2) ? (K >> 1) : 1);
+        return (mk < 1) ? 1 : ((mk > K) ? K : mk);
+    }
+};
+
+__device__ __forceinline__ void fn_router_warp_prune_softmax(
+    int32_t& my_e,
+    float&   my_w,
+    float    p,
+    float    psum,
+    int      K,
+    float    routed_scale,
+    int      lane,
+    MoeRouterPrunePod prune,
+    bool     had_nonfinite
+) {
+    const bool lane_bad = (lane < K) && (!isfinite(p) || p < 0.0f);
+    const bool any_bad  = had_nonfinite || (__any_sync(0xffffffffu, lane_bad) != 0) ||
+                          !isfinite(psum) || (psum <= 1e-12f);
+    if (any_bad) {
+        const float safe_p = (lane < K && isfinite(p) && p >= 0.0f) ? p : 0.0f;
+        float safe_sum = safe_p;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) safe_sum += __shfl_xor_sync(0xffffffffu, safe_sum, o);
+        my_w = (lane < K) ? ((safe_p / (safe_sum + 1e-20f)) * routed_scale) : 0.0f;
+        return;
+    }
+
+    const int eff_min_k = prune.effective_min_k(K);
+    const float w_j = (lane < K) ? (p / psum) : 0.0f;
+    const float w_max = __shfl_sync(0xffffffffu, w_j, 0);
+    float cum_j = w_j;
+    #pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        const float up = __shfl_up_sync(0xffffffffu, cum_j, o);
+        if (lane >= o) cum_j += up;
+    }
+    const float cum_prev_j = (lane > 0) ? (cum_j - w_j) : 0.0f;
+
+    bool keep = false;
+    if (lane < K) {
+        const bool keep_topp = !(prune.topp < 1.0f) || (cum_prev_j < prune.topp);
+        const bool keep_rel  = !(prune.min_rel_w > 0.0f) || (w_j >= prune.min_rel_w * w_max);
+        keep = (lane < eff_min_k) || (keep_topp && keep_rel);
+    }
+
+    const float kept_p = keep ? p : 0.0f;
+    float s_keep = kept_p;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s_keep += __shfl_xor_sync(0xffffffffu, s_keep, o);
+
+    if (!isfinite(s_keep) || s_keep <= 1e-12f) {
+        my_w = (lane < K) ? ((p / (psum + 1e-20f)) * routed_scale) : 0.0f;
+        return;
+    }
+    if (lane < K) {
+        if (keep) {
+            my_w = (p / (s_keep + 1e-20f)) * routed_scale;
+        } else {
+            my_e = -1;
+            my_w = 0.0f;
+        }
+    }
+}
+
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(128)
 void fn_router_topk_csr_t1_fast_kernel(
     const float* __restrict__ logits,       // [E] FP32
@@ -9040,10 +9119,12 @@ void fn_router_topk_csr_t1_fast_kernel(
     int32_t*     __restrict__ tok_ids,      // [K]
     float*       __restrict__ tok_weights,  // [K]
     int32_t*     __restrict__ tok_slot_map, // [K]
-    int E, int K, float routed_scale
+    int E, int K, float routed_scale,
+    MoeRouterPrunePod prune = {}
 ) {
-    __shared__ float   sh_v[4][16];
-    __shared__ int32_t sh_e[4][16];
+    __shared__ float    sh_v[4][16];
+    __shared__ int32_t  sh_e[4][16];
+    __shared__ uint32_t sh_nf[4];
 
     pdl_wait();
     const int tid  = static_cast<int>(threadIdx.x); // 0..127 (4 warps)
@@ -9056,9 +9137,13 @@ void fn_router_topk_csr_t1_fast_kernel(
     // Each thread loads 4 contiguous logits via `float4` (`128 * 4 = 512` exact!)
     float   lv[4] = {kNegInf, kNegInf, kNegInf, kNegInf};
     int32_t le[4] = {kInvalidExp, kInvalidExp + 1, kInvalidExp + 2, kInvalidExp + 3};
+    bool    local_nf = false;
     const int e0 = tid * 4;
     if (e0 + 4 <= E && ((reinterpret_cast<uintptr_t>(logits + e0) & 15u) == 0u)) {
         const float4 fv = __ldg(reinterpret_cast<const float4*>(logits + e0));
+        if constexpr (PRUNE_EN) {
+            local_nf = (!isfinite(fv.x) || !isfinite(fv.y) || !isfinite(fv.z) || !isfinite(fv.w));
+        }
         lv[0] = isfinite(fv.x) ? fv.x : -1e30f; le[0] = e0 + 0;
         lv[1] = isfinite(fv.y) ? fv.y : -1e30f; le[1] = e0 + 1;
         lv[2] = isfinite(fv.z) ? fv.z : -1e30f; le[2] = e0 + 2;
@@ -9068,10 +9153,17 @@ void fn_router_topk_csr_t1_fast_kernel(
         for (int i = 0; i < 4; ++i) {
             if (e0 + i < E) {
                 const float v = __ldg(logits + e0 + i);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(v)) local_nf = true;
+                }
                 lv[i] = isfinite(v) ? v : -1e30f;
                 le[i] = e0 + i;
             }
         }
+    }
+    if constexpr (PRUNE_EN) {
+        const uint32_t w_nf = __any_sync(0xffffffffu, local_nf) ? 1u : 0u;
+        if (lane == 0) sh_nf[warp] = w_nf;
     }
 
     // Extract this warp's exact Top-K (`K <= 16`) via K warp argmax passes (0 SMEM bank conflicts, 0 bitonic sort!)
@@ -9140,26 +9232,58 @@ void fn_router_topk_csr_t1_fast_kernel(
         float psum = p;
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
-        const float my_w = (lane < K) ? ((p / (psum + 1e-20f)) * routed_scale) : 0.0f;
+        float my_w = (lane < K) ? ((p / (psum + 1e-20f)) * routed_scale) : 0.0f;
 
-        // Register rank-sort by ascending `active_exp`
-        int32_t rank = 0;
-        for (int j = 0; j < K; ++j) {
-            const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
-            if (ej < my_e || (ej == my_e && j < lane)) ++rank;
-        }
-        if (lane < K) {
-            if (raw_exp != nullptr) raw_exp[lane] = my_e;
-            if (raw_w   != nullptr) raw_w[lane]   = my_w;
-            active_exp[rank]   = my_e;
-            tok_offsets[rank]  = rank;
-            tok_ids[rank]      = 0;
-            tok_weights[rank]  = my_w;
-            tok_slot_map[lane] = rank;
-        }
-        if (lane == 0) {
-            *d_U_active    = K;
-            tok_offsets[K] = K;
+        if constexpr (PRUNE_EN) {
+            if (prune.active_for(1, K)) {
+                const bool had_nf = ((sh_nf[0] | sh_nf[1] | sh_nf[2] | sh_nf[3]) != 0u);
+                fn_router_warp_prune_softmax(my_e, my_w, p, psum, K, routed_scale, lane, prune, had_nf);
+            }
+            const bool valid_lane = (lane < K) && (my_e >= 0);
+            const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid_lane);
+            const int32_t k_keep = __popc(valid_mask);
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (valid_lane && ej >= 0 && (ej < my_e || (ej == my_e && j < lane))) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                if (valid_lane) {
+                    active_exp[rank]   = my_e;
+                    tok_offsets[rank]  = rank;
+                    tok_ids[rank]      = 0;
+                    tok_weights[rank]  = my_w;
+                    tok_slot_map[lane] = rank;
+                } else {
+                    tok_slot_map[lane] = -1;
+                }
+            }
+            if (lane == 0) {
+                *d_U_active         = k_keep;
+                tok_offsets[k_keep] = k_keep;
+            }
+        } else {
+            // Register rank-sort by ascending `active_exp`
+            int32_t rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t ej = __shfl_sync(0xffffffffu, my_e, j);
+                if (ej < my_e || (ej == my_e && j < lane)) ++rank;
+            }
+            if (lane < K) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = my_w;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = my_w;
+                tok_slot_map[lane] = rank;
+            }
+            if (lane == 0) {
+                *d_U_active    = K;
+                tok_offsets[K] = K;
+            }
         }
     }
     // PR #64 FN-5 PDL Fix: Barrier BEFORE `pdl_trigger()` so Warps 1..3 NEVER release downstream
@@ -9172,15 +9296,19 @@ void fn_router_topk_csr_t1_fast_kernel(
 //          + Single-CTA L2-Hot SMEM-Histogram CSR Compaction (Stage 2)!
 //          - Eliminates Cluster-8 `512T` bitonic sort + cluster.sync overhead (`266 us/r` -> ~110 us/r on B=8!).
 //          - 100% deterministic `TVD=0`, `0 B` spills, `~5.4 KB` SMEM, CUDA Graph safe, PDL-overlapped!
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(128)
 void fn_router_topk_b2_16_fast_kernel(
-    const float* __restrict__ logits, // [T, E] FP32
-    int32_t*     __restrict__ raw_exp,// [T * K]
-    float*       __restrict__ raw_w,  // [T * K]
-    int T, int E, int K, float routed_scale
+    const float*   __restrict__ logits,     // [T, E] FP32
+    int32_t*       __restrict__ raw_exp,    // [T * K]
+    float*         __restrict__ raw_w,      // [T * K]
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T = nullptr,
+    MoeRouterPrunePod prune = {}
 ) {
-    __shared__ float   sh_v[4][16];
-    __shared__ int32_t sh_e[4][16];
+    __shared__ float    sh_v[4][16];
+    __shared__ int32_t  sh_e[4][16];
+    __shared__ uint32_t sh_nf[4];
 
     pdl_wait();
     const int t    = static_cast<int>(blockIdx.x);
@@ -9192,15 +9320,31 @@ void fn_router_topk_b2_16_fast_kernel(
         return;
     }
 
+    const int eff_T = (d_active_T != nullptr) ? min(T, max(1, __ldg(d_active_T))) : T;
+    if (t >= eff_T) {
+        if (tid < K) {
+            const int idx = t * K + tid;
+            raw_exp[idx] = -1;
+            raw_w[idx]   = 0.0f;
+        }
+        __syncthreads();
+        pdl_trigger();
+        return;
+    }
+
     const float kNegInf = __uint_as_float(0xFF800000u);
     constexpr int32_t kInvalidExp = 2000000;
     const float* lrow = logits + static_cast<size_t>(t) * E;
 
     float   lv[4] = {kNegInf, kNegInf, kNegInf, kNegInf};
     int32_t le[4] = {kInvalidExp, kInvalidExp + 1, kInvalidExp + 2, kInvalidExp + 3};
+    bool    local_nf = false;
     const int e0 = tid * 4;
     if (e0 + 4 <= E && ((reinterpret_cast<uintptr_t>(lrow + e0) & 15u) == 0u)) {
         const float4 fv = __ldg(reinterpret_cast<const float4*>(lrow + e0));
+        if constexpr (PRUNE_EN) {
+            local_nf = (!isfinite(fv.x) || !isfinite(fv.y) || !isfinite(fv.z) || !isfinite(fv.w));
+        }
         lv[0] = isfinite(fv.x) ? fv.x : -1e30f; le[0] = e0 + 0;
         lv[1] = isfinite(fv.y) ? fv.y : -1e30f; le[1] = e0 + 1;
         lv[2] = isfinite(fv.z) ? fv.z : -1e30f; le[2] = e0 + 2;
@@ -9210,10 +9354,17 @@ void fn_router_topk_b2_16_fast_kernel(
         for (int i = 0; i < 4; ++i) {
             if (e0 + i < E) {
                 const float v = __ldg(lrow + e0 + i);
+                if constexpr (PRUNE_EN) {
+                    if (!isfinite(v)) local_nf = true;
+                }
                 lv[i] = isfinite(v) ? v : -1e30f;
                 le[i] = e0 + i;
             }
         }
+    }
+    if constexpr (PRUNE_EN) {
+        const uint32_t w_nf = __any_sync(0xffffffffu, local_nf) ? 1u : 0u;
+        if (lane == 0) sh_nf[warp] = w_nf;
     }
 
     for (int k = 0; k < K; ++k) {
@@ -9278,7 +9429,14 @@ void fn_router_topk_b2_16_fast_kernel(
         float psum = p;
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
-        const float my_w = (lane < K) ? ((p / (psum + 1e-20f)) * routed_scale) : 0.0f;
+        float my_w = (lane < K) ? ((p / (psum + 1e-20f)) * routed_scale) : 0.0f;
+
+        if constexpr (PRUNE_EN) {
+            if (prune.active_for(eff_T, K)) {
+                const bool had_nf = ((sh_nf[0] | sh_nf[1] | sh_nf[2] | sh_nf[3]) != 0u);
+                fn_router_warp_prune_softmax(my_e, my_w, p, psum, K, routed_scale, lane, prune, had_nf);
+            }
+        }
 
         if (lane < K) {
             const int idx = t * K + lane;
@@ -9319,11 +9477,15 @@ void fn_router_csr_compact_small_kernel(
     __syncthreads();
 
     if (tid < total) {
-        int32_t ej = __ldg(raw_exp + tid);
-        if (ej < 0 || ej >= E) ej = 0;
-        sh_raw_e[tid] = ej;
-        sh_raw_w[tid] = __ldg(raw_w + tid);
-        atomicAdd(&sh_cnt[ej], 1);
+        const int32_t ej = __ldg(raw_exp + tid);
+        if (ej < 0 || ej >= E) {
+            sh_raw_e[tid] = -1;
+            sh_raw_w[tid] = 0.0f;
+        } else {
+            sh_raw_e[tid] = ej;
+            sh_raw_w[tid] = __ldg(raw_w + tid);
+            atomicAdd(&sh_cnt[ej], 1);
+        }
     }
     __syncthreads();
 
@@ -9378,14 +9540,18 @@ void fn_router_csr_compact_small_kernel(
 
     if (tid < total) {
         const int ej = sh_raw_e[tid];
-        int rank_i = 0;
-        if (sh_cnt[ej] > 1) {
-            for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+        if (ej < 0 || ej >= E) {
+            tok_slot_map[tid] = -1;
+        } else {
+            int rank_i = 0;
+            if (sh_cnt[ej] > 1) {
+                for (int j = 0; j < tid; ++j) rank_i += (sh_raw_e[j] == ej);
+            }
+            const int dst = sh_cur[ej] + rank_i;
+            tok_ids[dst]      = tid / K;
+            tok_weights[dst]  = sh_raw_w[tid];
+            tok_slot_map[tid] = dst;
         }
-        const int dst = sh_cur[ej] + rank_i;
-        tok_ids[dst]      = tid / K;
-        tok_weights[dst]  = sh_raw_w[tid];
-        tok_slot_map[tid] = dst;
     }
     __syncthreads();
     pdl_trigger();
@@ -11201,6 +11367,8 @@ inline cudaError_t flash_next_router_proj(
     return cudaSuccess;
 }
 
+using detail::MoeRouterPrunePod;
+
 // F2-B3c) Fast `T = 1` 512E Top-K Softmax CSR Router (`< 50 us` across 48L vs `168 us`!)
 //   - Selects exact Top-K logits (`K <= 16`) with deterministic lowest-index tie-break, computes Softmax on ONLY K winners,
 //     and emits sorted ascending `active_exp` CSR + `tok_slot_map` in 1 barrier with PDL!
@@ -11217,40 +11385,58 @@ inline cudaError_t flash_next_router_topk_csr_t1(
     int          E              = 512,
     int          K              = 10,
     float        routed_scale   = 1.0f,
-    cudaStream_t stream         = nullptr
+    cudaStream_t stream         = nullptr,
+    MoeRouterPrunePod prune     = {}
 ) {
     if (E <= 0 || K <= 0 || E > 512 || K > 16) return cudaErrorInvalidValue;
+    if (prune.active_for(1, K)) {
+        return detail::launch_pdl(
+            dim3(1), dim3(128), 0, stream,
+            detail::fn_router_topk_csr_t1_fast_kernel<true>,
+            logits, raw_exp, raw_w, d_U_active, active_exp, tok_offsets, tok_ids, tok_weights, tok_slot_map,
+            E, K, routed_scale, prune);
+    }
     return detail::launch_pdl(
         dim3(1), dim3(128), 0, stream,
-        detail::fn_router_topk_csr_t1_fast_kernel,
+        detail::fn_router_topk_csr_t1_fast_kernel<false>,
         logits, raw_exp, raw_w, d_U_active, active_exp, tok_offsets, tok_ids, tok_weights, tok_slot_map,
-        E, K, routed_scale);
+        E, K, routed_scale, prune);
 }
 
 // PR #64 FN-5: Non-cluster `B = 2..16` 1-CTA-per-token `128T` `float4` warp-argmax router + L2-hot SMEM CSR!
 inline cudaError_t flash_next_router_topk_csr_decode_fast(
-    const float* logits,        // [T, E] FP32 (`T in [2..16]`, `E <= 512`)
-    int32_t*     raw_exp,       // [T * K] (required!)
-    float*       raw_w,         // [T * K] (required!)
-    int32_t*     d_U_active,    // [1]
-    int32_t*     active_exp,    // [max_U]
-    int32_t*     tok_offsets,   // [max_U + 1]
-    int32_t*     tok_ids,       // [T * K]
-    float*       tok_weights,   // [T * K]
-    int32_t*     tok_slot_map,  // [T * K]
-    int          T,
-    int          E             = 512,
-    int          K             = 10,
-    float        routed_scale  = 1.0f,
-    cudaStream_t stream        = nullptr
+    const float*   logits,        // [T, E] FP32 (`T in [2..16]`, `E <= 512`)
+    int32_t*       raw_exp,       // [T * K] (required!)
+    float*         raw_w,         // [T * K] (required!)
+    int32_t*       d_U_active,    // [1]
+    int32_t*       active_exp,    // [max_U]
+    int32_t*       tok_offsets,   // [max_U + 1]
+    int32_t*       tok_ids,       // [T * K]
+    float*         tok_weights,   // [T * K]
+    int32_t*       tok_slot_map,  // [T * K]
+    int            T,
+    int            E             = 512,
+    int            K             = 10,
+    float          routed_scale  = 1.0f,
+    cudaStream_t   stream        = nullptr,
+    const int32_t* d_active_T    = nullptr,
+    MoeRouterPrunePod prune      = {}
 ) {
     if (T < 2 || T > 16 || E <= 0 || K <= 0 || E > 512 || K > 16 || raw_exp == nullptr || raw_w == nullptr) {
         return cudaErrorInvalidValue;
     }
-    cudaError_t err = detail::launch_pdl(
-        dim3(static_cast<unsigned int>(T)), dim3(128), 0, stream,
-        detail::fn_router_topk_b2_16_fast_kernel,
-        logits, raw_exp, raw_w, T, E, K, routed_scale);
+    cudaError_t err = cudaSuccess;
+    if (prune.active_for(T, K)) {
+        err = detail::launch_pdl(
+            dim3(static_cast<unsigned int>(T)), dim3(128), 0, stream,
+            detail::fn_router_topk_b2_16_fast_kernel<true>,
+            logits, raw_exp, raw_w, T, E, K, routed_scale, d_active_T, prune);
+    } else {
+        err = detail::launch_pdl(
+            dim3(static_cast<unsigned int>(T)), dim3(128), 0, stream,
+            detail::fn_router_topk_b2_16_fast_kernel<false>,
+            logits, raw_exp, raw_w, T, E, K, routed_scale, d_active_T, prune);
+    }
     if (err != cudaSuccess) return err;
     return detail::launch_pdl(
         dim3(1), dim3(512), 0, stream,

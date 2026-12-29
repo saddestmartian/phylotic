@@ -1257,9 +1257,16 @@ void deepselect_v2_prepare_scatter_plan_kernel(
     const int32_t* __restrict__ d_req_ids,          // optional [T] (nullptr -> t when d_req_bases!=nullptr else 0)
     const int32_t* __restrict__ d_req_bases,        // optional [bs] (nullptr -> desc.d_req_bases -> 0)
     int32_t*       __restrict__ d_scatter_phys_blk, // [T]
-    int T
+    int T,
+    const int32_t* __restrict__ d_active_T = nullptr // optional [1] GPU active token count (tree verify)
 ) {
     if (threadIdx.x != 0) return;
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
     int n_ev = 0;
     int n_ld = 0;
     int overflow = 0;
@@ -1277,6 +1284,10 @@ void deepselect_v2_prepare_scatter_plan_kernel(
     const int tok_mask  = (1 << tok_shift) - 1;
 
     for (int t = 0; t < T; ++t) {
+        if (t >= eff_T) {
+            d_scatter_phys_blk[t] = -1;
+            continue;
+        }
         const int32_t pos = __ldg(d_pos_ids + t);
         if (pos < 0) {
             d_scatter_phys_blk[t] = 0;
@@ -1597,11 +1608,12 @@ inline void launch_deepselect_v2_prepare_scatter(
     const int32_t* d_req_bases,
     int32_t* d_scatter_phys_blk,
     int T,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
     deepselect_v2_prepare_scatter_plan_kernel<<<1, 128, 0, stream>>>(
-        desc, d_pos_ids, d_req_ids, d_req_bases, d_scatter_phys_blk, T);
+        desc, d_pos_ids, d_req_ids, d_req_bases, d_scatter_phys_blk, T, d_active_T);
     deepselect_v2_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
     deepselect_v2_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
 }

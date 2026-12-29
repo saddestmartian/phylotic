@@ -14,10 +14,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
+#include "optc/tier_c_codesign.hpp"
 
 namespace optc::kernels {
 
@@ -534,7 +537,7 @@ static __device__ unsigned int g_w5b2_tc_done = 0u;
 static __device__ float        g_w5b2_sk_partials[32 * 4 * 32 * 8]; // [32 n_tiles, 4 sk, 32 T, 8 E]
 
 // 1a) T == 1 Fused 1-Launch Turnstile Router (128 CTAs x 256T, L2::evict_first, 1 __syncthreads(), 0 spills!)
-template <bool SORT_ACTIVE_EXP>
+template <bool SORT_ACTIVE_EXP, bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 4)
 void router_t1_fused_turnstile_kernel(
     const __nv_bfloat16* __restrict__ X,            // [1, H] BF16 (L2-hot!)
@@ -548,7 +551,8 @@ void router_t1_fused_turnstile_kernel(
     int32_t*             __restrict__ tok_ids,      // [K]
     float*               __restrict__ tok_weights,  // [K]
     int32_t*             __restrict__ tok_slot_map, // [K]
-    int H, int E, int K
+    int H, int E, int K,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     const int e0   = static_cast<int>(blockIdx.x) * 2;
     const int e1   = e0 + 1;
@@ -642,10 +646,14 @@ void router_t1_fused_turnstile_kernel(
     // Last retiring CTA's warp 0 runs 1-warp softmax + Top-K + CSR straight from L2 (`__ldcg`)!
     float vals[8];
     float mx = -1e30f;
+    bool local_nonfinite = false;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int e = lane + r * 32;
         const float lv = (e < E) ? w5b2_ldcg_f32(logits + e) : -1e30f;
+        if constexpr (PRUNE_EN) {
+            if (e < E && !isfinite(lv)) local_nonfinite = true;
+        }
         vals[r] = isfinite(lv) ? lv : -1e30f;
         mx = fmaxf(mx, vals[r]);
     }
@@ -695,39 +703,77 @@ void router_t1_fused_turnstile_kernel(
         }
     }
 
-    if constexpr (SORT_ACTIVE_EXP) {
+    if constexpr (PRUNE_EN) {
+        const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+        bool keep = false;
+        float cw  = 0.0f;
+        optc::tier_c::moe_prune_softmax_topk_warp(
+            lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+        const uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+        const int k_keep = __popc(keep_mask);
         int rank = 0;
-        for (int j = 0; j < K; ++j) {
-            const int other_e = __shfl_sync(0xffffffffu, my_e, j);
-            if (other_e < my_e) ++rank;
+        if constexpr (SORT_ACTIVE_EXP) {
+            for (int j = 0; j < K; ++j) {
+                const int other_e = __shfl_sync(0xffffffffu, my_e, j);
+                if (((keep_mask >> j) & 1u) != 0u && other_e < my_e) ++rank;
+            }
+        } else {
+            rank = __popc(keep_mask & ((1u << lane) - 1u));
         }
         if (lane < K) {
-            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-            const float cw    = my_w * inv_w;
-            if (raw_exp != nullptr) raw_exp[lane] = my_e;
-            if (raw_w   != nullptr) raw_w[lane]   = cw;
-            active_exp[rank]   = my_e;
-            tok_offsets[rank]  = rank;
-            tok_ids[rank]      = 0;
-            tok_weights[rank]  = cw;
-            tok_slot_map[lane] = rank;
+            if (keep) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = cw;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = cw;
+                tok_slot_map[lane] = rank;
+            } else {
+                if (raw_exp != nullptr) raw_exp[lane] = -1;
+                if (raw_w   != nullptr) raw_w[lane]   = 0.0f;
+                tok_slot_map[lane] = -1;
+            }
+        }
+        if (lane == 0) {
+            *d_U_active         = k_keep;
+            tok_offsets[k_keep] = k_keep;
         }
     } else {
-        if (lane < K) {
-            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-            const float cw    = my_w * inv_w;
-            if (raw_exp != nullptr) raw_exp[lane] = my_e;
-            if (raw_w   != nullptr) raw_w[lane]   = cw;
-            active_exp[lane]   = my_e;
-            tok_offsets[lane]  = lane;
-            tok_ids[lane]      = 0;
-            tok_weights[lane]  = cw;
-            tok_slot_map[lane] = lane;
+        if constexpr (SORT_ACTIVE_EXP) {
+            int rank = 0;
+            for (int j = 0; j < K; ++j) {
+                const int other_e = __shfl_sync(0xffffffffu, my_e, j);
+                if (other_e < my_e) ++rank;
+            }
+            if (lane < K) {
+                const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+                const float cw    = my_w * inv_w;
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = cw;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = cw;
+                tok_slot_map[lane] = rank;
+            }
+        } else {
+            if (lane < K) {
+                const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+                const float cw    = my_w * inv_w;
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = cw;
+                active_exp[lane]   = my_e;
+                tok_offsets[lane]  = lane;
+                tok_ids[lane]      = 0;
+                tok_weights[lane]  = cw;
+                tok_slot_map[lane] = lane;
+            }
         }
-    }
-    if (lane == 0) {
-        *d_U_active    = K;
-        tok_offsets[K] = K;
+        if (lane == 0) {
+            *d_U_active    = K;
+            tok_offsets[K] = K;
+        }
     }
 }
 
@@ -2326,12 +2372,14 @@ void router_gemm_tc_small_kernel(
 // Wave 8A2 (WT-8A2): Parallel T-CTA Softmax+TopK (`<<<T, 32>>>`, 0 SMEM, 0 barriers, 0 spills!)
 //   + Tiny 1-CTA O(1) Bitmask CSR Compaction (`<<<1, 256>>>`) for `16 <= T <= 32, E <= 256, K <= 8`.
 //   Guaranteed 0-ULP BIT-EXACT expert indices & weights vs `router_topk_sort_1cta_kernel`!
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(32, 16)
 void router_topk_per_tok_parallel_kernel(
     const float* __restrict__ logits,  // [T, E] FP32 (L2-hot!)
     int32_t*     __restrict__ raw_exp, // [T * K]
     float*       __restrict__ raw_w,   // [T * K]
-    int T, int K, int E
+    int T, int K, int E,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     const int t    = static_cast<int>(blockIdx.x);
     const int lane = threadIdx.x; // 0..31
@@ -2340,10 +2388,14 @@ void router_topk_per_tok_parallel_kernel(
     const float* lrow = logits + static_cast<size_t>(t) * E;
     float vals[8];
     float mx = -1e30f;
+    bool local_nonfinite = false;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int e = lane + r * 32;
         const float lv = (e < E) ? lrow[e] : -1e30f;
+        if constexpr (PRUNE_EN) {
+            if (e < E && !isfinite(lv)) local_nonfinite = true;
+        }
         vals[r] = isfinite(lv) ? lv : -1e30f;
         mx = fmaxf(mx, vals[r]);
     }
@@ -2392,14 +2444,28 @@ void router_topk_per_tok_parallel_kernel(
             if (lane + r * 32 == be) vals[r] = -2.0f;
         }
     }
-    if (lane < K) {
-        const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-        const int   idx   = t * K + lane;
-        raw_exp[idx] = my_e;
-        raw_w[idx]   = my_w * inv_w;
+    if constexpr (PRUNE_EN) {
+        const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+        bool keep = false;
+        float cw  = 0.0f;
+        optc::tier_c::moe_prune_softmax_topk_warp(
+            lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+        if (lane < K) {
+            const int idx = t * K + lane;
+            raw_exp[idx] = keep ? my_e : -1;
+            raw_w[idx]   = keep ? cw : 0.0f;
+        }
+    } else {
+        if (lane < K) {
+            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+            const int   idx   = t * K + lane;
+            raw_exp[idx] = my_e;
+            raw_w[idx]   = my_w * inv_w;
+        }
     }
 }
 
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 1)
 void router_compact_from_raw_1cta_kernel(
     const int32_t* __restrict__ raw_exp,      // [T * K] (L2-hot, <= 1 KB!)
@@ -2434,14 +2500,18 @@ void router_compact_from_raw_1cta_kernel(
     sh_tok_mask[tid] = 0u;
     __syncthreads();
 
-    int   my_e = 0;
+    int   my_e = -1;
     float my_w = 0.0f;
     int   my_t = 0;
     if (tid < TK) {
         my_e = raw_exp[tid];
         my_w = raw_w[tid];
         my_t = (K == 8) ? (tid >> 3) : ((K == 4) ? (tid >> 2) : ((K == 6) ? ((tid * 10923) >> 16) : (tid / K)));
-        atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        if constexpr (PRUNE_EN) {
+            if (my_e >= 0 && my_e < E) atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        } else {
+            atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        }
     }
     __syncthreads();
 
@@ -2564,15 +2634,28 @@ void router_compact_from_raw_1cta_kernel(
     __syncthreads();
 
     if (tid < TK) {
-        const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
-        const int dst  = sh_cur[my_e] + rank;
-        tok_ids[dst]      = my_t;
-        tok_weights[dst]  = my_w;
-        tok_slot_map[tid] = dst;
+        if constexpr (PRUNE_EN) {
+            if (my_e < 0 || my_e >= E) {
+                tok_slot_map[tid] = -1;
+            } else {
+                const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
+                const int dst  = sh_cur[my_e] + rank;
+                tok_ids[dst]      = my_t;
+                tok_weights[dst]  = my_w;
+                tok_slot_map[tid] = dst;
+            }
+        } else {
+            const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
+            const int dst  = sh_cur[my_e] + rank;
+            tok_ids[dst]      = my_t;
+            tok_weights[dst]  = my_w;
+            tok_slot_map[tid] = dst;
+        }
     }
 }
 
 // Track A A6: T=17..32 single-pass TM=32 router compaction (cnt <= 32 always -> 0 split tiles!)
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 1)
 void router_compact_from_raw_t32_1cta_kernel(
     const int32_t* __restrict__ raw_exp,      // [T * K]
@@ -2605,14 +2688,18 @@ void router_compact_from_raw_t32_1cta_kernel(
     sh_tok_mask[tid] = 0u;
     __syncthreads();
 
-    int   my_e = 0;
+    int   my_e = -1;
     float my_w = 0.0f;
     int   my_t = 0;
     if (tid < TK) {
         my_e = raw_exp[tid];
         my_w = raw_w[tid];
         my_t = (K == 8) ? (tid >> 3) : ((K == 4) ? (tid >> 2) : ((K == 6) ? ((tid * 10923) >> 16) : (tid / K)));
-        atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        if constexpr (PRUNE_EN) {
+            if (my_e >= 0 && my_e < E) atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        } else {
+            atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+        }
     }
     __syncthreads();
 
@@ -2713,11 +2800,23 @@ void router_compact_from_raw_t32_1cta_kernel(
     __syncthreads();
 
     if (tid < TK) {
-        const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
-        const int dst  = sh_cur[my_e] + rank;
-        tok_ids[dst]      = my_t;
-        tok_weights[dst]  = my_w;
-        tok_slot_map[tid] = dst;
+        if constexpr (PRUNE_EN) {
+            if (my_e < 0 || my_e >= E) {
+                tok_slot_map[tid] = -1;
+            } else {
+                const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
+                const int dst  = sh_cur[my_e] + rank;
+                tok_ids[dst]      = my_t;
+                tok_weights[dst]  = my_w;
+                tok_slot_map[tid] = dst;
+            }
+        } else {
+            const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
+            const int dst  = sh_cur[my_e] + rank;
+            tok_ids[dst]      = my_t;
+            tok_weights[dst]  = my_w;
+            tok_slot_map[tid] = dst;
+        }
     }
 }
 
@@ -4134,6 +4233,7 @@ inline void launch_router_duallane_reuse_fused_1cta(
 }
 
 // 2b) Standalone 1-CTA (256-thread) Softmax + Top-K + O(1) Bitmask CSR Kernel (used when OPTC_W5B2_ROUTER_FUSED=0)
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(256, 1)
 void router_topk_sort_1cta_kernel(
     const float* __restrict__ logits,       // [T, E] FP32 (coalesced in L2!)
@@ -4149,7 +4249,8 @@ void router_topk_sort_1cta_kernel(
     int32_t*     __restrict__ tile_exp   = nullptr,
     int32_t*     __restrict__ tile_m_off = nullptr,
     int32_t*     __restrict__ tile_m_len = nullptr,
-    int32_t*     __restrict__ d_n_tiles  = nullptr
+    int32_t*     __restrict__ d_n_tiles  = nullptr,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     const int tid  = threadIdx.x; // 0..255 (8 warps)
     const int warp = tid >> 5;
@@ -4175,10 +4276,14 @@ void router_topk_sort_1cta_kernel(
         const float* lrow = logits + static_cast<size_t>(t) * E;
         float vals[8];
         float mx = -1e30f;
+        bool local_nonfinite = false;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int e = lane + r * 32;
             const float lv = (e < E) ? lrow[e] : -1e30f;
+            if constexpr (PRUNE_EN) {
+                if (e < E && !isfinite(lv)) local_nonfinite = true;
+            }
             vals[r] = isfinite(lv) ? lv : -1e30f;
             mx = fmaxf(mx, vals[r]);
         }
@@ -4227,15 +4332,38 @@ void router_topk_sort_1cta_kernel(
                 if (lane + r * 32 == be) vals[r] = -2.0f;
             }
         }
-        if (lane < K) {
-            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-            const int   idx   = t * K + lane;
-            const float cw    = my_w * inv_w;
-            sh_raw_e[idx]     = my_e;
-            sh_raw_w[idx]     = cw;
-            if (raw_exp != nullptr) raw_exp[idx] = my_e;
-            if (raw_w   != nullptr) raw_w[idx]   = cw;
-            atomicOr(&sh_tok_mask[my_e], 1u << t);
+        if constexpr (PRUNE_EN) {
+            const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+            bool keep = false;
+            float cw  = 0.0f;
+            optc::tier_c::moe_prune_softmax_topk_warp(
+                lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+            if (lane < K) {
+                const int idx = t * K + lane;
+                if (keep) {
+                    sh_raw_e[idx] = my_e;
+                    sh_raw_w[idx] = cw;
+                    if (raw_exp != nullptr) raw_exp[idx] = my_e;
+                    if (raw_w   != nullptr) raw_w[idx]   = cw;
+                    atomicOr(&sh_tok_mask[my_e], 1u << t);
+                } else {
+                    sh_raw_e[idx] = -1;
+                    sh_raw_w[idx] = 0.0f;
+                    if (raw_exp != nullptr) raw_exp[idx] = -1;
+                    if (raw_w   != nullptr) raw_w[idx]   = 0.0f;
+                }
+            }
+        } else {
+            if (lane < K) {
+                const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+                const int   idx   = t * K + lane;
+                const float cw    = my_w * inv_w;
+                sh_raw_e[idx]     = my_e;
+                sh_raw_w[idx]     = cw;
+                if (raw_exp != nullptr) raw_exp[idx] = my_e;
+                if (raw_w   != nullptr) raw_w[idx]   = cw;
+                atomicOr(&sh_tok_mask[my_e], 1u << t);
+            }
         }
     }
     __syncthreads();
@@ -4364,11 +4492,23 @@ void router_topk_sort_1cta_kernel(
         if (lane < K) {
             const int idx  = t * K + lane;
             const int ej   = sh_raw_e[idx];
-            const int rank = __popc(sh_tok_mask[ej] & ((1u << t) - 1u));
-            const int dst  = sh_cur[ej] + rank;
-            tok_ids[dst]      = t;
-            tok_weights[dst]  = sh_raw_w[idx];
-            tok_slot_map[idx] = dst;
+            if constexpr (PRUNE_EN) {
+                if (ej < 0 || ej >= E) {
+                    tok_slot_map[idx] = -1;
+                } else {
+                    const int rank = __popc(sh_tok_mask[ej] & ((1u << t) - 1u));
+                    const int dst  = sh_cur[ej] + rank;
+                    tok_ids[dst]      = t;
+                    tok_weights[dst]  = sh_raw_w[idx];
+                    tok_slot_map[idx] = dst;
+                }
+            } else {
+                const int rank = __popc(sh_tok_mask[ej] & ((1u << t) - 1u));
+                const int dst  = sh_cur[ej] + rank;
+                tok_ids[dst]      = t;
+                tok_weights[dst]  = sh_raw_w[idx];
+                tok_slot_map[idx] = dst;
+            }
         }
     }
 }
@@ -4815,13 +4955,18 @@ inline void launch_router_topk_sort(
     const RouterCausalEmaArgs* ema = nullptr,
     const MoeSplitMTileTable* splitm = nullptr,
     bool* wrote_splitm_out = nullptr,
-    int* wrote_tile_m_out = nullptr
+    int* wrote_tile_m_out = nullptr,
+    const optc::tier_c::MoeRouterPruneConfig* prune = nullptr
 ) {
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = false;
     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 0;
     const bool use_ema = (ema != nullptr && ema->enabled());
     const bool use_sm  = (splitm != nullptr && splitm->valid());
     const bool use_t32 = (use_sm && splitm->tile_m == 32);
+    const bool prune_active = (prune != nullptr && prune->active_for(T, K));
+    const float p_topp = prune_active ? prune->topp : 1.0f;
+    const float p_rel  = prune_active ? prune->min_rel_w : 0.0f;
+    const int   p_mink = prune_active ? prune->effective_min_k(K) : K;
     int32_t* t_exp = use_sm ? splitm->tile_exp   : nullptr;
     int32_t* t_off = use_sm ? splitm->tile_m_off : nullptr;
     int32_t* t_len = use_sm ? splitm->tile_m_len : nullptr;
@@ -4830,6 +4975,23 @@ inline void launch_router_topk_sort(
     if (!force_tc_t1 && optc_use_w5b2_router()) {
         if (T == 1 && E > 0 && E <= 256 && (E % 2 == 0) && H > 0 && (H % 8 == 0) && K > 0 && K <= 8 && E >= K) {
             if (!use_ema) {
+                if (prune_active) {
+                    if (optc_use_w5b2_router_fused()) {
+                        router_t1_fused_turnstile_kernel<true, true><<<E / 2, 256, 0, stream>>>(
+                            X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
+                            tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
+                        router_topk_sort_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt,
+                            p_topp, p_rel, p_mink);
+                        if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+                        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+                    }
+                    return;
+                }
                 if (optc_use_w5b2_router_fused()) {
                     if (optc_qwen4_moe_router_opt() && H == 2048) {
                         router_t1_fused_turnstile_qwen4_256cta_kernel<true><<<E, 128, 0, stream>>>(
@@ -4840,20 +5002,20 @@ inline void launch_router_topk_sort(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
                     } else {
-                        router_t1_fused_turnstile_kernel<true><<<E / 2, 256, 0, stream>>>(
+                        router_t1_fused_turnstile_kernel<true, false><<<E / 2, 256, 0, stream>>>(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
                     }
                 } else {
                     router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
-                    router_topk_sort_1cta_kernel<<<1, 256, 0, stream>>>(
+                    router_topk_sort_1cta_kernel<false><<<1, 256, 0, stream>>>(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
                         tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt);
                     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
                     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
             } else {
-                if (optc_use_w5b2_router_fused()) {
+                if (optc_use_w5b2_router_fused() && !prune_active) {
                     router_t1_ema_fused_turnstile_kernel<true><<<E / 2, 256, 0, stream>>>(
                         X, W_gate, logits_scratch, ema->ema_state, ema->ema_spec_out,
                         raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
@@ -4862,16 +5024,23 @@ inline void launch_router_topk_sort(
                 } else {
                     router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
                     launch_router_causal_ema_apply(logits_scratch, *ema, 1, E, 1, stream);
-                    router_topk_sort_1cta_kernel<<<1, 256, 0, stream>>>(
-                        logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                        tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt);
+                    if (prune_active) {
+                        router_topk_sort_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        router_topk_sort_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt);
+                    }
                     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
                     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
             }
             return;
         }
-        if (T >= 2 && T <= 16 && !use_ema && !use_sm && optc_csr_router_t16_v2_enabled() &&
+        if (T >= 2 && T <= 16 && !use_ema && !use_sm && !prune_active && optc_csr_router_t16_v2_enabled() &&
             E > 0 && E <= 256 && (E % 16 == 0) && H == 2048 && K > 0 && K <= 8 && E >= K) {
             const dim3 grid_v2(static_cast<unsigned int>(E / 16), 4u);
             if (T <= 8) {
@@ -4889,7 +5058,7 @@ inline void launch_router_topk_sort(
             const int n_k_tot = H >> 7;
             const int sk      = (n_k_tot >= 4) ? 4 : 1;
             const dim3 grid(static_cast<unsigned int>(E >> 3), static_cast<unsigned int>(sk));
-            if (!use_ema && !use_sm && optc_use_w5b2_router_fused(false)) {
+            if (!use_ema && !use_sm && !prune_active && optc_use_w5b2_router_fused(false)) {
                 if (T <= 16) {
                     router_gemm_tc_small_kernel<16, true><<<grid, 128, 0, stream>>>(
                         X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
@@ -4913,23 +5082,47 @@ inline void launch_router_topk_sort(
                     launch_router_causal_ema_apply(logits_scratch, *ema, T, E, 1, stream);
                 }
                 if (optc_use_w8a2_moe() && T >= 16 && raw_exp_scratch != nullptr && raw_w_scratch != nullptr) {
-                    router_topk_per_tok_parallel_kernel<<<T, 32, 0, stream>>>(
-                        logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E);
-                    if (use_t32) {
-                        router_compact_from_raw_t32_1cta_kernel<<<1, 256, 0, stream>>>(
-                            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
-                        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 32;
+                    if (prune_active) {
+                        router_topk_per_tok_parallel_kernel<true><<<T, 32, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E,
+                            p_topp, p_rel, p_mink);
+                        if (use_t32) {
+                            router_compact_from_raw_t32_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                                tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                            if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 32;
+                        } else {
+                            router_compact_from_raw_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                                tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                            if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+                        }
                     } else {
-                        router_compact_from_raw_1cta_kernel<<<1, 256, 0, stream>>>(
-                            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
-                        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+                        router_topk_per_tok_parallel_kernel<false><<<T, 32, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E);
+                        if (use_t32) {
+                            router_compact_from_raw_t32_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                                tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                            if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 32;
+                        } else {
+                            router_compact_from_raw_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                                tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                            if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+                        }
                     }
                 } else {
-                    router_topk_sort_1cta_kernel<<<1, 256, 0, stream>>>(
-                        logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                        tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                    if (prune_active) {
+                        router_topk_sort_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        router_topk_sort_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                    }
                     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
                 if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
@@ -4941,7 +5134,7 @@ inline void launch_router_topk_sort(
     // Fast Blackwell m16n8k16 Tensor-Core Split-K path for T=2..8 (or T=1..8 in canonical mode; H=2048 SK=8, Flash-Next H=2560 SK=10)!
     // Partials [T, E, SK] are combined in-register directly inside router_softmax_topk_compact_kernel (0 extra launches!).
     const int min_t = force_tc_t1 ? 1 : 2;
-    if (T >= min_t && T <= 32 && (E % 16 == 0) && (H % 256 == 0) && H >= 2048 && H <= 2560) {
+    if (!prune_active && T >= min_t && T <= 32 && (E % 16 == 0) && (H % 256 == 0) && H >= 2048 && H <= 2560) {
         const int sk = H / 256;
         if (T <= 8) {
             router_gate_tc_v3_splitk_kernel<8><<<dim3(E / 16, sk), 256, 0, stream>>>(X, W_gate, logits_scratch, H, E, sk, T);
@@ -4988,9 +5181,25 @@ inline void launch_router_topk_sort(
     if (use_ema) {
         launch_router_causal_ema_apply(logits_scratch, *ema, T, E, 1, stream);
     }
-    router_softmax_topk_compact_kernel<<<1, 256, 0, stream>>>(
-        logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-        tok_ids, tok_weights, tok_slot_map, T, K, E, 1);
+    if (prune_active && T <= 32 && E <= 256 && K <= 8) {
+        router_topk_sort_1cta_kernel<true><<<1, 256, 0, stream>>>(
+            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt,
+            p_topp, p_rel, p_mink);
+        if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+    } else {
+        if (prune_active) {
+            std::fprintf(stderr,
+                "[OPTC-WARN] launch_router_topk_sort: prune_active unsupported on compact fallback "
+                "(T=%d, E=%d, K=%d); running unpruned fail-closed.\n",
+                T, E, K);
+            assert(!prune_active && "launch_router_topk_sort: prune_active hit unsupported compact fallback");
+        }
+        router_softmax_topk_compact_kernel<<<1, 256, 0, stream>>>(
+            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+            tok_ids, tok_weights, tok_slot_map, T, K, E, 1);
+    }
 }
 
 // ============================================================================
@@ -5386,6 +5595,7 @@ void router_gate_gemv_t1_stream_kernel(
     if (lane == 0) logits[e] = acc;
 }
 
+template <bool PRUNE_EN = false>
 __global__ __launch_bounds__(32, 1)
 void router_softmax_topk_t1_fast_kernel(
     const float* __restrict__ logits,         // [E] FP32
@@ -5398,15 +5608,20 @@ void router_softmax_topk_t1_fast_kernel(
     float*   __restrict__ tok_weights,        // [K]
     int32_t* __restrict__ tok_slot_map,       // [K]
     int K,
-    int E
+    int E,
+    float prune_topp = 1.0f, float prune_min_rel_w = 0.0f, int prune_min_k = 0
 ) {
     const int lane = threadIdx.x; // 0..31 (single warp, 0 SMEM, 0 barriers, 0 spills!)
     float vals[8];
     float mx = -1e30f;
+    bool local_nonfinite = false;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int e = lane + r * 32;
         const float lv = (e < E) ? logits[e] : -1e30f;
+        if constexpr (PRUNE_EN) {
+            if (e < E && !isfinite(lv)) local_nonfinite = true;
+        }
         vals[r] = isfinite(lv) ? lv : -1e30f;
         mx = fmaxf(mx, vals[r]);
     }
@@ -5456,20 +5671,50 @@ void router_softmax_topk_t1_fast_kernel(
         }
     }
 
-    if (lane < K) {
-        const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
-        const float cw = my_w * inv_w;
-        if (raw_exp != nullptr) raw_exp[lane] = my_e;
-        if (raw_w   != nullptr) raw_w[lane]   = cw;
-        active_exp[lane]   = my_e;
-        tok_offsets[lane]  = lane;
-        tok_ids[lane]      = 0;
-        tok_weights[lane]  = cw;
-        tok_slot_map[lane] = lane;
-    }
-    if (lane == 0) {
-        *d_U_active    = K;
-        tok_offsets[K] = K;
+    if constexpr (PRUNE_EN) {
+        const bool row_nonfinite = (__ballot_sync(0xffffffffu, local_nonfinite) != 0u);
+        bool keep = false;
+        float cw  = 0.0f;
+        optc::tier_c::moe_prune_softmax_topk_warp(
+            lane, my_w, w_sum, K, prune_topp, prune_min_rel_w, prune_min_k, row_nonfinite, keep, cw);
+        const uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+        const int k_keep = __popc(keep_mask);
+        const int rank   = __popc(keep_mask & ((1u << lane) - 1u));
+        if (lane < K) {
+            if (keep) {
+                if (raw_exp != nullptr) raw_exp[lane] = my_e;
+                if (raw_w   != nullptr) raw_w[lane]   = cw;
+                active_exp[rank]   = my_e;
+                tok_offsets[rank]  = rank;
+                tok_ids[rank]      = 0;
+                tok_weights[rank]  = cw;
+                tok_slot_map[lane] = rank;
+            } else {
+                if (raw_exp != nullptr) raw_exp[lane] = -1;
+                if (raw_w   != nullptr) raw_w[lane]   = 0.0f;
+                tok_slot_map[lane] = -1;
+            }
+        }
+        if (lane == 0) {
+            *d_U_active         = k_keep;
+            tok_offsets[k_keep] = k_keep;
+        }
+    } else {
+        if (lane < K) {
+            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+            const float cw = my_w * inv_w;
+            if (raw_exp != nullptr) raw_exp[lane] = my_e;
+            if (raw_w   != nullptr) raw_w[lane]   = cw;
+            active_exp[lane]   = my_e;
+            tok_offsets[lane]  = lane;
+            tok_ids[lane]      = 0;
+            tok_weights[lane]  = cw;
+            tok_slot_map[lane] = lane;
+        }
+        if (lane == 0) {
+            *d_U_active    = K;
+            tok_offsets[K] = K;
+        }
     }
 }
 
@@ -5486,12 +5731,31 @@ inline void launch_router_topk_sort_fast_t1(
     float*   tok_weights,    // [K]
     int32_t* tok_slot_map,   // [K]
     int T, int H, int E, int K, cudaStream_t stream = nullptr,
-    const RouterCausalEmaArgs* ema = nullptr
+    const RouterCausalEmaArgs* ema = nullptr,
+    const optc::tier_c::MoeRouterPruneConfig* prune = nullptr
 ) {
-    const bool use_ema = (ema != nullptr && ema->enabled());
+    const bool use_ema      = (ema != nullptr && ema->enabled());
+    const bool prune_active = (prune != nullptr && prune->active_for(T, K));
+    const float p_topp = prune_active ? prune->topp : 1.0f;
+    const float p_rel  = prune_active ? prune->min_rel_w : 0.0f;
+    const int   p_mink = prune_active ? prune->effective_min_k(K) : K;
     if (T == 1 && E > 0 && E <= 256 && K > 0 && K <= 8 && (H % 8 == 0)) {
         if (optc_use_w5b2_router() && (E % 2 == 0) && E >= K) {
             if (!use_ema) {
+                if (prune_active) {
+                    if (optc_use_w5b2_router_fused()) {
+                        router_t1_fused_turnstile_kernel<false, true><<<E / 2, 256, 0, stream>>>(
+                            X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
+                            tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K,
+                            p_topp, p_rel, p_mink);
+                    } else {
+                        router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
+                        router_softmax_topk_t1_fast_kernel<true><<<1, 32, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, K, E, p_topp, p_rel, p_mink);
+                    }
+                    return;
+                }
                 if (optc_use_w5b2_router_fused()) {
                     if (optc_qwen4_moe_router_opt() && H == 2048) {
                         router_t1_fused_turnstile_qwen4_256cta_kernel<false><<<E, 128, 0, stream>>>(
@@ -5502,18 +5766,18 @@ inline void launch_router_topk_sort_fast_t1(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
                     } else {
-                        router_t1_fused_turnstile_kernel<false><<<E / 2, 256, 0, stream>>>(
+                        router_t1_fused_turnstile_kernel<false, false><<<E / 2, 256, 0, stream>>>(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
                     }
                 } else {
                     router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
-                    router_softmax_topk_t1_fast_kernel<<<1, 32, 0, stream>>>(
+                    router_softmax_topk_t1_fast_kernel<false><<<1, 32, 0, stream>>>(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
                         tok_ids, tok_weights, tok_slot_map, K, E);
                 }
             } else {
-                if (optc_use_w5b2_router_fused()) {
+                if (optc_use_w5b2_router_fused() && !prune_active) {
                     router_t1_ema_fused_turnstile_kernel<false><<<E / 2, 256, 0, stream>>>(
                         X, W_gate, logits_scratch, ema->ema_state, ema->ema_spec_out,
                         raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
@@ -5522,9 +5786,15 @@ inline void launch_router_topk_sort_fast_t1(
                 } else {
                     router_t1_gemv_128cta_kernel<<<E / 2, 256, 0, stream>>>(X, W_gate, logits_scratch, H, E);
                     launch_router_causal_ema_apply(logits_scratch, *ema, 1, E, 1, stream);
-                    router_softmax_topk_t1_fast_kernel<<<1, 32, 0, stream>>>(
-                        logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                        tok_ids, tok_weights, tok_slot_map, K, E);
+                    if (prune_active) {
+                        router_softmax_topk_t1_fast_kernel<true><<<1, 32, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, K, E, p_topp, p_rel, p_mink);
+                    } else {
+                        router_softmax_topk_t1_fast_kernel<false><<<1, 32, 0, stream>>>(
+                            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, K, E);
+                    }
                 }
             }
             return;
@@ -5533,14 +5803,21 @@ inline void launch_router_topk_sort_fast_t1(
         if (use_ema) {
             launch_router_causal_ema_apply(logits_scratch, *ema, 1, E, 1, stream);
         }
-        router_softmax_topk_t1_fast_kernel<<<1, 32, 0, stream>>>(
-            logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-            tok_ids, tok_weights, tok_slot_map, K, E);
+        if (prune_active) {
+            router_softmax_topk_t1_fast_kernel<true><<<1, 32, 0, stream>>>(
+                logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, K, E, p_topp, p_rel, p_mink);
+        } else {
+            router_softmax_topk_t1_fast_kernel<false><<<1, 32, 0, stream>>>(
+                logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, K, E);
+        }
         return;
     }
     launch_router_topk_sort(
         X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
-        tok_offsets, tok_ids, tok_weights, tok_slot_map, T, H, E, K, stream, false, ema);
+        tok_offsets, tok_ids, tok_weights, tok_slot_map, T, H, E, K, stream, false, ema,
+        nullptr, nullptr, nullptr, prune);
 }
 
 // ============================================================================
