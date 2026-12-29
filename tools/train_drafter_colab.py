@@ -5017,6 +5017,8 @@ def train_drafter(
 
     if use_torch:
         torch.manual_seed(seed)
+        if torch.cuda.is_available() and hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(False)
         device = torch.device(gpu_info["device"])
         eff_amp = gpu_info["amp"] if amp_mode == "auto" else amp_mode
         use_amp = device.type == "cuda" and eff_amp in ("bf16", "fp16")
