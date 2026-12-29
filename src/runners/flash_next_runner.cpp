@@ -192,8 +192,39 @@ static inline bool fn_dsa_graph_if_enabled(bool default_on = false) noexcept {
 }
 
 static inline bool fn_ple_fast_enabled() noexcept {
-    // Promoted default ON in Wave F3 Iter 3, scoped strictly to `T in [2..16]` (B=8 spec verify)!
+    // Promoted default ON in Wave F3 Iter 3; PR #64 FN-2 extends to T=1 via `OPTC_FN_PLE_FAST_T1=1`!
     static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_PLE_FAST", true);
+    return enabled;
+}
+
+static inline bool fn_ple_early_publish_enabled() noexcept {
+    // PR #64 FN-2: Publish PLE request immediately after Drafter/Hydra (before GDN commit + QSA compact + embed)
+    // and in T=1 WHILE init/epilogue, hiding NVMe ack latency for free (TVD=0)!
+    static const bool enabled = fn_env_bool("OPTC_FN_EARLY_PLE_PUBLISH", true);
+    return enabled;
+}
+
+static inline bool fn_ple_fast_t1_enabled() noexcept {
+    // PR #64 FN-2: Enable `PLE_FAST` (`LDG.E.128.STRONG.SYS` wait+copy) on T=1 decode too (TVD=0)!
+    static const bool enabled = fn_env_bool("OPTC_FN_PLE_FAST_T1", true);
+    return enabled;
+}
+
+static inline bool fn_ple_no_norm_copy_enabled() noexcept {
+    // PR #64 FN-2: Write Layer-1 PLE normed buffer directly into `d_ple_normed_spec_` on spec verify (zero D2D copy)!
+    static const bool enabled = fn_env_bool("OPTC_FN_PLE_NO_NORM_COPY", true);
+    return enabled;
+}
+
+static inline bool fn_fuse_qsa_v_cast_enabled() noexcept {
+    // PR #64 FN-3: Fuse `f16_to_bf16(d_qsa_v_raw_)` into `qsa_qk_norm_rope` (-12 launches/r, TVD=0)!
+    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_QSA_V_CAST", true);
+    return enabled;
+}
+
+static inline bool fn_fuse_shared_gate_enabled() noexcept {
+    // PR #64 FN-3: Fuse `fn_shared_expert_gate_scale` into HC writeback epilogue (-48 launches/r, TVD=0)!
+    static const bool enabled = fn_env_bool("OPTC_FN_FUSE_SHARED_GATE", true);
     return enabled;
 }
 
@@ -271,7 +302,13 @@ static inline bool fn_short_pf_graphs_enabled() noexcept {
 }
 
 static inline int fn_gdn_commit_max_ctas() noexcept {
-    return (std::max)(0, fn_env_int("OPTC_FLASH_NEXT_GDN_COMMIT_CTAS", 64));
+    // PR #64 FN-5: Sweepable GDN persistent commit width (`OPTC_FN_GDN_COMMIT_MAX_CTAS`, default 160 when
+    // `OPTC_FN_EARLY_PLE_PUBLISH=1` runs commit uncontested after draft, else 64 for concurrent draft+commit).
+    const char* v_new = std::getenv("OPTC_FN_GDN_COMMIT_MAX_CTAS");
+    if (v_new && v_new[0]) return (std::max)(0, std::atoi(v_new));
+    const char* v_old = std::getenv("OPTC_FLASH_NEXT_GDN_COMMIT_CTAS");
+    if (v_old && v_old[0]) return (std::max)(0, std::atoi(v_old));
+    return fn_ple_early_publish_enabled() ? 160 : 64;
 }
 
 static inline bool fn_prewarm_graphs_enabled() noexcept {
@@ -3311,11 +3348,14 @@ private:
         __nv_bfloat16* tap_out,
         int tap_slot,
         int tap_n_taps,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const __half* y_add_gate_x = nullptr,
+        const __half* y_add_gate_w = nullptr
     ) {
         if (use_fast_ops_) {
             OPTC_CK(fn_launch::hc_write_fast(
-                d_x_hc4_, y_out, d_post_w_, T, y_add, tap_out, tap_slot, tap_n_taps, stream));
+                d_x_hc4_, y_out, d_post_w_, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
+                y_add_gate_x, y_add_gate_w));
             return;
         }
         fn_launch::hc_write_generic(
@@ -3332,15 +3372,18 @@ private:
         __nv_bfloat16* tap_out,
         int tap_slot,
         int tap_n_taps,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const __half* y_add_gate_x = nullptr,
+        const __half* y_add_gate_w = nullptr
     ) {
         if (use_fast_ops_) {
             OPTC_CK(fn_launch::hc_write_and_read_fast(
                 d_x_hc4_, y_out, d_post_w_, next_M.gamma, next_M.w_down, next_M.w_up, next_M.w_inj,
-                next_h_out, next_post_out, d_hc_ws_, T, y_add, tap_out, tap_slot, tap_n_taps, rms_norm_eps_, stream));
+                next_h_out, next_post_out, d_hc_ws_, T, y_add, tap_out, tap_slot, tap_n_taps, rms_norm_eps_, stream,
+                y_add_gate_x, y_add_gate_w));
             return;
         }
-        run_hc_write(y_out, y_add, T, tap_out, tap_slot, tap_n_taps, stream);
+        run_hc_write(y_out, y_add, T, tap_out, tap_slot, tap_n_taps, stream, y_add_gate_x, y_add_gate_w);
         run_hc_read(next_M, next_h_out, next_post_out, T, stream);
     }
 
@@ -3371,9 +3414,10 @@ private:
     ) {
         if (!ple_loaded_) return;
         if (wait_mapped_ple || wait_direct_ple) {
-            // Wave F3-0 Scoped Gate: Fast `LDG.E.128.STRONG.SYS` wait/copy ONLY for `T in [2..16]` (B=8 verify);
-            // keep original path for `T=1` & `SAM T>=32` (avoids 128 KB SAM PCIe stall & T=1 regressions!).
-            const bool use_ple_fast_wait = fn_ple_fast_enabled() && (T >= 2 && T <= 16);
+            // PR #64 FN-2: Enable `PLE_FAST` (`LDG.E.128.STRONG.SYS` wait+copy) on `T == 1` (`OPTC_FN_PLE_FAST_T1=1`)
+            // as well as `T in [2..16]` (keep legacy path for SAM `T > 16`!).
+            const bool use_ple_fast_wait = fn_ple_fast_enabled() &&
+                ((T >= 2 && T <= 16) || (T == 1 && fn_ple_fast_t1_enabled()));
             fn_launch::ple_wait_copy(
                 d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
                 wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream,
@@ -3383,6 +3427,8 @@ private:
         const int32_t* parent_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
         const bool write_state = !is_spec_verify;
         __half* snap_ptr = is_spec_verify ? d_ple_conv_snap_ : nullptr;
+        const bool direct_norm_spec = is_spec_verify && fn_ple_no_norm_copy_enabled() && (T <= fn_launch::kMaxSpecCap);
+        __half* norm_override = direct_norm_spec ? d_ple_normed_spec_ : nullptr;
 
         const size_t emb_b  = fn_align256(static_cast<size_t>(T) * 2560 * sizeof(__half));
         const size_t key_b  = fn_align256(static_cast<size_t>(T) * 4 * H_ * sizeof(__half));
@@ -3396,15 +3442,15 @@ private:
                 d_ple_raw_u16_, ple_w_.head_bias, ple_w_.key_proj, ple_w_.value_proj,
                 ple_w_.norm_key, ple_w_.norm_query, ple_w_.norm_conv, ple_w_.conv_w,
                 d_ple_conv_state_, d_x_hc4_, d_ple_ws_, T, rms_norm_eps_,
-                write_state, snap_ptr, parent_ptr, stream));
+                write_state, snap_ptr, parent_ptr, stream, norm_override));
         } else {
             OPTC_CK(fn_launch::ple_ng3_generic(
                 d_ple_raw_u16_, ple_w_.head_bias, ple_w_.key_proj, ple_w_.value_proj,
                 ple_w_.norm_key, ple_w_.norm_query, ple_w_.norm_conv, ple_w_.conv_w,
                 d_ple_conv_state_, d_x_hc4_, d_ple_ws_, T, H_, rms_norm_eps_,
-                write_state, snap_ptr, parent_ptr, stream));
+                write_state, snap_ptr, parent_ptr, stream, norm_override));
         }
-        if (is_spec_verify) {
+        if (is_spec_verify && !direct_norm_spec) {
             OPTC_CK(cudaMemcpyAsync(
                 d_ple_normed_spec_, normed_src,
                 static_cast<size_t>(T) * 4 * H_ * sizeof(__half),
@@ -3653,12 +3699,17 @@ private:
                 __nv_bfloat16* K_out_cur = (is_tree_verify && drafter_enabled_) ? kv.K_tree_spec : d_qsa_K_;
                 __nv_bfloat16* V_out_cur = (is_tree_verify && drafter_enabled_) ? kv.V_tree_spec : d_qsa_V_;
 
+                const bool fuse_v_cast = fn_fuse_qsa_v_cast_enabled();
                 OPTC_CK(fn_launch::qsa_qk_norm_rope(
                     d_qsa_qg_raw_, d_qsa_k_raw_, L.qsa_q_norm, L.qsa_k_norm, pos_ptr,
-                    d_qsa_Q_, d_qsa_gate_, K_out_cur, T, qsa_hq_, qsa_hkv_, qsa_rope_theta_, rms_norm_eps_, stream));
+                    d_qsa_Q_, d_qsa_gate_, K_out_cur, T, qsa_hq_, qsa_hkv_, qsa_rope_theta_, rms_norm_eps_, stream,
+                    fuse_v_cast ? d_qsa_v_raw_ : nullptr,
+                    fuse_v_cast ? V_out_cur : nullptr));
 
-                const int v_elems = T * qsa_hkv_ * qsa_d_;
-                fn_launch::f16_to_bf16(d_qsa_v_raw_, V_out_cur, v_elems, stream);
+                if (!fuse_v_cast) {
+                    const int v_elems = T * qsa_hkv_ * qsa_d_;
+                    fn_launch::f16_to_bf16(d_qsa_v_raw_, V_out_cur, v_elems, stream);
+                }
 
                 if (is_tree_verify && drafter_enabled_) {
                     if (cold_kv_enabled_ && cold_kv_v2_) {
@@ -4208,6 +4259,9 @@ private:
                 fn_launch::deepselect_v2_io_async(cold_kv_v2_.get(), tq, tkv.KV_pages_k4v4, tkv.KV_pages_sc);
             }
 
+            // PR #64 FN-3: Fuse `shared_expert_gate_scale` into HC writeback epilogue (-48 launches/r, TVD=0)!
+            const bool fuse_shared_gate = fn_fuse_shared_gate_enabled() && use_fast_ops_;
+
             // Helper lambda for Shared Expert branch (runs either overlapped on `st_shared_` or inline on `stream`)
             auto run_shared_expert = [&](cudaStream_t sh_st, void* sh_ws, size_t sh_ws_b) {
                 fn_launch::Exl3BatchedProjItemPod sh_projs[2] = {
@@ -4225,7 +4279,9 @@ private:
                     d_shared_out_, T, shared_inter_, H_, L.shared_down_proj.bits_x2,
                     sh_ws, sh_ws_b, sh_st));
 
-                fn_launch::shared_expert_gate_scale(d_h_in_, L.shared_gate_w, d_shared_out_, T, H_, sh_st);
+                if (!fuse_shared_gate) {
+                    fn_launch::shared_expert_gate_scale(d_h_in_, L.shared_gate_w, d_shared_out_, T, H_, sh_st);
+                }
             };
 
             if (overlap_shared) {
@@ -4303,16 +4359,18 @@ private:
             const bool is_slice_last = (l + 1 == eff_l_end);
             const bool is_model_last = (l + 1 == n_layers_);
             const bool next_is_ple   = (!is_slice_last) && (l + 1 == ple_layer_idx_) && ple_loaded_;
+            const __half* sh_gx = fuse_shared_gate ? d_h_in_ : nullptr;
+            const __half* sh_gw = fuse_shared_gate ? L.shared_gate_w : nullptr;
             if (use_fused_hc && !is_slice_last && !next_is_ple) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, layers_[static_cast<size_t>(l + 1)].attn_hc,
-                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps, stream);
+                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
                 need_attn_hc_read = false;
             } else if (use_fused_hc && is_model_last && compute_logits && (compute_all_logits || T == 1)) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, final_hc_,
-                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps, stream);
+                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
                 fused_final_collapse = true;
             } else {
-                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps, stream);
+                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
                 need_attn_hc_read = true;
             }
         }
@@ -4773,19 +4831,24 @@ private:
         cudaGraph_t cap_out = nullptr;
         OPTC_CK(cudaStreamBeginCaptureToGraph(
             cap_stream, cond_params.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-        // Wave F3-0 Scoped Gate: Keep legacy `T=1` WHILE publish path (`PLE_FAST` scoped strictly to `T in [2..16]`!)
+        // PR #64 FN-2: Early PLE publish in `while_init` (step 0) and `while_epilogue` (step k+1) overlaps
+        // NVMe fetch behind WHILE back-edge + embed + Layer 0!
+        const bool use_early_t1_ple = ple_loaded_ && fn_ple_early_publish_enabled() && fn_ple_fast_t1_enabled();
         forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
                        /*capture_taps=*/false, cap_stream, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/true,
                        (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
-                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
+                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
+                       /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
+                       /*skip_ple_publish=*/use_early_t1_ple);
         fn_launch::sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
             /*T=*/1, V_, greedy, cap_stream);
         fn_launch::while_epilogue(
             d_out_tok_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream);
+            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream,
+            use_early_t1_ple ? d_ple_io_ : nullptr);
         if (kv_retrieve_stride_ > 1 && d_stride_step_ != nullptr) {
             fn_launch::deepselect_v2_advance_step(d_stride_step_, cap_stream, 1);
         }
@@ -4826,7 +4889,11 @@ private:
         cudaStream_t cap_stream = nullptr;
         OPTC_CK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
 
-        const bool use_early_tree_ple = use_phase_rot && ple_loaded_ && (B_verify >= 2 && B_verify <= 16) && fn_ple_fast_enabled();
+        const bool use_early_ple_order = fn_ple_early_publish_enabled();
+        const bool use_early_tree_ple = use_phase_rot && ple_loaded_ && (B_verify >= 2 && B_verify <= 16) &&
+            (fn_ple_fast_enabled() || use_early_ple_order);
+        const bool use_early_nonrot_ple = (!use_phase_rot) && ple_loaded_ && use_early_ple_order &&
+            (B_verify >= 2 && B_verify <= 16);
         cudaGraphNode_t pre_draft_node = nullptr;
         if (use_phase_rot) {
             // Wave F1 Lever 4: Phase-Rotated Tree SPEC_WHILE — Draft round-0 tree once BEFORE WHILE!
@@ -4864,6 +4931,15 @@ private:
         if (!use_phase_rot) {
             // 1) DFlash-2 Draft [anchor, mask x (B_draft-1)] -> d_tree_plan_ or d_draft_out_tok_
             dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            if (use_early_nonrot_ple) {
+                if (use_tree_dflash_) {
+                    fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
+                                               d_ple_hist_, d_ple_io_, B_verify, cap_stream);
+                } else {
+                    fn_launch::ple_req_publish(d_draft_out_tok_, nullptr,
+                                               d_ple_hist_, d_ple_io_, B_draft, cap_stream);
+                }
+            }
         }
 
         if (use_tree_dflash_) {
@@ -4874,7 +4950,7 @@ private:
                            (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
                            /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
                            /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
-                           /*skip_ple_publish=*/use_early_tree_ple);
+                           /*skip_ple_publish=*/(use_early_tree_ple || use_early_nonrot_ple));
 
             // 3) Sample per-node target logits keyed by `abs_pos`
             fn_launch::sample_logits(
@@ -4891,42 +4967,68 @@ private:
                 fn_launch::deepselect_v2_advance_step(d_stride_step_, cap_stream, 1);
             }
 
-            // 5) Wave F2 Phase-Rotated 0-ULP Commit:
-            //    Run `ingest_ctx_kv_tree` uncontested on `cap_stream` first, THEN fork persistent 64-CTA GDN commit
-            //    + PLE + QSA compact on `st_shared_` (320 us, 106 SMs free!) strictly IN PARALLEL with Drafter 5L (487 us),
-            //    and join `st_shared_` onto `cap_stream` BEFORE next round's Layer-0 GDN/QSA reads committed state!
+            // 5) Phase-Rotated 0-ULP Commit + Next-Round Draft:
+            //    - PR #64 FN-2 (`OPTC_FN_EARLY_PLE_PUBLISH=1`): Run `if_draft` (Drafter 5L + immediate `ple_req_publish`)
+            //      BEFORE uncontested full-width `launch_tree_target_commits_only` (`160` CTAs!), hiding the entire
+            //      GDN commit + PLE conv commit + QSA compact + embed + Layer 0 behind the NVMe PLE fetch!
+            //    - Legacy (`OPTC_FN_EARLY_PLE_PUBLISH=0`): Fork 64-CTA commit on `st_shared_` in parallel with `if_draft`.
             if (use_phase_rot) {
                 fn_launch::dflash2_ingest_ctx_kv_tree(
                     dflash_ingest_tree_desc_, d_tap_buf_, d_tree_win_path_, d_tree_n_commit_,
                     d_tree_pre_anchor_pos_, d_tap_compact_, d_ctx_proj_, d_ctx_kv_,
                     dflash_tree_ingest_cap_, /*pos_is_post_commit=*/false, cap_stream);
 
-                OPTC_CK(cudaEventRecord(ev_commit_fork_, cap_stream));
-                OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_commit_fork_, 0));
-                launch_tree_target_commits_only(st_shared_, fn_gdn_commit_max_ctas());
-                OPTC_CK(cudaEventRecord(ev_commit_join_, st_shared_));
+                if (use_early_ple_order) {
+                    cudaStreamCaptureStatus cap_st{};
+                    cudaGraph_t cap_graph = nullptr;
+                    const cudaGraphNode_t* deps = nullptr;
+                    const cudaGraphEdgeData* edge_data = nullptr;
+                    size_t num_deps = 0;
+                    OPTC_CK(cudaStreamGetCaptureInfo(cap_stream, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                    cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                    OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                    cudaGraphNodeParams if_np{};
+                    if_np.type               = cudaGraphNodeTypeConditional;
+                    if_np.conditional.handle = if_draft_handle;
+                    if_np.conditional.type   = cudaGraphCondTypeIf;
+                    if_np.conditional.size   = 1;
+                    cudaGraphNode_t if_node = nullptr;
+                    OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &if_np));
+                    OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                    OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                        cap_stream, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                    if_draft_body = if_np.conditional.phGraph_out[0];
 
-                cudaStreamCaptureStatus cap_st{};
-                cudaGraph_t cap_graph = nullptr;
-                const cudaGraphNode_t* deps = nullptr;
-                const cudaGraphEdgeData* edge_data = nullptr;
-                size_t num_deps = 0;
-                OPTC_CK(cudaStreamGetCaptureInfo(cap_stream, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
-                cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                cudaGraphNodeParams if_np{};
-                if_np.type               = cudaGraphNodeTypeConditional;
-                if_np.conditional.handle = if_draft_handle;
-                if_np.conditional.type   = cudaGraphCondTypeIf;
-                if_np.conditional.size   = 1;
-                cudaGraphNode_t if_node = nullptr;
-                OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &if_np));
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                OPTC_CK(cudaStreamUpdateCaptureDependencies(
-                    cap_stream, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
-                if_draft_body = if_np.conditional.phGraph_out[0];
+                    // Runs uncontested at `OPTC_FN_GDN_COMMIT_MAX_CTAS` (default 160) while host services PLE fetch!
+                    launch_tree_target_commits_only(cap_stream, fn_gdn_commit_max_ctas());
+                } else {
+                    OPTC_CK(cudaEventRecord(ev_commit_fork_, cap_stream));
+                    OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_commit_fork_, 0));
+                    launch_tree_target_commits_only(st_shared_, fn_gdn_commit_max_ctas());
+                    OPTC_CK(cudaEventRecord(ev_commit_join_, st_shared_));
 
-                OPTC_CK(cudaStreamWaitEvent(cap_stream, ev_commit_join_, 0));
+                    cudaStreamCaptureStatus cap_st{};
+                    cudaGraph_t cap_graph = nullptr;
+                    const cudaGraphNode_t* deps = nullptr;
+                    const cudaGraphEdgeData* edge_data = nullptr;
+                    size_t num_deps = 0;
+                    OPTC_CK(cudaStreamGetCaptureInfo(cap_stream, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                    cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                    OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                    cudaGraphNodeParams if_np{};
+                    if_np.type               = cudaGraphNodeTypeConditional;
+                    if_np.conditional.handle = if_draft_handle;
+                    if_np.conditional.type   = cudaGraphCondTypeIf;
+                    if_np.conditional.size   = 1;
+                    cudaGraphNode_t if_node = nullptr;
+                    OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &if_np));
+                    OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                    OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                        cap_stream, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                    if_draft_body = if_np.conditional.phGraph_out[0];
+
+                    OPTC_CK(cudaStreamWaitEvent(cap_stream, ev_commit_join_, 0));
+                }
             } else {
                 launch_spec_commit_tree(B_verify, cap_stream);
             }
@@ -4941,7 +5043,9 @@ private:
                            /*capture_taps=*/true, cap_stream, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/true,
                            (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
-                           /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
+                           /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
+                           /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
+                           /*skip_ple_publish=*/use_early_nonrot_ple);
 
             // 4) Ingest all B_draft tap rows into zero-rollback DFlash-2 SWA rings (rcap = window + 16!)
             dflash2_ingest_ctx_kv(B_draft, d_pos_ids_, cap_stream);
@@ -7093,9 +7197,6 @@ private:
         for (int i = 0; i < T; ++i) poss[i] = cur_pos_ + i;
 
         const int32_t zpen = 0;
-        OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
-
         bool ran_graphed = false;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         const int bucket = fn_sam_graphs_enabled() ? choose_sam_bucket(T) : -1;
@@ -7107,7 +7208,17 @@ private:
                     toks[i] = toks[T - 1];
                     poss[i] = cur_pos_ + i;
                 }
-                const bool direct_ple = submit_async_ple_direct_locked(toks, T, ple_hist_, st_main_, T_b);
+                // PR #64 FN-2: Kick off direct async PLE BEFORE H2D parameter copies so NVMe fetch overlaps
+                // `d_sp_`/`d_use_pen_`/`d_tok_in_`/`d_pos_ids_` H2D + embed + Layer 0!
+                bool direct_ple = false;
+                if (fn_ple_early_publish_enabled()) {
+                    direct_ple = submit_async_ple_direct_locked(toks, T, ple_hist_, st_main_, T_b);
+                }
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
+                if (!fn_ple_early_publish_enabled()) {
+                    direct_ple = submit_async_ple_direct_locked(toks, T, ple_hist_, st_main_, T_b);
+                }
                 if (!direct_ple) {
                     prefetch_ple_host_tokens(toks, T, ple_hist_, st_main_, T_b);
                 }
@@ -7120,6 +7231,8 @@ private:
         }
 #endif
         if (!ran_graphed) {
+            OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
             ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T);
             prefetch_ple_host_tokens(toks, T, ple_hist_, st_main_);
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -8122,9 +8235,11 @@ public:
 
                 const int32_t init_tok = next_tok;
                 const int     start_pos = cur_pos_;
+                const bool use_early_t1_ple = ple_loaded_ && fn_ple_early_publish_enabled() && fn_ple_fast_t1_enabled();
                 fn_launch::while_init(
                     d_while_ctrl_, d_sp_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_);
+                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_,
+                    use_early_t1_ple ? d_ple_io_ : nullptr);
 
                 auto t_step_prev = std::chrono::steady_clock::now();
                 OPTC_CK(cudaGraphLaunch(greedy ? g_while_greedy_exec_ : g_while_sample_exec_, st_main_));
@@ -11284,6 +11399,7 @@ private:
             }
 
             // Dual-Stream Shared Expert || Routed MoE (100% reused!)
+            const bool fuse_shared_gate = fn_fuse_shared_gate_enabled() && use_fast_ops_;
             auto run_shared_expert = [&](cudaStream_t sh_st, void* sh_ws, size_t sh_ws_b) {
                 fn_launch::Exl3BatchedProjItemPod sh_projs[2] = {
                     {L.shared_gate_proj.trellis, L.shared_gate_proj.suh, L.shared_gate_proj.svh, nullptr, d_sh_gate_, shared_inter_, L.shared_gate_proj.bits_x2},
@@ -11296,7 +11412,9 @@ private:
                     d_sh_act_, L.shared_down_proj.trellis, L.shared_down_proj.suh, L.shared_down_proj.svh,
                     d_shared_out_, T, shared_inter_, H_, L.shared_down_proj.bits_x2,
                     sh_ws, sh_ws_b, sh_st));
-                fn_launch::shared_expert_gate_scale(d_h_in_, L.shared_gate_w, d_shared_out_, T, H_, sh_st);
+                if (!fuse_shared_gate) {
+                    fn_launch::shared_expert_gate_scale(d_h_in_, L.shared_gate_w, d_shared_out_, T, H_, sh_st);
+                }
             };
 
             if (overlap_shared) {
@@ -11371,16 +11489,18 @@ private:
             const bool is_last_in_range = (l + 1 == l_end);
             const bool is_last_layer    = (l + 1 == n_layers_);
             const bool next_is_ple      = (!is_last_layer) && (l + 1 == ple_layer_idx_) && ple_loaded_;
+            const __half* sh_gx = fuse_shared_gate ? d_h_in_ : nullptr;
+            const __half* sh_gw = fuse_shared_gate ? L.shared_gate_w : nullptr;
             if (use_fused_hc && !is_last_in_range && !next_is_ple) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, layers_[static_cast<size_t>(l + 1)].attn_hc,
-                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps_eff, stream);
+                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps_eff, stream, sh_gx, sh_gw);
                 need_attn_hc_read = false;
             } else if (use_fused_hc && is_last_layer && run_head && is_decode && n_emit == T) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, final_hc_,
-                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps_eff, stream);
+                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps_eff, stream, sh_gx, sh_gw);
                 fused_final_collapse = true;
             } else {
-                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps_eff, stream);
+                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps_eff, stream, sh_gx, sh_gw);
                 need_attn_hc_read = true;
             }
         }
