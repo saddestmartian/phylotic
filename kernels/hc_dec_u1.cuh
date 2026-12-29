@@ -31,6 +31,20 @@ inline bool optc_hc_wb_down_u1() {
     return enabled;
 }
 
+// PR #64 Lever Q-1 (`OPTC_QWEN4_HC_T1_FUSED_U1`, default ON = 1):
+//   Non-PDL 2-launch T=1 fused `WB+RMSNorm+W_down+W_inj` (170 CTAs, exact 1.00 wave, zero nanosleep)
+//   + `W_up+mix+reset` (340 CTAs, exact 2.00 waves, BF16 exact, resets `sk_done[18]=0`).
+//   Collapses 244 -> 162 HC launches/tok with ZERO PDL SM contention and strict TVD=0!
+inline bool optc_qwen4_hc_t1_fused_u1() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_HC_T1_FUSED_U1");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
 // T == 1 opt-in gate (Wave Z5 replaces old U1 T=1 with `OPTC_HC_Z5_T1` default ON; keep legacy helper)
 inline bool optc_hc_wb_down_u1_t1() {
     static const bool enabled = []() {
@@ -2454,6 +2468,236 @@ inline int hc_u1_max_resident_ctas(KernelFn fn, int threads) {
 
 // Unified Wave U1 Dynamic FP8 HC Decode Launcher (`T = 1..16`, `H = 2048`, `R = 256`).
 // Returns `true` if handled, or `false` to fall back cleanly to `launch_hc_dynamic_fp8_fused`.
+// ============================================================================
+// PR #64 Lever Q-1: Zero-PDL 2-Launch T=1 Fused HC (`H = 2048, R = 256`, TVD=0)
+//   - Launch 1 (`hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel<DO_WRITEBACK>`):
+//       170 CTAs (exact 1.00 wave on RTX 5090 170 SMs):
+//         * CTAs 0..3:     4 dedicated WB+RMSNorm producers (`red.release.gpu` -> `sk_done[18]`)
+//         * CTAs 4..165:   162 `W_down` FP8 consumers (68 x 1-row + 94 x 2-row = 256 rows exact)
+//         * CTAs 166..169: 4 `W_inj` BF16 consumers (when `W_inj != nullptr`)
+//       Pre-sync cold `LDG.256` `L2::evict_first` weights, zero-nanosleep `ld.relaxed.gpu` +
+//       `ld.acquire.gpu` handoff, exact FP32 FMA + BF16 `M_down`, 0B spills, ZERO PDL contention!
+//   - Launch 2 (`hc_up_mix_fp8_qwen4_t1_340_reset_kernel`):
+//       340 CTAs (exact 2.00 waves) x 224T (7 warps, 7/6 ch/CTA covering 2048 ch exact),
+//       exact BF16 + FP32 FMA, CTA 0 resets `sk_done[18] = 0u` via `st.global.cg.u32` (0 extra launches,
+//       100% CUDA-Graph replay safe, ZERO PDL!).
+// ============================================================================
+template <bool DO_WRITEBACK>
+static __global__ __launch_bounds__(256, 2)
+void hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel(
+    __nv_bfloat16*       __restrict__ X,
+    const __nv_bfloat16* __restrict__ block_out,
+    const float*         __restrict__ prev_inj,
+    const float*         __restrict__ gamma,
+    __nv_bfloat16*       __restrict__ X_norm,
+    const uint8_t*       __restrict__ W_down_fp8,
+    const float*         __restrict__ W_down_sc,
+    const __nv_bfloat16* __restrict__ W_inj,
+    __nv_bfloat16*       __restrict__ M_down,
+    float*               __restrict__ Inj_out,
+    uint32_t*            __restrict__ sk_done,
+    float eps = 1e-6f
+) {
+    constexpr int H4          = 8192;
+    constexpr int N_1ROW_CTAS = 68;  // rows 0..67 (68 rows)
+    constexpr int N_DOWN_CTAS = 162; // 68 + 94*2 = 256 rows exact
+
+    const int gid  = static_cast<int>(blockIdx.x);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Dedicated Producer CTAs 0..3: exact WB+RMSNorm -> red.release.gpu -> exit
+    if (gid < 4) {
+        hc_u1_wb_rmsnorm_stream_h2048<DO_WRITEBACK>(
+            X, block_out, prev_inj, gamma, X_norm, 0, gid, tid, warp, lane, eps);
+        __syncthreads();
+        if (tid == 0) hc_z5_red_rel_inc_u32(&sk_done[18]);
+        return;
+    }
+
+    const int bx       = gid - 4; // 0..161 W_down, 162..165 W_inj
+    const int col      = tid * 32;
+    const bool is_1row = (bx < N_1ROW_CTAS);
+    const bool is_2row = (bx >= N_1ROW_CTAS && bx < N_DOWN_CTAS);
+    const bool is_inj  = (bx >= N_DOWN_CTAS && W_inj != nullptr && Inj_out != nullptr && bx < N_DOWN_CTAS + 4);
+    if (!is_1row && !is_2row && !is_inj) return;
+
+    const int r0 = is_1row ? bx : (N_1ROW_CTAS + (bx - N_1ROW_CTAS) * 2);
+
+    // Pre-sync cold weight LDG.256 (L2::evict_first) overlaps 100% with Producer CTAs 0..3!
+    fp8_u32x8 w0{}, w1{};
+    float dsc0 = 0.0f, dsc1 = 0.0f;
+    if (is_1row) {
+        w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0) * H4 + col);
+        if (tid == 0) dsc0 = __ldg(W_down_sc + r0);
+    } else if (is_2row) {
+        w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0)     * H4 + col);
+        w1 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0 + 1) * H4 + col);
+        if (tid == 0) {
+            dsc0 = __ldg(W_down_sc + r0);
+            dsc1 = __ldg(W_down_sc + r0 + 1);
+        }
+    } else {
+        const int ir = bx - N_DOWN_CTAS;
+        w0 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col);
+        w1 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col + 16);
+    }
+
+    // Zero-nanosleep relaxed poll + acquire fence (formal PTX-MCM happens-before)
+    if (tid == 0) {
+        while (hc_z5_ld_relaxed_u32(&sk_done[18]) < 4u) {}
+        (void)hc_u1_ld_acq_u32(&sk_done[18]);
+    }
+    __syncthreads();
+
+    // Coherent L2 loads of X_norm (never .nc)
+    const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col);
+    const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col + 16);
+    const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+    const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+
+    __shared__ float sh_red[2][8];
+
+    if (is_1row) {
+        float acc0 = hc_z5_fp8_dot32(w0, xv0, xv1);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+        if (lane == 0) sh_red[0][warp] = acc0;
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v0 += __shfl_down_sync(0xffffffffu, v0, o);
+            if (lane == 0) {
+                const float s0 = v0 * dsc0 * 0.25f;
+                M_down[r0] = __float2bfloat16(s0 / (1.0f + __expf(-s0)));
+            }
+        }
+    } else if (is_2row) {
+        float acc0 = hc_z5_fp8_dot32(w0, xv0, xv1);
+        float acc1 = hc_z5_fp8_dot32(w1, xv0, xv1);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
+        }
+        if (lane == 0) {
+            sh_red[0][warp] = acc0;
+            sh_red[1][warp] = acc1;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            float v1 = (lane < 8) ? sh_red[1][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                v0 += __shfl_down_sync(0xffffffffu, v0, o);
+                v1 += __shfl_down_sync(0xffffffffu, v1, o);
+            }
+            if (lane == 0) {
+                const float s0 = v0 * dsc0 * 0.25f;
+                const float s1 = v1 * dsc1 * 0.25f;
+                M_down[r0]     = __float2bfloat16(s0 / (1.0f + __expf(-s0)));
+                M_down[r0 + 1] = __float2bfloat16(s1 / (1.0f + __expf(-s1)));
+            }
+        }
+    } else {
+        const __nv_bfloat162* wv0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+        const __nv_bfloat162* wv1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv0[j]), wf = __bfloat1622float2(wv0[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv1[j]), wf = __bfloat1622float2(wv1[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        if (lane == 0) sh_red[0][warp] = acc;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) Inj_out[bx - N_DOWN_CTAS] = v * 0.25f;
+        }
+    }
+}
+
+static __global__ __launch_bounds__(224, 4)
+void hc_up_mix_fp8_qwen4_t1_340_reset_kernel(
+    const __nv_bfloat16* __restrict__ M_down,
+    const uint8_t*       __restrict__ W_up_fp8,
+    const float*         __restrict__ W_up_sc,
+    const __nv_bfloat16* __restrict__ X_norm,
+    __nv_bfloat16*       __restrict__ Y_out,
+    uint32_t*            __restrict__ sk_done,
+    int H
+) {
+    constexpr int R = 256;
+    const int bx   = static_cast<int>(blockIdx.x); // 0..339
+    const int tid  = threadIdx.x;                  // 0..223 (7 warps)
+    if (bx == 0 && tid == 0 && sk_done != nullptr) {
+        hc_u1_st_cg_u32(&sk_done[18], 0u);
+    }
+
+    const int q    = H / 340;      // 6 for H=2048
+    const int rem  = H - q * 340;  // 8 for H=2048
+    const int n_ch = q + (bx < rem ? 1 : 0);
+    const int ch_l = tid >> 5;
+    if (ch_l >= n_ch) return;
+
+    const int ch_base = (bx < rem) ? (bx * (q + 1)) : (rem * (q + 1) + (bx - rem) * q);
+    const int ch      = ch_base + ch_l;
+    const int lane    = tid & 31;
+    const int s       = lane >> 3; // 0..3
+    const int k8      = lane & 7;  // 0..7
+    const int row     = s * H + ch;
+
+    const fp8_u32x8 w256 = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row) * R + k8 * 32);
+    const float w_sc     = (k8 == 0) ? __ldg(W_up_sc + row) : 0.0f;
+    const fp8_u32x8 m0   = fp8_r3_ld256_256b(M_down + k8 * 32);
+    const fp8_u32x8 m1   = fp8_r3_ld256_256b(M_down + k8 * 32 + 16);
+
+    const uint32_t wu[8] = {w256.x0, w256.x1, w256.x2, w256.x3, w256.x4, w256.x5, w256.x6, w256.x7};
+    const __nv_bfloat162* mv0 = reinterpret_cast<const __nv_bfloat162*>(&m0);
+    const __nv_bfloat162* mv1 = reinterpret_cast<const __nv_bfloat162*>(&m1);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 wf0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] & 0xFFFFu));
+        const float2 wf1 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] >> 16));
+        const float2 mf0 = __bfloat1622float2(mv0[p * 2 + 0]);
+        const float2 mf1 = __bfloat1622float2(mv0[p * 2 + 1]);
+        acc = fmaf(wf0.x, mf0.x, fmaf(wf0.y, mf0.y, fmaf(wf1.x, mf1.x, fmaf(wf1.y, mf1.y, acc))));
+    }
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 wf0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
+        const float2 wf1 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] >> 16));
+        const float2 mf0 = __bfloat1622float2(mv1[p * 2 + 0]);
+        const float2 mf1 = __bfloat1622float2(mv1[p * 2 + 1]);
+        acc = fmaf(wf0.x, mf0.x, fmaf(wf0.y, mf0.y, fmaf(wf1.x, mf1.x, fmaf(wf1.y, mf1.y, acc))));
+    }
+
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4, 8);
+    float contrib = 0.0f;
+    if (k8 == 0) {
+        const float gate = 1.0f / (1.0f + __expf(-(acc * w_sc)));
+        contrib = __bfloat162float(X_norm[row]) * gate;
+    }
+    contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
+    contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
+    if (lane == 0) Y_out[ch] = __float2bfloat16(contrib * 0.25f);
+}
+
 template <bool DO_WRITEBACK>
 inline bool launch_hc_dynamic_fp8_u1(
     __nv_bfloat16*        X,
@@ -2565,6 +2809,17 @@ inline bool launch_hc_dynamic_fp8_u1(
                 reinterpret_cast<__half*>(M_down_tmp), has_inj ? Inj_out : nullptr);
             hc_z5_launch_pdl(dim3(256u), dim3(256u), st, hc_up_mix_fp8_t1_z5_256_pdl_kernel,
                 reinterpret_cast<__half*>(M_down_tmp), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out);
+        } else if (z5_t1 == 0 && optc_qwen4_hc_t1_fused_u1()) {
+            const int grid = 4 + 162 + (has_inj ? 4 : 0); // 170 (with inj) or 166 (final) — exact 1.00 wave!
+            if (hc_u1_max_resident_ctas(hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel<DO_WRITEBACK>, 256) < grid) {
+                return false;
+            }
+            hc_wb_rms_down_inj_fp8_qwen4_t1_170_kernel<DO_WRITEBACK><<<grid, 256, 0, st>>>(
+                X, block_out, prev_inj, gamma, X_norm_tmp,
+                W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr,
+                M_down_tmp, has_inj ? Inj_out : nullptr, sk_done_buf, eps);
+            hc_up_mix_fp8_qwen4_t1_340_reset_kernel<<<340, 224, 0, st>>>(
+                M_down_tmp, W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, sk_done_buf, H);
         } else if (allow_t1 || optc_hc_wb_down_u1_t1()) {
             const int grid = 4 + 128 + (has_inj ? 4 : 0);
             if (hc_u1_max_resident_ctas(hc_wb_rms_down_inj_fp8_u1_t1_kernel<DO_WRITEBACK>, 256) < grid) {

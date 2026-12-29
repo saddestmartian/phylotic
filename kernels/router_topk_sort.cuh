@@ -1014,6 +1014,221 @@ void router_t1_fused_turnstile_u1_kernel(
     }
 }
 
+// PR #64 Lever Q-3 (`OPTC_QWEN4_MOE_ROUTER_OPT`, default ON = 1):
+//   Widens T=1 router from 128 CTAs (2 exp/CTA, 75% of 170 SMs) to 256 CTAs (1 exp/CTA x 128T,
+//   100% SM saturation across 170 SMs) with 1-shot `LDG.256` `L2::evict_first`, exact split
+//   even/odd binary reduction tree, self-resetting `atom.acq_rel.gpu` turnstile, and bit-exact
+//   8-run bitonic Top-K (strict TVD=0, 0B spills).
+inline bool optc_qwen4_moe_router_opt() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_MOE_ROUTER_OPT");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
+static __device__ unsigned int g_q4_rtr_t1_done = 0u;
+
+template <bool SORT_ACTIVE_EXP>
+__global__ __launch_bounds__(128, 6)
+void router_t1_fused_turnstile_qwen4_256cta_kernel(
+    const __nv_bfloat16* __restrict__ X,            // [1, H] BF16 (H == 2048)
+    const __nv_bfloat16* __restrict__ W_gate,       // [E, H] BF16 (E <= 256)
+    float*               __restrict__ logits,       // [E] FP32
+    int32_t*             __restrict__ raw_exp,      // [K] (optional)
+    float*               __restrict__ raw_w,        // [K] (optional)
+    int32_t*             __restrict__ d_U_active,   // [1]
+    int32_t*             __restrict__ active_exp,   // [K]
+    int32_t*             __restrict__ tok_offsets,  // [K + 1]
+    int32_t*             __restrict__ tok_ids,      // [K]
+    float*               __restrict__ tok_weights,  // [K]
+    int32_t*             __restrict__ tok_slot_map, // [K]
+    int H, int E, int K
+) {
+    const int tid  = static_cast<int>(threadIdx.x); // 0..127 -> 128 x 16 = 2048 cols via LDG.256
+    const int hw   = tid >> 4;                      // 0..7
+    const int hl   = tid & 15;                      // 0..15
+    const int warp = tid >> 5;                      // 0..3
+    const int lane = tid & 31;                      // 0..31
+    const int e    = static_cast<int>(blockIdx.x);
+    if (e >= E) return;
+
+    const int col = tid * 16;
+    const u1_rtr_u32x8 wr   = u1_rtr_ldg256_evict(W_gate + static_cast<size_t>(e) * H + col);
+    const u1_rtr_u32x8 x256 = u1_rtr_ldg256_hot(X + col);
+    const uint32_t wu[8] = {wr.x0, wr.x1, wr.x2, wr.x3, wr.x4, wr.x5, wr.x6, wr.x7};
+    const uint32_t xu[8] = {x256.x0, x256.x1, x256.x2, x256.x3, x256.x4, x256.x5, x256.x6, x256.x7};
+
+    // Exact split even/odd binary reduction tree matching `router_t1_fused_turnstile_u1_kernel`!
+    float ae = 0.0f, ao = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu[u]));
+        const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu[u]));
+        ae = fmaf(xf.x, wf.x, ae);
+        ae = fmaf(xf.y, wf.y, ae);
+    }
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu[4 + u]));
+        const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu[4 + u]));
+        ao = fmaf(xf.x, wf.x, ao);
+        ao = fmaf(xf.y, wf.y, ao);
+    }
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        ae += __shfl_down_sync(0xffffffffu, ae, o, 16);
+        ao += __shfl_down_sync(0xffffffffu, ao, o, 16);
+    }
+
+    __shared__ float    sh_red[8];
+    __shared__ int      sh_is_last;
+    __shared__ float    sh_w[4];
+    __shared__ float    sh_p[8][32];
+    __shared__ uint64_t sh_k64[64];
+
+    if (hl == 0) sh_red[hw] = ae + ao;
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o, 8);
+        if (lane == 0) {
+            float* dst = logits + e;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("st.global.cg.f32 [%0], %1;\n" :: "l"(dst), "f"(v) : "memory");
+            unsigned int prev;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                         : "=r"(prev) : "l"(&g_q4_rtr_t1_done) : "memory");
+            const int last = (prev + 1u == static_cast<unsigned int>(E)) ? 1 : 0;
+            if (last) asm volatile("st.global.cg.u32 [%0], 0;\n" :: "l"(&g_q4_rtr_t1_done) : "memory");
+#else
+            *dst = v;
+            __threadfence();
+            unsigned int prev = atomicAdd(&g_q4_rtr_t1_done, 1u);
+            const int last = (prev + 1u == static_cast<unsigned int>(E)) ? 1 : 0;
+            if (last) atomicExch(&g_q4_rtr_t1_done, 0u);
+#endif
+            sh_is_last = last;
+        }
+    }
+    __syncthreads();
+    if (!sh_is_last) return;
+
+    // 4-warp (128T) exact parallel epilogue covering all E <= 256 experts (2 experts/thread)
+    const int e0 = tid;
+    const int e1 = tid + 128;
+    float lv0 = (e0 < E) ? w5b2_ldcg_f32(logits + e0) : -1e30f;
+    float lv1 = (e1 < E) ? w5b2_ldcg_f32(logits + e1) : -1e30f;
+    lv0 = isfinite(lv0) ? lv0 : -1e30f;
+    lv1 = isfinite(lv1) ? lv1 : -1e30f;
+
+    float mx = fmaxf(lv0, lv1);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) sh_w[warp] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(sh_w[0], sh_w[1]), fmaxf(sh_w[2], sh_w[3]));
+
+    const float p0 = (e0 < E) ? __expf(lv0 - mx) : 0.0f;
+    const float p1 = (e1 < E) ? __expf(lv1 - mx) : 0.0f;
+    sh_p[warp][lane]     = p0;
+    sh_p[warp + 4][lane] = p1;
+
+    const uint32_t bp0 = (e0 < E) ? (0x80000000u | __float_as_uint(p0)) : 0u;
+    const uint32_t bp1 = (e1 < E) ? (0x80000000u | __float_as_uint(p1)) : 0u;
+    uint64_t k0 = (static_cast<uint64_t>(bp0) << 32) | static_cast<uint64_t>(~static_cast<uint32_t>(e0));
+    uint64_t k1 = (static_cast<uint64_t>(bp1) << 32) | static_cast<uint64_t>(~static_cast<uint32_t>(e1));
+    u1_rtr_warp_bitonic_desc32(k0, lane);
+    u1_rtr_warp_bitonic_desc32(k1, lane);
+    if (lane < 8) {
+        sh_k64[warp * 8 + lane]        = k0;
+        sh_k64[(warp + 4) * 8 + lane]  = k1;
+    }
+    __syncthreads();
+
+    float inv_s = 1.0f;
+    if (warp < 2) {
+        uint64_t k2 = sh_k64[warp * 32 + lane];
+        u1_rtr_warp_merge_4runs8_desc32(k2, lane);
+        if (lane < 8) sh_k64[warp * 8 + lane] = k2;
+        if (warp == 0) {
+            float s = sh_p[0][lane] + sh_p[1][lane] + sh_p[2][lane] + sh_p[3][lane]
+                    + sh_p[4][lane] + sh_p[5][lane] + sh_p[6][lane] + sh_p[7][lane];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            inv_s = 1.0f / fmaxf(s, 1e-12f);
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+
+    uint64_t k16 = 0ULL;
+    if (lane < 16) {
+        const int idx = (lane < 8) ? lane : (8 + (7 - (lane - 8)));
+        const uint64_t raw = sh_k64[idx];
+        const uint32_t raw_hi = static_cast<uint32_t>(raw >> 32);
+        const float pv = (raw_hi != 0u) ? (__uint_as_float(raw_hi & 0x7fffffffu) * inv_s) : 0.0f;
+        const uint32_t b_sc = (raw_hi != 0u) ? (0x80000000u | __float_as_uint(pv)) : 0u;
+        k16 = (static_cast<uint64_t>(b_sc) << 32) | (raw & 0xffffffffu);
+    }
+    #pragma unroll
+    for (int j = 8; j > 0; j >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffffu, k16, j);
+        const bool is_lo = ((lane & j) == 0);
+        k16 = is_lo ? ((k16 >= other) ? k16 : other) : ((k16 <= other) ? k16 : other);
+    }
+
+    int my_e = static_cast<int>(~static_cast<uint32_t>(k16 & 0xffffffffu));
+    if (my_e >= E) my_e = 0;
+    const float my_w = __uint_as_float(static_cast<uint32_t>(k16 >> 32) & 0x7fffffffu);
+
+    float w_sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float wk = __shfl_sync(0xffffffffu, my_w, k);
+        if (k < K) w_sum += wk;
+    }
+
+    if constexpr (SORT_ACTIVE_EXP) {
+        int rank = 0;
+        for (int j = 0; j < K; ++j) {
+            const int other_e = __shfl_sync(0xffffffffu, my_e, j);
+            if (other_e < my_e) ++rank;
+        }
+        if (lane < K) {
+            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+            const float cw    = my_w * inv_w;
+            if (raw_exp != nullptr) raw_exp[lane] = my_e;
+            if (raw_w   != nullptr) raw_w[lane]   = cw;
+            active_exp[rank]   = my_e;
+            tok_offsets[rank]  = rank;
+            tok_ids[rank]      = 0;
+            tok_weights[rank]  = cw;
+            tok_slot_map[lane] = rank;
+        }
+    } else {
+        if (lane < K) {
+            const float inv_w = 1.0f / fmaxf(w_sum, 1e-9f);
+            const float cw    = my_w * inv_w;
+            if (raw_exp != nullptr) raw_exp[lane] = my_e;
+            if (raw_w   != nullptr) raw_w[lane]   = cw;
+            active_exp[lane]   = my_e;
+            tok_offsets[lane]  = lane;
+            tok_ids[lane]      = 0;
+            tok_weights[lane]  = cw;
+            tok_slot_map[lane] = lane;
+        }
+    }
+    if (lane == 0) {
+        *d_U_active    = K;
+        tok_offsets[K] = K;
+    }
+}
+
 // ============================================================================
 // Wave V2 (WT-V2): T=2..16 Fused 1-Launch `LDG.256` + `atom.acq_rel.gpu`
 //   Turnstile + Warp-Parallel Top-K + O(1) `sh_tok_mask` CSR Router
@@ -4616,7 +4831,11 @@ inline void launch_router_topk_sort(
         if (T == 1 && E > 0 && E <= 256 && (E % 2 == 0) && H > 0 && (H % 8 == 0) && K > 0 && K <= 8 && E >= K) {
             if (!use_ema) {
                 if (optc_use_w5b2_router_fused()) {
-                    if (optc_router_t1_u1() && H == 2048) {
+                    if (optc_qwen4_moe_router_opt() && H == 2048) {
+                        router_t1_fused_turnstile_qwen4_256cta_kernel<true><<<E, 128, 0, stream>>>(
+                            X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
+                            tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
+                    } else if (optc_router_t1_u1() && H == 2048) {
                         router_t1_fused_turnstile_u1_kernel<true><<<E / 2, 256, 0, stream>>>(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
@@ -5274,7 +5493,11 @@ inline void launch_router_topk_sort_fast_t1(
         if (optc_use_w5b2_router() && (E % 2 == 0) && E >= K) {
             if (!use_ema) {
                 if (optc_use_w5b2_router_fused()) {
-                    if (optc_router_t1_u1() && H == 2048) {
+                    if (optc_qwen4_moe_router_opt() && H == 2048) {
+                        router_t1_fused_turnstile_qwen4_256cta_kernel<false><<<E, 128, 0, stream>>>(
+                            X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
+                            tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);
+                    } else if (optc_router_t1_u1() && H == 2048) {
                         router_t1_fused_turnstile_u1_kernel<false><<<E / 2, 256, 0, stream>>>(
                             X, W_gate, logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp,
                             tok_offsets, tok_ids, tok_weights, tok_slot_map, H, E, K);

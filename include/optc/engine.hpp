@@ -4016,6 +4016,24 @@ public:
     // Contract: 100% read-only wrt engine state/KV/dTapBuf/dX/dY and 100% CUDA-Graph capturable (no internal stream forks!).
     std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)> tail_draft_hook;
     int  tail_draft_hook_max_T = 0;              // >0 caps which T buckets fork `tail_draft_hook` (0 = any T <= tap_buf_cap)
+    // PR #64 Lever Q-4 (`OPTC_QWEN4_SINGLE_GRAPH_DECODE=1`, `OPTC_QWEN4_L35_AUX_OVERLAP=1`):
+    //   - `use_qwen4_single_graph_decode`: master gate for single-graph persistent chain decode + mapped-in + L0 PLE overlap
+    //   - `use_qwen4_l35_aux_overlap`: safe L35..39 early 4-tap pre-projection on dedicated `st_early_tap4`
+    //     STRICTLY event-fenced BEFORE `enqueue_lm_head_and_sample` (HONORS Dead-End #6: ZERO LM_HEAD co-residency!)
+    bool use_qwen4_single_graph_decode = true;
+    bool use_qwen4_l35_aux_overlap     = true;
+    cudaStream_t st_early_tap4         = nullptr;
+    cudaEvent_t  ev_early_tap4_fork    = nullptr;
+    cudaEvent_t  ev_early_tap4_done    = nullptr;
+    std::function<void(const __nv_bfloat16*, int, cudaStream_t)> early_tap4_hook;
+    int  early_tap4_hook_max_T         = 0;
+    void set_early_tap4_hook(
+        std::function<void(const __nv_bfloat16*, int, cudaStream_t)> fn,
+        int max_T = 0
+    ) {
+        early_tap4_hook       = std::move(fn);
+        early_tap4_hook_max_T = max_T;
+    }
     void* gdn_tc_ws = nullptr;                   // Tensor-Core chunk-parallel GDN prefill workspace
     int gdn_tc_max_T = 0;
     int gdn_tc_ws_max_T = 0;                     // Right-sized GDN v2 workspace token cap (default T_sub=2048)
@@ -4638,21 +4656,23 @@ public:
         use_qsa_fp16_idx_decode      = optc_env_bool("OPTC_QSA_FP16_IDX_DECODE",       true);
         use_short_prefill_y1         = optc_env_bool("OPTC_SHORT_PREFILL_Y1",          true);
         use_short_ttft_z1            = optc_env_bool("OPTC_SHORT_TTFT_Z1",             true);
+        use_qwen4_single_graph_decode = optc_env_bool("OPTC_QWEN4_SINGLE_GRAPH_DECODE", true);
+        use_qwen4_l35_aux_overlap     = optc_env_bool("OPTC_QWEN4_L35_AUX_OVERLAP",     true);
         use_outgraph_z3              = optc_env_bool("OPTC_OUTGRAPH_Z3",               true);
         use_z3_mapped_in             = use_outgraph_z3 && optc_env_bool("OPTC_Z3_MAPPED_IN",   true);
-        use_z4a_decode_mapped_in     = use_z3_mapped_in && optc_env_bool("OPTC_Z4A_DECODE_MAPPED_IN", true);
+        use_z4a_decode_mapped_in     = use_qwen4_single_graph_decode && use_z3_mapped_in && optc_env_bool("OPTC_Z4A_DECODE_MAPPED_IN", true);
         use_z3_draft_first           = use_outgraph_z3 && optc_env_bool("OPTC_Z3_DRAFT_FIRST", false);
         use_gdn_prefill_graph_z3     = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z3",      false);
         use_gdn_prefill_graph_z4s    = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z4S",     false);
-        use_z4s_hybrid_sync          = optc_env_bool("OPTC_Z4S_HYBRID_SYNC",           true);
+        use_z4s_hybrid_sync          = use_qwen4_single_graph_decode && optc_env_bool("OPTC_Z4S_HYBRID_SYNC",           true);
         use_z4s_hybrid_sync_force    = optc_env_bool("OPTC_Z4S_HYBRID_SYNC_FORCE",     false);
         use_z4s_hybrid_sync_spec     = optc_env_bool("OPTC_Z4S_HYBRID_SYNC_SPEC",      false);
         z4s_hybrid_spin_margin_us_   = std::max(0, optc_env_int("OPTC_Z4S_HYBRID_SPIN_MARGIN_US", 15000));
-        use_z4s_l0_overlap_ple       = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4S_L0_OVERLAP_PLE", true);
+        use_z4s_l0_overlap_ple       = use_qwen4_single_graph_decode && use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4S_L0_OVERLAP_PLE", true);
         use_z5_spec_l0_overlap_ple   = use_z3_mapped_in && optc_env_bool("OPTC_Z5_SPEC_L0_OVERLAP_PLE", true);
         use_a9_tree_l0_overlap_ple   = use_z3_mapped_in && optc_env_bool("OPTC_A9_TREE_L0_OVERLAP_PLE", true);
         use_qsa_dsa_graph_if         = optc_env_bool("OPTC_QSA_DSA_GRAPH_IF", false);
-        use_z4b_chain_decode         = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4B_CHAIN_DECODE",   true);
+        use_z4b_chain_decode         = use_qwen4_single_graph_decode && use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4B_CHAIN_DECODE",   true);
         z4b_chain_chunk_steps_       = std::max(4, std::min(kChainWhileRingCap, optc_env_int("OPTC_Z4B_CHAIN_CHUNK_STEPS", 128)));
         use_z4s_prio_draft_first     = use_outgraph_z3 && optc_env_bool("OPTC_Z4S_PRIO_DRAFT_FIRST", false);
         z4s_draft_first_max_commit   = std::max(1, optc_env_int("OPTC_Z4S_DRAFT_FIRST_MAX_COMMIT", 4));
@@ -4688,6 +4708,9 @@ public:
         OPTC_CK(cudaEventCreateWithFlags(&ev_gdn_slot_free[1], cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_fork, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_done, cudaEventDisableTiming));
+        OPTC_CK(cudaStreamCreateWithFlags(&st_early_tap4, cudaStreamNonBlocking));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_early_tap4_fork, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_early_tap4_done, cudaEventDisableTiming));
         OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap, cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_prefix_d2h, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_prefix_src_ready, cudaEventDisableTiming));
@@ -4891,6 +4914,9 @@ public:
         if (st_prefix_d2h)       { cudaStreamDestroy(st_prefix_d2h);      st_prefix_d2h       = nullptr; }
         if (ev_commit_fork) cudaEventDestroy(ev_commit_fork);
         if (ev_commit_done) cudaEventDestroy(ev_commit_done);
+        if (ev_early_tap4_fork) { cudaEventDestroy(ev_early_tap4_fork); ev_early_tap4_fork = nullptr; }
+        if (ev_early_tap4_done) { cudaEventDestroy(ev_early_tap4_done); ev_early_tap4_done = nullptr; }
+        if (st_early_tap4)      { cudaStreamDestroy(st_early_tap4);     st_early_tap4      = nullptr; }
         if (st_if_cap)      cudaStreamDestroy(st_if_cap);
         if (st_commit)      cudaStreamDestroy(st_commit);
         if (ev_gdn_s1_done[0])   cudaEventDestroy(ev_gdn_s1_done[0]);
@@ -10509,7 +10535,7 @@ public:
                 const bool use_hc_u1 = !canonical_prefix_invariant && !emit_fp8 && !emit_mxf4
                                     && !fp8_fuses_deferred_moe
                                     && (T >= 1 && T <= 16) && (H == 2048) && (R == 256)
-                                    && kernels::optc_hc_wb_down_u1();
+                                    && (kernels::optc_hc_wb_down_u1() || (T == 1 && kernels::optc_qwen4_hc_t1_fused_u1()));
                 if (!use_hc_u1 || !kernels::launch_hc_dynamic_fp8_u1<DO_WB>(
                         dX, DO_WB ? dY : nullptr, DO_WB ? wb_dyn_inj : nullptr,
                         hc_gamma, hc_down, hc_up, hc_inj,
@@ -10809,7 +10835,7 @@ public:
             if (final_hc_down.is_fp8() && final_hc_up.is_fp8()) {
                 const bool use_hc_u1 = !canonical_prefix_invariant
                                     && (T_fin >= 1 && T_fin <= 16) && (H == 2048) && (R == 256)
-                                    && kernels::optc_hc_wb_down_u1();
+                                    && (kernels::optc_hc_wb_down_u1() || (T_fin == 1 && kernels::optc_qwen4_hc_t1_fused_u1()));
                 if (!use_hc_u1 || !kernels::launch_hc_dynamic_fp8_u1<false>(
                         dX_src, nullptr, nullptr, final_hc_gamma,
                         final_hc_down, final_hc_up, nullptr,
@@ -10927,7 +10953,8 @@ public:
         bool allow_defer_moe_wb = false, kernels::HcDeferredMoeWb* out_deferred_wb = nullptr,
         bool prev_moe_wb_deferred = false,
         bool want_gate_router_stats = false,
-        bool mlp_x_already_mxf4 = false
+        bool mlp_x_already_mxf4 = false,
+        bool fuse_shared_fp8_t1 = false
     ) {
         const auto& s = rt.shape;
         const int H = s.hidden_size;
@@ -10981,7 +11008,7 @@ public:
             return;
         }
 
-        // 2) T == 1 Wave 1 Fallback (when OPTC_USE_W3C_MOE_T1_PERSIST=0)
+        // 2) T == 1 Wave 1 Fallback + PR #64 Lever Q-3 Fused Shared Expert (when OPTC_USE_W3C_MOE_T1_PERSIST=0)
         if (use_w1_t1_moe && !is_static_mlp && !canonical_prefix_invariant && (T == 1) && !use_tc_prefill
             && (rt.decode_moe_mxf4_mode == 0) && ((s.moe_intermediate % 32) == 0) && (s.moe_intermediate <= 1024) && ((H % 8) == 0)) {
             const int U_grid = (K < s.n_experts) ? K : s.n_experts;
@@ -10990,20 +11017,39 @@ public:
                 rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                 rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                 1, H, s.n_experts, K, st_main, ema_ptr);
-            kernels::launch_moe_nvfp4_gu_swiglu_t1_v3(
-                dY_in,
-                lw.moe.wg_q4, lw.moe.wg_s1, lw.moe.wg_s2,
-                lw.moe.wu_q4, lw.moe.wu_s1, lw.moe.wu_s2,
-                rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
-                rt.scratch.moe_mid, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active);
-            if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
-            kernels::launch_moe_nvfp4_down_reduce_shared_hc_t1(
-                rt.scratch.moe_mid,
-                lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
-                rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_weights,
-                dY_sh, dY_in, lw.shared_expert_gate, mlp_inj_ptr, dX,
-                H, s.moe_intermediate, K, st_main, rt.scratch.d_U_active,
-                /*d_g_sh=*/nullptr, /*canonical_bf16_slots=*/true);
+            if (fuse_shared_fp8_t1) {
+                kernels::launch_moe_nvfp4_gu_swiglu_t1_fused_shared_fp8(
+                    dY_in,
+                    lw.moe.wg_q4, lw.moe.wg_s1, lw.moe.wg_s2,
+                    lw.moe.wu_q4, lw.moe.wu_s1, lw.moe.wu_s2,
+                    rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
+                    rt.scratch.moe_mid,
+                    lw.shared_gate_up.fp8, lw.shared_gate_up.fp8_sc, dSw_s,
+                    U_grid, s.moe_intermediate, s.shared_intermediate, st_main, rt.scratch.d_U_active);
+                kernels::launch_moe_nvfp4_down_reduce_fused_shared_fp8_hc_t1(
+                    rt.scratch.moe_mid,
+                    lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
+                    rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_weights,
+                    dSw_s, lw.shared_down.fp8, lw.shared_down.fp8_sc,
+                    dY_in, lw.shared_expert_gate, mlp_inj_ptr, dX,
+                    H, K, st_main, rt.scratch.d_U_active,
+                    /*d_g_sh=*/nullptr, /*canonical_bf16_slots=*/true);
+            } else {
+                kernels::launch_moe_nvfp4_gu_swiglu_t1_v3(
+                    dY_in,
+                    lw.moe.wg_q4, lw.moe.wg_s1, lw.moe.wg_s2,
+                    lw.moe.wu_q4, lw.moe.wu_s1, lw.moe.wu_s2,
+                    rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
+                    rt.scratch.moe_mid, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active);
+                if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                kernels::launch_moe_nvfp4_down_reduce_shared_hc_t1(
+                    rt.scratch.moe_mid,
+                    lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
+                    rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_weights,
+                    dY_sh, dY_in, lw.shared_expert_gate, mlp_inj_ptr, dX,
+                    H, s.moe_intermediate, K, st_main, rt.scratch.d_U_active,
+                    /*d_g_sh=*/nullptr, /*canonical_bf16_slots=*/true);
+            }
             return;
         }
 
@@ -12122,6 +12168,7 @@ public:
             launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
         }
 
+        bool early_tap4_launched = false;
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
         auto run_layer = [&](int li, int gi, int qi, int pass, bool capture_taps, int precompute_next_mixer_li = -1) {
@@ -12248,6 +12295,16 @@ public:
                         OPTC_CK(cudaMemcpyAsync(
                             dTapBuf + static_cast<size_t>(tp) * tap_T * H,
                             tap_src, tap_bytes, cudaMemcpyDeviceToDevice, st_main));
+                        if (!early_tap4_launched && tp == 3 && use_qwen4_l35_aux_overlap
+                            && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
+                            && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)
+                            && (!use_tc_prefill || spec_read_only)) {
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
+                            OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
+                            early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
+                            early_tap4_launched = true;
+                        }
                     }
                 }
             }
@@ -12682,6 +12739,12 @@ public:
                 // When dense causal prefill fits inside eff_idx_budget (<= 1024/2048 tokens), still populate K_i8/sc cache
                 // for future decode steps, but skip redundant scoring/topk and run FlashAttention-2 TC directly!
                 const bool dense_causal_prefill = ((use_tc_prefill || short_pf_y1) && T >= 32 && (cur_pos + T) <= eff_idx_budget);
+                // PR #64 Lever Q-5a (`SG-Y4-1`): Bypass redundant QSA scoring+Top-K on eager short-context (<2K) decode
+                // while still populating `qsa_idx_K_raw` / `K_i8` for future steps (strict TVD=0 dense attention).
+                const bool qwen4_short_decode_bypass = !body_capturing && !canonical_prefix_invariant
+                                                    && !use_cold_kv && kernels::optc_qwen4_topk_short_bypass()
+                                                    && ((cur_pos + T) <= eff_idx_budget);
+                const bool skip_qsa_score_topk = dense_causal_prefill || qwen4_short_decode_bypass;
                 const bool mixed_causal_prefill = (use_w2_prefill && use_tc_prefill && !canonical_prefix_invariant
                                                    && !use_cold_kv && (!qsa_KV_k8v8.empty() || !qsa_KV_k4v4.empty() || !qsa_KV_defect.empty() || !qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty())
                                                    && T >= 32 && cur_pos < eff_idx_budget && (cur_pos + T) > eff_idx_budget);
@@ -12784,7 +12847,7 @@ public:
                         kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
                             qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                     }
-                    if (!dense_causal_prefill) {
+                    if (!skip_qsa_score_topk) {
                         const bool need_sorted_topk = (T >= 32) && ((qsa_KV_k8v8.empty() && qsa_KV_k4v4.empty() && qsa_KV_defect.empty() && qsa_KV_nvfp4.empty() && qsa_KV_k6v4.empty()) || canonical_prefix_invariant);
                         const bool run_lsa = use_lsa_indexer && !qsa_lsa_cent_i8.empty()
                                           && (lsa_n_clusters >= lsa_min_clusters) && !canonical_prefix_invariant;
@@ -13832,51 +13895,62 @@ public:
                 }
             }
 
-            // 4) Dual-Stream Concurrent MoE || Shared Expert (or single-stream when single_stream_t1 && T==1)!
-            if (use_dual) {
-                OPTC_CK(cudaEventRecord(ev_fork, st_main));
-                OPTC_CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
-            }
-            const bool mlp_x_preq_fp8 = lw.shared_gate_up.is_fp8() && mlp_x_is_mxf4;
-            if (can_use_fp8_shared_gu_swiglu_dec(lw.shared_gate_up, lw.shared_down, T, mlp_x_preq_fp8)) {
-                kernels::launch_fp8_e4m3_shared_gu_swiglu_decode(
-                    dY_in, lw.shared_gate_up.fp8, lw.shared_gate_up.fp8_sc, dSw_s,
-                    T, s.shared_intermediate, lw.shared_gate_up.K, aux_st);
-                launch_dense_aux_prerot(dSw_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, false, dSw_s, false);
-            } else {
-            launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4);
-            if (lw.shared_down.is_nvfp4()) {
-                launch_shared_down_nvfp4(lw.shared_down, T, aux_st, pq8_aux, psc_aux);
-            } else if (lw.shared_down.is_fp8()) {
-                if (T >= 17 && !canonical_prefix_invariant && !kernels::optc_fp8_prefill_bf16act()
-                    && ((lw.shared_down.N % 64) == 0) && ((lw.shared_down.K % 64) == 0)
-                    && rt.scratch.fp8_x_aux != nullptr && rt.scratch.fp8_xsc_aux != nullptr) {
-                    kernels::launch_swiglu_to_fp8_pertok(
-                        dTmp_s, rt.scratch.fp8_x_aux, rt.scratch.fp8_xsc_aux, T, s.shared_intermediate, 0.0f, aux_st);
-                    launch_dense_aux_prerot(nullptr, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, /*x_already_q8=*/true, nullptr, false);
-                } else {
-                    const int sw_n = T * s.shared_intermediate;
-                    swiglu_bf16_kernel<<<(sw_n + 255) / 256, 256, 0, aux_st>>>(dTmp_s, dSw_s, T, s.shared_intermediate);
+            // 4) Dual-Stream Concurrent MoE || Shared Expert (or single-stream / PR #64 Lever Q-3 Fused Shared Expert at T==1)!
+            const bool can_qwen4_fuse_shared_t1 = kernels::optc_qwen4_moe_shared_fuse()
+                && !use_w3c_moe_t1_persist && use_w1_t1_moe && !lw.mlp_hc_is_static
+                && !canonical_prefix_invariant && (T == 1) && !use_tc_prefill
+                && (rt.decode_moe_mxf4_mode == 0)
+                && lw.shared_gate_up.is_fp8() && lw.shared_down.is_fp8()
+                && (H == 2048) && (s.moe_intermediate == 512) && (s.shared_intermediate == 512)
+                && (lw.shared_gate_up.K == 2048) && (lw.shared_down.K == 512)
+                && (dSw_s != nullptr) && (rt.scratch.moe_mid != nullptr)
+                && !(use_dual && precompute_next_mixer_li >= 0);
+            if (!can_qwen4_fuse_shared_t1) {
+                if (use_dual) {
+                    OPTC_CK(cudaEventRecord(ev_fork, st_main));
+                    OPTC_CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+                }
+                const bool mlp_x_preq_fp8 = lw.shared_gate_up.is_fp8() && mlp_x_is_mxf4;
+                if (can_use_fp8_shared_gu_swiglu_dec(lw.shared_gate_up, lw.shared_down, T, mlp_x_preq_fp8)) {
+                    kernels::launch_fp8_e4m3_shared_gu_swiglu_decode(
+                        dY_in, lw.shared_gate_up.fp8, lw.shared_gate_up.fp8_sc, dSw_s,
+                        T, s.shared_intermediate, lw.shared_gate_up.K, aux_st);
                     launch_dense_aux_prerot(dSw_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, false, dSw_s, false);
-                }
-            } else if (use_w2_shared_swiglu && !canonical_prefix_invariant && (s.shared_intermediate % 64 == 0)) {
-                if (use_tc_prefill && T >= 32 && !lw.shared_down.is_int8() && pq8_aux != nullptr && psc_aux != nullptr
-                    && (lw.shared_down.N % 128 == 0)) {
-                    kernels::launch_shared_swiglu_h64_rot(dTmp_s, nullptr, T, s.shared_intermediate, aux_st, pq8_aux, psc_aux);
-                    launch_dense_aux_prerot(nullptr, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, /*x_already_q8=*/true);
                 } else {
-                    kernels::launch_shared_swiglu_h64_rot(dTmp_s, dXrot_s, T, s.shared_intermediate, aux_st);
-                    launch_dense_aux_prerot(dXrot_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux);
+                launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4);
+                if (lw.shared_down.is_nvfp4()) {
+                    launch_shared_down_nvfp4(lw.shared_down, T, aux_st, pq8_aux, psc_aux);
+                } else if (lw.shared_down.is_fp8()) {
+                    if (T >= 17 && !canonical_prefix_invariant && !kernels::optc_fp8_prefill_bf16act()
+                        && ((lw.shared_down.N % 64) == 0) && ((lw.shared_down.K % 64) == 0)
+                        && rt.scratch.fp8_x_aux != nullptr && rt.scratch.fp8_xsc_aux != nullptr) {
+                        kernels::launch_swiglu_to_fp8_pertok(
+                            dTmp_s, rt.scratch.fp8_x_aux, rt.scratch.fp8_xsc_aux, T, s.shared_intermediate, 0.0f, aux_st);
+                        launch_dense_aux_prerot(nullptr, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, /*x_already_q8=*/true, nullptr, false);
+                    } else {
+                        const int sw_n = T * s.shared_intermediate;
+                        swiglu_bf16_kernel<<<(sw_n + 255) / 256, 256, 0, aux_st>>>(dTmp_s, dSw_s, T, s.shared_intermediate);
+                        launch_dense_aux_prerot(dSw_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, false, dSw_s, false);
+                    }
+                } else if (use_w2_shared_swiglu && !canonical_prefix_invariant && (s.shared_intermediate % 64 == 0)) {
+                    if (use_tc_prefill && T >= 32 && !lw.shared_down.is_int8() && pq8_aux != nullptr && psc_aux != nullptr
+                        && (lw.shared_down.N % 128 == 0)) {
+                        kernels::launch_shared_swiglu_h64_rot(dTmp_s, nullptr, T, s.shared_intermediate, aux_st, pq8_aux, psc_aux);
+                        launch_dense_aux_prerot(nullptr, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, /*x_already_q8=*/true);
+                    } else {
+                        kernels::launch_shared_swiglu_h64_rot(dTmp_s, dXrot_s, T, s.shared_intermediate, aux_st);
+                        launch_dense_aux_prerot(dXrot_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux);
+                    }
+                } else {
+                    int sw_n = T * s.shared_intermediate;
+                    swiglu_bf16_kernel<<<(sw_n + 255) / 256, 256, 0, aux_st>>>(dTmp_s, dSw_s, T, s.shared_intermediate);
+                    launch_h64_linear_v3(dSw_s, dXrot_s, lw.shared_down, dY_sh, T, aux_st, nullptr, canonical_prefix_invariant, pq8_aux, psc_aux);
                 }
-            } else {
-                int sw_n = T * s.shared_intermediate;
-                swiglu_bf16_kernel<<<(sw_n + 255) / 256, 256, 0, aux_st>>>(dTmp_s, dSw_s, T, s.shared_intermediate);
-                launch_h64_linear_v3(dSw_s, dXrot_s, lw.shared_down, dY_sh, T, aux_st, nullptr, canonical_prefix_invariant, pq8_aux, psc_aux);
-            }
-            }
-            if (use_dual) OPTC_CK(cudaEventRecord(ev_join, st_aux));
-            if (use_dual && precompute_next_mixer_li >= 0) {
-                loop_adapter->launch_mixer_precompute_async(precompute_next_mixer_li, pass, T, st_aux, /*wait_s_prev=*/false);
+                }
+                if (use_dual) OPTC_CK(cudaEventRecord(ev_join, st_aux));
+                if (use_dual && precompute_next_mixer_li >= 0) {
+                    loop_adapter->launch_mixer_precompute_async(precompute_next_mixer_li, pass, T, st_aux, /*wait_s_prev=*/false);
+                }
             }
 
             // Main stream: Wave 3C Persistent T=1 / MXF4-N16 T=2..32 / Router v3 + BM=128 Prefill + Shared/HC Epilogue!
@@ -13887,7 +13961,8 @@ public:
             run_moe_and_epilogue(lw, mlp_inj_ptr, T, li, use_tc_prefill, use_dual, spec_read_only,
                                  nullptr, 0, allow_defer_wb, &pending_moe_wb, prev_moe_wb_deferred,
                                  /*want_gate_router_stats=*/(gate_late_slot >= 0),
-                                 /*mlp_x_already_mxf4=*/(lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4));
+                                 /*mlp_x_already_mxf4=*/(lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4),
+                                 /*fuse_shared_fp8_t1=*/can_qwen4_fuse_shared_t1);
             prev_moe_wb_deferred = pending_moe_wb.active();
             if (gate_late_slot >= 0) {
                 loop_adapter->enqueue_gate_accum_router(
@@ -13903,6 +13978,16 @@ public:
                     if (tap_layers[tp] == li) {
                         hc4_mean_to_tap_kernel<<<(tap_T * H + 255) / 256, 256, 0, st_main>>>(
                             tap_src, dTapBuf + static_cast<size_t>(tp) * tap_T * H, tap_T, H);
+                        if (!early_tap4_launched && tp == 3 && use_qwen4_l35_aux_overlap
+                            && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
+                            && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)
+                            && (!use_tc_prefill || spec_read_only)) {
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
+                            OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
+                            early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
+                            early_tap4_launched = true;
+                        }
                     }
                 }
             }
@@ -14120,6 +14205,11 @@ public:
                     }
                 }
             }
+            if (early_tap4_launched) {
+                // PR #64 Lever Q-4 (Dead-End #6): STRICT fence BEFORE LM_HEAD — ZERO LM_HEAD co-residency!
+                OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
+                early_tap4_launched = false;
+            }
             if (!skip_head) {
                 const bool run_tail_hook = spec_read_only && static_cast<bool>(tail_draft_hook)
                                         && use_dual && (dTapBuf != nullptr) && (T <= tap_buf_cap)
@@ -14137,6 +14227,9 @@ public:
                     OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
                 }
             }
+        } else if (early_tap4_launched) {
+            OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
+            early_tap4_launched = false;
         }
         // Fixed-Origin No-Straddle non-speculative path: commit full 16-token boundary state on GPU ONLY when (pos_end+1)%16==0!
         if (!spec_read_only && !use_tc_prefill && fixed_origin_gdn && !force_serial_gdn && fo_gdn_K_all != nullptr && T <= 16 && !gdn_S.empty()) {
@@ -16396,6 +16489,7 @@ public:
 
         launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
+        bool early_tap4_launched_tree = false;
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
         auto run_layer = [&](int li, int gi, int qi, int pass, bool capture_taps, int precompute_next_mixer_li = -1) {
@@ -16466,6 +16560,15 @@ public:
                         OPTC_CK(cudaMemcpyAsync(
                             dTapBuf + static_cast<size_t>(tp) * tap_T * H,
                             tap_src, tap_bytes, cudaMemcpyDeviceToDevice, st_main));
+                        if (!early_tap4_launched_tree && tp == 3 && use_qwen4_l35_aux_overlap
+                            && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
+                            && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)) {
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
+                            OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
+                            early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
+                            early_tap4_launched_tree = true;
+                        }
                     }
                 }
             }
@@ -16861,6 +16964,15 @@ public:
                     if (tap_layers[tp] == li) {
                         hc4_mean_to_tap_kernel<<<(tap_T * H + 255) / 256, 256, 0, st_main>>>(
                             tap_src, dTapBuf + static_cast<size_t>(tp) * tap_T * H, tap_T, H);
+                        if (!early_tap4_launched_tree && tp == 3 && use_qwen4_l35_aux_overlap
+                            && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
+                            && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)) {
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
+                            OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
+                            early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
+                            OPTC_CK(cudaEventRecord(ev_early_tap4_done, st_early_tap4));
+                            early_tap4_launched_tree = true;
+                        }
                     }
                 }
             }
@@ -16920,6 +17032,11 @@ public:
                         tap_src, tap_bytes, cudaMemcpyDeviceToDevice, st_main));
                 }
             }
+        }
+        if (early_tap4_launched_tree) {
+            // PR #64 Lever Q-4 (Dead-End #6): STRICT fence BEFORE LM_HEAD — ZERO LM_HEAD co-residency!
+            OPTC_CK(cudaStreamWaitEvent(st_main, ev_early_tap4_done, 0));
+            early_tap4_launched_tree = false;
         }
         const bool run_tail_hook = static_cast<bool>(tail_draft_hook)
                                 && use_dual && (dTapBuf != nullptr) && (T <= tap_buf_cap)

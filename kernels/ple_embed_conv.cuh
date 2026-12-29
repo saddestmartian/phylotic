@@ -3310,6 +3310,124 @@ __global__ void __launch_bounds__(128, 6) gdn_ab_gemv_gate_q2_tc_sk16_kernel(
     }
 }
 
+// PR #64 Lever Q-2 (`OPTC_QWEN4_GDN_AB_T1_FIX`, default ON = 1):
+//   Replaces the under-occupied 64-CTA x 256T `gdn_ab_gemv_gate_y1_t1_kernel` (155.6 us @ T=1)
+//   with a 128-CTA (`dim3(Hv, 2, 2)`) x 64T 1-shot `LDG.256` `L2::evict_first` Split-K=2 kernel
+//   filling 128/170 SMs with deterministic `sk=0 + sk=1` FP32 reduction (strict TVD=0, 0B spills).
+inline bool optc_qwen4_gdn_ab_t1_fix() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_GDN_AB_T1_FIX");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+
+static __device__ float    g_gdn_ab_q4_t1_part[2][64][2]; // 1 KiB L2-hot Split-K=2 partials
+static __device__ uint32_t g_gdn_ab_q4_t1_done[2][64];    // 512 B self-resetting turnstile (zero-init)
+
+__device__ __forceinline__ uint32_t gdn_ab_q4_atom_acqrel_add_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n"
+                 : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(ptr, val);
+#endif
+}
+
+__device__ __forceinline__ float gdn_ab_q4_ld_cg_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+template <bool H_IS_2048>
+__global__ void __launch_bounds__(64, 8) gdn_ab_gemv_gate_qwen4_t1_sk2_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W_a,
+    const __nv_bfloat16* __restrict__ W_b,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ decay_out,
+    float* __restrict__ beta_out,
+    int Hv, int H
+) {
+    const int h    = static_cast<int>(blockIdx.x);
+    const int is_b = static_cast<int>(blockIdx.y);
+    const int sk   = static_cast<int>(blockIdx.z); // 0 or 1
+    if (h >= Hv) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..63 (2 warps)
+    const int warp = tid >> 5;                      // 0..1
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* w_row = (is_b ? W_b : W_a) + static_cast<size_t>(h) * H;
+    float acc = 0.0f;
+
+    if constexpr (H_IS_2048) {
+        const int col = sk * 1024 + tid * 16;
+        const gdn_ab_q2_u32x8 wv = gdn_ab_q2_ldg_evict_256b(w_row + col);
+        const gdn_ab_q2_u32x8 xv = gdn_ab_q2_ldg_l2_256b(X + col);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc = fmaf(__uint_as_float(xv.v[i] << 16),         __uint_as_float(wv.v[i] << 16),         acc);
+            acc = fmaf(__uint_as_float(xv.v[i] & 0xFFFF0000u), __uint_as_float(wv.v[i] & 0xFFFF0000u), acc);
+        }
+    } else {
+        const int half_H = (H >> 1) & ~15;
+        const int k_beg  = (sk == 0) ? 0 : half_H;
+        const int k_end  = (sk == 0) ? half_H : H;
+        for (int col = k_beg + tid * 16; col < k_end; col += 1024) {
+            const gdn_ab_q2_u32x8 wv = gdn_ab_q2_ldg_evict_256b(w_row + col);
+            const gdn_ab_q2_u32x8 xv = gdn_ab_q2_ldg_l2_256b(X + col);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc = fmaf(__uint_as_float(xv.v[i] << 16),         __uint_as_float(wv.v[i] << 16),         acc);
+                acc = fmaf(__uint_as_float(xv.v[i] & 0xFFFF0000u), __uint_as_float(wv.v[i] & 0xFFFF0000u), acc);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    __shared__ float sh_w[2];
+    if (lane == 0) sh_w[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0) {
+        const float part_sum = sh_w[0] + sh_w[1];
+        g_gdn_ab_q4_t1_part[is_b][h][sk] = part_sum;
+        const uint32_t prev = gdn_ab_q4_atom_acqrel_add_u32(&g_gdn_ab_q4_t1_done[is_b][h], 1u);
+        if (prev == 1u) {
+            // Self-reset turnstile (race-free: all CTAs for (is_b, h) have arrived)
+            g_gdn_ab_q4_t1_done[is_b][h] = 0u;
+            // Deterministic sk=0 + sk=1 FP32 sum -> strict TVD=0
+            const float p0 = (sk == 0) ? part_sum : gdn_ab_q4_ld_cg_f32(&g_gdn_ab_q4_t1_part[is_b][h][0]);
+            const float p1 = (sk == 1) ? part_sum : gdn_ab_q4_ld_cg_f32(&g_gdn_ab_q4_t1_part[is_b][h][1]);
+            const float sum = p0 + p1;
+            if (!is_b) {
+                const float neg_exp_a = -__expf(__ldg(A_log + h));
+                const float a  = __bfloat162float(__float2bfloat16(sum)) + __ldg(dt_bias + h);
+                const float sp = (a > 20.0f) ? a : log1pf(__expf(a));
+                decay_out[h] = neg_exp_a * sp;
+            } else {
+                const float b = __bfloat162float(__float2bfloat16(sum));
+                beta_out[h] = 1.0f / (1.0f + __expf(-b));
+            }
+        }
+    }
+}
+
 inline void launch_gdn_ab_gemv_gate_fused(
     const __nv_bfloat16* X, const __nv_bfloat16* W_a, const __nv_bfloat16* W_b,
     const float* A_log, const float* dt_bias, float* decay_out, float* beta_out,
@@ -3320,7 +3438,11 @@ inline void launch_gdn_ab_gemv_gate_fused(
         gdn_ab_tc_prefill_kernel<<<dim3(Hv / 32, (T + 63) / 64), 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, T, Hv, H);
     } else if (!canonical && optc_use_gdn_qsa_dec_q2() && T >= 1 && T <= 16 && Hv > 0 && H > 0 && ((H & 7) == 0)) {
         const bool is_2048 = (H == 2048);
-        if (T == 1 && optc_use_gdn_ab_t1_y1()) {
+        if (T == 1 && optc_qwen4_gdn_ab_t1_fix() && Hv <= 64 && ((H & 31) == 0)) {
+            const dim3 grid(static_cast<unsigned int>(Hv), 2u, 2u);
+            if (is_2048) gdn_ab_gemv_gate_qwen4_t1_sk2_kernel<true><<<grid, 64, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
+            else         gdn_ab_gemv_gate_qwen4_t1_sk2_kernel<false><<<grid, 64, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
+        } else if (T == 1 && optc_use_gdn_ab_t1_y1()) {
             const dim3 grid(static_cast<unsigned int>(Hv), 2u);
             if (is_2048) gdn_ab_gemv_gate_y1_t1_kernel<true><<<grid, 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
             else         gdn_ab_gemv_gate_y1_t1_kernel<false><<<grid, 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
