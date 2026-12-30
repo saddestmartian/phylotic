@@ -368,8 +368,8 @@ static inline bool fn_prewarm_graphs_enabled() noexcept {
 }
 
 static inline bool fn_boot_overlap_enabled() noexcept {
-    // Wave F5-B1: Overlap pointer-only boot init + 15+ CUDA graph captures behind 4.47s NVMe weight streaming!
-    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_OVERLAP", false);
+    // Wave F5-B1 (promoted default ON; =0 to rollback): Overlap pointer-only boot init + 15+ CUDA graph captures behind 4.47s NVMe weight streaming!
+    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_OVERLAP", true);
     return enabled;
 }
 
@@ -393,16 +393,16 @@ static inline bool fn_dedc_greedy_enabled() noexcept {
 }
 
 static inline bool fn_dedc_propagate_ops_enabled() noexcept {
-    // Wave F5-D2: Propagate `d_tree_plan_->size` into HC read/write/collapse, GDN ab_proj, router_proj, moe_csr_reduce
+    // Wave F5-D2 (promoted default ON; =0 to rollback): Propagate `d_tree_plan_->size` into HC read/write/collapse, GDN ab_proj, router_proj, moe_csr_reduce
     // so pruned tree rounds cut an extra ~340-460 us/r (-4..5% ms/r) beyond MoE+GDN+QSA+PLE!
-    static const bool enabled = fn_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", false);
+    static const bool enabled = fn_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", true);
     return enabled;
 }
 
 static inline bool fn_gdn_commit_fast_enabled() noexcept {
-    // Wave F5-D3a: Full-width streaming `gdn_commit_tree_all_layers_fast_kernel` when uncontested on `cap_stream`
+    // Wave F5-D3a (promoted default ON; =0 to rollback): Full-width streaming `gdn_commit_tree_all_layers_fast_kernel` when uncontested on `cap_stream`
     // (cuts `298 us/r` @ 64 CTAs -> `~150-165 us/r` across 170 SMs, 0-ULP bit-exact!).
-    static const bool enabled = fn_env_bool("OPTC_FN_GDN_COMMIT_FAST", false);
+    static const bool enabled = fn_env_bool("OPTC_FN_GDN_COMMIT_FAST", true);
     return enabled;
 }
 
@@ -14689,7 +14689,7 @@ private:
         int B_verify, bool is_greedy = false
     ) noexcept {
         fn_launch::DFlash2TreeDedcParamsPod p{};
-        if (!fn_env_bool("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
+        if (!fn_env_bool("OPTC_DFLASH_TREE_DEDC", true) || B_verify <= 2) return p;
         if (is_greedy && !fn_dedc_greedy_enabled()) return p;
         int32_t min_nodes = 3;
         {

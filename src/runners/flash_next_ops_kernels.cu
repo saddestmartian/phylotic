@@ -133,12 +133,12 @@ static inline bool fn_ops_ple_hot_cache_enabled() noexcept {
 }
 
 static inline bool fn_ops_ple_split_overlap_enabled() noexcept {
-    static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_SPLIT_OVERLAP", false);
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_SPLIT_OVERLAP", true);
     return enabled;
 }
 
 static inline bool fn_ops_dedc_propagate_ops_enabled() noexcept {
-    static const bool enabled = fn_ops_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", false);
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", true);
     return enabled;
 }
 
