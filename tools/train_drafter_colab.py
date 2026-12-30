@@ -3833,8 +3833,16 @@ if _HAS_TORCH:
         target_top_probs: torch.Tensor,   # [B, K, M]
         temperature: float = 1.0,
         min_survival: float = 0.05,
+        first_rej_weight: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
-        """Exact sparse top-K target KL + detached First-Rejection survival weighting (`w_k = prod_{j<k} p_match(j)`)."""
+        """Exact sparse top-K target KL + detached First-Rejection survival weighting.
+
+        - `first_rej_weight == 0.0` (default): survival weighting `w_k = S_k = prod_{j<k} alpha_j`.
+        - `first_rej_weight > 0.0` (`#363` continuation-value weighting): interpolates toward exact
+          `dE[tau]/d alpha_k = S_k * C_k`, where `C_k = 1 + sum_{j>k} prod_{m=k+1..j} alpha_m`
+          (`w_k = S_k * (1 + first_rej_weight * (C_k - 1))`), rewarding steps that unlock long
+          downstream accepted chains.
+        """
         B, K, V_eff = draft_logits.shape
         scaled = draft_logits.float() / max(1e-4, float(temperature))
         log_q = F.log_softmax(scaled, dim=-1)
@@ -3860,10 +3868,25 @@ if _HAS_TORCH:
             w_list = [torch.ones((B,), device=draft_logits.device, dtype=torch.float32)]
             for k in range(1, K):
                 w_list.append(w_list[-1] * alpha[:, k - 1])
-            w = torch.stack(w_list, dim=1) * step_valid.float()  # [B, K]
+            s_surv = torch.stack(w_list, dim=1)  # [B, K] survival S_k = prod_{j<k} alpha_j
+            frw = max(0.0, float(first_rej_weight))
+            if frw > 0.0 and K > 1:
+                alpha_c = torch.where(step_valid, alpha, torch.zeros_like(alpha))
+                c_list: list[torch.Tensor] = [step_valid[:, K - 1].float()]
+                for k in range(K - 2, -1, -1):
+                    c_list.append(step_valid[:, k].float() * (1.0 + alpha_c[:, k + 1] * c_list[-1]))
+                c_val = torch.stack(list(reversed(c_list)), dim=1)  # [B, K] continuation value C_k
+                w_raw = s_surv * (1.0 + frw * (c_val - 1.0).clamp(min=0.0))
+            else:
+                w_raw = s_surv
+            w = w_raw * step_valid.float()  # [B, K]
             w_denom = w.sum(dim=-1, keepdim=True)
             sample_valid = (w_denom.squeeze(-1) > 1e-8).float()
             w = w / w_denom.clamp(min=1e-8)
+
+            # Exact expected accepted length E[tau] = sum_{j=0..K-1} prod_{i<=j} p_match_i
+            surv_exact = torch.cumprod(p_match, dim=-1)
+            expected_accept_len = surv_exact.sum(dim=-1)  # [B]
 
             # Top-1, Top-2, Top-4 draft coverage & exact GT rank for empirical tree simulation
             k_top = min(4, V_eff)
@@ -3893,6 +3916,7 @@ if _HAS_TORCH:
             "top4_k": top4_cov.detach().cpu().numpy(),
             "gt_ranks": gt_rank.detach().cpu().numpy(),
             "oov_step_frac": oov_step_frac.detach().cpu().numpy(),
+            "expected_accept_len": expected_accept_len.detach().cpu().numpy(),
         }
         return loss, stats
 
