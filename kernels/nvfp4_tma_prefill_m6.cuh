@@ -59,7 +59,7 @@ inline std::atomic<int>& m7_attn_tma2t_override() {
     return v;
 }
 
-inline std::atomic<int>& m9_tma_cache_pdl_override() {
+inline std::atomic<int>& m9_tma_cache_override() {
     static std::atomic<int> v{-1}; // -1 = unset (read env once), 0 = off, 1 = on
     return v;
 }
@@ -89,21 +89,30 @@ inline void optc_set_muse_m7_attn_tma2t(bool enabled) {
     nvfp4_tma_m6_detail::m7_attn_tma2t_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
-// Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE_PDL`, default ON=1, clean =0 opt-out, CUDA-Graph safe):
-//   - Lock-free thread-local 2-way 512-set (1024-entry) `CUtensorMap` cache on `m6_from_prequant`
+// Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE`, default ON=1, clean =0 opt-out, CUDA-Graph safe):
+//   - Lock-free thread-local 2-way 512-set (1024-entry) per-device `CUtensorMap` cache on `m6_from_prequant`
 //     and `m7_2term[_raw]` (eliminates ~816-1,020 CPU `cuTensorMapEncodeTiled` driver calls/chunk!)
 //   - 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming loads
-//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels (`TF-KLD = 0.000000`).
-inline bool optc_muse_m9_tma_cache_pdl() {
-    const int ov = nvfp4_tma_m6_detail::m9_tma_cache_pdl_override().load(std::memory_order_relaxed);
+//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels (`TF-KLD = 0.000000`, ZERO PDL).
+//   - Honors legacy env alias `OPTC_MUSE_M9_TMA_CACHE_PDL` if `OPTC_MUSE_M9_TMA_CACHE` is unset.
+inline bool optc_muse_m9_tma_cache() {
+    const int ov = nvfp4_tma_m6_detail::m9_tma_cache_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_val = nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE_PDL");
+    static const bool env_val = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_M9_TMA_CACHE");
+        if (v && *v) return nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE");
+        return nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE_PDL");
+    }();
     return env_val;
 }
 
-inline void optc_set_muse_m9_tma_cache_pdl(bool enabled) {
-    nvfp4_tma_m6_detail::m9_tma_cache_pdl_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
+inline void optc_set_muse_m9_tma_cache(bool enabled) {
+    nvfp4_tma_m6_detail::m9_tma_cache_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
+
+// Back-compat inline aliases for callers using the Iter-1 symbol name (no PDL is used).
+inline bool optc_muse_m9_tma_cache_pdl() { return optc_muse_m9_tma_cache(); }
+inline void optc_set_muse_m9_tma_cache_pdl(bool enabled) { optc_set_muse_m9_tma_cache(enabled); }
 
 // ============================================================================
 // Implementation Details
@@ -241,6 +250,7 @@ inline bool encode_tma_2d_u8_cached(
     CUtensorMapSwizzle swizzle
 ) noexcept {
     struct TmaCacheWay {
+        int         dev     = -1;
         uintptr_t   ptr     = 0;
         uint64_t    cols    = 0;
         uint64_t    rows    = 0;
@@ -257,16 +267,22 @@ inline bool encode_tma_2d_u8_cached(
     static constexpr size_t kSets = 512;
     thread_local TmaCacheSet tl_sets[kSets];
 
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return encode_tma_2d_u8(out_map, global_ptr, cols_bytes, rows, box_cols_bytes, box_rows, swizzle);
+    }
+
     const uintptr_t p    = reinterpret_cast<uintptr_t>(global_ptr);
     const uint32_t  sw_u = static_cast<uint32_t>(swizzle);
     uint64_t h = static_cast<uint64_t>(p >> 4) ^ (rows * 0x9E3779B97F4A7C15ULL) ^
-                 (cols_bytes * 0xBF58476D1CE4E5B9ULL) ^ (static_cast<uint64_t>(box_rows) << 1) ^ sw_u;
+                 (cols_bytes * 0xBF58476D1CE4E5B9ULL) ^ (static_cast<uint64_t>(box_rows) << 1) ^ sw_u ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(dev)) * 0x94D049BB133111EBULL);
     h ^= (h >> 27);
     auto& set = tl_sets[h & (kSets - 1)];
 
     for (int w = 0; w < 2; ++w) {
         const auto& slot = set.ways[w];
-        if (slot.valid && slot.ptr == p && slot.cols == cols_bytes && slot.rows == rows &&
+        if (slot.valid && slot.dev == dev && slot.ptr == p && slot.cols == cols_bytes && slot.rows == rows &&
             slot.box_x == box_cols_bytes && slot.box_y == box_rows && slot.swizzle == sw_u) {
             set.lru = static_cast<uint8_t>(w ^ 1);
             out_map = slot.tmap;
@@ -280,6 +296,7 @@ inline bool encode_tma_2d_u8_cached(
     }
     const int vic = set.ways[0].valid ? (set.ways[1].valid ? static_cast<int>(set.lru) : 1) : 0;
     auto& dst     = set.ways[vic];
+    dst.dev       = dev;
     dst.ptr       = p;
     dst.cols      = cols_bytes;
     dst.rows      = rows;
@@ -2825,7 +2842,7 @@ inline bool launch_nvfp4_prequant_1term_m6(
     nvfp4_tma_m6_detail::M6ScratchSlices sl{};
     if (!nvfp4_tma_m6_detail::partition_scratch_1t(scratch_prequant, scratch_bytes, T, K, sl)) return false;
 
-    const bool use_m9 = optc_muse_m9_tma_cache_pdl();
+    const bool use_m9 = optc_muse_m9_tma_cache();
     if (K <= 4096) {
         if (use_m9) {
             nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256, true><<<T, 256, 0, stream>>>(
@@ -2879,7 +2896,7 @@ inline bool launch_nvfp4_tma_prefill_m6_from_prequant(
         nvfp4_tma_m6_detail::ensure_m6_smem_configured();
 
     if (tma_align_ok) {
-        const bool use_m9 = optc_muse_m9_tma_cache_pdl();
+        const bool use_m9 = optc_muse_m9_tma_cache();
         alignas(64) CUtensorMap tmap_a{}, tmap_b{}, tmap_sa{}, tmap_sb{};
         const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
         const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (multiple of 16 B)
@@ -3017,7 +3034,7 @@ inline bool launch_swiglu_packed_prequant_1t_m6(
 
     const size_t smem_need = static_cast<size_t>(I) * sizeof(__nv_bfloat16);
     if (smem_need <= 49152ULL) {
-        if (optc_muse_m9_tma_cache_pdl()) {
+        if (optc_muse_m9_tma_cache()) {
             nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<true><<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
                 gate_up, out, q, s1, s2, T, I);
         } else {
@@ -3074,7 +3091,7 @@ inline bool launch_nvfp4_tma_prefill_m7_2term_raw(
         return false;
     }
 
-    const bool use_m9 = optc_muse_m9_tma_cache_pdl();
+    const bool use_m9 = optc_muse_m9_tma_cache();
     alignas(64) CUtensorMap tmap_a0{}, tmap_a1{}, tmap_b{}, tmap_sa0{}, tmap_sa1{}, tmap_sb{};
     const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
     const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (>= 32 B == box_cols_bytes)
@@ -3167,7 +3184,7 @@ inline bool launch_nvfp4_tma_prefill_m7_2term(
         return false;
     }
 
-    const bool use_m9 = optc_muse_m9_tma_cache_pdl();
+    const bool use_m9 = optc_muse_m9_tma_cache();
     alignas(64) CUtensorMap tmap_a0{}, tmap_a1{}, tmap_b{}, tmap_sa0{}, tmap_sa1{}, tmap_sb{};
     const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1;
     const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4;

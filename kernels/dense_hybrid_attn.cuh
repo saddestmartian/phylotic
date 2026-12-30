@@ -395,20 +395,6 @@ __device__ __forceinline__ uint32_t quant_e2m1x2_deq_m9(float v0, float v1, floa
 #endif
 }
 
-__device__ __forceinline__ uint32_t quant_e2m1x2_m9(float v0, float v1) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    unsigned short packed_u16;
-    asm("{ .reg .b8 __e2m1_b;                           \n"
-        "  cvt.rn.satfinite.e2m1x2.f32 __e2m1_b, %2, %1;\n"
-        "  mov.b16 %0, {__e2m1_b, 0};                  }\n"
-        : "=h"(packed_u16)
-        : "f"(v0), "f"(v1));
-    return static_cast<uint32_t>(packed_u16) & 0xFFu;
-#else
-    return quant_e2m1_nib_rtne_sw(v0) | (quant_e2m1_nib_rtne_sw(v1) << 4);
-#endif
-}
-
 // Exact M7-grade 4-candidate 2-term unit-scale NVFP4 block-16 quantizer for Q prologue
 // (runs ONCE per pass -> <0.1% runtime; proven TF-KLD ~ 0.0000 on Muse Attention!)
 __device__ __forceinline__ void quantize_q_g16_2term_m9(
@@ -547,14 +533,32 @@ __device__ __forceinline__ void quantize_q_g16_2term_m9(
 }
 
 inline bool attn_device_supports_sm120() noexcept {
-    static const bool ok = []() -> bool {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    thread_local int  tl_dev = -1;
+    thread_local bool tl_ok  = false;
+    if (tl_dev != dev) {
         int maj = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-        return maj >= 10;
-    }();
-    return ok;
+        // Strict sm_120 (Blackwell GeForce / Workstation): mma_nvfp4_m16n8k64_m9 is gated on
+        // __CUDA_ARCH_FEAT_SM120_ALL and would no-op on sm_100/sm_103 datacenter Blackwell!
+        tl_ok  = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (maj == 12);
+        tl_dev = dev;
+    }
+    return tl_ok;
+}
+
+inline int attn_device_sm_count() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 170;
+    thread_local int tl_dev = -1;
+    thread_local int tl_sms = 170;
+    if (tl_dev != dev) {
+        int sms = 0;
+        tl_sms = (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0)
+                     ? sms : 170;
+        tl_dev = dev;
+    }
+    return tl_sms;
 }
 
 __device__ __forceinline__ void rope_neox_sincos_fp64(int pos, int pair_i, float rope_theta, float& out_s, float& out_c) {
@@ -5663,8 +5667,9 @@ inline void launch_dense_global_nope_attn(
         } else {
             if (optc_muse_m9_nvfp4_kv_prefill_fast() && dense_attn_detail::attn_device_supports_sm120() &&
                 gqa <= 16 && (16 % gqa) == 0 && T > 256) {
-                const int max_x_1wave = (170 >= Hkv) ? (170 / Hkv) : 1;
-                const int wave_toks   = (max_x_1wave * 8 * 16) / gqa; // 680 toks for Muse 32Q/2KV!
+                const int n_sms       = dense_attn_detail::attn_device_sm_count();
+                const int max_x_1wave = (n_sms >= Hkv) ? (n_sms / Hkv) : 1;
+                const int wave_toks   = (max_x_1wave * 8 * 16) / gqa; // 680 toks for Muse 32Q/2KV on 170-SM RTX 5090!
                 if (wave_toks > 0 && T >= wave_toks) {
                     const int t_main = (T / wave_toks) * wave_toks;
                     dense_global_prefill_m9_nvfp4_kernel<8><<<dim3(max_x_1wave, Hkv), 256, 0, stream>>>(

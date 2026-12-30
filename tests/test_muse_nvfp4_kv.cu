@@ -607,6 +607,32 @@ void test_cpu_oracle_exactness() {
     CHECK(mismatch_k_sc <= 1 && mismatch_k_q <= 2,
           "K CPU-oracle mismatch above rsqrtf 1-ULP tolerance: sc=%d q=%d", mismatch_k_sc, mismatch_k_q);
 
+    // 1b2. Wave M9-P2 direct bit-exactness check: `dense_attn_prep_global_nope_m9_nvfp4_kernel`
+    //      must produce 0-bit identical Q, KV_pages_q, and KV_pages_sc vs legacy prep!
+    {
+        std::vector<uint16_t> h_q_legacy(static_cast<size_t>(T) * Hq * D);
+        CHECK_CUDA(cudaMemcpy(h_q_legacy.data(), d_q, h_q_legacy.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        CHECK_CUDA(cudaMemset(d_q, 0x55, h_q_legacy.size() * sizeof(uint16_t)));
+        CHECK_CUDA(cudaMemset(d_kv_q, 0xAA, q_words * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(d_kv_sc, 0x7F, sc_words * sizeof(float)));
+        dense_attn_prep_global_nope_m9_nvfp4_kernel<<<dim3(T, prep_h_blks), 128>>>(
+            d_qkvg, d_q, d_kv_q, d_kv_sc,
+            d_pt, d_pos, nullptr, nullptr, T, Hq, Hkv, row_stride, eps);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> h_q_m9(h_q_legacy.size());
+        std::vector<uint32_t> h_kv_q_m9(q_words);
+        std::vector<uint8_t>  h_kv_sc_m9(sc_words * sizeof(float));
+        CHECK_CUDA(cudaMemcpy(h_q_m9.data(), d_q, h_q_m9.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_kv_q_m9.data(), d_kv_q, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_kv_sc_m9.data(), d_kv_sc, sc_words * sizeof(float), cudaMemcpyDeviceToHost));
+
+        CHECK(h_q_m9 == h_q_legacy, "M9-P2 prep Q output differs from legacy prep");
+        CHECK(h_kv_q_m9 == h_kv_q, "M9-P2 prep KV_pages_q differs from legacy prep");
+        CHECK(h_kv_sc_m9 == h_kv_sc, "M9-P2 prep KV_pages_sc differs from legacy prep");
+    }
+
     // 1c. Zero-Hadamard block-16 locality test: modify 1 element in block g=3 of token 4, head 0 V
     std::vector<uint32_t> h_kv_q_before = h_kv_q;
     std::vector<uint8_t>  h_kv_sc_before = h_kv_sc;
@@ -666,7 +692,7 @@ void test_gpu_e2e_attention() {
     const float scale = qk_scale_factor / std::sqrt(static_cast<float>(D));
     const float eps   = 1e-5f;
 
-    const int max_T     = 1024;
+    const int max_T     = 1536;
     const int max_L     = 32768 + 64;
     const int max_pages = (max_L + 511) / 512;
 
@@ -944,7 +970,7 @@ void test_gpu_e2e_attention() {
         d_k_bf16, d_v_bf16, d_kv_nvfp4_q, d_kv_nvfp4_sc, d_pt, 32768, Hkv, 0xA5A51234u);
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    // ---- 2C. Prefill (T=256 and T=1024 across L=128/256, 4096, 32768) ----
+    // ---- 2C. Prefill (T=256, T=1024, and T=1536 multi-pass M9-P2 zigzag across L=128/256..32768) ----
     struct PrefillCase { int T; int start_pos; const char* tag; };
     const PrefillCase pcases[] = {
         {256,  0,     "cold"},
@@ -954,6 +980,7 @@ void test_gpu_e2e_attention() {
         {1024, 0,     "cold-1K"},
         {1024, 3072,  "warm-4K"},
         {1024, 31744, "warm-32K"},
+        {1536, 3072,  "m9-2pass"}, // Exercises n_passes>=2 zigzag + tail in dense_global_prefill_m9_nvfp4_kernel!
     };
     for (const auto& pc : pcases) {
         std::vector<int32_t> h_p(pc.T);
