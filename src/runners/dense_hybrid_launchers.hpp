@@ -129,14 +129,6 @@ struct alignas(16) DFlash2TreePlanDevice {
     int8_t   dfs_save_slot[32];
 };
 
-// POD mirror of `optc::kernels::DFlash2TreeDedcParams` (layout verified by static_assert in dense_hybrid_gemm_kernels.cu)
-struct DFlash2TreeDedcParamsPod {
-    int32_t min_nodes    = 0;     // <= 0 disables DEDC (strict zero-tax legacy behavior)
-    float   c0_ms        = 0.0f;  // fixed per-round verify floor (ms)
-    float   slope_ms     = 0.0f;  // marginal cost per additional tree node (ms)
-    float   margin_scale = 1.0f;  // stop if next_rate <= cur_rate * margin_scale
-};
-
 struct SampleParamsDevice {
     int32_t  top_k;
     float    temperature;
@@ -356,8 +348,7 @@ void launch_nvfp4_dense_linear(
     bool bf16_act_prefill = true,
     void* prequant_scratch = nullptr, size_t prequant_scratch_bytes = 0,
     bool x_is_prequantized = false,
-    bool is_mlp_1term = false,
-    const int32_t* d_active_T = nullptr);
+    bool is_mlp_1term = false);
 
 void launch_bf16_dense_linear(
     const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
@@ -381,8 +372,7 @@ void launch_nvfp4_lm_head_f32(
     float* Logits,
     int T, int V, int H,
     float output_multiplier = 1.0f, float softcap = 0.0f,
-    cudaStream_t stream = nullptr,
-    const int32_t* d_active_T = nullptr);
+    cudaStream_t stream = nullptr);
 
 void launch_bf16_lm_head_f32(
     const __nv_bfloat16* H_in, const __nv_bfloat16* W_bf16, float* Logits,
@@ -398,8 +388,7 @@ void launch_post_norm_res_pre_norm_f32w(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
     const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
     int T, int H, float post_eps, float pre_eps,
-    cudaStream_t stream = nullptr, __nv_bfloat16* tap_dst = nullptr,
-    const int32_t* d_active_T = nullptr);
+    cudaStream_t stream = nullptr, __nv_bfloat16* tap_dst = nullptr);
 
 bool launch_post_norm_res_pre_norm_prequant_m4(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
@@ -419,7 +408,7 @@ bool launch_post_norm_res_pre_norm_prequant_1t_m6(
 
 void launch_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
-    cudaStream_t stream = nullptr, const int32_t* d_active_T = nullptr);
+    cudaStream_t stream = nullptr);
 
 bool launch_swiglu_packed_prequant_m4(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
@@ -539,8 +528,7 @@ void launch_dflash2_candidate_selector_tree(
     int max_depth = 0, int max_fanout = 6, float tau_tree = 1.0f,
     cudaStream_t stream = nullptr,
     const int32_t* vocab_ids = nullptr, int V_global = 0,
-    int32_t* out_block_toks = nullptr, const float* d_tau_tree = nullptr,
-    DFlash2TreeDedcParamsPod dedc = {});
+    int32_t* out_block_toks = nullptr, const float* d_tau_tree = nullptr);
 
 void launch_dflash2_nvfp4_draft_head_selector_tree(
     const __nv_bfloat16* H_in,
@@ -556,8 +544,7 @@ void launch_dflash2_nvfp4_draft_head_selector_tree(
     cudaStream_t stream = nullptr,
     const int32_t* vocab_ids = nullptr, int V_global = 0,
     int32_t* out_block_toks = nullptr, const float* d_tau_tree = nullptr,
-    float* logits_fallback = nullptr,
-    DFlash2TreeDedcParamsPod dedc = {});
+    float* logits_fallback = nullptr);
 
 void launch_dflash2_swa_ring_backup(
     __nv_bfloat16* K_ring, __nv_bfloat16* V_ring,
@@ -591,8 +578,7 @@ void launch_post_norm_res_pre_norm_with_tap(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
     const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
     __nv_bfloat16* Taps_dst, int T, int H, int tap_slot, int n_taps,
-    float post_eps, float pre_eps, cudaStream_t stream,
-    const int32_t* d_active_T = nullptr);
+    float post_eps, float pre_eps, cudaStream_t stream);
 
 void launch_dense_dflash2_ctx_kv_commit_batched(
     const __nv_bfloat16* KV_staged,
@@ -614,8 +600,7 @@ void launch_sample_logits(
     bool greedy_only,
     cudaStream_t stream,
     const int32_t* d_batch_toks = nullptr,
-    int32_t apply_batch_pen = 0,
-    const int32_t* d_active_T = nullptr);
+    int32_t apply_batch_pen = 0);
 
 void launch_dense_while_init(
     WhileControlDevice* d_ctrl, SampleParamsDevice* d_sp, int32_t* d_use_pen,

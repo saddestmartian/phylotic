@@ -348,7 +348,9 @@ void dense_tree_spec_while_verify_clamp_publish_kernel(
 ) {
     kernels::dflash2_detail::pdl_wait();
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        int sz = kernels::nvfp4_t16_m2_detail::load_active_T(&d_plan->size, kTreeMaxNodes);
+        int sz = __ldg(&d_plan->size);
+        if (sz < 1) sz = 1;
+        if (sz > kTreeMaxNodes) sz = kTreeMaxNodes;
 
         // 1) CSR tree walk from root node 0
         int u = 0;
@@ -738,7 +740,6 @@ __device__ __forceinline__ void samp_find_hist_cutoff(
     __syncthreads();
 }
 
-template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 4)
 void dense_argmax_stage1_kernel(
     const float*              __restrict__ logits,     // [T, V]
@@ -749,18 +750,10 @@ void dense_argmax_stage1_kernel(
     int32_t                                apply_batch_pen,
     float*                    __restrict__ blk_val,    // [T, 256]
     int32_t*                  __restrict__ blk_idx,    // [T, 256]
-    int V,
-    int T_cap = 0,
-    const int32_t*            __restrict__ d_active_T = nullptr
+    int V
 ) {
     kernels::dflash2_detail::pdl_wait();
     const int t   = static_cast<int>(blockIdx.y);
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= kernels::nvfp4_t16_m2_detail::load_active_T(d_active_T, T_cap)) {
-            kernels::dflash2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wp  = tid >> 5;
@@ -840,24 +833,15 @@ void dense_argmax_stage1_kernel(
     kernels::dflash2_detail::pdl_trigger();
 }
 
-template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 4)
 void dense_argmax_stage2_kernel(
     const float*   __restrict__ blk_val,
     const int32_t* __restrict__ blk_idx,
     int32_t*       __restrict__ out_tok,
-    int32_t*       __restrict__ out_tok_mapped,
-    int T_cap = 0,
-    const int32_t* __restrict__ d_active_T = nullptr
+    int32_t*       __restrict__ out_tok_mapped
 ) {
     kernels::dflash2_detail::pdl_wait();
     const int t   = static_cast<int>(blockIdx.x);
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= kernels::nvfp4_t16_m2_detail::load_active_T(d_active_T, T_cap)) {
-            kernels::dflash2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int tid = static_cast<int>(threadIdx.x);
     const int wp  = tid >> 5;
     const int ln  = tid & 31;
@@ -896,7 +880,6 @@ void dense_argmax_stage2_kernel(
 }
 
 // Wave M5 Vectorized `float4` + 11-bit SMEM Radix + 256-Elem Warp-Bitonic Top-K Sampler (0B spills, 0B stack!)
-template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void dense_sample_topk_stage1_kernel(
     const float*              __restrict__ logits,
@@ -907,18 +890,10 @@ void dense_sample_topk_stage1_kernel(
     int32_t                                apply_batch_pen,
     float*                    __restrict__ blk_val,    // [T, kTopkStage1Blocks, kMaxTopK]
     int32_t*                  __restrict__ blk_idx,    // [T, kTopkStage1Blocks, kMaxTopK]
-    int V,
-    int T_cap = 0,
-    const int32_t*            __restrict__ d_active_T = nullptr
+    int V
 ) {
     kernels::dflash2_detail::pdl_wait();
     const int t   = static_cast<int>(blockIdx.y);
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= kernels::nvfp4_t16_m2_detail::load_active_T(d_active_T, T_cap)) {
-            kernels::dflash2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wp  = tid >> 5;
@@ -1243,7 +1218,6 @@ void dense_sample_topk_stage1_kernel(
     kernels::dflash2_detail::pdl_trigger();
 }
 
-template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void dense_sample_topk_stage2_kernel(
     const float*              __restrict__ blk_val,
@@ -1251,18 +1225,10 @@ void dense_sample_topk_stage2_kernel(
     const SampleParamsDevice* __restrict__ d_sp,
     const int32_t*            __restrict__ pos_ids,
     int32_t*                  __restrict__ out_tok,
-    int32_t*                  __restrict__ out_tok_mapped,
-    int T_cap = 0,
-    const int32_t*            __restrict__ d_active_T = nullptr
+    int32_t*                  __restrict__ out_tok_mapped
 ) {
     kernels::dflash2_detail::pdl_wait();
     const int t   = static_cast<int>(blockIdx.x);
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= kernels::nvfp4_t16_m2_detail::load_active_T(d_active_T, T_cap)) {
-            kernels::dflash2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int tid = static_cast<int>(threadIdx.x);
     const int wp  = tid >> 5;
     const int ln  = tid & 31;
@@ -1533,54 +1499,27 @@ inline void launch_sample_logits_impl(
     bool greedy_only,
     cudaStream_t stream,
     const int32_t* d_batch_toks = nullptr,
-    int32_t apply_batch_pen = 0,
-    const int32_t* d_active_T = nullptr
+    int32_t apply_batch_pen = 0
 ) {
     const bool use_pdl = kernels::optc_muse_dflash_pdl();
-    if (d_active_T != nullptr) {
-        if (greedy_only) {
-            kernels::dflash2_detail::launch_pdl(
-                use_pdl, dim3(kStage1Blocks, T), dim3(256), 0, stream,
-                dense_argmax_stage1_kernel<true>,
-                Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen,
-                blk_val, blk_idx, V, T, d_active_T);
-            kernels::dflash2_detail::launch_pdl(
-                use_pdl, dim3(T), dim3(256), 0, stream,
-                dense_argmax_stage2_kernel<true>,
-                blk_val, blk_idx, out_tok, out_tok_mapped, T, d_active_T);
-        } else {
-            kernels::dflash2_detail::launch_pdl(
-                use_pdl, dim3(kTopkStage1Blocks, T), dim3(256), 0, stream,
-                dense_sample_topk_stage1_kernel<true>,
-                Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen,
-                blk_val, blk_idx, V, T, d_active_T);
-            kernels::dflash2_detail::launch_pdl(
-                use_pdl, dim3(T), dim3(256), 0, stream,
-                dense_sample_topk_stage2_kernel<true>,
-                blk_val, blk_idx, d_params, pos_ids, out_tok, out_tok_mapped, T, d_active_T);
-        }
-        return;
-    }
     if (greedy_only) {
         kernels::dflash2_detail::launch_pdl(
             use_pdl, dim3(kStage1Blocks, T), dim3(256), 0, stream,
-            dense_argmax_stage1_kernel<false>,
-            Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen,
-            blk_val, blk_idx, V, T, nullptr);
+            dense_argmax_stage1_kernel,
+            Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen, blk_val, blk_idx, V);
         kernels::dflash2_detail::launch_pdl(
             use_pdl, dim3(T), dim3(256), 0, stream,
-            dense_argmax_stage2_kernel<false>,
-            blk_val, blk_idx, out_tok, out_tok_mapped, T, nullptr);
+            dense_argmax_stage2_kernel,
+            blk_val, blk_idx, out_tok, out_tok_mapped);
     } else {
         kernels::dflash2_detail::launch_pdl(
             use_pdl, dim3(kTopkStage1Blocks, T), dim3(256), 0, stream,
-            dense_sample_topk_stage1_kernel<false>,
-            Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen,
-            blk_val, blk_idx, V, T, nullptr);
+            dense_sample_topk_stage1_kernel,
+            Logits, d_token_counts, d_params, d_use_pen, d_batch_toks, apply_batch_pen, blk_val, blk_idx, V);
         kernels::dflash2_detail::launch_pdl(
             use_pdl, dim3(T), dim3(256), 0, stream,
-            dense_sample_topk_stage2_kernel<false>,
-            blk_val, blk_idx, d_params, pos_ids, out_tok, out_tok_mapped, T, nullptr);
+            dense_sample_topk_stage2_kernel,
+            blk_val, blk_idx, d_params, pos_ids, out_tok, out_tok_mapped);
     }
 }
 
@@ -1614,7 +1553,7 @@ inline void launch_dense_broadcast_mask_embed_impl(
 // Fused Single-Pass Register-Cached Post-Norm + Residual + Pre-Norm + Strided DFlash-2 Tap Write:
 // Identical 0-ULP math & PDL protocol to `post_norm_res_pre_norm_m2_regcache_kernel`, writing
 // `new_h` directly into `Taps_dst[(t * n_taps + tap_slot) * H]` -> drops 5x `dflash2_copy_tap_slot` launches!
-template <bool USE_PDL, bool HAS_ACTIVE_T = false>
+template <bool USE_PDL>
 __global__ __launch_bounds__(1024, 1)
 void dense_post_norm_res_pre_norm_tap_kernel(
     __nv_bfloat16*       __restrict__ H_res,
@@ -1624,19 +1563,12 @@ void dense_post_norm_res_pre_norm_tap_kernel(
     __nv_bfloat16*       __restrict__ X_next,
     __nv_bfloat16*       __restrict__ Taps_dst, // [T, n_taps * H]
     int T, int H, int tap_slot, int n_taps,
-    float post_eps, float pre_eps,
-    const int32_t*       __restrict__ d_active_T = nullptr
+    float post_eps, float pre_eps
 ) {
     constexpr int N_WARPS = 32;
 
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= kernels::nvfp4_t16_m2_detail::load_active_T(d_active_T, T)) {
-            if constexpr (USE_PDL) kernels::nvfp4_t16_m2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int tid = threadIdx.x;
     const int col = tid * 8;
 
@@ -1756,8 +1688,7 @@ inline void launch_post_norm_res_pre_norm_with_tap_impl(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
     const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
     __nv_bfloat16* Taps_dst, int T, int H, int tap_slot, int n_taps,
-    float post_eps, float pre_eps, cudaStream_t stream,
-    const int32_t* d_active_T = nullptr
+    float post_eps, float pre_eps, cudaStream_t stream
 ) {
     if (T <= 0 || H <= 0) return;
     const bool aligned = ((H & 7) == 0)
@@ -1769,31 +1700,19 @@ inline void launch_post_norm_res_pre_norm_with_tap_impl(
         && ((reinterpret_cast<uintptr_t>(Taps_dst) & 15u) == 0u);
     if (aligned && H <= 8192 && tap_slot >= 0 && tap_slot < n_taps) {
         const bool pdl = kernels::optc_use_muse_t1_pdl() && (T <= 32);
-        if (d_active_T != nullptr) {
-            if (pdl) {
-                kernels::nvfp4_t16_m2_detail::launch_pdl(
-                    true, dim3(T), dim3(1024), 0, stream,
-                    dense_post_norm_res_pre_norm_tap_kernel<true, true>,
-                    H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, d_active_T);
-            } else {
-                dense_post_norm_res_pre_norm_tap_kernel<false, true><<<T, 1024, 0, stream>>>(
-                    H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, d_active_T);
-            }
-            return;
-        }
         if (pdl) {
             kernels::nvfp4_t16_m2_detail::launch_pdl(
                 true, dim3(T), dim3(1024), 0, stream,
-                dense_post_norm_res_pre_norm_tap_kernel<true, false>,
-                H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, nullptr);
+                dense_post_norm_res_pre_norm_tap_kernel<true>,
+                H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps);
         } else {
-            dense_post_norm_res_pre_norm_tap_kernel<false, false><<<T, 1024, 0, stream>>>(
-                H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, nullptr);
+            dense_post_norm_res_pre_norm_tap_kernel<false><<<T, 1024, 0, stream>>>(
+                H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps);
         }
         return;
     }
     kernels::launch_post_norm_res_pre_norm_f32w(
-        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, nullptr, d_active_T);
+        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, nullptr);
     kernels::launch_dflash2_copy_tap_slot(H_res, Taps_dst, T, H, tap_slot, n_taps, stream);
 }
 
@@ -2383,8 +2302,7 @@ void launch_nvfp4_dense_linear(
     bool bf16_act_prefill,
     void* prequant_scratch, size_t prequant_scratch_bytes,
     bool x_is_prequantized,
-    bool is_mlp_1term,
-    const int32_t* d_active_T)
+    bool is_mlp_1term)
 {
     if (is_mlp_1term && T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0 &&
         kernels::optc_use_muse_prefill_m6_1t()) {
@@ -2398,7 +2316,7 @@ void launch_nvfp4_dense_linear(
         X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream,
         scratch_x_q4, scratch_x_s1, splitk_y_part, splitk_done_ctr,
         bf16_act_prefill, prequant_scratch, prequant_scratch_bytes,
-        x_is_prequantized, is_mlp_1term, d_active_T);
+        x_is_prequantized, is_mlp_1term);
 }
 
 void launch_bf16_dense_linear(
@@ -2434,11 +2352,10 @@ void launch_nvfp4_lm_head_f32(
     float* Logits,
     int T, int V, int H,
     float output_multiplier, float softcap,
-    cudaStream_t stream,
-    const int32_t* d_active_T)
+    cudaStream_t stream)
 {
     kernels::launch_nvfp4_lm_head_f32(
-        H_in, W_q4, W_s1, W_s2, Logits, T, V, H, output_multiplier, softcap, stream, d_active_T);
+        H_in, W_q4, W_s1, W_s2, Logits, T, V, H, output_multiplier, softcap, stream);
 }
 
 void launch_bf16_lm_head_f32(
@@ -2462,11 +2379,10 @@ void launch_post_norm_res_pre_norm_f32w(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
     const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
     int T, int H, float post_eps, float pre_eps,
-    cudaStream_t stream, __nv_bfloat16* tap_dst,
-    const int32_t* d_active_T)
+    cudaStream_t stream, __nv_bfloat16* tap_dst)
 {
     kernels::launch_post_norm_res_pre_norm_f32w(
-        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, tap_dst, d_active_T);
+        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, tap_dst);
 }
 
 bool launch_post_norm_res_pre_norm_prequant_m4(
@@ -2497,9 +2413,9 @@ bool launch_post_norm_res_pre_norm_prequant_1t_m6(
 
 void launch_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
-    cudaStream_t stream, const int32_t* d_active_T)
+    cudaStream_t stream)
 {
-    kernels::launch_swiglu_packed_bf16(gate_up, out, T, I, stream, d_active_T);
+    kernels::launch_swiglu_packed_bf16(gate_up, out, T, I, stream);
 }
 
 bool launch_swiglu_packed_prequant_m4(
@@ -2678,18 +2594,6 @@ void launch_dflash2_candidate_selector_dev(
         out_block_toks, S, K_sel, R, V, stream, vocab_ids, V_global);
 }
 
-static_assert(sizeof(DFlash2TreeDedcParamsPod) == sizeof(kernels::DFlash2TreeDedcParams),
-              "DFlash2TreeDedcParamsPod size mismatch");
-
-inline kernels::DFlash2TreeDedcParams to_kernel_dedc_params(DFlash2TreeDedcParamsPod p) noexcept {
-    kernels::DFlash2TreeDedcParams k{};
-    k.min_nodes    = p.min_nodes;
-    k.c0_ms        = p.c0_ms;
-    k.slope_ms     = p.slope_ms;
-    k.margin_scale = p.margin_scale;
-    return k;
-}
-
 void launch_dflash2_candidate_selector_tree(
     const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
     float* cand_unary, int32_t* cand_ids,
@@ -2699,15 +2603,14 @@ void launch_dflash2_candidate_selector_tree(
     int S, int K_sel, int R, int V_draft, int B_verify,
     int max_depth, int max_fanout, float tau_tree,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree,
-    DFlash2TreeDedcParamsPod dedc)
+    int32_t* out_block_toks, const float* d_tau_tree)
 {
     kernels::launch_dflash2_candidate_selector_tree(
         U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
         Z_proj, pred_cb, succ_cb, d_anchor_tok, d_anchor_pos,
         reinterpret_cast<kernels::DFlash2TreePlanDevice*>(out_plan),
         S, K_sel, R, V_draft, B_verify, max_depth, max_fanout, tau_tree,
-        stream, vocab_ids, V_global, out_block_toks, d_tau_tree, to_kernel_dedc_params(dedc));
+        stream, vocab_ids, V_global, out_block_toks, d_tau_tree);
 }
 
 void launch_dflash2_nvfp4_draft_head_selector_tree(
@@ -2722,16 +2625,14 @@ void launch_dflash2_nvfp4_draft_head_selector_tree(
     int max_depth, int max_fanout, float tau_tree,
     float output_multiplier,
     cudaStream_t stream, const int32_t* vocab_ids, int V_global,
-    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback,
-    DFlash2TreeDedcParamsPod dedc)
+    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback)
 {
     kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
         H_in, W_q4, W_s1, W_s2, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
         Z_proj, pred_cb, succ_cb, d_anchor_tok, d_anchor_pos,
         reinterpret_cast<kernels::DFlash2TreePlanDevice*>(out_plan),
         S, K_sel, R, V_draft, H, B_verify, max_depth, max_fanout, tau_tree,
-        output_multiplier, stream, vocab_ids, V_global, out_block_toks, d_tau_tree, logits_fallback,
-        to_kernel_dedc_params(dedc));
+        output_multiplier, stream, vocab_ids, V_global, out_block_toks, d_tau_tree, logits_fallback);
 }
 
 void launch_dflash2_swa_ring_backup(
@@ -2784,11 +2685,10 @@ void launch_post_norm_res_pre_norm_with_tap(
     __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
     const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
     __nv_bfloat16* Taps_dst, int T, int H, int tap_slot, int n_taps,
-    float post_eps, float pre_eps, cudaStream_t stream,
-    const int32_t* d_active_T)
+    float post_eps, float pre_eps, cudaStream_t stream)
 {
     launch_post_norm_res_pre_norm_with_tap_impl(
-        H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, stream, d_active_T);
+        H_res, sub_out, post_w, pre_w, X_next, Taps_dst, T, H, tap_slot, n_taps, post_eps, pre_eps, stream);
 }
 
 void launch_dense_dflash2_ctx_kv_commit_batched(
@@ -2816,12 +2716,11 @@ void launch_sample_logits(
     bool greedy_only,
     cudaStream_t stream,
     const int32_t* d_batch_toks,
-    int32_t apply_batch_pen,
-    const int32_t* d_active_T)
+    int32_t apply_batch_pen)
 {
     launch_sample_logits_impl(
         Logits, blk_val, blk_idx, pos_ids, out_tok, out_tok_mapped,
-        T, V, d_params, d_token_counts, d_use_pen, greedy_only, stream, d_batch_toks, apply_batch_pen, d_active_T);
+        T, V, d_params, d_token_counts, d_use_pen, greedy_only, stream, d_batch_toks, apply_batch_pen);
 }
 
 void launch_dense_while_init(

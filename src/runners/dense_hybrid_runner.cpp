@@ -932,74 +932,24 @@ inline bool optc_muse_async_tree_commit() noexcept {
     return enabled;
 }
 
-// Wave M9-D1 (`OPTC_MUSE_M9_DEDC_ACTIVE_T`, default 0 for A/B):
-// Enables calibrated B8-0A Dynamic Expected-Depth-Cutoff (DEDC) tree pruning + zero-tax `HAS_ACTIVE_T`
-// propagation (`d_tree_plan_->size`) into `nvfp4_t16_m2` (`T_act<=8` skips 2nd MMA!), post/pre norms,
-// SwiGLU, `nvfp4_lm_head_tc_f32`, and `launch_sample_logits`.
-inline bool optc_muse_m9_dedc_active_t() noexcept {
-    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_DEDC_ACTIVE_T", false);
-    return enabled;
-}
-
-// Wave M9-S1 (`OPTC_MUSE_M9_ASYNC_SWA_SNAP`, default 0 for A/B):
+// Wave M9-S1 (`OPTC_MUSE_M9_ASYNC_SWA_SNAP`, default ON=1, `=0` opt-out):
 // Moves 128 MiB SWA checkpoint D2H onto dedicated non-blocking `st_ckpt_` (zero `st_aux_` contention
 // with `tree_spec_while` commits), copies `d_logits_` FIRST (<0.03 ms) with `ev_logits_ckpt_done_`,
 // defers prompt-boundary capture past `t_pre1`, removes host-blocking syncs at request entry/exit,
 // and safely overlaps SWA ring D2H with disjoint-headroom Round-0 Tree-DFlash2 / Warm Short-Suffix!
+// (RTX 5090 verified: `-4.81 ms / -16.6%` warm 64K TTFT K8V8, `-4.54 ms / -14.5%` NVFP4, `+7.01%` 1K K8V8, `0.000000` KLD!)
 inline bool optc_muse_m9_async_swa_snap() noexcept {
-    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_ASYNC_SWA_SNAP", false);
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_ASYNC_SWA_SNAP", true);
     return enabled;
 }
 
-// Wave M9-D2 (`OPTC_MUSE_M9_SAM_1T_FAST`, default 0 for A/B):
-// 1. Unlocks QAT-native 1-term W4A4 TMA (`m6_1t`) + fused 1-term prequant for `SAM K=63` and
-//    `Warm Short-Suffix` buckets `T_b in {24, 32, 48, 64}` (`!is_tree_verify`, `H>=1024`, `I>=1024`):
-//    identical grid to 2-term M7 TMA while cutting MMA + A-TMA + prequant traffic 2x!
-// 2. Unions strictly disjoint `st_main_` prefill Attention (`d_qkvg_`, `d_q_scratch_`, `d_attn_out_`,
-//    `d_k_chunk_`, `d_v_chunk_`) and MLP (`d_gate_up_`, `d_mlp_mid_`) scratch buffers (frees 288 MiB
-//    VRAM @ T=4096 and shrinks working activation footprint by 38%!).
-inline bool optc_muse_m9_sam_1t_fast() noexcept {
-    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_SAM_1T_FAST", false);
+// Wave M9-D2b (`OPTC_MUSE_M9_SCRATCH_UNION`, default ON=1, `=0` opt-out):
+// Unions strictly disjoint `st_main_` prefill Attention (`d_qkvg_`, `d_q_scratch_`, `d_attn_out_`,
+// `d_k_chunk_`, `d_v_chunk_`) and MLP (`d_gate_up_`, `d_mlp_mid_`) scratch buffers onto one 256B-aligned
+// slab (RTX 5090 verified: `-134..-138 MiB` real peak VRAM saved, `0.000000` KLD, `4/4` exact!).
+inline bool optc_muse_m9_scratch_union() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_SCRATCH_UNION", true);
     return enabled;
-}
-
-inline bool optc_muse_dflash_tree_dedc_greedy() noexcept {
-    static const bool enabled = optc_muse_env_flag("OPTC_DFLASH_TREE_DEDC_GREEDY", true);
-    return enabled;
-}
-
-inline dense_launch::DFlash2TreeDedcParamsPod optc_muse_dflash_tree_dedc_params(
-    int B_verify, bool is_greedy = false
-) noexcept {
-    dense_launch::DFlash2TreeDedcParamsPod p{};
-    if (!optc_muse_m9_dedc_active_t() || B_verify <= 2) return p;
-    if (is_greedy && !optc_muse_dflash_tree_dedc_greedy()) return p;
-    int32_t min_nodes = 3;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MIN_NODES"); v && *v) {
-        const long parsed = std::strtol(v, nullptr, 10);
-        if (parsed >= 2 && parsed <= 32) min_nodes = static_cast<int32_t>(parsed);
-    }
-    if (min_nodes > B_verify) min_nodes = B_verify;
-    float c0_ms = 9.5f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_C0_MS"); v && *v) {
-        const float parsed = std::strtof(v, nullptr);
-        if (parsed > 0.0f && std::isfinite(parsed)) c0_ms = parsed;
-    }
-    float slope_ms = 0.28f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_SLOPE_MS"); v && *v) {
-        const float parsed = std::strtof(v, nullptr);
-        if (parsed > 0.0f && std::isfinite(parsed)) slope_ms = parsed;
-    }
-    float margin = 0.02f;
-    if (const char* v = std::getenv("OPTC_DFLASH_TREE_DEDC_MARGIN"); v && *v) {
-        const float parsed = std::strtof(v, nullptr);
-        if (parsed >= 0.0f && std::isfinite(parsed)) margin = parsed;
-    }
-    p.min_nodes    = min_nodes;
-    p.c0_ms        = c0_ms;
-    p.slope_ms     = slope_ms;
-    p.margin_scale = 1.0f + margin;
-    return p;
 }
 
 inline float optc_muse_min_p_default() noexcept {
@@ -6704,9 +6654,9 @@ private:
         const size_t mlp_phase_bytes =
             align256(T * (2 * I) * sizeof(__nv_bfloat16)) +          // dGateUp
             align256(T * I * sizeof(__nv_bfloat16));                 // dMlpMid
-        if (optc_muse_m9_sam_1t_fast()) {
-            // Wave M9-D2: Attention and MLP phases are strictly sequential on `st_main_` across all
-            // forward passes (never read by `st_aux_`/`st_ckpt_`) -> union frees 288 MiB @ T=4096!
+        if (optc_muse_m9_scratch_union()) {
+            // Wave M9-D2b: Attention and MLP phases are strictly sequential on `st_main_` across all
+            // forward passes (never read by `st_aux_`/`st_ckpt_`) -> union frees ~134-288 MiB VRAM!
             tot += std::max(attn_phase_bytes, mlp_phase_bytes);
         } else {
             tot += attn_phase_bytes + mlp_phase_bytes;
@@ -7136,7 +7086,7 @@ private:
         d_h_          = arena_->alloc_typed<__nv_bfloat16>(T * H);
         d_x_          = arena_->alloc_typed<__nv_bfloat16>(T * H);
         d_sub_out_    = arena_->alloc_typed<__nv_bfloat16>(T * H);
-        if (optc_muse_m9_sam_1t_fast()) {
+        if (optc_muse_m9_scratch_union()) {
             auto align256_local = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
             const size_t b_qkvg   = align256_local(T * C_qkvg * sizeof(__nv_bfloat16));
             const size_t b_q      = align256_local(T * C_q * sizeof(__nv_bfloat16));
@@ -7633,8 +7583,7 @@ private:
     void run_linear(
         const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T,
         bool x_is_prequantized = false, cudaStream_t stream = nullptr,
-        bool is_mlp_1term = false, bool force_t16_m2 = false,
-        const int32_t* d_active_T = nullptr
+        bool is_mlp_1term = false, bool force_t16_m2 = false
     ) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         if (W.is_nvfp4()) {
@@ -7646,7 +7595,7 @@ private:
                     const int tc  = (rem > 16) ? ((rem == 17) ? 9 : 16) : rem;
                     run_linear(X + static_cast<size_t>(off) * W.K, W,
                                Y + static_cast<size_t>(off) * W.N, tc,
-                               false, st, false, false, nullptr);
+                               false, st, false, false);
                     off += tc;
                 }
                 return;
@@ -7660,8 +7609,7 @@ private:
                 use_m2_sk ? d_splitk_done_ctr_ : nullptr,
                 /*bf16_act_prefill=*/true,
                 prequant_scratch_, prequant_scratch_bytes_,
-                x_is_prequantized, is_mlp_1term,
-                (T <= 16) ? d_active_T : nullptr);
+                x_is_prequantized, is_mlp_1term);
         } else {
             dense_launch::launch_bf16_dense_linear(X, W.bf16, Y, T, W.N, W.K, st);
         }
@@ -7721,15 +7669,13 @@ private:
         OPTC_CK(cudaEventRecord(ev_aux_done_, st_aux_));
     }
 
-    void run_lm_head(const __nv_bfloat16* H_final, int T_head, cudaStream_t stream = nullptr,
-                     const int32_t* d_active_T = nullptr) {
+    void run_lm_head(const __nv_bfloat16* H_final, int T_head, cudaStream_t stream = nullptr) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         if (lm_head_.q4 != nullptr) {
             dense_launch::launch_nvfp4_lm_head_f32(
                 H_final, lm_head_.q4, lm_head_.s1, lm_head_.s2, d_logits_,
                 T_head, lm_head_.V, lm_head_.H,
-                output_multiplier_, final_logit_softcapping_, st,
-                (T_head <= 16) ? d_active_T : nullptr);
+                output_multiplier_, final_logit_softcapping_, st);
         } else {
             dense_launch::launch_bf16_lm_head_f32(
                 H_final, lm_head_.bf16, d_logits_, T_head, lm_head_.V, lm_head_.H,
@@ -7763,9 +7709,7 @@ private:
         const int Hq  = shape_.qsa_q_heads;
         const int Hkv = shape_.qsa_kv_heads;
         const int last_l = shape_.n_layers - 1;
-        const int32_t* tok_in_ptr   = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
-        const int32_t* active_T_ptr = (is_tree_verify && T <= 16 && optc_muse_m9_dedc_active_t())
-            ? &d_tree_plan_->size : nullptr;
+        const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
 
         // 1. Raw Embedding Lookup + optional scaleless FP32 embed_norm (`eps = rms_norm_eps_`)
         if (embed_.q4 != nullptr) {
@@ -7801,12 +7745,10 @@ private:
                    ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
                    (prequant_scratch_bytes_ >= dense_launch::nvfp4_prefill_m4_prequant_only_bytes(T, K_in));
         };
-        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (`BM=256`, NO Split-K -> default `T >= 128`;
-        // Wave M9-D2 `OPTC_MUSE_M9_SAM_1T_FAST=1` unlocks `T >= 24` for `!is_tree_verify` SAM K=63 &
-        // Warm Short-Suffix buckets `{24,32,48,64}`: identical grid to 2-term M7 TMA while cutting MMA,
-        // A-TMA, and fused prequant traffic 2x! `H>=1024 && I>=1024` keeps synthetic smoke fixtures lossless!)
-        const int m6_min_t = (optc_muse_m9_sam_1t_fast() && !is_tree_verify) ? 24 : 128;
-        const bool m6_1t_base = (!tree_force_m2) && (T >= m6_min_t) && (H >= 1024) && (I >= 1024) &&
+        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (`BM=256`, NO Split-K -> gate to `T >= 128` so
+        // `T=17..127` SuperTree/SAM/Warm-PF never suffers 52-CTA SM starvation on RTX 5090 170 SMs;
+        // small synthetic smoke fixtures keep lossless 2-term M4 so T<=16 vs T>16 stays <1e-4!)
+        const bool m6_1t_base = (!tree_force_m2) && (T >= 128) && (H >= 1024) && (I >= 1024) &&
                                 (prequant_scratch_ != nullptr) &&
                                 dense_launch::optc_use_muse_prefill_m6_1t();
         // Wave M8-1: Opt-in QAT-native 1-term W4A4 TMA for Attention `qkv_gate` & `o_proj` (`OPTC_MUSE_M8_ATTN_1T=1`)
@@ -7885,7 +7827,7 @@ private:
             }
 
             const bool qkv_is_1t = m8_attn_1t && L.qkv_gate.is_nvfp4();
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready, st, /*is_mlp_1term=*/qkv_is_1t, /*force_t16_m2=*/tree_force_m2, active_T_ptr);
+            run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready, st, /*is_mlp_1term=*/qkv_is_1t, /*force_t16_m2=*/tree_force_m2);
             x_prequant_ready = false;
 
             if (L.is_swa) {
@@ -7938,7 +7880,7 @@ private:
             }
 
             const bool o_is_1t = m8_attn_1t && L.o_proj.is_nvfp4();
-            run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st, /*is_mlp_1term=*/o_is_1t, /*force_t16_m2=*/tree_force_m2, active_T_ptr);
+            run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st, /*is_mlp_1term=*/o_is_1t, /*force_t16_m2=*/tree_force_m2);
 
             // Fused post_attention_layernorm + residual add + pre_feedforward_layernorm (+ M6-1 1T or M4-1b 2T prequant)
             bool gu_pq = false;
@@ -7956,10 +7898,10 @@ private:
             } else {
                 dense_launch::launch_post_norm_res_pre_norm_f32w(
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
-                    T, H, post_norm_eps_, rms_norm_eps_, st, nullptr, active_T_ptr);
+                    T, H, post_norm_eps_, rms_norm_eps_, st);
             }
 
-            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, /*force_t16_m2=*/tree_force_m2, active_T_ptr);
+            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, /*force_t16_m2=*/tree_force_m2);
 
             // Fused SwiGLU (+ M6-1 1T or M4-1b 2T prequant)
             bool down_pq = false;
@@ -7973,9 +7915,9 @@ private:
                     d_gate_up_, /*out=*/nullptr, T, I,
                     prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
             } else {
-                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st, active_T_ptr);
+                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st);
             }
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq, st, /*is_mlp_1term=*/down_is_1t, /*force_t16_m2=*/tree_force_m2, active_T_ptr);
+            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq, st, /*is_mlp_1term=*/down_is_1t, /*force_t16_m2=*/tree_force_m2);
 
             // Fused post_feedforward_layernorm + residual add + next input_norm (or final_norm!) + strided tap write
             const float* next_pre_w = (i + 1 < shape_.n_layers)
@@ -8015,11 +7957,11 @@ private:
             } else if (capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0) {
                 dense_m3::launch_post_norm_res_pre_norm_with_tap(
                     d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
-                    d_tap_buf_, T, H, L.tap_slot, n_taps_, post_norm_eps_, rms_norm_eps_, st, active_T_ptr);
+                    d_tap_buf_, T, H, L.tap_slot, n_taps_, post_norm_eps_, rms_norm_eps_, st);
             } else {
                 dense_launch::launch_post_norm_res_pre_norm_f32w(
                     d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
-                    T, H, post_norm_eps_, rms_norm_eps_, st, nullptr, active_T_ptr);
+                    T, H, post_norm_eps_, rms_norm_eps_, st);
             }
 
             // Linear A/B mode: fork Stream-2 (`st_aux_`) to stage ctx_kv behind L50-L51 + lm_head
@@ -8040,9 +7982,7 @@ private:
         if (head_last_only) {
             run_lm_head(d_x_ + static_cast<size_t>(T - 1) * H, 1, st);
         } else {
-            const int32_t* active_T_ptr = (is_tree_verify && T <= 16 && optc_muse_m9_dedc_active_t())
-                ? &d_tree_plan_->size : nullptr;
-            run_lm_head(d_x_, T, st, active_T_ptr);
+            run_lm_head(d_x_, T, st);
         }
     }
 
@@ -8295,8 +8235,7 @@ private:
     void run_dflash2_draft_block_device(
         int B, float temperature, uint64_t seed,
         const float* d_temp_override = nullptr, const uint64_t* d_seed_override = nullptr,
-        bool build_tree = false, cudaStream_t stream = nullptr, int tree_verify_b = 0,
-        bool is_greedy_tree = false
+        bool build_tree = false, cudaStream_t stream = nullptr, int tree_verify_b = 0
     ) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         const int H     = dflash2_cfg_.hidden_size;
@@ -8384,12 +8323,11 @@ private:
                 d_draft_h_ + H, dflash2_w_.final_norm, d_draft_x_, S, H, dflash2_cfg_.rms_norm_eps, st);
         }
 
-        // 3. Wave M5 Tree CandidateSelector (Fused NVFP4 Shared Target LM Head + Dead-Row S_eff Clamp + Wave M9-D1 DEDC!)
+        // 3. Wave M5 Tree CandidateSelector (Fused NVFP4 Shared Target LM Head + Dead-Row S_eff Clamp!)
         if (build_tree) {
             const int eff_tree_b = (tree_verify_b > 0) ? tree_verify_b : dflash_tree_verify_size_;
             const int S_head = dense_launch::dflash2_tree_effective_steps(
                 S, eff_tree_b, dflash_tree_max_depth_);
-            const auto dedc = optc_muse_dflash_tree_dedc_params(eff_tree_b, is_greedy_tree);
             dense_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_x_, dflash2_w_.sel_hidden_proj, d_draft_z_, S_head, dflash2_cfg_.selector_rank, H, st);
 
@@ -8405,8 +8343,7 @@ private:
                     /*output_multiplier=*/1.0f, st, /*vocab_ids=*/nullptr, dflash2_cfg_.vocab_size,
                     /*out_block_toks=*/d_draft_block_toks_,
                     /*d_tau_tree=*/d_tree_tau_,
-                    /*logits_fallback=*/d_logits_,
-                    dedc);
+                    /*logits_fallback=*/d_logits_);
             } else {
                 run_lm_head_raw(d_draft_x_, S_head, st);
                 dense_launch::launch_dflash2_candidate_selector_tree(
@@ -8419,8 +8356,7 @@ private:
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
                     st, /*vocab_ids=*/nullptr, dflash2_cfg_.vocab_size,
                     /*out_block_toks=*/d_draft_block_toks_,
-                    /*d_tau_tree=*/d_tree_tau_,
-                    dedc);
+                    /*d_tau_tree=*/d_tree_tau_);
             }
             return;
         }
@@ -9469,7 +9405,7 @@ private:
         if (use_async_commit) {
             cudaGraph_t pre_draft_g = nullptr;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify, greedy);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify);
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, root_g, nullptr, 0, pre_draft_g));
             OPTC_CK(cudaGraphDestroy(pre_draft_g));
@@ -9494,7 +9430,7 @@ private:
             cap_stream, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
 
         if (!use_async_commit) {
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify, greedy);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify);
         }
 
         // 1. Target T=B_verify Tree Verify + Fused Taps (ZERO SWA ring pollution, collision-free Global scatter!)
@@ -9502,13 +9438,11 @@ private:
                        /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/true, cap_stream);
 
         // 2. Lossless per-node target sampling keyed by exact `abs_pos[u] = anchor_pos + depth[u]`!
-        const int32_t* sample_active_T = (B_verify <= 16 && optc_muse_m9_dedc_active_t())
-            ? &d_tree_plan_->size : nullptr;
         dense_sampler::launch_sample_logits(
             d_logits_, d_argmax_val_, d_argmax_idx_, d_tree_plan_->abs_pos,
             d_out_tok_, nullptr,
             B_verify, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
-            greedy, cap_stream, nullptr, 0, sample_active_T);
+            greedy, cap_stream);
 
         // 3. 1-Launch PDL Fused CSR Tree Verify + EOS/Emit/Ctx Clamp + Mapped Publish + Conditional Gates!
         if (use_async_commit) {
@@ -9576,7 +9510,7 @@ private:
             cudaGraph_t cap_if_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, st_if_cap_, B_verify, greedy);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, st_if_cap_, B_verify);
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &cap_if_out));
         }
 

@@ -119,19 +119,6 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
-// Coherent L2 load for dynamic device-side active token count inside `SPEC_WHILE` CUDA graphs.
-__device__ __forceinline__ int load_active_T(const int32_t* d_active_T, int T_cap) {
-    int raw_t = T_cap;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-#else
-    raw_t = *d_active_T;
-#endif
-    if (raw_t < 1) raw_t = 1;
-    if (raw_t > T_cap) raw_t = T_cap;
-    return raw_t;
-}
-
 struct alignas(32) f32x8 {
     float x0, x1, x2, x3, x4, x5, x6, x7;
 };
@@ -310,7 +297,7 @@ __device__ __forceinline__ float block_reduce_sum_1bar_f32(float v, int tid, flo
 //     (ZERO `__threadfence()`, 100% CUDA Graph deterministic, <= 1.7 MiB `Y_part` for SK <= 4!)
 //   - Incoming `pdl_wait()` before reading `X_bf16`, outgoing `pdl_trigger()` right after K-loop!
 // ============================================================================
-template <int M_WARPS, int T_MAX, bool SPLIT_K, bool USE_PDL, bool HAS_ACTIVE_T = false>
+template <int M_WARPS, int T_MAX, bool SPLIT_K, bool USE_PDL>
 __global__ __launch_bounds__(M_WARPS * 64, (T_MAX <= 8 ? (M_WARPS == 4 ? 3 : 4) : (M_WARPS == 4 ? 2 : 3)))
 void nvfp4_t16_m2_cpasync_xca_kernel(
     const __nv_bfloat16* __restrict__ X_bf16,   // [T, K] BF16 (16B aligned, T in [2..T_MAX])
@@ -320,8 +307,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
     __nv_bfloat16*       __restrict__ Y_bf16,   // [T, N] BF16
     float*               __restrict__ Y_part,   // [n_tiles, SK, T, BM_N] FP32 (nullable iff !SPLIT_K)
     uint32_t*            __restrict__ done_ctr, // [(N+63)/64] zero-init self-resetting turnstile
-    int T, int N, int K,
-    const int32_t*       __restrict__ d_active_T = nullptr
+    int T, int N, int K
 ) {
     static_assert(M_WARPS == 2 || M_WARPS == 4, "M_WARPS must be 2 (BM32) or 4 (BM64)");
     static_assert(T_MAX == 8 || T_MAX == 16, "T_MAX must be 8 or 16");
@@ -393,20 +379,14 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
     const int b_lr0 = lane & 7;
     const int b_sub = (lane >> 3) & 1;
 
-    const int eff_T = HAS_ACTIVE_T
-        ? nvfp4_t16_m2_detail::load_active_T(d_active_T, T)
-        : T;
-    const bool use_t8_path = (T_MAX == 8) || (HAS_ACTIVE_T && eff_T <= 8);
-
-    if (eff_T < T_MAX) {
-        const int zero_lim = (HAS_ACTIVE_T && T_MAX == 16 && eff_T <= 8) ? 8 : T_MAX;
+    if (T < T_MAX) {
         #pragma unroll
         for (int st = 0; st < 2; ++st) {
             #pragma unroll
             for (int p = 0; p < X_PASS; ++p) {
                 const int idx = tid + p * BLOCK_T;
                 const int xr  = idx >> 5;
-                if (xr >= eff_T && xr < zero_lim) {
+                if (xr >= T) {
                     const int c16 = idx & 31;
                     *reinterpret_cast<uint4*>(&sh.k.x[st][xr][(c16 ^ (xr & 7)) * 8]) = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -439,7 +419,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
             for (int p = 0; p < X_PASS; ++p) {
                 const int idx = tid + p * BLOCK_T;
                 const int xr  = idx >> 5;
-                if (xr < eff_T) {
+                if (xr < T) {
                     const int c16 = idx & 31;
                     nvfp4_t16_m2_detail::cp_async_ca_16_l2_256b(
                         &sh.k.x[STAGE][xr][(c16 ^ (xr & 7)) * 8],
@@ -474,7 +454,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                     const __half2 sc1 = (ks_i == 0) ? __low2half2(s1_01) : (ks_i == 1) ? __high2half2(s1_01)
                                       : (ks_i == 2) ? __low2half2(s1_23) : __high2half2(s1_23);
 
-                    if (T_MAX == 16 && !use_t8_path) {
+                    if constexpr (T_MAX == 16) {
                         const int sc_x = ((c16_x + a_sub) ^ (a_row & 7)) * 8;
                         uint32_t r0, r1, r2, r3;
                         const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[STAGE][a_row][sc_x]));
@@ -503,13 +483,11 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(tot[0][0]), "+f"(tot[0][1]), "+f"(tot[0][2]), "+f"(tot[0][3])
                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
-                        if constexpr (T_MAX == 16) {
-                            asm volatile(
-                                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                                : "+f"(tot[1][0]), "+f"(tot[1][1]), "+f"(tot[1][2]), "+f"(tot[1][3])
-                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
-                        }
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(tot[1][0]), "+f"(tot[1][1]), "+f"(tot[1][2]), "+f"(tot[1][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
 #else
                         (void)a0; (void)a1; (void)a2; (void)a3; (void)b00; (void)b01; (void)b10; (void)b11;
 #endif
@@ -581,15 +559,13 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
 
     __syncthreads();
     const int c_off = mw * 16;
-    if (T_MAX == 16 && !use_t8_path) {
-        if constexpr (T_MAX == 16) {
-            #pragma unroll
-            for (int rn = 0; rn < 2; ++rn) {
-                sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2    ] = tot[rn][0];
-                sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2 + 1] = tot[rn][1];
-                sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2    ] = tot[rn][2];
-                sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2 + 1] = tot[rn][3];
-            }
+    if constexpr (T_MAX == 16) {
+        #pragma unroll
+        for (int rn = 0; rn < 2; ++rn) {
+            sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2    ] = tot[rn][0];
+            sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2 + 1] = tot[rn][1];
+            sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2    ] = tot[rn][2];
+            sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2 + 1] = tot[rn][3];
         }
     } else {
         const int tk0 = t * 2;
@@ -600,7 +576,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
     }
     __syncthreads();
 
-    const int total_f4 = eff_T * F4_PER_TOK;
+    const int total_f4 = T * F4_PER_TOK;
 
     if constexpr (!SPLIT_K) {
         const float s2 = (W_s2 != nullptr) ? __ldg(W_s2) : 1.0f;
@@ -764,8 +740,7 @@ inline bool launch_nvfp4_t16_m2(
     float*    splitk_y_part   = nullptr,
     uint32_t* splitk_done_ctr = nullptr,
     bool      use_pdl         = true,
-    cudaStream_t stream       = nullptr,
-    const int32_t* d_active_T = nullptr
+    cudaStream_t stream       = nullptr
 ) {
     if (!optc_use_muse_t16_m2()) return false;
     if (T < 2 || T > 16 || N <= 0 || K < 256 || ((K & 255) != 0)) return false;
@@ -780,45 +755,37 @@ inline bool launch_nvfp4_t16_m2(
     pick_t16_m2_config(N, K, has_scratch, bm_n, sk);
     const int n_tiles = (N + bm_n - 1) / bm_n;
 
-    auto dispatch_t = [&]<int M_WARPS, int T_MAX, bool HAS_ACT>() {
+    auto dispatch_t = [&]<int M_WARPS, int T_MAX>() {
         constexpr int BLOCK_T = M_WARPS * 64;
         if (sk == 1) {
             if (use_pdl) {
                 nvfp4_t16_m2_detail::launch_pdl(
                     true, dim3(n_tiles), dim3(BLOCK_T), 0, stream,
-                    nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, false, true, HAS_ACT>,
-                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, nullptr, nullptr, T, N, K, d_active_T);
+                    nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, false, true>,
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, nullptr, nullptr, T, N, K);
             } else {
-                nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, false, false, HAS_ACT><<<n_tiles, BLOCK_T, 0, stream>>>(
-                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, nullptr, nullptr, T, N, K, d_active_T);
+                nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, false, false><<<n_tiles, BLOCK_T, 0, stream>>>(
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, nullptr, nullptr, T, N, K);
             }
         } else {
             if (use_pdl) {
                 nvfp4_t16_m2_detail::launch_pdl(
                     true, dim3(n_tiles, sk), dim3(BLOCK_T), 0, stream,
-                    nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, true, true, HAS_ACT>,
-                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, splitk_y_part, splitk_done_ctr, T, N, K, d_active_T);
+                    nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, true, true>,
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, splitk_y_part, splitk_done_ctr, T, N, K);
             } else {
-                nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, true, false, HAS_ACT><<<dim3(n_tiles, sk), BLOCK_T, 0, stream>>>(
-                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, splitk_y_part, splitk_done_ctr, T, N, K, d_active_T);
+                nvfp4_t16_m2_cpasync_xca_kernel<M_WARPS, T_MAX, true, false><<<dim3(n_tiles, sk), BLOCK_T, 0, stream>>>(
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, splitk_y_part, splitk_done_ctr, T, N, K);
             }
         }
     };
 
-    if (d_active_T != nullptr) {
-        if (T <= 8) {
-            if (bm_n == 64) dispatch_t.template operator()<4, 8, true>();
-            else            dispatch_t.template operator()<2, 8, true>();
-        } else {
-            if (bm_n == 64) dispatch_t.template operator()<4, 16, true>();
-            else            dispatch_t.template operator()<2, 16, true>();
-        }
-    } else if (T <= 8) {
-        if (bm_n == 64) dispatch_t.template operator()<4, 8, false>();
-        else            dispatch_t.template operator()<2, 8, false>();
+    if (T <= 8) {
+        if (bm_n == 64) dispatch_t.template operator()<4, 8>();
+        else            dispatch_t.template operator()<2, 8>();
     } else {
-        if (bm_n == 64) dispatch_t.template operator()<4, 16, false>();
-        else            dispatch_t.template operator()<2, 16, false>();
+        if (bm_n == 64) dispatch_t.template operator()<4, 16>();
+        else            dispatch_t.template operator()<2, 16>();
     }
     return true;
 }
@@ -830,7 +797,7 @@ inline bool launch_nvfp4_t16_m2(
 //   - 1-barrier all-warp shuffle reductions (2 `__syncthreads()` total vs 4!).
 //   - Exact BF16 rounding parity (`diff_elems == 0`, `cos == 1.00000000`)!
 // ============================================================================
-template <int BLOCK_T, int MAX_V, bool USE_PDL, bool HAS_ACTIVE_T = false>
+template <int BLOCK_T, int MAX_V, bool USE_PDL>
 __global__ __launch_bounds__(BLOCK_T, 1)
 void post_norm_res_pre_norm_m2_regcache_kernel(
     __nv_bfloat16*       __restrict__ H_res,
@@ -841,20 +808,13 @@ void post_norm_res_pre_norm_m2_regcache_kernel(
     __nv_bfloat16*       __restrict__ tap_dst,
     int T, int H,
     float post_eps,
-    float pre_eps,
-    const int32_t*       __restrict__ d_active_T = nullptr
+    float pre_eps
 ) {
     static_assert(BLOCK_T == 256 || BLOCK_T == 512 || BLOCK_T == 1024, "BLOCK_T must be 256, 512, or 1024");
     constexpr int N_WARPS = BLOCK_T / 32;
 
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= nvfp4_t16_m2_detail::load_active_T(d_active_T, T)) {
-            if constexpr (USE_PDL) nvfp4_t16_m2_detail::pdl_trigger();
-            return;
-        }
-    }
     const int tid = threadIdx.x;
 
     __nv_bfloat16* hr       = H_res + static_cast<size_t>(t) * H;
@@ -1071,8 +1031,7 @@ inline void launch_post_norm_res_pre_norm_m2_bf16(
     float pre_eps,
     cudaStream_t stream = nullptr,
     __nv_bfloat16* tap_dst = nullptr,
-    bool use_pdl = true,
-    const int32_t* d_active_T = nullptr
+    bool use_pdl = true
 ) {
     if (T <= 0 || H <= 0) return;
     const bool aligned = ((H & 7) == 0)
@@ -1085,26 +1044,14 @@ inline void launch_post_norm_res_pre_norm_m2_bf16(
 
     const bool pdl = use_pdl && (T <= 16);
     if (aligned && H <= 8192) {
-        if (d_active_T != nullptr) {
-            if (pdl) {
-                nvfp4_t16_m2_detail::launch_pdl(
-                    true, dim3(T), dim3(1024), 0, stream,
-                    post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, true, true>,
-                    H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps, d_active_T);
-            } else {
-                post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, false, true><<<T, 1024, 0, stream>>>(
-                    H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps, d_active_T);
-            }
-            return;
-        }
         if (pdl) {
             nvfp4_t16_m2_detail::launch_pdl(
                 true, dim3(T), dim3(1024), 0, stream,
-                post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, true, false>,
-                H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps, nullptr);
+                post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, true>,
+                H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps);
         } else {
-            post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, false, false><<<T, 1024, 0, stream>>>(
-                H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps, nullptr);
+            post_norm_res_pre_norm_m2_regcache_kernel<1024, 1, false><<<T, 1024, 0, stream>>>(
+                H_res, sub_out, post_w, pre_w, X_next, tap_dst, T, H, post_eps, pre_eps);
         }
         return;
     }
@@ -1125,30 +1072,22 @@ inline void launch_post_norm_res_pre_norm_m2_f32w(
     float pre_eps,
     cudaStream_t stream = nullptr,
     __nv_bfloat16* tap_dst = nullptr,
-    bool use_pdl = true,
-    const int32_t* d_active_T = nullptr
+    bool use_pdl = true
 ) {
     launch_post_norm_res_pre_norm_m2_bf16(
-        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, tap_dst, use_pdl, d_active_T);
+        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, tap_dst, use_pdl);
 }
 
-template <bool USE_PDL, bool HAS_ACTIVE_T = false>
+template <bool USE_PDL>
 __global__ __launch_bounds__(256, 4)
 void swiglu_packed_m2_bf16_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_bfloat16*       __restrict__ out,
-    int T, int I,
-    const int32_t*       __restrict__ d_active_T = nullptr
+    int T, int I
 ) {
     const int t = static_cast<int>(blockIdx.y);
     const int c = (static_cast<int>(blockIdx.x) * 256 + threadIdx.x) * 8;
     if (t >= T) return;
-    if constexpr (HAS_ACTIVE_T) {
-        if (t >= nvfp4_t16_m2_detail::load_active_T(d_active_T, T)) {
-            if constexpr (USE_PDL) nvfp4_t16_m2_detail::pdl_trigger();
-            return;
-        }
-    }
 
     if constexpr (USE_PDL) {
         nvfp4_t16_m2_detail::pdl_wait();
@@ -1202,29 +1141,18 @@ inline void launch_swiglu_packed_m2_bf16(
     __nv_bfloat16* out,
     int T, int I,
     cudaStream_t stream = nullptr,
-    bool use_pdl = true,
-    const int32_t* d_active_T = nullptr
+    bool use_pdl = true
 ) {
     if (T <= 0 || I <= 0) return;
     const int n_vec8 = (I + 7) >> 3;
     const dim3 grid((n_vec8 + 255) / 256, T);
     const bool pdl = use_pdl && (T <= 16);
-    if (d_active_T != nullptr) {
-        if (pdl) {
-            nvfp4_t16_m2_detail::launch_pdl(
-                true, grid, dim3(256), 0, stream,
-                swiglu_packed_m2_bf16_kernel<true, true>, gate_up, out, T, I, d_active_T);
-        } else {
-            swiglu_packed_m2_bf16_kernel<false, true><<<grid, 256, 0, stream>>>(gate_up, out, T, I, d_active_T);
-        }
-        return;
-    }
     if (pdl) {
         nvfp4_t16_m2_detail::launch_pdl(
             true, grid, dim3(256), 0, stream,
-            swiglu_packed_m2_bf16_kernel<true, false>, gate_up, out, T, I, nullptr);
+            swiglu_packed_m2_bf16_kernel<true>, gate_up, out, T, I);
     } else {
-        swiglu_packed_m2_bf16_kernel<false, false><<<grid, 256, 0, stream>>>(gate_up, out, T, I, nullptr);
+        swiglu_packed_m2_bf16_kernel<false><<<grid, 256, 0, stream>>>(gate_up, out, T, I);
     }
 }
 
