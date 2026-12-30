@@ -54,13 +54,6 @@ inline bool parse_env_default_on_m6(const char* name) {
            !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-inline bool parse_env_default_off_m6(const char* name) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return false;
-    return !(v[0] == '0' && v[1] == '\0') &&
-           !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
-}
-
 inline std::atomic<int>& m7_attn_tma2t_override() {
     static std::atomic<int> v{-1}; // -1 = unset (read env once), 0 = off, 1 = on
     return v;
@@ -96,17 +89,15 @@ inline void optc_set_muse_m7_attn_tma2t(bool enabled) {
     nvfp4_tma_m6_detail::m7_attn_tma2t_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
-// Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE_PDL`, default OFF=0, CUDA-Graph safe):
+// Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE_PDL`, default ON=1, clean =0 opt-out, CUDA-Graph safe):
 //   - Lock-free thread-local 2-way 512-set (1024-entry) `CUtensorMap` cache on `m6_from_prequant`
 //     and `m7_2term[_raw]` (eliminates ~816-1,020 CPU `cuTensorMapEncodeTiled` driver calls/chunk!)
 //   - 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming loads
-//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels.
-//   - Step 5b Salvage: stripped PDL across TMA consumers (sm_120a async-proxy race -> 0.086 KLD)
-//     and stripped approximate quantizer/SiLU math -> guaranteed bit-exact 0.000000 TF-KLD.
+//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels (`TF-KLD = 0.000000`).
 inline bool optc_muse_m9_tma_cache_pdl() {
     const int ov = nvfp4_tma_m6_detail::m9_tma_cache_pdl_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_val = nvfp4_tma_m6_detail::parse_env_default_off_m6("OPTC_MUSE_M9_TMA_CACHE_PDL");
+    static const bool env_val = nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE_PDL");
     return env_val;
 }
 
