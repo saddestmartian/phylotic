@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "nvfp4_codec.cuh"
 
@@ -1560,14 +1561,16 @@ void mxfp4_moe_grouped_prefill_bm64_bn128_bk128_kernel(
 // ============================================================================
 // 10. High-Bandwidth Exact-BF16-Act x MXFP4-Weight Dense Decode GEMV (`T >= 1`)
 //     1 warp = 1 output row, 1 uint4 load = 1 exact block-32 (32 E2M1) + 1 UE8M0 byte.
+//     Templated on `OutT` (`__nv_bfloat16` or direct 24-bit `float` for LM-head!).
 //     ZERO SMEM, ZERO barriers, 0 B spills/stack, 0 [R+UR] traps!
 // ============================================================================
+template <typename OutT = __nv_bfloat16>
 __global__ __launch_bounds__(128, 6)
 void mxfp4_dense_decode_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,    // [T, K] BF16 (K % 32 == 0)
     const uint32_t*      __restrict__ W_q4, // [N, K/8] packed E2M1
     const uint8_t*       __restrict__ W_sc, // [N, K/32] UE8M0
-    __nv_bfloat16*       __restrict__ Y,    // [T, N] BF16
+    OutT*                __restrict__ Y,    // [T, N] BF16 or FP32
     int T, int N, int K,
     float alpha
 ) {
@@ -1613,7 +1616,11 @@ void mxfp4_dense_decode_gemv_kernel(
             acc += __shfl_down_sync(0xffffffffu, acc, o);
         }
         if (lane == 0) {
-            Y[static_cast<size_t>(t) * N + n] = __float2bfloat16(acc * alpha);
+            if constexpr (std::is_same_v<OutT, float>) {
+                Y[static_cast<size_t>(t) * N + n] = acc * alpha;
+            } else {
+                Y[static_cast<size_t>(t) * N + n] = __float2bfloat16(acc * alpha);
+            }
         }
     }
 }
@@ -1816,15 +1823,16 @@ inline void launch_mxfp4_moe_grouped_prefill(
         tiles, d_n_tiles, Y_direct, Y_scatter, N, K, index_x_by_sorted_tok, clamp_scale);
 }
 
+template <typename OutT = __nv_bfloat16>
 inline void launch_mxfp4_dense_decode_gemv(
     const __nv_bfloat16* X, const uint32_t* W_q4, const uint8_t* W_sc,
-    __nv_bfloat16* Y, int T, int N, int K,
+    OutT* Y, int T, int N, int K,
     float alpha = 1.0f, cudaStream_t stream = nullptr
 ) {
     if (T <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
     const unsigned grid_y = static_cast<unsigned>(T < 65535 ? T : 65535);
     dim3 grid(static_cast<unsigned>((N + 3) / 4), grid_y);
-    mxfp4_dense_decode_gemv_kernel<<<grid, 128, 0, stream>>>(X, W_q4, W_sc, Y, T, N, K, alpha);
+    mxfp4_dense_decode_gemv_kernel<OutT><<<grid, 128, 0, stream>>>(X, W_q4, W_sc, Y, T, N, K, alpha);
 }
 
 template <int ACT_MODE = 0>

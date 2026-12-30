@@ -10,8 +10,8 @@ container via copy-on-write (`--out`, recommended) or explicit `--in-place` patc
   - Supports:
       * Qwen4 (`qwen4_35b_a3b`):
           - `layers.{l}.mlp.gate.weight`               (BF16 `[256, 2048]`)
-          - `layers.{l}.mlp.shared_gate_up.{fp8,sc}`   (FP8_E4M3 `[1024, 2048]` + FP32 `[1024]`)
-          - `layers.{l}.mlp.shared_down.{fp8,sc}`      (FP8_E4M3 `[2048, 512]` + FP32 `[2048]`)
+          - `layers.{l}.mlp.shared_gate_up.{fp8,sc}`   (FP8_E4M3 `[1024, 2048]` + FP32 `[1024]`, or H64_INT6 `.{qlo,qhi,sc}` / H64_INT8 `.{q8,sc}`)
+          - `layers.{l}.mlp.shared_down.{fp8,sc}`      (FP8_E4M3 `[2048, 512]` + FP32 `[2048]`, or H64_INT6 `.{qlo,qhi,sc}` / H64_INT8 `.{q8,sc}`)
           - `layers.{l}.mlp.shared_expert_gate.weight` (BF16 `[2048]`)
       * Nano (`nemochonk_nano_95b`) / Flash-Next (`flash_next_125b`):
           - `layers.{l}.ffn.gate.weight` / `layers.{l}.mlp.gate.weight` (FP16 / BF16)
@@ -53,8 +53,63 @@ VALID_MAGICS = (b"OPTCv001", b"JANEv001")
 
 FMT_BF16 = 0
 FMT_FP32 = 1
+FMT_H64_INT6 = 3
+FMT_H64_INT8 = 7
 FMT_FP8_E4M3 = 9
 FMT_FP16 = 11
+
+_H64_CACHE: Optional[np.ndarray] = None
+
+
+def _h64_matrix_numpy() -> np.ndarray:
+    global _H64_CACHE
+    if _H64_CACHE is None:
+        H = np.array([[1.0]], dtype=np.float32)
+        while H.shape[0] < 64:
+            H = np.block([[H, H], [H, -H]])
+        _H64_CACHE = (H / np.float32(8.0)).astype(np.float32)
+    return _H64_CACHE
+
+
+def pack_h64_int6_numpy(arr_f32: np.ndarray, group_size: int = 64, apply_h64: bool = True) -> Tuple[bytes, bytes, bytes]:
+    """Pure-NumPy bit-exact equivalent of `pack_optc.pack_split_int6_tensor` (`FMT_H64_INT6 = 3`, g=64, H64=True)."""
+    wf = np.asarray(arr_f32, dtype=np.float32)
+    if wf.ndim != 2 or wf.shape[1] % group_size != 0 or wf.shape[1] % 64 != 0:
+        raise ValueError(f"Invalid H64_INT6 shape {wf.shape} for group={group_size}")
+    N, K = wf.shape
+    if apply_h64:
+        wf = (wf.reshape(-1, 64) @ _h64_matrix_numpy()).reshape(N, K)
+    ng = K // group_size
+    wg = wf.reshape(N, ng, group_size)
+    sc = np.maximum(np.abs(wg).max(axis=-1) / np.float32(31.0), np.float32(1e-8)).astype(np.float16)
+    sc_f32 = sc.astype(np.float32)[..., None]
+    scaled = np.where(sc_f32 > np.float32(0.0), wg / np.where(sc_f32 > np.float32(0.0), sc_f32, np.float32(1.0)), np.float32(0.0))
+    q = np.clip(np.rint(scaled), -31.0, 31.0).astype(np.int32) + 31
+    q8 = q.reshape(N, K // 8, 8)
+    lo8 = np.zeros((N, K // 8), dtype=np.uint32)
+    hi8 = np.zeros((N, K // 8), dtype=np.uint16)
+    for i in range(8):
+        qi = q8[..., i]
+        lo8 |= ((qi & 0xF).astype(np.uint32) << np.uint32(i * 4))
+        hi8 |= (((qi >> 4) & 0x3).astype(np.uint16) << np.uint16(i * 2))
+    return np.ascontiguousarray(lo8).tobytes(), np.ascontiguousarray(hi8).tobytes(), np.ascontiguousarray(sc).tobytes()
+
+
+def pack_h64_int8_numpy(arr_f32: np.ndarray, group_size: int = 64, apply_h64: bool = True) -> Tuple[bytes, bytes]:
+    """Pure-NumPy bit-exact equivalent of `pack_optc.pack_h64_int8_tensor` (`FMT_H64_INT8 = 7`, g=64, H64=True)."""
+    wf = np.asarray(arr_f32, dtype=np.float32)
+    if wf.ndim != 2 or wf.shape[1] % group_size != 0 or wf.shape[1] % 64 != 0:
+        raise ValueError(f"Invalid H64_INT8 shape {wf.shape} for group={group_size}")
+    N, K = wf.shape
+    if apply_h64:
+        wf = (wf.reshape(-1, 64) @ _h64_matrix_numpy()).reshape(N, K)
+    ng = K // group_size
+    wg = wf.reshape(N, ng, group_size)
+    sc = np.maximum(np.abs(wg).max(axis=-1) / np.float32(127.0), np.float32(1e-8)).astype(np.float16)
+    sc_f32 = sc.astype(np.float32)[..., None]
+    scaled = np.where(sc_f32 > np.float32(0.0), wg / np.where(sc_f32 > np.float32(0.0), sc_f32, np.float32(1.0)), np.float32(0.0))
+    q8 = np.clip(np.rint(scaled), -127.0, 127.0).astype(np.int8).reshape(N, K)
+    return np.ascontiguousarray(q8).tobytes(), np.ascontiguousarray(sc).tobytes()
 
 
 def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
@@ -135,8 +190,16 @@ def load_delta_tensors(path: Path) -> Dict[str, np.ndarray]:
 
 
 def normalize_delta_key(k: str) -> str:
-    if k.startswith("model."):
-        k = k[6:]
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("model.", "language_model."):
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+                changed = True
+                break
+    if k.endswith(".mlp.gate.gate.weight"):
+        k = k[: -len(".gate.weight")] + ".weight"
     return k
 
 
@@ -334,10 +397,53 @@ def patch_jane_b8lite(
                 raise ValueError(f"FP8 payload byte-length mismatch for {stem}")
             staged_writes.append((ent_q, q8_b))
             staged_writes.append((ent_s, sc_b))
+        elif f"{stem}.qlo" in by_name and f"{stem}.qhi" in by_name and f"{stem}.sc" in by_name:
+            ent_lo = by_name[f"{stem}.qlo"]
+            ent_hi = by_name[f"{stem}.qhi"]
+            ent_sc = by_name[f"{stem}.sc"]
+            if ent_lo["format"] != FMT_H64_INT6 or ent_hi["format"] != FMT_H64_INT6 or ent_sc["format"] != FMT_H64_INT6:
+                raise ValueError(
+                    f"Unexpected formats for {stem} H64_INT6: "
+                    f"qlo={ent_lo['format']} qhi={ent_hi['format']} sc={ent_sc['format']} (expect {FMT_H64_INT6})"
+                )
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite values in H64_INT6 delta {k}")
+            if (
+                arr.ndim != 2
+                or (arr.shape[0], arr.shape[1] // 8) != ent_lo["shape"]
+                or (arr.shape[0], arr.shape[1] // 8) != ent_hi["shape"]
+                or (arr.shape[0], arr.shape[1] // 64) != ent_sc["shape"]
+            ):
+                raise ValueError(
+                    f"H64_INT6 shape mismatch for {stem}: delta={arr.shape} vs "
+                    f"qlo={ent_lo['shape']} qhi={ent_hi['shape']} sc={ent_sc['shape']}"
+                )
+            qlo_b, qhi_b, sc_b = pack_h64_int6_numpy(arr, group_size=64, apply_h64=True)
+            if len(qlo_b) != ent_lo["nbytes"] or len(qhi_b) != ent_hi["nbytes"] or len(sc_b) != ent_sc["nbytes"]:
+                raise ValueError(f"H64_INT6 payload byte-length mismatch for {stem}")
+            staged_writes.append((ent_lo, qlo_b))
+            staged_writes.append((ent_hi, qhi_b))
+            staged_writes.append((ent_sc, sc_b))
+        elif f"{stem}.q8" in by_name and f"{stem}.sc" in by_name:
+            ent_q8 = by_name[f"{stem}.q8"]
+            ent_sc = by_name[f"{stem}.sc"]
+            if ent_q8["format"] != FMT_H64_INT8 or ent_sc["format"] != FMT_H64_INT8:
+                raise ValueError(
+                    f"Unexpected formats for {stem} H64_INT8: "
+                    f"q8={ent_q8['format']} sc={ent_sc['format']} (expect {FMT_H64_INT8})"
+                )
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite values in H64_INT8 delta {k}")
+            if arr.ndim != 2 or tuple(arr.shape) != ent_q8["shape"] or (arr.shape[0], arr.shape[1] // 64) != ent_sc["shape"]:
+                raise ValueError(f"H64_INT8 shape mismatch for {stem}: delta={arr.shape} vs q8={ent_q8['shape']} sc={ent_sc['shape']}")
+            q8_b, sc_b = pack_h64_int8_numpy(arr, group_size=64, apply_h64=True)
+            if len(q8_b) != ent_q8["nbytes"] or len(sc_b) != ent_sc["nbytes"]:
+                raise ValueError(f"H64_INT8 payload byte-length mismatch for {stem}")
+            staged_writes.append((ent_q8, q8_b))
+            staged_writes.append((ent_sc, sc_b))
         else:
             raise KeyError(
-                f"Delta key `{k}` does not match any tensor (or `.fp8`/`.sc` pair) in {base_jane} "
-                f"(for non-FP8 shared-expert containers, train/export with --routers-only)"
+                f"Delta key `{k}` does not match any tensor (or `.fp8`/`.q8`/`.qlo+.qhi` quant group) in {base_jane}"
             )
 
     # Phase 2: Atomic copy/stage and write all validated payloads
@@ -416,15 +522,25 @@ def run_self_test() -> None:
         out_p = td_p / "mini_qwen4_b8lite.jane"
         delta_p = td_p / "delta.npz"
 
-        # Build minimal synthetic OPTCv001 container with router BF16 + shared_gate_up FP8/sc + shared_expert_gate BF16
+        # Build minimal synthetic OPTCv001 container with router BF16 + shared_gate_up FP8/sc +
+        # shared_down H64_INT6 + aux_down H64_INT8 + shared_expert_gate BF16
         w_rtr = rng.normal(0.0, 0.2, size=(16, 64)).astype(np.float32)
         w_gu = rng.normal(0.0, 0.2, size=(32, 64)).astype(np.float32)
+        w_dn6 = rng.normal(0.0, 0.2, size=(64, 64)).astype(np.float32)
+        w_dn8 = rng.normal(0.0, 0.2, size=(64, 64)).astype(np.float32)
         w_shg = rng.normal(0.0, 0.2, size=(64,)).astype(np.float32)
         q8_0, sc_0 = po.pack_fp8_e4m3_row_numpy(w_gu, is_bf16=False)
+        qlo_0, qhi_0, sc6_0 = pack_h64_int6_numpy(w_dn6)
+        qi8_0, sc8_0 = pack_h64_int8_numpy(w_dn8)
         tensors = [
             ("layers.0.mlp.gate.weight", FMT_BF16, (16, 64), f32_to_bf16_bytes(w_rtr)),
             ("layers.0.mlp.shared_gate_up.fp8", FMT_FP8_E4M3, (32, 64), q8_0),
             ("layers.0.mlp.shared_gate_up.sc", FMT_FP32, (32,), sc_0),
+            ("layers.0.mlp.shared_down.qlo", FMT_H64_INT6, (64, 8), qlo_0),
+            ("layers.0.mlp.shared_down.qhi", FMT_H64_INT6, (64, 8), qhi_0),
+            ("layers.0.mlp.shared_down.sc", FMT_H64_INT6, (64, 1), sc6_0),
+            ("layers.1.mlp.shared_down.q8", FMT_H64_INT8, (64, 64), qi8_0),
+            ("layers.1.mlp.shared_down.sc", FMT_H64_INT8, (64, 1), sc8_0),
             ("layers.0.mlp.shared_expert_gate.weight", FMT_BF16, (64,), f32_to_bf16_bytes(w_shg)),
         ]
         dir_off = 256
@@ -438,7 +554,7 @@ def run_self_test() -> None:
             ents.append(struct.pack(ENT_FMT, name.encode().ljust(128, b"\x00"), fmt, len(shp), 0, *shp4, cur, len(raw), h))
             payloads.append((cur, raw))
             cur = po.align_up(cur + len(raw))
-        meta_b = json.dumps({"arch": "qwen4_35b_a3b", "n_layers": 1}).encode()
+        meta_b = json.dumps({"arch": "qwen4_35b_a3b", "n_layers": 2}).encode()
         meta_off = cur
         tot = po.align_up(meta_off + len(meta_b))
         hdr = struct.pack(HDR_FMT, b"OPTCv001", 1, len(tensors), dir_off, data_off, meta_off, len(meta_b), tot)
@@ -451,29 +567,54 @@ def run_self_test() -> None:
         buf[meta_off: meta_off + len(meta_b)] = meta_b
         base_p.write_bytes(bytes(buf))
 
-        # Patch with new weights (including HF 2D (1, 64) shared_expert_gate.weight -> 1D (64,) squeeze!)
+        # Patch with multimodal `model.language_model.model.*` / `.mlp.gate.gate.weight` / separate HF gate+up fusion
+        # + FP8 + H64_INT6 (with zero-row safety check) + H64_INT8 + (1, 64) squeeze!
         w_rtr2 = rng.normal(0.0, 0.3, size=(16, 64)).astype(np.float32)
-        w_gu2 = rng.normal(0.0, 0.3, size=(32, 64)).astype(np.float32)
+        w_g2 = rng.normal(0.0, 0.3, size=(16, 64)).astype(np.float32)
+        w_u2 = rng.normal(0.0, 0.3, size=(16, 64)).astype(np.float32)
+        w_dn6_2 = rng.normal(0.0, 0.3, size=(64, 64)).astype(np.float32)
+        w_dn6_2[0, :] = 0.0  # Verify all-zero 64-elem group has zero NaN/UB!
+        w_dn8_2 = rng.normal(0.0, 0.3, size=(64, 64)).astype(np.float32)
+        w_dn8_2[0, :] = 0.0
         w_shg2 = rng.normal(0.0, 0.3, size=(1, 64)).astype(np.float32)
         np.savez(
             delta_p,
             **{
-                "model.layers.0.mlp.gate.weight": w_rtr2,
-                "model.layers.0.mlp.shared_gate_up.weight": w_gu2,
-                "model.layers.0.mlp.shared_expert_gate.weight": w_shg2,
+                "model.language_model.model.layers.0.mlp.gate.gate.weight": w_rtr2,
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": w_g2,
+                "model.language_model.layers.0.mlp.shared_expert.up_proj.weight": w_u2,
+                "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": w_dn6_2,
+                "language_model.model.layers.1.mlp.shared_down.weight": w_dn8_2,
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight": w_shg2,
             },
         )
         res = patch_jane_b8lite(base_p, delta_p, out_p, verify=True)
-        assert res["patched_count"] == 4 and res["verified"]
+        assert res["patched_count"] == 9 and res["verified"]
         assert out_p.stat().st_size == base_p.stat().st_size
 
-        # Verify patched router matches bit-for-bit
+        # Cross-check pure-NumPy H64 packers against pack_optc torch packers when torch is installed
+        if getattr(po, "torch", None) is not None:
+            nz = rng.normal(0.0, 0.3, size=(16, 64)).astype(np.float32)
+            assert pack_h64_int6_numpy(nz) == po.pack_split_int6_tensor(po.torch.from_numpy(nz))
+            assert pack_h64_int8_numpy(nz) == po.pack_h64_int8_tensor(po.torch.from_numpy(nz))
+
+        # Verify patched router + H64_INT6 + H64_INT8 match bit-for-bit
+        exp_qlo, exp_qhi, exp_sc6 = pack_h64_int6_numpy(w_dn6_2)
+        exp_q8, exp_sc8 = pack_h64_int8_numpy(w_dn8_2)
         with out_p.open("rb") as f:
             _, v_ents = read_jane_directory(f)
-            e0 = v_ents[0]
-            f.seek(e0["data_offset"])
-            got_rtr = f.read(e0["nbytes"])
-            assert got_rtr == f32_to_bf16_bytes(w_rtr2)
+            v_map = {e["name"]: e for e in v_ents}
+            for nm, exp_raw in [
+                ("layers.0.mlp.gate.weight", f32_to_bf16_bytes(w_rtr2)),
+                ("layers.0.mlp.shared_down.qlo", exp_qlo),
+                ("layers.0.mlp.shared_down.qhi", exp_qhi),
+                ("layers.0.mlp.shared_down.sc", exp_sc6),
+                ("layers.1.mlp.shared_down.q8", exp_q8),
+                ("layers.1.mlp.shared_down.sc", exp_sc8),
+            ]:
+                e = v_map[nm]
+                f.seek(e["data_offset"])
+                assert f.read(e["nbytes"]) == exp_raw, f"Bit-exact mismatch for {nm}"
 
         # Verify fail-closed on expert_permuted=true without --expert-perm
         perm_jane = td_p / "mini_qwen4_perm.jane"

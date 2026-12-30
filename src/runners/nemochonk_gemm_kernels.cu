@@ -902,20 +902,6 @@ void nemo_bf16_to_f16_epilogue_kernel(
     }
 }
 
-__global__ __launch_bounds__(256)
-void nemo_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n) {
-    const size_t i = (static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x) * 4ULL;
-    if (i + 3ULL < n) {
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src + i));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src + i + 2ULL));
-        *reinterpret_cast<float4*>(dst + i) = make_float4(f0.x, f0.y, f1.x, f1.y);
-    } else {
-        for (size_t k = i; k < n && k < i + 4ULL; ++k) {
-            dst[k] = __bfloat162float(src[k]);
-        }
-    }
-}
-
 // EXL3 -> MXFP4 Step 1 (Fused 0-SMEM, 8-row suh-cached): FP16 X * suh * H_128 -> direct MXFP4 (E2M1 + UE8M0 g32)!
 // Caches suh[col..col+127] ONCE in registers across 8 rows -> cuts suh traffic 8x!
 __global__ __launch_bounds__(256)
@@ -2584,25 +2570,21 @@ cudaError_t mxfp4_dense_gemm_f16_f32(
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    uint8_t* base = reinterpret_cast<uint8_t*>(aligned);
     const size_t avail = workspace_bytes - pad;
-    const size_t row_b = (static_cast<size_t>(K) + static_cast<size_t>(N)) * sizeof(__nv_bfloat16) + 64ULL;
-    if (avail <= 1024ULL) return cudaErrorInvalidValue;
-    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    const size_t row_b = static_cast<size_t>(K) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 512ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 512ULL) / row_b;
     if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
     const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
+    __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
     for (int m0 = 0; m0 < T; m0 += m_chunk) {
         const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
-        const size_t xbf_b = nemo_align256(static_cast<size_t>(mc) * K * sizeof(__nv_bfloat16));
-        __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
-        __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
         const size_t nx = static_cast<size_t>(mc) * K;
-        const size_t ny = static_cast<size_t>(mc) * N;
         nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(
             X + static_cast<size_t>(m0) * K, x_bf, nx);
-        launch_mxfp4_dense_decode_gemv(x_bf, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
-        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
-            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+        // Direct 24-bit FP32 output (zero BF16 truncation, zero y_bf workspace, zero convert pass!)
+        launch_mxfp4_dense_decode_gemv<float>(
+            x_bf, W_q4, W_sc, Y + static_cast<size_t>(m0) * N, mc, N, K, 1.0f, stream);
     }
     return cudaGetLastError();
 }
@@ -2613,26 +2595,12 @@ cudaError_t mxfp4_dense_gemm_bf16_f32(
     void* workspace, size_t workspace_bytes, cudaStream_t stream
 ) {
     using namespace kernels::mxfp4;
+    (void)workspace;
+    (void)workspace_bytes;
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
-    if ((K & 31) != 0 || workspace == nullptr) return cudaErrorInvalidValue;
-    const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
-    const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
-    const size_t pad        = static_cast<size_t>(aligned - raw);
-    if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    const size_t avail = workspace_bytes - pad;
-    const size_t row_b = static_cast<size_t>(N) * sizeof(__nv_bfloat16) + 64ULL;
-    if (avail <= 1024ULL) return cudaErrorInvalidValue;
-    const size_t chunk_sz = (avail - 1024ULL) / row_b;
-    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
-    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
-    __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
-    for (int m0 = 0; m0 < T; m0 += m_chunk) {
-        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
-        launch_mxfp4_dense_decode_gemv(X + static_cast<size_t>(m0) * K, W_q4, W_sc, y_bf, mc, N, K, 1.0f, stream);
-        const size_t ny = static_cast<size_t>(mc) * N;
-        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
-            y_bf, Y + static_cast<size_t>(m0) * N, ny);
-    }
+    if ((K & 31) != 0) return cudaErrorInvalidValue;
+    // Direct 24-bit FP32 output (zero workspace, zero BF16 truncation, zero convert pass!)
+    launch_mxfp4_dense_decode_gemv<float>(X, W_q4, W_sc, Y, T, N, K, 1.0f, stream);
     return cudaGetLastError();
 }
 
@@ -2685,25 +2653,21 @@ cudaError_t bf16_dense_gemm_f16_f32(
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
     const size_t pad        = static_cast<size_t>(aligned - raw);
     if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    uint8_t* base = reinterpret_cast<uint8_t*>(aligned);
     const size_t avail = workspace_bytes - pad;
-    const size_t row_b = (static_cast<size_t>(K) + static_cast<size_t>(N)) * sizeof(__nv_bfloat16) + 64ULL;
-    if (avail <= 1024ULL) return cudaErrorInvalidValue;
-    const size_t chunk_sz = (avail - 1024ULL) / row_b;
+    const size_t row_b = static_cast<size_t>(K) * sizeof(__nv_bfloat16) + 64ULL;
+    if (avail <= 512ULL) return cudaErrorInvalidValue;
+    const size_t chunk_sz = (avail - 512ULL) / row_b;
     if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
     const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
+    __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
     for (int m0 = 0; m0 < T; m0 += m_chunk) {
         const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
-        const size_t xbf_b = nemo_align256(static_cast<size_t>(mc) * K * sizeof(__nv_bfloat16));
-        __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(base);
-        __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(base + xbf_b);
         const size_t nx = static_cast<size_t>(mc) * K;
-        const size_t ny = static_cast<size_t>(mc) * N;
         nemo_f16_to_bf16_kernel<<<static_cast<unsigned>((nx + 1023ULL) / 1024ULL), 256, 0, stream>>>(
             X + static_cast<size_t>(m0) * K, x_bf, nx);
-        kernels::launch_bf16_dense_linear(x_bf, W_bf16, y_bf, mc, N, K, stream);
-        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
-            y_bf, Y + static_cast<size_t>(m0) * N, ny);
+        // Direct 24-bit FP32 output (zero BF16 truncation, zero y_bf workspace, zero convert pass!)
+        kernels::launch_bf16_dense_linear<float>(
+            x_bf, W_bf16, Y + static_cast<size_t>(m0) * N, mc, N, K, stream);
     }
     return cudaGetLastError();
 }
@@ -2713,26 +2677,12 @@ cudaError_t bf16_dense_gemm_bf16_f32(
     float* Y, int T, int K, int N,
     void* workspace, size_t workspace_bytes, cudaStream_t stream
 ) {
+    (void)workspace;
+    (void)workspace_bytes;
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
-    if ((K & 7) != 0 || workspace == nullptr) return cudaErrorInvalidValue;
-    const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
-    const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
-    const size_t pad        = static_cast<size_t>(aligned - raw);
-    if (pad >= workspace_bytes) return cudaErrorInvalidValue;
-    const size_t avail = workspace_bytes - pad;
-    const size_t row_b = static_cast<size_t>(N) * sizeof(__nv_bfloat16) + 64ULL;
-    if (avail <= 1024ULL) return cudaErrorInvalidValue;
-    const size_t chunk_sz = (avail - 1024ULL) / row_b;
-    if (chunk_sz < 1ULL) return cudaErrorInvalidValue;
-    const int m_chunk = static_cast<int>(chunk_sz < static_cast<size_t>(T) ? chunk_sz : static_cast<size_t>(T));
-    __nv_bfloat16* y_bf = reinterpret_cast<__nv_bfloat16*>(aligned);
-    for (int m0 = 0; m0 < T; m0 += m_chunk) {
-        const int mc = (m0 + m_chunk <= T) ? m_chunk : (T - m0);
-        kernels::launch_bf16_dense_linear(X + static_cast<size_t>(m0) * K, W_bf16, y_bf, mc, N, K, stream);
-        const size_t ny = static_cast<size_t>(mc) * N;
-        nemo_bf16_to_f32_kernel<<<static_cast<unsigned>((ny + 1023ULL) / 1024ULL), 256, 0, stream>>>(
-            y_bf, Y + static_cast<size_t>(m0) * N, ny);
-    }
+    if ((K & 7) != 0) return cudaErrorInvalidValue;
+    // Direct 24-bit FP32 output (zero workspace, zero BF16 truncation, zero convert pass!)
+    kernels::launch_bf16_dense_linear<float>(X, W_bf16, Y, T, N, K, stream);
     return cudaGetLastError();
 }
 
