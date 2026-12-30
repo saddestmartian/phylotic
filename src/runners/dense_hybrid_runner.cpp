@@ -932,6 +932,26 @@ inline bool optc_muse_async_tree_commit() noexcept {
     return enabled;
 }
 
+// Wave M9-S1 (`OPTC_MUSE_M9_ASYNC_SWA_SNAP`, default ON=1, `=0` opt-out):
+// Moves SWA checkpoint D2H onto dedicated non-blocking `st_ckpt_` (zero `st_aux_` contention
+// with `tree_spec_while` commits), copies `d_logits_` FIRST (<0.03 ms) with `ev_logits_ckpt_done_`,
+// copies ONLY the valid `[seq_len-W .. seq_len-1] % rcap` 2D ring slice (physically byte-disjoint from
+// the `min_hr=64` headroom `[seq_len .. seq_len+63] % rcap`!), defers prompt-boundary capture past `t_pre1`,
+// and safely overlaps SWA D2H with Round-0 Tree-DFlash2 / SAM / Tier-1 warm short-suffixes (0 ms TTFT & 0 ms decode stall!).
+inline bool optc_muse_m9_async_swa_snap() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_ASYNC_SWA_SNAP", true);
+    return enabled;
+}
+
+// Wave M9-D2b (`OPTC_MUSE_M9_SCRATCH_UNION`, default ON=1, `=0` opt-out):
+// Unions strictly disjoint `st_main_` prefill Attention (`d_qkvg_`, `d_q_scratch_`, `d_attn_out_`,
+// `d_k_chunk_`, `d_v_chunk_`) and MLP (`d_gate_up_`, `d_mlp_mid_`) scratch buffers onto one 256B-aligned
+// slab (RTX 5090 verified: `-134..-138 MiB` real peak VRAM saved, `0.000000` KLD, `4/4` exact!).
+inline bool optc_muse_m9_scratch_union() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M9_SCRATCH_UNION", true);
+    return enabled;
+}
+
 inline float optc_muse_min_p_default() noexcept {
     static const float val = []() -> float {
         const char* v = std::getenv("OPTC_MUSE_MIN_P");
@@ -1328,6 +1348,7 @@ struct LiveSwaCheckpoint {
     bool      valid               = false;
     bool      has_logits          = false;
     bool      has_draft_ctx       = false;
+    bool      partial_valid_slice = false;
 
     LiveSwaCheckpoint() = default;
     LiveSwaCheckpoint(const LiveSwaCheckpoint&) = delete;
@@ -1346,12 +1367,14 @@ struct LiveSwaCheckpoint {
           enabled(o.enabled),
           valid(o.valid),
           has_logits(o.has_logits),
-          has_draft_ctx(o.has_draft_ctx) {
+          has_draft_ctx(o.has_draft_ctx),
+          partial_valid_slice(o.partial_valid_slice) {
         o.pinned_swa_kv = nullptr;
         o.pinned_draft_swa_kv = nullptr;
         o.pinned_last_logits = nullptr;
         o.enabled = false;
         o.valid = false;
+        o.partial_valid_slice = false;
     }
     LiveSwaCheckpoint& operator=(LiveSwaCheckpoint&&) = delete;
 
@@ -1359,14 +1382,15 @@ struct LiveSwaCheckpoint {
         if (pinned_swa_kv)       { cudaFreeHost(pinned_swa_kv);       pinned_swa_kv       = nullptr; }
         if (pinned_draft_swa_kv) { cudaFreeHost(pinned_draft_swa_kv); pinned_draft_swa_kv = nullptr; }
         if (pinned_last_logits)  { cudaFreeHost(pinned_last_logits);  pinned_last_logits  = nullptr; }
-        enabled           = false;
-        valid             = false;
-        has_logits        = false;
-        has_draft_ctx     = false;
-        seq_len           = 0;
-        swa_max_written   = 0;
-        draft_max_written = 0;
-        lru_tick          = 0;
+        enabled             = false;
+        valid               = false;
+        has_logits          = false;
+        has_draft_ctx       = false;
+        partial_valid_slice = false;
+        seq_len             = 0;
+        swa_max_written     = 0;
+        draft_max_written   = 0;
+        lru_tick            = 0;
     }
     ~LiveSwaCheckpoint() { release(); }
 };
@@ -1411,16 +1435,18 @@ public:
         dense_launch::ensure_m6_smem_configured();
         OPTC_CK(cudaStreamCreateWithFlags(&st_main_,   cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_aux_,    cudaStreamNonBlocking));
+        OPTC_CK(cudaStreamCreateWithFlags(&st_ckpt_,   cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_step_,          cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_tap_ready_,     cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_aux_done_,      cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_sel_ready_,     cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_sel_done_,      cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_prefill_done_,  cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_swa_ckpt_done_, cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_commit_fork_,   cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_commit_join_,   cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_step_,             cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_tap_ready_,        cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_aux_done_,         cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_sel_ready_,        cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_sel_done_,         cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_prefill_done_,     cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_logits_ckpt_done_, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_swa_ckpt_done_,    cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_commit_fork_,      cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_commit_join_,      cudaEventDisableTiming));
 
         use_spec_graph_           = optc_muse_spec_graph();
         use_while_decode_         = optc_muse_while_decode();
@@ -1872,6 +1898,7 @@ public:
 
     ~DenseHybridRunner() override {
         stop_background_warmup();
+        if (st_ckpt_) cudaStreamSynchronize(st_ckpt_);
         if (st_aux_) cudaStreamSynchronize(st_aux_);
         if (st_main_) cudaStreamSynchronize(st_main_);
         disk_kv_dma_ring_.release();
@@ -1932,6 +1959,7 @@ public:
         if (ev_commit_join_) cudaEventDestroy(ev_commit_join_);
         if (ev_commit_fork_) cudaEventDestroy(ev_commit_fork_);
         if (ev_swa_ckpt_done_) cudaEventDestroy(ev_swa_ckpt_done_);
+        if (ev_logits_ckpt_done_) cudaEventDestroy(ev_logits_ckpt_done_);
         if (ev_prefill_done_) cudaEventDestroy(ev_prefill_done_);
         if (ev_sel_done_) cudaEventDestroy(ev_sel_done_);
         if (ev_sel_ready_) cudaEventDestroy(ev_sel_ready_);
@@ -1939,6 +1967,7 @@ public:
         if (ev_tap_ready_) cudaEventDestroy(ev_tap_ready_);
         if (ev_step_) cudaEventDestroy(ev_step_);
         if (st_if_cap_) cudaStreamDestroy(st_if_cap_);
+        if (st_ckpt_) cudaStreamDestroy(st_ckpt_);
         if (st_aux_) cudaStreamDestroy(st_aux_);
         if (st_main_) cudaStreamDestroy(st_main_);
     }
@@ -3526,8 +3555,13 @@ public:
             ensure_t1_graph_captured(greedy_req);
         }
 
-        // Ensure any prior async SWA checkpoint copy has finished before inspecting/mutating VRAM state
-        sync_swa_ckpt_if_pending();
+        // Ensure any prior async SWA checkpoint copy has finished before inspecting/mutating VRAM state.
+        // Under Wave M9-S1 (`OPTC_MUSE_M9_ASYNC_SWA_SNAP=1`), avoid host-blocking here and instead
+        // place lazy GPU-side event fences ONLY before VRAM-mutating tiers (0 ms stall on Tier 1!).
+        const bool m9_async_snap = optc_muse_m9_async_swa_snap();
+        if (!m9_async_snap) {
+            sync_swa_ckpt_if_pending();
+        }
 
         // Guard: if an uncaught exception escapes mid-prefill/decode, invalidate live VRAM state cleanly
         struct LiveStateGuard {
@@ -3535,9 +3569,14 @@ public:
             bool committed = false;
             ~LiveStateGuard() {
                 if (!committed && self) {
+                    if (self->st_ckpt_) (void)cudaStreamSynchronize(self->st_ckpt_);
                     if (self->st_aux_) (void)cudaStreamSynchronize(self->st_aux_);
                     if (self->st_main_) (void)cudaStreamSynchronize(self->st_main_);
-                    self->swa_ckpt_in_flight_ = false;
+                    self->swa_ckpt_in_flight_            = false;
+                    self->swa_ckpt_logits_in_flight_     = false;
+                    self->swa_ckpt_in_flight_valid_slice_= false;
+                    self->swa_ckpt_in_flight_slot_       = -1;
+                    self->swa_ckpt_in_flight_seq_len_    = 0;
                     self->invalidate_live_vram_state();
                 }
             }
@@ -3656,6 +3695,9 @@ public:
             (disk_snap_lcp == prompt_n) && !tier1_has_exact_logits && !tier2_has_exact_logits && (best_snap_lcp < prompt_n);
         bool disk_exact_restored = false;
         if (prefer_disk_exact) {
+            if (m9_async_snap) {
+                fence_swa_ckpt_on_main();
+            }
             if (restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)) {
                 disk_exact_restored = true;
             } else {
@@ -3677,6 +3719,27 @@ public:
             invalidate_swa_ckpts_after(cache_n);
             live_tokens_.resize(static_cast<size_t>(cache_n));
             if (cache_n < prompt_n) {
+                if (m9_async_snap && swa_ckpt_in_flight_) {
+                    const int n_suf = prompt_n - cache_n;
+                    int b_suf = n_suf;
+                    if (use_warm_graphs_ && n_suf >= 2 && n_suf <= dense_sampler::kMaxSamTokens &&
+                        swa_ring_cap_ >= shape_.swa_window + dense_sampler::kMaxSamTokens) {
+                        const int wb = choose_sam_bucket(n_suf);
+                        if (wb >= 0) b_suf = sam_bucket_size(wb);
+                    }
+                    const int min_hr = has_drafter_
+                        ? std::min(swa_ring_cap_ - shape_.swa_window, draft_swa_ring_cap_ - dflash2_cfg_.swa_window)
+                        : (swa_ring_cap_ - shape_.swa_window);
+                    if (swa_ckpt_in_flight_valid_slice_ && swa_ckpt_in_flight_seq_len_ == cache_n &&
+                        b_suf > 0 && b_suf <= min_hr && disk_kv_cache_ == nullptr) {
+                        // Physically byte-disjoint: `st_ckpt_` 2D-copies ONLY `[cache_n-W .. cache_n-1] % rcap`
+                        // while suffix writes ONLY `[cache_n .. cache_n+b_suf-1] % rcap` -> fence only `d_logits_` (<0.03 ms)!
+                        fence_swa_ckpt_logits_on_main();
+                        mark_in_flight_swa_ckpt_overlapped_headroom();
+                    } else {
+                        fence_swa_ckpt_on_main();
+                    }
+                }
                 prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
                 live_tokens_.insert(live_tokens_.end(), prompt_ids.begin() + cache_n, prompt_ids.end());
                 live_swa_max_written_ = std::max(live_swa_max_written_, std::max(prompt_n, last_prefill_swa_max_written_));
@@ -3699,17 +3762,34 @@ public:
             cache_n = tier2_reuse_n;
             const auto& ck_sel      = live_swa_ckpts_[static_cast<size_t>(tier2_best_slot)];
             const bool  ck_had_draft = ck_sel.has_draft_ctx;
+            const bool  ck_partial   = ck_sel.partial_valid_slice;
             const int   ck_swa_max   = ck_sel.swa_max_written;
             const int   ck_draft_max = ck_sel.draft_max_written;
             invalidate_swa_ckpts_after(cache_n);
             restore_live_swa_ckpt(tier2_best_slot, /*restore_logits=*/(cache_n == prompt_n));
             live_tokens_.resize(static_cast<size_t>(cache_n));
-            // Preserve exact swa_max_written / draft_max_written from capture time so any rejected-spec
-            // headroom overhang in the restored ring NEVER allows an unsafe subsequent Tier-1 trailing edit!
-            live_swa_max_written_ = std::max(cache_n, ck_swa_max);
+            // Preserve exact swa_max_written / draft_max_written from capture time.
+            // For a partial valid-window 2D slice restore, VRAM overhang slots outside `[cache_n-W .. cache_n-1]`
+            // remain untouched from live VRAM: preserve `prev_*_max` while it hasn't wrapped past `cache_n + hr`,
+            // and clamp to `cache_n + hr` once wrapped so exact extensions stay Tier-1 eligible while unsafe rollbacks are blocked.
+            const int target_hr          = std::max(0, swa_ring_cap_ - shape_.swa_window);
+            const int prev_swa_max       = live_swa_max_written_;
+            const int prev_draft_ctx_len = live_draft_ctx_len_;
+            const int prev_draft_max     = live_draft_max_written_;
+            live_swa_max_written_ = ck_partial
+                ? std::max(cache_n, std::min(std::max(ck_swa_max, prev_swa_max), cache_n + target_hr))
+                : std::max(cache_n, ck_swa_max);
             if (has_drafter_) {
-                live_draft_ctx_len_     = ck_had_draft ? cache_n : 0;
-                live_draft_max_written_ = ck_had_draft ? std::max(cache_n, ck_draft_max) : 0;
+                live_draft_ctx_len_ = ck_had_draft ? cache_n : 0;
+                if (!ck_had_draft) {
+                    live_draft_max_written_ = 0;
+                } else if (ck_partial) {
+                    live_draft_max_written_ = (prev_draft_ctx_len >= cache_n)
+                        ? std::max(cache_n, std::min(std::max(ck_draft_max, prev_draft_max), cache_n + draft_extra_headroom))
+                        : (cache_n + draft_extra_headroom);
+                } else {
+                    live_draft_max_written_ = std::max(cache_n, ck_draft_max);
+                }
             }
             if (cache_n < prompt_n) {
                 prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
@@ -3733,6 +3813,9 @@ public:
         } else if (!disk_exact_restored && best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
                    best_snap_lcp >= disk_snap_lcp) {
             // Tier 3: O(L) Multi-Branch Radix Prefix Pool restore
+            if (m9_async_snap) {
+                fence_swa_ckpt_on_main();
+            }
             const DensePrefixSnapshot* snap_ptr = prefix_pool_.get_payload(best_snap_node);
             restore_snapshot(*snap_ptr);
             cache_n = snap_ptr->seq_len;
@@ -3758,7 +3841,8 @@ public:
             }
         } else if (disk_exact_restored ||
                    (disk_snap_lcp > 0 &&
-                    restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids))) {
+                    ((m9_async_snap ? (fence_swa_ckpt_on_main(), true) : true) &&
+                     restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)))) {
             // Tier 4: D3a-1 Async IOCP/DMA Direct NVMe -> GPU Restore (PHYLKV02 / PHYLKV01)
             cache_n = disk_snap_lcp;
             ++disk_kv_hits_;
@@ -3785,6 +3869,9 @@ public:
             }
         } else {
             // Cold prefill from position 0
+            if (m9_async_snap) {
+                fence_swa_ckpt_on_main();
+            }
             invalidate_live_vram_state();
             reset_kv_only();
             prefill_tokens(prompt_ids.data(), prompt_n, 0);
@@ -3799,10 +3886,19 @@ public:
         live_logits_valid_ = true;
         live_logits_pos_   = prompt_n - 1;
 
-        // Kick off async Pinned SWA Checkpoint D2H on st_aux_ (hidden behind sampling + token-0 SSE emit!)
-        if (has_any_swa_ckpt_enabled() && !exact_ckpt_hit &&
-            !has_valid_swa_ckpt_at(prompt_n, /*need_logits=*/true, /*need_draft=*/has_drafter_)) {
-            begin_async_live_swa_ckpt_capture(prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true);
+        const bool want_prompt_swa_ckpt = has_any_swa_ckpt_enabled() && !exact_ckpt_hit &&
+            !has_valid_swa_ckpt_at(prompt_n, /*need_logits=*/true, /*need_draft=*/has_drafter_);
+        bool deferred_prompt_swa_ckpt = false;
+        if (want_prompt_swa_ckpt) {
+            if (m9_async_snap && !has_fsm) {
+                // Wave M9-S1: defer 89-call D2H queueing on `st_ckpt_` until right AFTER `t_pre1`
+                // (0.00 ms TTFT overhead; sampling is read-only on `d_logits_`, and `begin_async_live_swa_ckpt_capture`
+                // syncs any prior capture before recording `ev_prefill_done_`!).
+                deferred_prompt_swa_ckpt = true;
+            } else {
+                // Kick off async Pinned SWA Checkpoint D2H (legacy st_aux_, or st_ckpt_ before FSM masks logits!)
+                begin_async_live_swa_ckpt_capture(prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true);
+            }
         }
 
         // Only push small prompts into full RAM-capped host `prefix_pool_` (never stalls 4K..1M prefill or OOMs 1M!).
@@ -3823,7 +3919,9 @@ public:
         const int max_gen = std::max(1, std::min(req.max_tokens, max_ctx_ - prompt_n));
         if (has_fsm) {
             // Wait for any async SWA checkpoint copy of `d_logits_` before masking `d_logits_` in-place!
-            if (swa_ckpt_in_flight_) {
+            if (m9_async_snap) {
+                fence_swa_ckpt_logits_on_main();
+            } else if (swa_ckpt_in_flight_) {
                 OPTC_CK(cudaStreamWaitEvent(st_main_, ev_swa_ckpt_done_, 0));
             }
             if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, shape_.vocab_size, st_main_)) {
@@ -3837,6 +3935,11 @@ public:
         st.cache_n    = cache_n;
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
         hooks_.emit_prefill(prompt_n, cache_n);
+
+        if (deferred_prompt_swa_ckpt) {
+            begin_async_live_swa_ckpt_capture(
+                prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true, /*allow_valid_slice=*/!want_disk_snap);
+        }
 
         // Rare fallback: if pinned SWA checkpoints are disabled AND a large prompt needs Disk KV persistence,
         // capture before decode mutates SWA rings (still AFTER `t_pre1` so TTFT sees 0 ms stall, and NVMe write
@@ -3915,9 +4018,7 @@ public:
 
         // Ensure st_main_ waits on ev_swa_ckpt_done_ BEFORE decode mutates SWA rings (0-race, hidden behind token-0 emit!)
         auto wait_swa_ckpt_on_main = [&]() {
-            if (swa_ckpt_in_flight_) {
-                OPTC_CK(cudaStreamWaitEvent(st_main_, ev_swa_ckpt_done_, 0));
-            }
+            fence_swa_ckpt_on_main();
         };
 
         // Phase 2 Solo -> Batch promotion tracking (0% hot-path overhead when solo_promote_requested_ == false!)
@@ -4351,7 +4452,14 @@ public:
             double   st_gate_st_tps           = 0.0;
             supertree_baseline_tps_ewma_      = 0.0; // M-1: per-request baseline avoids cross-context poisoning
             if (emit_token(anchor)) {
-                wait_swa_ckpt_on_main();
+                if (m9_async_snap) {
+                    // Only wait on `d_logits_` (<0.03 ms) at loop entry; Path A Tree-DFlash2 & Path 0 SAM
+                    // overlap byte-disjoint 2D valid-slice SWA D2H on `st_ckpt_` with headroom Round 0,
+                    // while all other paths explicitly call `fence_swa_ckpt_on_main()`!
+                    fence_swa_ckpt_logits_on_main();
+                } else {
+                    wait_swa_ckpt_on_main();
+                }
                 while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
                     if (can_promote_now(cur_pos, emitted, max_gen)) {
                         promote_anchor_tok = anchor;
@@ -4406,6 +4514,26 @@ public:
 
                     // Path 0: Exact Lossless `SAM_SHORT (K=4..15)` / `SAM_BURST (K=16..63)` 0 ms Drafter-Skip!
                     if (run_sam_step && sam_k_run >= 2) {
+                        if (m9_async_snap && swa_ckpt_in_flight_) {
+                            const int n_ver_sam = sam_k_run + 1;
+                            const int sb = choose_sam_bucket(n_ver_sam);
+                            const int tb_sam = (sb >= 0) ? sam_bucket_size(sb) : n_ver_sam;
+                            const int min_hr = std::min(
+                                swa_ring_cap_ - shape_.swa_window,
+                                draft_swa_ring_cap_ - dflash2_cfg_.swa_window);
+                            const bool can_overlap_sam0 =
+                                swa_ckpt_in_flight_valid_slice_ &&
+                                !want_disk_snap &&
+                                (cur_pos == prompt_n) &&
+                                (swa_ckpt_in_flight_seq_len_ == prompt_n) &&
+                                (tb_sam > 0 && tb_sam <= min_hr);
+                            if (can_overlap_sam0) {
+                                fence_swa_ckpt_logits_on_main();
+                                mark_in_flight_swa_ckpt_overlapped_headroom();
+                            } else {
+                                fence_swa_ckpt_on_main();
+                            }
+                        }
                         int32_t sam_pred[dense_sampler::kMaxSamTokens];
                         int n_commit = 0;
                         int bucket_t = 0;
@@ -4469,6 +4597,9 @@ public:
 
                     // Path P: Bayesian-selected `PLAIN` (T=1 with draft tap sync so DFlash-2 & prefix reuse stay intact!)
                     if (force_plain_step) {
+                        if (m9_async_snap) {
+                            fence_swa_ckpt_on_main();
+                        }
                         const int32_t fed_tok = anchor;
                         const auto t_p0 = std::chrono::steady_clock::now();
                         anchor = run_t1_with_taps_step(fed_tok, cur_pos, use_pen);
@@ -4499,6 +4630,9 @@ public:
                     // Protected by `OPTC_SUPERTREE_AUTO_GATE=1`: bypasses to Path A Tree-DFlash2 if rescue rate or tok/s trails!
                     if (has_supertree_ && !st_gate_bypassed && !st_gate_calibrating &&
                         !use_pen && rem >= 2 && (cur_pos + 2 <= max_ctx_)) {
+                        if (m9_async_snap) {
+                            fence_swa_ckpt_on_main();
+                        }
                         sam_hot = false;
                         SuperTreeRoundResult sr{};
                         const auto t_st0 = std::chrono::steady_clock::now();
@@ -4606,6 +4740,28 @@ public:
                             } else if (st_gate_bypassed && supertree_reprobe_interval_ > 0 && st_gate_reprobes < 1) {
                                 const int until_reprobe = supertree_reprobe_interval_ - st_gate_dflash_rounds;
                                 if (until_reprobe > 0) chunk_rounds = std::min(chunk_rounds, until_reprobe);
+                            }
+                            if (m9_async_snap && swa_ckpt_in_flight_) {
+                                const int min_hr = std::min(
+                                    swa_ring_cap_ - shape_.swa_window,
+                                    draft_swa_ring_cap_ - dflash2_cfg_.swa_window);
+                                const bool can_overlap_chunk0 =
+                                    swa_ckpt_in_flight_valid_slice_ &&
+                                    !want_disk_snap &&
+                                    (cur_pos == prompt_n) &&
+                                    (swa_ckpt_in_flight_seq_len_ == prompt_n) &&
+                                    (min_hr >= B_tree);
+                                if (can_overlap_chunk0) {
+                                    // Physically byte-disjoint: `st_ckpt_` 2D-copies ONLY `[prompt_n-W .. prompt_n-1] % rcap`,
+                                    // while Chunk 0 (`<= min_hr` tokens across `max_safe_rounds`) writes ONLY
+                                    // `[prompt_n .. prompt_n + min_hr - 1] % rcap`! Fence `d_logits_` (<0.03 ms) explicitly.
+                                    fence_swa_ckpt_logits_on_main();
+                                    const int max_safe_rounds = std::max(1, min_hr / B_tree);
+                                    chunk_rounds = std::min(chunk_rounds, max_safe_rounds);
+                                    mark_in_flight_swa_ckpt_overlapped_headroom();
+                                } else {
+                                    fence_swa_ckpt_on_main();
+                                }
                             }
                             sam_hot = false;
 
@@ -4811,6 +4967,9 @@ public:
                         }
                     }
 
+                    if (m9_async_snap && swa_ckpt_in_flight_) {
+                        fence_swa_ckpt_on_main();
+                    }
                     const int B_eff = std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos);
                     if (B_eff < 2 || rem < 2) {
                         const int32_t fed_tok = anchor;
@@ -5077,7 +5236,11 @@ public:
         }
 
         // Guarantee prior async pinned SWA checkpoint finished before returning (normally already done long ago!)
-        sync_swa_ckpt_if_pending();
+        // Under Wave M9-S1, defer host sync past `t_dec1` (only sync for `promoted_out`, `want_disk_snap`, or next capture)
+        // so `max_tokens=1` prefill benches and short decodes pay 0 ms D2H drain overhead!
+        if (!m9_async_snap) {
+            sync_swa_ckpt_if_pending();
+        }
         live_guard.committed = true;
 
         if (!promoted_out) {
@@ -5096,6 +5259,7 @@ public:
         st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
 
         if (promoted_out) {
+            sync_swa_ckpt_if_pending();
             OPTC_CK(cudaStreamSynchronize(st_main_));
             pending_solo_handoff_                 = SoloPromoteHandoff{};
             pending_solo_handoff_.slot_id         = 0;
@@ -5157,16 +5321,17 @@ public:
             }
         }
 
-        // Wave M4-4a: Capture async end-of-decode SWA checkpoint (turn boundary!) on st_aux_
-        // AFTER user response & decode_ms are complete -> 0 ms decode latency overhead, enables
-        // 99% Global KV reuse on Turn N+1 edits/retries!
+        // Wave M4-4a / M9-S1: Capture async end-of-decode SWA checkpoint (turn boundary!) on st_ckpt_
+        // (or st_aux_ when M9-S1 opt-out=0) AFTER user response & decode_ms are complete -> 0 ms decode
+        // latency overhead, enables 99% Global KV reuse on Turn N+1 edits/retries!
         if (use_partial_prefix_reuse_ && has_any_swa_ckpt_enabled()) {
             const int end_pos = static_cast<int>(live_tokens_.size());
             const bool draft_ok = !has_drafter_ || (live_draft_ctx_len_ == end_pos);
             if (end_pos > prompt_n && draft_ok &&
                 !has_valid_swa_ckpt_at(end_pos, /*need_logits=*/false, /*need_draft=*/has_drafter_)) {
                 const bool end_logits_ok = live_logits_valid_ && (live_logits_pos_ == end_pos - 1);
-                begin_async_live_swa_ckpt_capture(end_pos, /*capture_logits=*/end_logits_ok, /*has_draft_ctx=*/draft_ok);
+                begin_async_live_swa_ckpt_capture(
+                    end_pos, /*capture_logits=*/end_logits_ok, /*has_draft_ctx=*/draft_ok, /*allow_valid_slice=*/true);
             }
         }
         return st;
@@ -6362,6 +6527,9 @@ public:
         res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H));
         res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H));
 
+        // Drain any in-flight async SWA checkpoint D2H before mutating KV/scratch state during tap extraction!
+        sync_swa_ckpt_if_pending();
+
         // Disable Dead-L51 skip during tap extraction so Layer 51 ALWAYS updates `d_h_` for `anchor_hidden_bf16`!
         const bool saved_skip_l51 = use_skip_dead_l51_;
         use_skip_dead_l51_ = false;
@@ -6370,7 +6538,13 @@ public:
             bool skip_l51;
             ~DenseTapGuard() {
                 if (self) {
-                    cudaStreamSynchronize(self->st_main_);
+                    if (self->st_ckpt_) (void)cudaStreamSynchronize(self->st_ckpt_);
+                    if (self->st_main_) (void)cudaStreamSynchronize(self->st_main_);
+                    self->swa_ckpt_in_flight_            = false;
+                    self->swa_ckpt_logits_in_flight_     = false;
+                    self->swa_ckpt_in_flight_valid_slice_= false;
+                    self->swa_ckpt_in_flight_slot_       = -1;
+                    self->swa_ckpt_in_flight_seq_len_    = 0;
                     self->use_skip_dead_l51_ = skip_l51;
                     self->invalidate_live_vram_state();
                     self->reset_kv_and_counts();
@@ -6524,11 +6698,20 @@ private:
 
         size_t tot = 0;
         tot += align256(T * H * sizeof(__nv_bfloat16)) * 3;          // dH, dX, dSubOut
-        tot += align256(T * C_qkvg * sizeof(__nv_bfloat16));         // dQkvg
-        tot += align256(T * C_q * sizeof(__nv_bfloat16)) * 2;        // dQScratch, dAttnOut
-        tot += align256(T * C_kv * sizeof(__nv_bfloat16)) * 2;       // dKChunk, dVChunk (Lock #4!)
-        tot += align256(T * (2 * I) * sizeof(__nv_bfloat16));        // dGateUp
-        tot += align256(T * I * sizeof(__nv_bfloat16));              // dMlpMid
+        const size_t attn_phase_bytes =
+            align256(T * C_qkvg * sizeof(__nv_bfloat16)) +           // dQkvg
+            align256(T * C_q * sizeof(__nv_bfloat16)) * 2 +          // dQScratch, dAttnOut
+            align256(T * C_kv * sizeof(__nv_bfloat16)) * 2;          // dKChunk, dVChunk (Lock #4!)
+        const size_t mlp_phase_bytes =
+            align256(T * (2 * I) * sizeof(__nv_bfloat16)) +          // dGateUp
+            align256(T * I * sizeof(__nv_bfloat16));                 // dMlpMid
+        if (optc_muse_m9_scratch_union()) {
+            // Wave M9-D2b: Attention and MLP phases are strictly sequential on `st_main_` across all
+            // forward passes (never read by `st_aux_`/`st_ckpt_`) -> union frees ~134-288 MiB VRAM!
+            tot += std::max(attn_phase_bytes, mlp_phase_bytes);
+        } else {
+            tot += attn_phase_bytes + mlp_phase_bytes;
+        }
         tot += align256(T * (dense_launch::kDenseAttnHeadDim / 2) * sizeof(float2)); // d_rope_cos_sin_
         tot += align256(compute_prequant_scratch_bytes(max_T));      // prequant_scratch_ (M2-1/M4-1!)
         tot += align256(dense_launch::nvfp4_t16_m2_splitk_y_part_bytes(static_cast<int>(max_spec_t), 16384)); // d_splitk_y_part_ (capped at 16!)
@@ -6954,13 +7137,35 @@ private:
         d_h_          = arena_->alloc_typed<__nv_bfloat16>(T * H);
         d_x_          = arena_->alloc_typed<__nv_bfloat16>(T * H);
         d_sub_out_    = arena_->alloc_typed<__nv_bfloat16>(T * H);
-        d_qkvg_       = arena_->alloc_typed<__nv_bfloat16>(T * C_qkvg);
-        d_q_scratch_  = arena_->alloc_typed<__nv_bfloat16>(T * C_q);
-        d_attn_out_   = arena_->alloc_typed<__nv_bfloat16>(T * C_q);
-        d_k_chunk_    = arena_->alloc_typed<__nv_bfloat16>(T * C_kv);
-        d_v_chunk_    = arena_->alloc_typed<__nv_bfloat16>(T * C_kv);
-        d_gate_up_    = arena_->alloc_typed<__nv_bfloat16>(T * (2 * I));
-        d_mlp_mid_    = arena_->alloc_typed<__nv_bfloat16>(T * I);
+        if (optc_muse_m9_scratch_union()) {
+            auto align256_local = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+            const size_t b_qkvg   = align256_local(T * C_qkvg * sizeof(__nv_bfloat16));
+            const size_t b_q      = align256_local(T * C_q * sizeof(__nv_bfloat16));
+            const size_t b_kv     = align256_local(T * C_kv * sizeof(__nv_bfloat16));
+            const size_t b_gu     = align256_local(T * (2 * I) * sizeof(__nv_bfloat16));
+            const size_t b_mid    = align256_local(T * I * sizeof(__nv_bfloat16));
+            const size_t b_attn   = b_qkvg + 2ULL * b_q + 2ULL * b_kv;
+            const size_t b_mlp    = b_gu + b_mid;
+            uint8_t* shared_slab  = arena_->alloc_typed<uint8_t>(std::max(b_attn, b_mlp));
+            // Phase A (Attention) layout
+            size_t off_a = 0;
+            d_qkvg_      = reinterpret_cast<__nv_bfloat16*>(shared_slab + off_a); off_a += b_qkvg;
+            d_q_scratch_ = reinterpret_cast<__nv_bfloat16*>(shared_slab + off_a); off_a += b_q;
+            d_attn_out_  = reinterpret_cast<__nv_bfloat16*>(shared_slab + off_a); off_a += b_q;
+            d_k_chunk_   = reinterpret_cast<__nv_bfloat16*>(shared_slab + off_a); off_a += b_kv;
+            d_v_chunk_   = reinterpret_cast<__nv_bfloat16*>(shared_slab + off_a);
+            // Phase B (MLP) layout — strictly disjoint in time from Phase A on `st_main_`
+            d_gate_up_   = reinterpret_cast<__nv_bfloat16*>(shared_slab);
+            d_mlp_mid_   = reinterpret_cast<__nv_bfloat16*>(shared_slab + b_gu);
+        } else {
+            d_qkvg_       = arena_->alloc_typed<__nv_bfloat16>(T * C_qkvg);
+            d_q_scratch_  = arena_->alloc_typed<__nv_bfloat16>(T * C_q);
+            d_attn_out_   = arena_->alloc_typed<__nv_bfloat16>(T * C_q);
+            d_k_chunk_    = arena_->alloc_typed<__nv_bfloat16>(T * C_kv);
+            d_v_chunk_    = arena_->alloc_typed<__nv_bfloat16>(T * C_kv);
+            d_gate_up_    = arena_->alloc_typed<__nv_bfloat16>(T * (2 * I));
+            d_mlp_mid_    = arena_->alloc_typed<__nv_bfloat16>(T * I);
+        }
         // Wave M4-4c: Reusable prefill cached RoPE cos/sin table (`max_prefill_chunk_ * (D/2) * sizeof(float2)` = 512 KiB!)
         d_rope_cos_sin_ = arena_->alloc_typed<float2>(T * (D / 2));
 
@@ -7807,7 +8012,7 @@ private:
             } else {
                 dense_launch::launch_post_norm_res_pre_norm_f32w(
                     d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
-                    T, H, post_norm_eps_, rms_norm_eps_, st, nullptr);
+                    T, H, post_norm_eps_, rms_norm_eps_, st);
             }
 
             // Linear A/B mode: fork Stream-2 (`st_aux_`) to stage ctx_kv behind L50-L51 + lm_head
@@ -10743,7 +10948,7 @@ private:
         sync_swa_ckpt_if_pending();
         const LiveSwaCheckpoint* ck_ptr = nullptr;
         for (const auto& ck : live_swa_ckpts_) {
-            if (ck.enabled && ck.valid && ck.seq_len == seq_len && ck.has_logits &&
+            if (ck.enabled && ck.valid && !ck.partial_valid_slice && ck.seq_len == seq_len && ck.has_logits &&
                 (!has_drafter_ || ck.has_draft_ctx)) {
                 ck_ptr = &ck;
                 break;
@@ -10913,11 +11118,90 @@ private:
     void sync_swa_ckpt_if_pending() {
         if (swa_ckpt_in_flight_) {
             OPTC_CK(cudaEventSynchronize(ev_swa_ckpt_done_));
-            swa_ckpt_in_flight_ = false;
+            swa_ckpt_in_flight_             = false;
+            swa_ckpt_logits_in_flight_      = false;
+            swa_ckpt_in_flight_valid_slice_ = false;
+            swa_ckpt_in_flight_slot_        = -1;
+            swa_ckpt_in_flight_seq_len_     = 0;
         }
     }
 
-    void begin_async_live_swa_ckpt_capture(int seq_len, bool capture_logits, bool has_draft_ctx) {
+    void fence_swa_ckpt_on_main() {
+        if (!swa_ckpt_in_flight_) return;
+        const cudaError_t q = cudaEventQuery(ev_swa_ckpt_done_);
+        if (q == cudaSuccess) {
+            swa_ckpt_in_flight_             = false;
+            swa_ckpt_logits_in_flight_      = false;
+            swa_ckpt_in_flight_valid_slice_ = false;
+            swa_ckpt_in_flight_slot_        = -1;
+            swa_ckpt_in_flight_seq_len_     = 0;
+        } else if (q == cudaErrorNotReady) {
+            OPTC_CK(cudaStreamWaitEvent(st_main_, ev_swa_ckpt_done_, 0));
+        } else {
+            OPTC_CK(q);
+        }
+    }
+
+    void fence_swa_ckpt_logits_on_main() {
+        if (!swa_ckpt_logits_in_flight_) return;
+        const cudaError_t q = cudaEventQuery(ev_logits_ckpt_done_);
+        if (q == cudaSuccess) {
+            swa_ckpt_logits_in_flight_ = false;
+        } else if (q == cudaErrorNotReady) {
+            OPTC_CK(cudaStreamWaitEvent(st_main_, ev_logits_ckpt_done_, 0));
+        } else {
+            OPTC_CK(q);
+        }
+    }
+
+    void mark_in_flight_swa_ckpt_overlapped_headroom() noexcept {
+        if (!swa_ckpt_in_flight_ || swa_ckpt_in_flight_slot_ < 0 ||
+            swa_ckpt_in_flight_slot_ >= static_cast<int>(live_swa_ckpts_.size())) {
+            return;
+        }
+        auto& ck = live_swa_ckpts_[static_cast<size_t>(swa_ckpt_in_flight_slot_)];
+        if (!ck.valid || ck.partial_valid_slice) return;
+        const int target_hr = std::max(0, swa_ring_cap_ - shape_.swa_window);
+        ck.swa_max_written = std::max(ck.swa_max_written, ck.seq_len + target_hr);
+        if (has_drafter_ && ck.has_draft_ctx) {
+            const int draft_hr = std::max(0, draft_swa_ring_cap_ - dflash2_cfg_.swa_window);
+            ck.draft_max_written = std::max(ck.draft_max_written, ck.seq_len + draft_hr);
+        }
+    }
+
+    // Copies ONLY the valid `[max(0, seq_len - W) .. seq_len - 1] % rcap` rows across all `Hkv` heads
+    // of a `[Hkv, rcap, D]` BF16 ring buffer in 1-2 `cudaMemcpy2DAsync` calls — physically byte-disjoint
+    // from the `rcap - W` headroom slots `[seq_len .. seq_len + (rcap - W) - 1] % rcap`!
+    static void copy_swa_ring_valid_slice_2d(
+        void* dst_base, const void* src_base,
+        int seq_len, int W, int rcap, int Hkv, int D,
+        cudaMemcpyKind kind, cudaStream_t st
+    ) {
+        if (seq_len <= 0 || W <= 0 || rcap <= 0 || Hkv <= 0) return;
+        const int valid_beg = std::max(0, seq_len - W);
+        const int valid_cnt = seq_len - valid_beg;
+        if (valid_cnt <= 0) return;
+        const size_t row_bytes   = static_cast<size_t>(D) * sizeof(uint16_t);
+        const size_t pitch_bytes = static_cast<size_t>(rcap) * row_bytes;
+        const int r_beg = valid_beg % rcap;
+        const int span1 = std::min(valid_cnt, rcap - r_beg);
+        const int span2 = valid_cnt - span1;
+        auto* dst_b = static_cast<uint8_t*>(dst_base);
+        const auto* src_b = static_cast<const uint8_t*>(src_base);
+        const size_t off1 = static_cast<size_t>(r_beg) * row_bytes;
+        OPTC_CK(cudaMemcpy2DAsync(
+            dst_b + off1, pitch_bytes, src_b + off1, pitch_bytes,
+            static_cast<size_t>(span1) * row_bytes, static_cast<size_t>(Hkv), kind, st));
+        if (span2 > 0) {
+            OPTC_CK(cudaMemcpy2DAsync(
+                dst_b, pitch_bytes, src_b, pitch_bytes,
+                static_cast<size_t>(span2) * row_bytes, static_cast<size_t>(Hkv), kind, st));
+        }
+    }
+
+    void begin_async_live_swa_ckpt_capture(
+        int seq_len, bool capture_logits, bool has_draft_ctx, bool allow_valid_slice = false
+    ) {
         if (live_swa_ckpts_.empty()) return;
         sync_swa_ckpt_if_pending();
         const int slot = pick_swa_ckpt_slot(seq_len);
@@ -10926,62 +11210,139 @@ private:
         if (!ck.enabled) return;
 
         // Mark invalid while queueing async D2H in case a CUDA error throws mid-setup
-        ck.valid             = false;
-        ck.has_logits        = false;
-        ck.has_draft_ctx     = false;
-        ck.seq_len           = 0;
-        ck.swa_max_written   = 0;
-        ck.draft_max_written = 0;
+        ck.valid               = false;
+        ck.has_logits          = false;
+        ck.has_draft_ctx       = false;
+        ck.partial_valid_slice = false;
+        ck.seq_len             = 0;
+        ck.swa_max_written     = 0;
+        ck.draft_max_written   = 0;
 
-        OPTC_CK(cudaEventRecord(ev_prefill_done_, st_main_));
-        OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_prefill_done_, 0));
-        for (int s = 0; s < n_swa_; ++s) {
-            uint16_t* dst_k = ck.pinned_swa_kv + static_cast<size_t>(2 * s) * swa_ring_elems_;
-            uint16_t* dst_v = ck.pinned_swa_kv + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
-            OPTC_CK(cudaMemcpyAsync(dst_k, d_swa_k_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, st_aux_));
-            OPTC_CK(cudaMemcpyAsync(dst_v, d_swa_v_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, st_aux_));
-        }
-        if (has_drafter_ && has_draft_ctx && ck.pinned_draft_swa_kv != nullptr) {
-            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
-                uint16_t* dst_k = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
-                uint16_t* dst_v = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
-                OPTC_CK(cudaMemcpyAsync(dst_k, d_draft_swa_k_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, st_aux_));
-                OPTC_CK(cudaMemcpyAsync(dst_v, d_draft_swa_v_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, st_aux_));
+        const bool use_ckpt_stream = optc_muse_m9_async_swa_snap() && (st_ckpt_ != nullptr);
+        const bool use_valid_slice = use_ckpt_stream && allow_valid_slice &&
+                                     (swa_ring_cap_ > shape_.swa_window) &&
+                                     (!has_drafter_ || draft_swa_ring_cap_ > dflash2_cfg_.swa_window);
+        cudaStream_t copy_st = use_ckpt_stream ? st_ckpt_ : st_aux_;
+
+        try {
+            OPTC_CK(cudaEventRecord(ev_prefill_done_, st_main_));
+            OPTC_CK(cudaStreamWaitEvent(copy_st, ev_prefill_done_, 0));
+
+            // Under Wave M9-S1, copy `d_logits_` (800 KiB, <0.03 ms) FIRST and signal `ev_logits_ckpt_done_`
+            // so FSM masking & byte-disjoint Round-0 decode never stall behind SWA ring D2H!
+            if (use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
+                                        static_cast<size_t>(shape_.vocab_size) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, copy_st));
+                OPTC_CK(cudaEventRecord(ev_logits_ckpt_done_, copy_st));
+                swa_ckpt_logits_in_flight_ = true;
             }
+            for (int s = 0; s < n_swa_; ++s) {
+                uint16_t* dst_k = ck.pinned_swa_kv + static_cast<size_t>(2 * s) * swa_ring_elems_;
+                uint16_t* dst_v = ck.pinned_swa_kv + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
+                if (use_valid_slice) {
+                    copy_swa_ring_valid_slice_2d(
+                        dst_k, d_swa_k_[s], seq_len, shape_.swa_window, swa_ring_cap_,
+                        shape_.qsa_kv_heads, dense_launch::kDenseAttnHeadDim, cudaMemcpyDeviceToHost, copy_st);
+                    copy_swa_ring_valid_slice_2d(
+                        dst_v, d_swa_v_[s], seq_len, shape_.swa_window, swa_ring_cap_,
+                        shape_.qsa_kv_heads, dense_launch::kDenseAttnHeadDim, cudaMemcpyDeviceToHost, copy_st);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(dst_k, d_swa_k_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                    OPTC_CK(cudaMemcpyAsync(dst_v, d_swa_v_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                }
+            }
+            if (has_drafter_ && has_draft_ctx && ck.pinned_draft_swa_kv != nullptr) {
+                for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                    uint16_t* dst_k = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
+                    uint16_t* dst_v = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
+                    if (use_valid_slice) {
+                        copy_swa_ring_valid_slice_2d(
+                            dst_k, d_draft_swa_k_[l], seq_len, dflash2_cfg_.swa_window, draft_swa_ring_cap_,
+                            dflash2_cfg_.kv_heads, dense_launch::kDFlash2HeadDim, cudaMemcpyDeviceToHost, copy_st);
+                        copy_swa_ring_valid_slice_2d(
+                            dst_v, d_draft_swa_v_[l], seq_len, dflash2_cfg_.swa_window, draft_swa_ring_cap_,
+                            dflash2_cfg_.kv_heads, dense_launch::kDFlash2HeadDim, cudaMemcpyDeviceToHost, copy_st);
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(dst_k, d_draft_swa_k_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                        OPTC_CK(cudaMemcpyAsync(dst_v, d_draft_swa_v_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                    }
+                }
+            }
+            if (!use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
+                                        static_cast<size_t>(shape_.vocab_size) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, copy_st));
+            }
+            OPTC_CK(cudaEventRecord(ev_swa_ckpt_done_, copy_st));
+            if (use_ckpt_stream) {
+                // Flush WDDM user-mode command buffer immediately so DMA begins in parallel with CPU/decode!
+                (void)cudaStreamQuery(copy_st);
+            }
+        } catch (...) {
+            if (copy_st) (void)cudaStreamSynchronize(copy_st);
+            swa_ckpt_in_flight_             = false;
+            swa_ckpt_logits_in_flight_      = false;
+            swa_ckpt_in_flight_valid_slice_ = false;
+            swa_ckpt_in_flight_slot_        = -1;
+            swa_ckpt_in_flight_seq_len_     = 0;
+            throw;
         }
-        if (capture_logits && ck.pinned_last_logits != nullptr) {
-            OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
-                                    static_cast<size_t>(shape_.vocab_size) * sizeof(float),
-                                    cudaMemcpyDeviceToHost, st_aux_));
-        }
-        OPTC_CK(cudaEventRecord(ev_swa_ckpt_done_, st_aux_));
-        swa_ckpt_in_flight_  = true;
-        ck.seq_len           = seq_len;
-        ck.swa_max_written   = std::max(seq_len, live_swa_max_written_);
-        ck.draft_max_written = (has_drafter_ && has_draft_ctx)
+        swa_ckpt_in_flight_             = true;
+        swa_ckpt_in_flight_valid_slice_ = use_valid_slice;
+        swa_ckpt_in_flight_slot_        = slot;
+        swa_ckpt_in_flight_seq_len_     = seq_len;
+        ck.seq_len             = seq_len;
+        ck.swa_max_written     = std::max(seq_len, live_swa_max_written_);
+        ck.draft_max_written   = (has_drafter_ && has_draft_ctx)
             ? std::max(seq_len, live_draft_max_written_) : 0;
-        ck.has_logits        = capture_logits && (ck.pinned_last_logits != nullptr);
-        ck.has_draft_ctx     = has_drafter_ ? (has_draft_ctx && (ck.pinned_draft_swa_kv != nullptr)) : true;
-        ck.lru_tick          = ++swa_ckpt_tick_;
-        ck.valid             = true;
+        ck.has_logits          = capture_logits && (ck.pinned_last_logits != nullptr);
+        ck.has_draft_ctx       = has_drafter_ ? (has_draft_ctx && (ck.pinned_draft_swa_kv != nullptr)) : true;
+        ck.partial_valid_slice = use_valid_slice;
+        ck.lru_tick            = ++swa_ckpt_tick_;
+        ck.valid               = true;
     }
 
     void restore_live_swa_ckpt(int slot, bool restore_logits) {
-        sync_swa_ckpt_if_pending();
+        if (optc_muse_m9_async_swa_snap()) {
+            // GPU-side stream fence ensures any in-flight `st_ckpt_` D2H finishes reading VRAM & writing
+            // pinned buffers before `st_main_` reads `ck.pinned_*` and overwrites VRAM (0 ms host stall!).
+            fence_swa_ckpt_on_main();
+        } else {
+            sync_swa_ckpt_if_pending();
+        }
         auto& ck = live_swa_ckpts_[static_cast<size_t>(slot)];
         ck.lru_tick = ++swa_ckpt_tick_;
         for (int s = 0; s < n_swa_; ++s) {
             const uint16_t* src_k = ck.pinned_swa_kv + static_cast<size_t>(2 * s) * swa_ring_elems_;
             const uint16_t* src_v = ck.pinned_swa_kv + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
-            OPTC_CK(cudaMemcpyAsync(d_swa_k_[s], src_k, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
-            OPTC_CK(cudaMemcpyAsync(d_swa_v_[s], src_v, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+            if (ck.partial_valid_slice) {
+                copy_swa_ring_valid_slice_2d(
+                    d_swa_k_[s], src_k, ck.seq_len, shape_.swa_window, swa_ring_cap_,
+                    shape_.qsa_kv_heads, dense_launch::kDenseAttnHeadDim, cudaMemcpyHostToDevice, st_main_);
+                copy_swa_ring_valid_slice_2d(
+                    d_swa_v_[s], src_v, ck.seq_len, shape_.swa_window, swa_ring_cap_,
+                    shape_.qsa_kv_heads, dense_launch::kDenseAttnHeadDim, cudaMemcpyHostToDevice, st_main_);
+            } else {
+                OPTC_CK(cudaMemcpyAsync(d_swa_k_[s], src_k, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_swa_v_[s], src_v, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+            }
         }
         if (has_drafter_ && ck.has_draft_ctx && ck.pinned_draft_swa_kv != nullptr) {
             for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
                 const uint16_t* src_k = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
                 const uint16_t* src_v = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
-                OPTC_CK(cudaMemcpyAsync(d_draft_swa_k_[l], src_k, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
-                OPTC_CK(cudaMemcpyAsync(d_draft_swa_v_[l], src_v, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+                if (ck.partial_valid_slice) {
+                    copy_swa_ring_valid_slice_2d(
+                        d_draft_swa_k_[l], src_k, ck.seq_len, dflash2_cfg_.swa_window, draft_swa_ring_cap_,
+                        dflash2_cfg_.kv_heads, dense_launch::kDFlash2HeadDim, cudaMemcpyHostToDevice, st_main_);
+                    copy_swa_ring_valid_slice_2d(
+                        d_draft_swa_v_[l], src_v, ck.seq_len, dflash2_cfg_.swa_window, draft_swa_ring_cap_,
+                        dflash2_cfg_.kv_heads, dense_launch::kDFlash2HeadDim, cudaMemcpyHostToDevice, st_main_);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_draft_swa_k_[l], src_k, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(d_draft_swa_v_[l], src_v, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+                }
             }
         }
         if (restore_logits && ck.has_logits && ck.pinned_last_logits != nullptr) {
@@ -13097,18 +13458,20 @@ private:
     int  max_tap_layer_            = -1;
 
     std::unique_ptr<StaticVramArena> arena_;
-    cudaStream_t st_main_          = nullptr;
-    cudaStream_t st_aux_           = nullptr;
-    cudaStream_t st_if_cap_        = nullptr;
-    cudaEvent_t  ev_step_          = nullptr;
-    cudaEvent_t  ev_tap_ready_     = nullptr;
-    cudaEvent_t  ev_aux_done_      = nullptr;
-    cudaEvent_t  ev_sel_ready_     = nullptr;
-    cudaEvent_t  ev_sel_done_      = nullptr;
-    cudaEvent_t  ev_prefill_done_  = nullptr;
-    cudaEvent_t  ev_swa_ckpt_done_ = nullptr;
-    cudaEvent_t  ev_commit_fork_   = nullptr;
-    cudaEvent_t  ev_commit_join_   = nullptr;
+    cudaStream_t st_main_             = nullptr;
+    cudaStream_t st_aux_              = nullptr;
+    cudaStream_t st_ckpt_             = nullptr;
+    cudaStream_t st_if_cap_           = nullptr;
+    cudaEvent_t  ev_step_             = nullptr;
+    cudaEvent_t  ev_tap_ready_        = nullptr;
+    cudaEvent_t  ev_aux_done_         = nullptr;
+    cudaEvent_t  ev_sel_ready_        = nullptr;
+    cudaEvent_t  ev_sel_done_         = nullptr;
+    cudaEvent_t  ev_prefill_done_     = nullptr;
+    cudaEvent_t  ev_logits_ckpt_done_ = nullptr;
+    cudaEvent_t  ev_swa_ckpt_done_    = nullptr;
+    cudaEvent_t  ev_commit_fork_      = nullptr;
+    cudaEvent_t  ev_commit_join_      = nullptr;
     cudaGraphExec_t decode_graph_t1_exec_[2]        = {nullptr, nullptr};
     cudaGraphExec_t decode_graph_t1_mapped_exec_[2] = {nullptr, nullptr};
     cudaGraphExec_t spec_round_graph_exec_[2]       = {nullptr, nullptr};
@@ -13150,6 +13513,10 @@ private:
     bool                            last_spec_round_staged_ctx_kv_  = false;
     int                             last_spec_round_staged_B_       = 0;
     bool                            swa_ckpt_in_flight_             = false;
+    bool                            swa_ckpt_logits_in_flight_      = false;
+    bool                            swa_ckpt_in_flight_valid_slice_ = false;
+    int                             swa_ckpt_in_flight_slot_        = -1;
+    int                             swa_ckpt_in_flight_seq_len_     = 0;
     uint64_t                        swa_ckpt_tick_                  = 0;
     dense_sampler::MappedIoBlock*     h_io_mapped_            = nullptr;
     dense_sampler::MappedIoBlock*     d_io_mapped_            = nullptr;

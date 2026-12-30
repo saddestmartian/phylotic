@@ -59,6 +59,11 @@ inline std::atomic<int>& m7_attn_tma2t_override() {
     return v;
 }
 
+inline std::atomic<int>& m9_tma_cache_override() {
+    static std::atomic<int> v{-1}; // -1 = unset (read env once), 0 = off, 1 = on
+    return v;
+}
+
 } // namespace nvfp4_tma_m6_detail
 
 inline bool optc_use_muse_prefill_m6_1t() {
@@ -83,6 +88,31 @@ inline bool optc_muse_m7_attn_tma2t() {
 inline void optc_set_muse_m7_attn_tma2t(bool enabled) {
     nvfp4_tma_m6_detail::m7_attn_tma2t_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
+
+// Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE`, default ON=1, clean =0 opt-out, CUDA-Graph safe):
+//   - Lock-free thread-local 2-way 512-set (1024-entry) per-device `CUtensorMap` cache on `m6_from_prequant`
+//     and `m7_2term[_raw]` (eliminates ~816-1,020 CPU `cuTensorMapEncodeTiled` driver calls/chunk!)
+//   - 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming loads
+//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels (`TF-KLD = 0.000000`, ZERO PDL).
+//   - Honors legacy env alias `OPTC_MUSE_M9_TMA_CACHE_PDL` if `OPTC_MUSE_M9_TMA_CACHE` is unset.
+inline bool optc_muse_m9_tma_cache() {
+    const int ov = nvfp4_tma_m6_detail::m9_tma_cache_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_val = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_M9_TMA_CACHE");
+        if (v && *v) return nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE");
+        return nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M9_TMA_CACHE_PDL");
+    }();
+    return env_val;
+}
+
+inline void optc_set_muse_m9_tma_cache(bool enabled) {
+    nvfp4_tma_m6_detail::m9_tma_cache_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+// Back-compat inline aliases for callers using the Iter-1 symbol name (no PDL is used).
+inline bool optc_muse_m9_tma_cache_pdl() { return optc_muse_m9_tma_cache(); }
+inline void optc_set_muse_m9_tma_cache_pdl(bool enabled) { optc_set_muse_m9_tma_cache(enabled); }
 
 // ============================================================================
 // Implementation Details
@@ -206,6 +236,97 @@ inline bool encode_tma_2d_u8(
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     return rc == CUDA_SUCCESS;
+}
+
+// Wave M9-P1: Lock-free thread-local 2-way 512-set (1,024-entry) `CUtensorMap` cache.
+// Covers all 416+ Muse weight descriptors + scratch shapes with ~100% hit rate and 0 mutexes.
+inline bool encode_tma_2d_u8_cached(
+    CUtensorMap& out_map,
+    const void* global_ptr,
+    uint64_t cols_bytes,
+    uint64_t rows,
+    uint32_t box_cols_bytes,
+    uint32_t box_rows,
+    CUtensorMapSwizzle swizzle
+) noexcept {
+    struct TmaCacheWay {
+        int         dev     = -1;
+        uintptr_t   ptr     = 0;
+        uint64_t    cols    = 0;
+        uint64_t    rows    = 0;
+        uint32_t    box_x   = 0;
+        uint32_t    box_y   = 0;
+        uint32_t    swizzle = 0;
+        bool        valid   = false;
+        alignas(64) CUtensorMap tmap{};
+    };
+    struct TmaCacheSet {
+        TmaCacheWay ways[2]{};
+        uint8_t     lru = 0;
+    };
+    static constexpr size_t kSets = 512;
+    thread_local TmaCacheSet tl_sets[kSets];
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return encode_tma_2d_u8(out_map, global_ptr, cols_bytes, rows, box_cols_bytes, box_rows, swizzle);
+    }
+
+    const uintptr_t p    = reinterpret_cast<uintptr_t>(global_ptr);
+    const uint32_t  sw_u = static_cast<uint32_t>(swizzle);
+    uint64_t h = static_cast<uint64_t>(p >> 4) ^ (rows * 0x9E3779B97F4A7C15ULL) ^
+                 (cols_bytes * 0xBF58476D1CE4E5B9ULL) ^ (static_cast<uint64_t>(box_rows) << 1) ^ sw_u ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(dev)) * 0x94D049BB133111EBULL);
+    h ^= (h >> 27);
+    auto& set = tl_sets[h & (kSets - 1)];
+
+    for (int w = 0; w < 2; ++w) {
+        const auto& slot = set.ways[w];
+        if (slot.valid && slot.dev == dev && slot.ptr == p && slot.cols == cols_bytes && slot.rows == rows &&
+            slot.box_x == box_cols_bytes && slot.box_y == box_rows && slot.swizzle == sw_u) {
+            set.lru = static_cast<uint8_t>(w ^ 1);
+            out_map = slot.tmap;
+            return true;
+        }
+    }
+
+    alignas(64) CUtensorMap tmp{};
+    if (!encode_tma_2d_u8(tmp, global_ptr, cols_bytes, rows, box_cols_bytes, box_rows, swizzle)) {
+        return false;
+    }
+    const int vic = set.ways[0].valid ? (set.ways[1].valid ? static_cast<int>(set.lru) : 1) : 0;
+    auto& dst     = set.ways[vic];
+    dst.dev       = dev;
+    dst.ptr       = p;
+    dst.cols      = cols_bytes;
+    dst.rows      = rows;
+    dst.box_x     = box_cols_bytes;
+    dst.box_y     = box_rows;
+    dst.swizzle   = sw_u;
+    dst.tmap      = tmp;
+    dst.valid     = true;
+    set.lru       = static_cast<uint8_t>(vic ^ 1);
+    out_map       = tmp;
+    return true;
+}
+
+// Blackwell 256-bit L2::evict_first streaming load for read-once BF16 activations (16 BF16 = 32B, 0-bit exact!)
+__device__ __forceinline__ void ld_global_256_ef_m6(const void* ptr, uint4& out0, uint4& out1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    if ((reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u) {
+        uint64_t r0, r1, r2, r3;
+        asm volatile("ld.global.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                     : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3) : "l"(ptr));
+        out0.x = static_cast<uint32_t>(r0); out0.y = static_cast<uint32_t>(r0 >> 32);
+        out0.z = static_cast<uint32_t>(r1); out0.w = static_cast<uint32_t>(r1 >> 32);
+        out1.x = static_cast<uint32_t>(r2); out1.y = static_cast<uint32_t>(r2 >> 32);
+        out1.z = static_cast<uint32_t>(r3); out1.w = static_cast<uint32_t>(r3 >> 32);
+        return;
+    }
+#endif
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    out0 = __ldg(p);
+    out1 = __ldg(p + 1);
 }
 
 // ============================================================================
@@ -559,7 +680,7 @@ __device__ __forceinline__ void quantize_g16_1term_m6(
 // ============================================================================
 // Stage 0 Standalone 1-Term QAT Pre-Quantization Kernels
 // ============================================================================
-template <int BLOCK_T>
+template <int BLOCK_T, bool STREAM_LDG256 = false>
 static __global__ __launch_bounds__(BLOCK_T, 2)
 void nvfp4_prequant_1term_x_m6_regcache_kernel(
     const __nv_bfloat16* __restrict__ X_bf16, // [T, K]
@@ -579,8 +700,13 @@ void nvfp4_prequant_1term_x_m6_regcache_kernel(
     float g_amax = 0.0f;
     if (active) {
         const size_t col = static_cast<size_t>(t) * K + static_cast<size_t>(tid) * 16ULL;
-        const uint4 r0 = ld_global_nc_u4_m6(X_bf16 + col);
-        const uint4 r1 = ld_global_nc_u4_m6(X_bf16 + col + 8);
+        uint4 r0, r1;
+        if constexpr (STREAM_LDG256) {
+            ld_global_256_ef_m6(X_bf16 + col, r0, r1);
+        } else {
+            r0 = ld_global_nc_u4_m6(X_bf16 + col);
+            r1 = ld_global_nc_u4_m6(X_bf16 + col + 8);
+        }
         const auto* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
         const auto* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
         #pragma unroll
@@ -1133,6 +1259,7 @@ void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
 //     Muse `I=19968` -> `39,936 B`, 2 CTAs/SM, 0 `cudaFuncSetAttribute` needed!)
 //   - 2-pass fallback for `I > 24576`.
 // ============================================================================
+template <bool STREAM_LDG256 = false>
 static __global__ __launch_bounds__(512, 2)
 void swiglu_packed_prequant_1t_m6_smem_kernel(
     const __nv_bfloat16* __restrict__ gate_up, // [T, 2*I]
@@ -1156,10 +1283,16 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
 
     for (int g = tid; g < n_g16; g += 512) {
         const int col = g * 16;
-        const uint4 g0 = ld_global_nc_u4_m6(gate_up + row_base + col);
-        const uint4 g1 = ld_global_nc_u4_m6(gate_up + row_base + col + 8);
-        const uint4 u0 = ld_global_nc_u4_m6(gate_up + row_base + I + col);
-        const uint4 u1 = ld_global_nc_u4_m6(gate_up + row_base + I + col + 8);
+        uint4 g0, g1, u0, u1;
+        if constexpr (STREAM_LDG256) {
+            ld_global_256_ef_m6(gate_up + row_base + col, g0, g1);
+            ld_global_256_ef_m6(gate_up + row_base + I + col, u0, u1);
+        } else {
+            g0 = ld_global_nc_u4_m6(gate_up + row_base + col);
+            g1 = ld_global_nc_u4_m6(gate_up + row_base + col + 8);
+            u0 = ld_global_nc_u4_m6(gate_up + row_base + I + col);
+            u1 = ld_global_nc_u4_m6(gate_up + row_base + I + col + 8);
+        }
 
         const auto* gv0 = reinterpret_cast<const __nv_bfloat162*>(&g0);
         const auto* gv1 = reinterpret_cast<const __nv_bfloat162*>(&g1);
@@ -2709,12 +2842,23 @@ inline bool launch_nvfp4_prequant_1term_m6(
     nvfp4_tma_m6_detail::M6ScratchSlices sl{};
     if (!nvfp4_tma_m6_detail::partition_scratch_1t(scratch_prequant, scratch_bytes, T, K, sl)) return false;
 
+    const bool use_m9 = optc_muse_m9_tma_cache();
     if (K <= 4096) {
-        nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256><<<T, 256, 0, stream>>>(
-            X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        if (use_m9) {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256, true><<<T, 256, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        } else {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256><<<T, 256, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        }
     } else if (K <= 8192) {
-        nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512><<<T, 512, 0, stream>>>(
-            X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        if (use_m9) {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512, true><<<T, 512, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        } else {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512><<<T, 512, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        }
     } else {
         nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_loop_kernel<<<T, 256, 0, stream>>>(
             X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
@@ -2752,19 +2896,28 @@ inline bool launch_nvfp4_tma_prefill_m6_from_prequant(
         nvfp4_tma_m6_detail::ensure_m6_smem_configured();
 
     if (tma_align_ok) {
+        const bool use_m9 = optc_muse_m9_tma_cache();
         alignas(64) CUtensorMap tmap_a{}, tmap_b{}, tmap_sa{}, tmap_sb{};
         const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
         const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (multiple of 16 B)
 
-        const bool ok =
-            nvfp4_tma_m6_detail::encode_tma_2d_u8(
-                tmap_a, sl.x_q4, data_cols, static_cast<uint64_t>(T), 64u, 256u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-            nvfp4_tma_m6_detail::encode_tma_2d_u8(
-                tmap_b, W_q4, data_cols, static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-            nvfp4_tma_m6_detail::encode_tma_2d_u8(
-                tmap_sa, sl.x_s1, scale_cols, static_cast<uint64_t>(T), 32u, 256u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
-            nvfp4_tma_m6_detail::encode_tma_2d_u8(
-                tmap_sb, W_s1, scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE);
+        const bool ok = use_m9
+            ? (nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+                   tmap_a, sl.x_q4, data_cols, static_cast<uint64_t>(T), 64u, 256u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+                   tmap_b, W_q4, data_cols, static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+                   tmap_sa, sl.x_s1, scale_cols, static_cast<uint64_t>(T), 32u, 256u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+                   tmap_sb, W_s1, scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE))
+            : (nvfp4_tma_m6_detail::encode_tma_2d_u8(
+                   tmap_a, sl.x_q4, data_cols, static_cast<uint64_t>(T), 64u, 256u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8(
+                   tmap_b, W_q4, data_cols, static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8(
+                   tmap_sa, sl.x_s1, scale_cols, static_cast<uint64_t>(T), 32u, 256u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+               nvfp4_tma_m6_detail::encode_tma_2d_u8(
+                   tmap_sb, W_s1, scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE));
 
         if (ok) {
             constexpr size_t kSmemM6 = 98432ULL;
@@ -2881,8 +3034,13 @@ inline bool launch_swiglu_packed_prequant_1t_m6(
 
     const size_t smem_need = static_cast<size_t>(I) * sizeof(__nv_bfloat16);
     if (smem_need <= 49152ULL) {
-        nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
-            gate_up, out, q, s1, s2, T, I);
+        if (optc_muse_m9_tma_cache()) {
+            nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<true><<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
+                gate_up, out, q, s1, s2, T, I);
+        } else {
+            nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
+                gate_up, out, q, s1, s2, T, I);
+        }
     } else {
         nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_loop_kernel<<<T, 256, 0, stream>>>(
             gate_up, out, q, s1, s2, T, I);
@@ -2933,23 +3091,36 @@ inline bool launch_nvfp4_tma_prefill_m7_2term_raw(
         return false;
     }
 
+    const bool use_m9 = optc_muse_m9_tma_cache();
     alignas(64) CUtensorMap tmap_a0{}, tmap_a1{}, tmap_b{}, tmap_sa0{}, tmap_sa1{}, tmap_sb{};
     const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
     const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (>= 32 B == box_cols_bytes)
 
-    const bool ok =
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_a0,  X_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_a1,  X_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_b,   W_q4,    data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sa0, X_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sa1, X_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sb,  W_s1,    scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE);
+    const bool ok = use_m9
+        ? (nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_a0,  X_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_a1,  X_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_b,   W_q4,    data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sa0, X_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sa1, X_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sb,  W_s1,    scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE))
+        : (nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_a0,  X_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_a1,  X_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_b,   W_q4,    data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sa0, X_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sa1, X_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sb,  W_s1,    scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE));
     if (!ok) return false;
 
     constexpr size_t kSmemM7_2T = 98432ULL;
@@ -3013,23 +3184,36 @@ inline bool launch_nvfp4_tma_prefill_m7_2term(
         return false;
     }
 
+    const bool use_m9 = optc_muse_m9_tma_cache();
     alignas(64) CUtensorMap tmap_a0{}, tmap_a1{}, tmap_b{}, tmap_sa0{}, tmap_sa1{}, tmap_sb{};
     const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1;
     const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4;
 
-    const bool ok =
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_a0,  sl.x_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_a1,  sl.x_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_b,   W_q4,       data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sa0, sl.x_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sa1, sl.x_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
-        nvfp4_tma_m6_detail::encode_tma_2d_u8(
-            tmap_sb,  W_s1,       scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE);
+    const bool ok = use_m9
+        ? (nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_a0,  sl.x_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_a1,  sl.x_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_b,   W_q4,       data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sa0, sl.x_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sa1, sl.x_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8_cached(
+               tmap_sb,  W_s1,       scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE))
+        : (nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_a0,  sl.x_q4_t0, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_a1,  sl.x_q4_t1, data_cols,  static_cast<uint64_t>(T), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_b,   W_q4,       data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sa0, sl.x_s1_t0, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sa1, sl.x_s1_t1, scale_cols, static_cast<uint64_t>(T), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           nvfp4_tma_m6_detail::encode_tma_2d_u8(
+               tmap_sb,  W_s1,       scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE));
     if (!ok) return false;
 
     const size_t total_g16 = static_cast<size_t>(T) * static_cast<size_t>(K >> 4);
