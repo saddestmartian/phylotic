@@ -237,7 +237,7 @@ static inline kernels::exl3::Exl3MoeCsrDesc to_exl3_csr(const Exl3MoeCsrDescPod&
 // ============================================================================
 // Wave F4/F5 Runtime Env Toggles (paired A/B on RTX 5090!)
 //   - OPTC_FN_F4_ALL            (default 0): master opt-in for F4 MoE prefill levers
-//   - OPTC_FN_F5_ALL            (default 0): master opt-in for F5 prefill levers (EXL3->MXFP4 1T + MOE_BM128)
+//   - OPTC_FN_F5_ALL            (default 0): master opt-in for F5 prefill levers (EXL3->MXFP4 1T + T_chunk=4096 auto-shrink w/ BM=64 MoE!)
 //   - OPTC_FN_EXL3_MXFP4_PREFILL(default 0): F5-P1 fused horizontally-batched EXL3->MXFP4 dense prefill
 //                                            (0=OFF INT8-TC, 1=1T 823TF fused batched, 2=2T residual, 3=W4A8)
 //   - OPTC_FN_MOE_W2_WIN        (default 0): L2-hot <=16 MiB tile-windowed PREQUANT_A on MoE W2
@@ -293,7 +293,7 @@ static inline bool fn_moe_w1_win_enabled() noexcept {
 }
 
 static inline bool fn_moe_bm128_enabled() noexcept {
-    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_BM128", fn_f4_all_enabled() || fn_f5_all_enabled());
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_BM128", fn_f4_all_enabled());
     return v;
 }
 
@@ -686,23 +686,39 @@ void fn_exl3_batched_mxfp4_had_epilogue_gemm_bm128_kernel(
         return;
     }
 
-    const int global_ch = ch_start + n_idx;
-    int proj = 0;
+    const int global_ch   = ch_start + n_idx;
+    const __half*   svh   = desc.svh[0];
+    __half*         Y_out = desc.Y[0];
+    int             proj_N   = desc.N[0];
+    int             proj_ch0 = desc.chunk_off[0];
+    int             u_idx    = desc.proj_a_idx[0];
     if (desc.num_projs > 1) {
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
             if (p < desc.num_projs && global_ch >= desc.chunk_off[p] && global_ch < desc.chunk_off[p + 1]) {
-                proj = p;
+                svh      = desc.svh[p];
+                Y_out    = desc.Y[p];
+                proj_N   = desc.N[p];
+                proj_ch0 = desc.chunk_off[p];
+                u_idx    = desc.proj_a_idx[p];
             }
         }
     }
-    const int u_idx   = desc.proj_a_idx[proj];
-    const int local_n = (global_ch - desc.chunk_off[proj]) * 128;
-    const int64_t ldy = static_cast<int64_t>(desc.N[proj]);
-    const uint32_t* const X_q4 = xptrs.xq[u_idx];
-    const uint8_t*  const X_sc = xptrs.xsc[u_idx];
-    const __half*   const svh  = (desc.svh[proj] != nullptr) ? (desc.svh[proj] + local_n) : nullptr;
-    __half*         const Y_out = desc.Y[proj] + local_n;
+    const uint32_t* X_q4 = xptrs.xq[0];
+    const uint8_t*  X_sc = xptrs.xsc[0];
+    if (desc.num_projs > 1) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (u == u_idx) {
+                X_q4 = xptrs.xq[u];
+                X_sc = xptrs.xsc[u];
+            }
+        }
+    }
+    const int local_n = (global_ch - proj_ch0) * 128;
+    const int64_t ldy = static_cast<int64_t>(proj_N);
+    if (svh != nullptr) svh += local_n;
+    Y_out += local_n;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
