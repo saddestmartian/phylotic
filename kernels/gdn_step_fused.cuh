@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
