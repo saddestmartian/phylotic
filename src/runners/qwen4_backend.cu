@@ -872,6 +872,11 @@ DmtpStateSnapshotBox& DmtpStateSnapshotBox::operator=(DmtpStateSnapshotBox&& o) 
     }
     return *this;
 }
+bool DmtpStateSnapshotBox::has_pinned_pending_x(size_t bytes) const noexcept {
+    return ptr != nullptr && ptr->inplace_prefix_only &&
+           ptr->pinned_slab != nullptr && ptr->pinned_slab->ptr != nullptr &&
+           bytes > 0 && ptr->pin_bytes_pending_x == bytes;
+}
 
 struct FastBootLoaderBox::Impl {
 #if defined(_WIN32)
@@ -1205,6 +1210,8 @@ void EngineProxy::fill_sample_params_struct(SampleParamsDevice& dst, bool apply_
     raw->fill_sample_params_struct(*reinterpret_cast<kernels::SampleParamsDevice*>(&dst), apply_batch_pen);
 }
 void EngineProxy::wait_prefix_archive_done() { raw->wait_prefix_archive_done(); }
+void EngineProxy::wait_prefix_d2h_host() { raw->wait_prefix_d2h_host(); }
+void EngineProxy::wait_prefix_d2h_host_nothrow() noexcept { raw->wait_prefix_d2h_host_nothrow(); }
 void EngineProxy::note_prefill_stream_synced() noexcept { raw->note_prefill_stream_synced(); }
 bool EngineProxy::begin_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row, int tap_T, bool save_l2, bool defer_argmax_and_archive) {
     return raw->begin_prefix_checkpoint_z1(ids, logits_row, tap_T, save_l2, defer_argmax_and_archive);
@@ -1610,9 +1617,19 @@ void DmtpDrafterProxy::bind_target_vb1_embed(const EngineProxy& eng) noexcept {
 }
 void DmtpDrafterProxy::reset_state(cudaStream_t stream) { raw->reset_state(stream); }
 void DmtpDrafterProxy::observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream) { raw->observe_session_tokens(tokens, count, stream); }
+void DmtpDrafterProxy::observe_session_tokens_async_ckpt(const int32_t* tokens, int count, cudaStream_t fallback_st) { raw->observe_session_tokens_async_ckpt(tokens, count, fallback_st); }
+void DmtpDrafterProxy::fence_ckpt_mtp_on(cudaStream_t st) const { raw->fence_ckpt_mtp_on(st); }
+void DmtpDrafterProxy::fence_ckpt_full_on(cudaStream_t st) const { raw->fence_ckpt_full_on(st); }
+void DmtpDrafterProxy::fence_ckpt_for_draft_step(cudaStream_t st, bool writes_dmtp_swa) const { raw->fence_ckpt_for_draft_step(st, writes_dmtp_swa); }
+void DmtpDrafterProxy::sync_ckpt_host() const { raw->sync_ckpt_host(); }
+void DmtpDrafterProxy::sync_ckpt_host_nothrow() const noexcept { raw->sync_ckpt_host_nothrow(); }
 void DmtpDrafterProxy::save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot(*snap.ptr, stream); }
-void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream, bool sync) const { raw->save_snapshot_inplace_prefix(*snap.ptr, stream, sync); }
-void DmtpDrafterProxy::restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot_inplace_prefix(*snap.ptr, stream); }
+void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream, bool sync, const __nv_bfloat16* d_pending_x, size_t pending_x_bytes, bool use_async_ckpt_stream) const {
+    raw->save_snapshot_inplace_prefix(*snap.ptr, stream, sync, d_pending_x, pending_x_bytes, use_async_ckpt_stream);
+}
+void DmtpDrafterProxy::restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream, __nv_bfloat16* d_pending_x_out, size_t pending_x_bytes, bool use_async_ckpt_stream) {
+    raw->restore_snapshot_inplace_prefix(*snap.ptr, stream, d_pending_x_out, pending_x_bytes, use_async_ckpt_stream);
+}
 void DmtpDrafterProxy::restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot(*snap.ptr, stream); }
 void DmtpDrafterProxy::ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa, int32_t tap_T, bool precomputed_fc_hid) {
     raw->ingest_prefill_chunk(d_taps_5xTxH, d_x_pre_mixer_Tx4H, d_next_tokens, d_positions, T, pos0_host, stream, skip_swa, tap_T, precomputed_fc_hid);
@@ -1787,6 +1804,7 @@ int  dmtp_max_kv_env() noexcept { return dmtp::dmtp_max_kv_env(); }
 int  dmtp_prefill_tail_window() noexcept { return dmtp::dmtp_prefill_tail_window(); }
 bool mtp_fast_dispatch_y1_enabled() noexcept { return dmtp::mtp_fast_dispatch_y1_enabled(); }
 bool tail_draft_overlap_y2_enabled() noexcept { return dmtp::tail_draft_overlap_y2_enabled(); }
+bool z8_async_snap_enabled() noexcept { return dmtp::z8_async_snap_enabled(); }
 
 void launch_dmtp_copy_u32(const uint32_t* src, uint32_t* dst, int32_t n_words, cudaStream_t stream) {
     dmtp::launch_dmtp_copy_u32(src, dst, n_words, stream);

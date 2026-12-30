@@ -133,13 +133,55 @@ inline int optc_mxf4_prefill_j1_mode() noexcept {
     return mode;
 }
 
+// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default ON=1, kill-switch =0, CUDA-Graph safe):
+// 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming prequant &
+// shared-expert SwiGLU prequant (zero warp shuffles, zero integer division, 0-ULP identical vs baseline!).
+inline bool& optc_mxf4_z8_stream_prequant_state() noexcept {
+    static bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_Z8_TMA_CACHE");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
+        return true;
+    }();
+    return enabled;
+}
+inline bool optc_mxf4_z8_stream_prequant() noexcept { return optc_mxf4_z8_stream_prequant_state(); }
+inline void optc_set_mxf4_z8_stream_prequant(bool en) noexcept { optc_mxf4_z8_stream_prequant_state() = en; }
+
+__device__ __forceinline__ void ld_global_256_ef_mxf4(const void* ptr, uint4& out0, uint4& out1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    if ((reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u) {
+        uint64_t r0, r1, r2, r3;
+        asm volatile("ld.global.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                     : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3) : "l"(ptr));
+        out0.x = static_cast<uint32_t>(r0); out0.y = static_cast<uint32_t>(r0 >> 32);
+        out0.z = static_cast<uint32_t>(r1); out0.w = static_cast<uint32_t>(r1 >> 32);
+        out1.x = static_cast<uint32_t>(r2); out1.y = static_cast<uint32_t>(r2 >> 32);
+        out1.z = static_cast<uint32_t>(r3); out1.w = static_cast<uint32_t>(r3 >> 32);
+        return;
+    }
+#endif
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    out0 = __ldg(p);
+    out1 = __ldg(p + 1);
+}
+
+template <bool STREAM_LDG256 = false>
 __device__ __forceinline__ void quant_g16_bf16_to_mxf4_1t_dev(
     const __nv_bfloat16* __restrict__ x_ptr,
     uint2& out_q4,
     uint8_t& out_s1
 ) {
-    const uint4 raw0 = __ldg(reinterpret_cast<const uint4*>(x_ptr));
-    const uint4 raw1 = __ldg(reinterpret_cast<const uint4*>(x_ptr + 8));
+    uint4 raw0, raw1;
+    if constexpr (STREAM_LDG256) {
+        ld_global_256_ef_mxf4(x_ptr, raw0, raw1);
+    } else {
+        raw0 = __ldg(reinterpret_cast<const uint4*>(x_ptr));
+        raw1 = __ldg(reinterpret_cast<const uint4*>(x_ptr + 8));
+    }
     const auto* b0 = reinterpret_cast<const __nv_bfloat162*>(&raw0);
     const auto* b1 = reinterpret_cast<const __nv_bfloat162*>(&raw1);
 
@@ -176,9 +218,10 @@ __device__ __forceinline__ void quant_g16_bf16_to_mxf4_1t_dev(
     out_s1   = (ax > 0.0f) ? fp8.__x : static_cast<uint8_t>(0);
 }
 
-// Wave J1 Fast Vectorized 1-Term Quantizer:
-//   - 2 g16 groups (32 BF16 = 64B) per thread -> 128-bit uint4 X loads & uint4 X_q4 stores!
+// Wave J1 / Z8-P1 Fast Vectorized 1-Term Quantizer:
+//   - 2 g16 groups (32 BF16 = 64B) per thread -> LDG.256.EF (Z8-P1) or uint4 loads & uint4 X_q4 stores!
 //   - ZERO integer division, ZERO warp shuffles, 100% active coalesced stores, 0-bit diff vs baseline!
+template <bool STREAM_LDG256 = false>
 __global__ __launch_bounds__(256, 4)
 void quant_bf16_to_mxf4_1t_vec_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, K] BF16 (K % 16 == 0)
@@ -191,12 +234,12 @@ void quant_bf16_to_mxf4_1t_vec_kernel(
 
     uint2 qa;
     uint8_t sa;
-    quant_g16_bf16_to_mxf4_1t_dev(X + g0 * 16, qa, sa);
+    quant_g16_bf16_to_mxf4_1t_dev<STREAM_LDG256>(X + g0 * 16, qa, sa);
 
     if (g0 + 1 < total_g16) {
         uint2 qb;
         uint8_t sb;
-        quant_g16_bf16_to_mxf4_1t_dev(X + (g0 + 1) * 16, qb, sb);
+        quant_g16_bf16_to_mxf4_1t_dev<STREAM_LDG256>(X + (g0 + 1) * 16, qb, sb);
         *reinterpret_cast<uint4*>(X_q4 + g0 * 2) = make_uint4(qa.x, qa.y, qb.x, qb.y);
         *reinterpret_cast<uint16_t*>(X_s1 + g0)  = static_cast<uint16_t>(sa) | (static_cast<uint16_t>(sb) << 8);
     } else {
@@ -214,13 +257,21 @@ inline void launch_quant_bf16_to_mxf4_1t(
 ) {
     const size_t total_g16 = static_cast<size_t>(M) * static_cast<size_t>(K >> 4);
     if (total_g16 == 0) return;
+    if (optc_mxf4_z8_stream_prequant() &&
+        ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(X_q4) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(X_s1) & 1u) == 0u)) {
+        const unsigned grid = static_cast<unsigned>((total_g16 + 511) / 512);
+        quant_bf16_to_mxf4_1t_vec_kernel<true><<<grid, 256, 0, stream>>>(X, X_q4, X_s1, total_g16);
+        return;
+    }
     static const bool use_vec_quant = []() {
         const char* v = std::getenv("OPTC_MXF4_QUANT_VEC");
         return (v && v[0] == '1' && v[1] == '\0');
     }();
     if (use_vec_quant) {
         const unsigned grid = static_cast<unsigned>((total_g16 + 511) / 512);
-        quant_bf16_to_mxf4_1t_vec_kernel<<<grid, 256, 0, stream>>>(X, X_q4, X_s1, total_g16);
+        quant_bf16_to_mxf4_1t_vec_kernel<false><<<grid, 256, 0, stream>>>(X, X_q4, X_s1, total_g16);
         return;
     }
     quant_bf16_to_mxf4_1t_kernel<<<static_cast<unsigned>((total_g16 + 63) / 64), 256, 0, stream>>>(X, X_q4, X_s1, M, K);
@@ -295,6 +346,99 @@ void shared_swiglu_mxf4_1t_kernel(
     }
 }
 
+template <bool ROUND_BF16>
+__device__ __forceinline__ void shared_swiglu_g16_dev_z8(
+    const __nv_bfloat16* __restrict__ gate_ptr,
+    const __nv_bfloat16* __restrict__ up_ptr,
+    uint2& out_q4,
+    uint8_t& out_s1
+) {
+    uint4 g0_r, g1_r, u0_r, u1_r;
+    ld_global_256_ef_mxf4(gate_ptr, g0_r, g1_r);
+    ld_global_256_ef_mxf4(up_ptr,   u0_r, u1_r);
+    const auto* gb0 = reinterpret_cast<const __nv_bfloat162*>(&g0_r);
+    const auto* gb1 = reinterpret_cast<const __nv_bfloat162*>(&g1_r);
+    const auto* ub0 = reinterpret_cast<const __nv_bfloat162*>(&u0_r);
+    const auto* ub1 = reinterpret_cast<const __nv_bfloat162*>(&u1_r);
+
+    float y[16];
+    float ax = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 gf = __bfloat1622float2(gb0[p]);
+        const float2 uf = __bfloat1622float2(ub0[p]);
+        float y0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+        float y1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+        if constexpr (ROUND_BF16) {
+            const float2 r = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+            y0 = r.x; y1 = r.y;
+        }
+        y[p * 2]     = y0;
+        y[p * 2 + 1] = y1;
+        ax = fmaxf(ax, fmaxf(fabsf(y0), fabsf(y1)));
+    }
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 gf = __bfloat1622float2(gb1[p]);
+        const float2 uf = __bfloat1622float2(ub1[p]);
+        float y0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+        float y1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+        if constexpr (ROUND_BF16) {
+            const float2 r = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+            y0 = r.x; y1 = r.y;
+        }
+        y[8 + p * 2]     = y0;
+        y[8 + p * 2 + 1] = y1;
+        ax = fmaxf(ax, fmaxf(fabsf(y0), fabsf(y1)));
+    }
+
+    const float sc_raw = fminf(fmaxf(ax * (1.0f / 6.0f), 1.0f / 512.0f), 448.0f);
+    const __nv_fp8_e4m3 fp8(sc_raw);
+    const float inv_sc = (ax > 0.0f) ? (1.0f / static_cast<float>(fp8)) : 0.0f;
+
+    const uint32_t q0 = quant_e2m1x2_hw_nodeq(y[0] * inv_sc, y[1] * inv_sc);
+    const uint32_t q1 = quant_e2m1x2_hw_nodeq(y[2] * inv_sc, y[3] * inv_sc);
+    const uint32_t q2 = quant_e2m1x2_hw_nodeq(y[4] * inv_sc, y[5] * inv_sc);
+    const uint32_t q3 = quant_e2m1x2_hw_nodeq(y[6] * inv_sc, y[7] * inv_sc);
+    const uint32_t q4 = quant_e2m1x2_hw_nodeq(y[8] * inv_sc, y[9] * inv_sc);
+    const uint32_t q5 = quant_e2m1x2_hw_nodeq(y[10] * inv_sc, y[11] * inv_sc);
+    const uint32_t q6 = quant_e2m1x2_hw_nodeq(y[12] * inv_sc, y[13] * inv_sc);
+    const uint32_t q7 = quant_e2m1x2_hw_nodeq(y[14] * inv_sc, y[15] * inv_sc);
+
+    out_q4.x = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    out_q4.y = q4 | (q5 << 8) | (q6 << 16) | (q7 << 24);
+    out_s1   = (ax > 0.0f) ? fp8.__x : static_cast<uint8_t>(0);
+}
+
+// Wave Z8-P1 Streaming LDG.256.EF Shared-Expert SwiGLU -> 1-Term MXF4 (2x g16/thread, 0 shuffles, 0-bit exact!)
+template <bool ROUND_BF16 = true>
+__global__ __launch_bounds__(256, 4)
+void shared_swiglu_mxf4_1t_z8_kernel(
+    const __nv_bfloat16* __restrict__ gate_up_bf16, // [T, 2 * inter] BF16 (inter % 32 == 0)
+    uint32_t*            __restrict__ x_q4,         // [T, inter/8]
+    uint8_t*             __restrict__ x_s1,         // [T, inter/16]
+    int T, int inter, int n_g32_shift
+) {
+    const int n_g32 = inter >> 5;
+    const size_t total_g32 = static_cast<size_t>(T) * static_cast<size_t>(n_g32);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (idx >= total_g32) return;
+
+    const int t = (n_g32_shift >= 0) ? static_cast<int>(idx >> n_g32_shift) : static_cast<int>(idx / n_g32);
+    const int g2 = (n_g32_shift >= 0) ? static_cast<int>(idx & (n_g32 - 1)) : static_cast<int>(idx - static_cast<size_t>(t) * n_g32);
+    const size_t row_base = static_cast<size_t>(t) * static_cast<size_t>(2 * inter);
+    const int col = g2 * 32;
+
+    uint2 qa, qb;
+    uint8_t sa, sb;
+    shared_swiglu_g16_dev_z8<ROUND_BF16>(gate_up_bf16 + row_base + col,      gate_up_bf16 + row_base + inter + col,      qa, sa);
+    shared_swiglu_g16_dev_z8<ROUND_BF16>(gate_up_bf16 + row_base + col + 16, gate_up_bf16 + row_base + inter + col + 16, qb, sb);
+
+    const size_t g0 = idx * 2ULL;
+    *reinterpret_cast<uint4*>(x_q4 + g0 * 2ULL) = make_uint4(qa.x, qa.y, qb.x, qb.y);
+    *reinterpret_cast<uint16_t*>(x_s1 + g0)     = static_cast<uint16_t>(sa) | (static_cast<uint16_t>(sb) << 8);
+}
+
 template <bool ROUND_BF16 = true>
 inline void launch_shared_swiglu_mxf4_1t(
     const __nv_bfloat16* gate_up_bf16,
@@ -305,6 +449,23 @@ inline void launch_shared_swiglu_mxf4_1t(
 ) {
     const int total_g16 = T * (inter >> 4);
     if (total_g16 <= 0) return;
+    if (optc_mxf4_z8_stream_prequant() && ((inter & 31) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gate_up_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(x_q4) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(x_s1) & 1u) == 0u)) {
+        const int n_g32 = inter >> 5;
+        int shift = -1;
+        if (n_g32 > 0 && (n_g32 & (n_g32 - 1)) == 0) {
+            shift = 0;
+            int tmp = n_g32;
+            while (tmp > 1) { tmp >>= 1; ++shift; }
+        }
+        const size_t total_g32 = static_cast<size_t>(T) * static_cast<size_t>(n_g32);
+        const unsigned grid = static_cast<unsigned>((total_g32 + 255ULL) / 256ULL);
+        shared_swiglu_mxf4_1t_z8_kernel<ROUND_BF16><<<grid, 256, 0, stream>>>(
+            gate_up_bf16, x_q4, x_s1, T, inter, shift);
+        return;
+    }
     shared_swiglu_mxf4_1t_kernel<ROUND_BF16><<<(total_g16 + 63) / 64, 256, 0, stream>>>(
         gate_up_bf16, x_q4, x_s1, T, inter);
 }

@@ -2506,7 +2506,7 @@ public:
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) async_snap_z8=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
@@ -2516,6 +2516,7 @@ public:
                        (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
                        dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
                        dmtp_io.tail_overlap_captured ? 1 : 0, dmtp_tail_hook_max_T,
+                       dmtp::z8_async_snap_enabled() ? 1 : 0,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -2567,7 +2568,7 @@ public:
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) async_snap_z8=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
@@ -2577,6 +2578,7 @@ public:
                        (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
                        dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
                        dmtp_io.tail_overlap_captured ? 1 : 0, dmtp_tail_hook_max_T,
+                       dmtp::z8_async_snap_enabled() ? 1 : 0,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -2840,6 +2842,7 @@ public:
             engine->free_batch_spec_scratch();
         }
         if (drafter_dmtp) {
+            drafter_dmtp->sync_ckpt_host_nothrow();
             drafter_dmtp->free_batch_scratch();
         }
         batch_cow_gdn_cache_.clear();
@@ -2939,6 +2942,9 @@ public:
         if (!engine) return;
         if (engine->st_main) {
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
+        }
+        if (drafter_dmtp) {
+            drafter_dmtp->sync_ckpt_host();
         }
         engine->clear_prefix_cache();
         inplace_dmtp_prefix.valid = false;
@@ -3442,6 +3448,8 @@ public:
                 return 0;
             };
 
+            const bool z8_async_snap = dmtp::z8_async_snap_enabled();
+
             auto save_dmtp_prethink_state = [&](size_t pt_pos, int tap_T_arg) {
                 if (!will_use_dmtp || pt_pos == 0 || pt_pos >= safe_ids.size()) return;
                 std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + pt_pos);
@@ -3461,12 +3469,19 @@ public:
                 ep->dmtp_pos_base = dmtp_pos_base;
                 ep->dmtp_kv_len   = static_cast<int>(pt_pos) - dmtp_pos_base;
                 ep->mtp_kv_len    = ep->dmtp_kv_len - 1;
-                ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
-                OPTC_CK(cudaMemcpyAsync(
-                    ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
-                    ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
-                    cudaMemcpyDeviceToHost, engine->st_main));
-                drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
+                const size_t px_bytes = static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16);
+                if (z8_async_snap) {
+                    ep->pending_x_4H.clear();
+                    drafter_dmtp->save_snapshot_inplace_prefix(
+                        ep->snap, engine->st_main, /*sync=*/false,
+                        dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                } else {
+                    ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                    OPTC_CK(cudaMemcpyAsync(
+                        ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                        px_bytes, cudaMemcpyDeviceToHost, engine->st_main));
+                    drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
+                }
                 inplace_dmtp_prethink_prefix.entry         = std::move(ep);
                 inplace_dmtp_prethink_prefix.kv_generation = engine->inplace_prefix_generation();
                 inplace_dmtp_prethink_prefix.valid         = true;
@@ -3500,15 +3515,26 @@ public:
                     ep->dmtp_kv_len   = dmtp_kv_len;
                     ep->mtp_kv_len    = mtp_kv_len;
                     ep->dmtp_pos_base = dmtp_pos_base;
-                    ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
-                    OPTC_CK(cudaMemcpyAsync(
-                        ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
-                        ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToHost, engine->st_main));
+                    const size_t px_bytes = static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16);
                     if (L_cur > 4096) {
-                        // Wave Z5/Z6-1b: O(1) pinned async in-place prefix snapshot (zero host stall on TTFT!)
-                        drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
+                        // Wave Z5/Z6-1b + Z8-S1: O(1) pinned async in-place prefix snapshot on dedicated `st_ckpt_`!
+                        if (z8_async_snap) {
+                            ep->pending_x_4H.clear();
+                            drafter_dmtp->save_snapshot_inplace_prefix(
+                                ep->snap, engine->st_main, /*sync=*/false,
+                                dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                        } else {
+                            ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                            OPTC_CK(cudaMemcpyAsync(
+                                ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                                px_bytes, cudaMemcpyDeviceToHost, engine->st_main));
+                            drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
+                        }
                     } else {
+                        ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                        OPTC_CK(cudaMemcpyAsync(
+                            ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                            px_bytes, cudaMemcpyDeviceToHost, engine->st_main));
                         drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
                     }
                     inplace_dmtp_prefix.entry = std::move(ep);
@@ -3587,21 +3613,42 @@ public:
                     inplace_dmtp_prefix.entry->token_ids == safe_ids) {
                     if (engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/false, nullptr, /*sync=*/false) > 0) {
                         const auto& entry = *inplace_dmtp_prefix.entry;
-                        // Wave Z5 (VSM #6): O(1) in-place prefix restore (87.5 ms -> ~3-5 ms Warm 64K TTFT!)
-                        drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
-                        OPTC_CK(cudaMemcpyAsync(
-                            dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
-                            entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
-                            cudaMemcpyHostToDevice, engine->st_main));
+                        const size_t px_bytes = static_cast<size_t>(4 * engine->rt.shape.hidden_size) * sizeof(__nv_bfloat16);
+                        const bool use_z8_restore = z8_async_snap && entry.snap.has_pinned_pending_x(px_bytes);
+                        if (use_z8_restore) {
+                            // Wave Z8-S1: Stream 18.5 MiB DMTP H2D + pinned pending_x_4H onto `st_ckpt_` so
+                            // `sample_from_current_logits()` & TTFT never stall behind DMTP restore!
+                            drafter_dmtp->restore_snapshot_inplace_prefix(
+                                entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                        } else if (entry.snap.has_pinned_pending_x(px_bytes)) {
+                            // Snapshot was captured with pinned `pending_x_4H` (runtime toggle OFF): restore from pinned slab on `st_main`!
+                            drafter_dmtp->restore_snapshot_inplace_prefix(
+                                entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/false);
+                        } else {
+                            // Wave Z5 (VSM #6): O(1) in-place prefix restore (87.5 ms -> ~3-5 ms Warm 64K TTFT!)
+                            drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
+                            OPTC_CK(cudaMemcpyAsync(
+                                dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
+                                entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                                cudaMemcpyHostToDevice, engine->st_main));
+                        }
                         dmtp_kv_len   = entry.dmtp_kv_len;
                         mtp_kv_len    = entry.mtp_kv_len;
                         dmtp_pos_base = entry.dmtp_pos_base;
-                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        if (!use_z8_restore) {
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        } else if (!is_sampled_req && !(engine->last_out_was_mapped && engine->h_out_mapped != nullptr)) {
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        }
                         st.cache_n = st.prompt_tokens;
                         last_T = engine->last_tap_T;
                         last_pos_off = 0;
                         next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
-                        drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                        if (use_z8_restore) {
+                            drafter_dmtp->observe_session_tokens_async_ckpt(&next_tok, 1, engine->st_main);
+                        } else {
+                            drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                        }
                         prefill_handled = true;
                     }
                 }
@@ -3729,21 +3776,40 @@ public:
                                 : engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
                             if (restored_len == static_cast<int>(L_old)) {
                                 const auto& entry = *ext_src_entry;
-                                drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
-                                OPTC_CK(cudaMemcpyAsync(
-                                    dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
-                                    entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
-                                    cudaMemcpyHostToDevice, engine->st_main));
+                                const size_t px_bytes = static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16);
+                                const bool use_z8_ext_restore = z8_async_snap && entry.snap.has_pinned_pending_x(px_bytes);
+                                if (use_z8_ext_restore) {
+                                    // Wave Z8-S1: Stream 18.5 MiB DMTP H2D onto `st_ckpt_` in parallel with target
+                                    // multi-turn suffix prefill (`engine->prefill_tokens`) — 0 host stall!
+                                    drafter_dmtp->restore_snapshot_inplace_prefix(
+                                        entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                                } else if (entry.snap.has_pinned_pending_x(px_bytes)) {
+                                    drafter_dmtp->restore_snapshot_inplace_prefix(
+                                        entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/false);
+                                } else {
+                                    drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
+                                    OPTC_CK(cudaMemcpyAsync(
+                                        dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
+                                        entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                                        cudaMemcpyHostToDevice, engine->st_main));
+                                }
                                 dmtp_kv_len   = entry.dmtp_kv_len;
                                 mtp_kv_len    = entry.mtp_kv_len;
                                 dmtp_pos_base = entry.dmtp_pos_base;
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-
-                                if (dmtp_kv_len > 0 && mtp_kv_len == dmtp_kv_len - 1) {
-                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[L_old], mtp_kv_len, 1);
-                                    mtp_kv_len = dmtp_kv_len;
+                                if (!use_z8_ext_restore) {
+                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
                                 }
-                                drafter_dmtp->observe_session_tokens(safe_ids.data() + L_old, static_cast<int>(delta), engine->st_main);
+
+                                bool deferred_ext_mtp_pending = false;
+                                if (use_z8_ext_restore) {
+                                    deferred_ext_mtp_pending = (dmtp_kv_len > 0 && mtp_kv_len == dmtp_kv_len - 1);
+                                } else {
+                                    if (dmtp_kv_len > 0 && mtp_kv_len == dmtp_kv_len - 1) {
+                                        dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[L_old], mtp_kv_len, 1);
+                                        mtp_kv_len = dmtp_kv_len;
+                                    }
+                                    drafter_dmtp->observe_session_tokens(safe_ids.data() + L_old, static_cast<int>(delta), engine->st_main);
+                                }
                                 engine->tap_capture_all_prefill = true;
                                 engine->tap_capture_tail_n      = 0;
                                 const size_t chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
@@ -3766,6 +3832,14 @@ public:
                                         z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
                                             safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
                                             /*save_l2=*/(L_new <= 4096 || cfg_.prefix_ram_mb > 0), /*defer_argmax_and_archive=*/true);
+                                    }
+                                    if (use_z8_ext_restore && off == L_old) {
+                                        if (deferred_ext_mtp_pending) {
+                                            dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[L_old], mtp_kv_len, 1);
+                                            mtp_kv_len = dmtp_kv_len;
+                                            deferred_ext_mtp_pending = false;
+                                        }
+                                        drafter_dmtp->observe_session_tokens(safe_ids.data() + L_old, static_cast<int>(delta), engine->st_main);
                                     }
 
                                     const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L_new);
@@ -6020,6 +6094,11 @@ public:
                             sin.pos0       = rel_pos0_in;
                             sin.valid_taps = 0;
                         }
+                        // Wave Z8-S1: Fence any in-flight `st_ckpt_` save/restore before `draft_graph` / `draft_step`!
+                        // On Round 0 (`!has_deferred_taps`), fences ONLY Phase-1 MTP (`ev_ckpt_mtp_done_`),
+                        // letting Phase-2 16 MiB SWA D2H finish in parallel with Round-0 Draft + Verify!
+                        drafter_dmtp->fence_ckpt_for_draft_step(engine->st_main, has_deferred_taps);
+
                         // Wave Y3 (Goal 1a): Ensure precomputed buffers are populated on cold/non-spec/fallback boundaries
                         // so `draft_graph` (captured with `precomputed_tail_spec=true`) NEVER reads stale scratch!
                         if (tail_overlap_active) {
@@ -6511,6 +6590,7 @@ public:
                             cudaGraphExec_t while_exec = dmtp_spec_while.ensure_graph(
                                 *engine, *drafter_dmtp, dmtp_io, spec_while_T, is_sampled_req);
                             if (while_exec != nullptr) {
+                                drafter_dmtp->fence_ckpt_full_on(engine->st_main);
                                 engine->wait_pending_commit_on(engine->st_main);
                                 engine->sync_pending_prefill_ple_io();
                                 const int max_rds = std::min(qwen4_dmtp_spec_while_rounds(), kDmtpSpecWhileMaxRounds);
@@ -9845,6 +9925,10 @@ public:
             return res;
         }
 
+        if (drafter_dmtp) {
+            drafter_dmtp->sync_ckpt_host();
+        }
+        engine->wait_prefix_d2h_host();
         const int chunk_cap = (std::min)(512, (std::max)(1, engine->max_batch_cap));
         if (engine->dTapBuf == nullptr || engine->tap_buf_cap < chunk_cap) {
             engine->enable_drafter_taps(chunk_cap);
@@ -9855,13 +9939,16 @@ public:
         const bool changed_cfg  = (saved_layers != eff_layers);
         struct TapGuard {
             q4::EngineProxy* eng;
+            OptcDmtpDrafter* dmtp;
             std::array<int, 5> layers;
             bool all_pf;
             int tail_n;
             bool restore_cfg;
             ~TapGuard() {
+                if (dmtp) dmtp->sync_ckpt_host_nothrow();
                 if (eng) {
-                    cudaStreamSynchronize(eng->st_main);
+                    eng->wait_prefix_d2h_host_nothrow();
+                    (void)cudaStreamSynchronize(eng->st_main);
                     eng->reset_state();
                     eng->tap_capture_all_prefill = all_pf;
                     eng->tap_capture_tail_n = tail_n;
@@ -9870,7 +9957,7 @@ public:
                     }
                 }
             }
-        } guard{engine.get(), saved_layers, saved_all, saved_tail, changed_cfg};
+        } guard{engine.get(), drafter_dmtp.get(), saved_layers, saved_all, saved_tail, changed_cfg};
 
         if (changed_cfg) {
             engine->set_tap_config(eff_layers, /*attn_gr=*/true);

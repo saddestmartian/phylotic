@@ -202,6 +202,109 @@ struct TmaMapCacheEntry {
     CUtensorMap    map{};
 };
 
+// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default ON=1, kill-switch =0, CUDA-Graph safe):
+// Per-device thread-local 4-way 256-set (1,024-entry) LRU 3D & 2-way 128-set (256-entry) LRU 2D `CUtensorMap`
+// caches (eliminates open-addressing probe chains & Poisson 3+ conflict thrashing on 240+ 3D expert descriptors!).
+inline bool& optc_qwen4_z8_tma_cache_state() noexcept {
+    static bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_Z8_TMA_CACHE");
+        if (!v || !*v) return true;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
+        return true;
+    }();
+    return enabled;
+}
+inline bool optc_qwen4_z8_tma_cache() noexcept { return optc_qwen4_z8_tma_cache_state(); }
+inline void optc_set_qwen4_z8_tma_cache(bool en) noexcept { optc_qwen4_z8_tma_cache_state() = en; }
+
+struct TmaMapCacheSet2Way {
+    TmaMapCacheEntry ways[2]{};
+    uint8_t          lru = 0;
+};
+
+struct TmaMapCacheSet4Way {
+    TmaMapCacheEntry ways[4]{};
+    uint32_t         touch[4]{};
+    uint32_t         clock = 0;
+};
+
+inline bool get_cached_tma_3d_z8(
+    CUtensorMap& out_map,
+    int32_t device_id,
+    const void* ptr,
+    uint64_t dim0, uint64_t dim1, uint64_t dim2,
+    uint32_t box0, uint32_t box1,
+    CUtensorMapSwizzle swizzle
+) noexcept {
+    constexpr size_t kSets = 256; // 1,024 entries (4-way LRU, zero 3+ conflict thrash on 240+ banks)
+    thread_local std::array<TmaMapCacheSet4Way, kSets> sets{};
+    const TmaMapCacheKey key{ptr, dim0, dim1, dim2, box0, box1, static_cast<uint32_t>(swizzle), device_id};
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    uint64_t h = static_cast<uint64_t>(p >> 4) ^ (dim1 * 0x9E3779B97F4A7C15ULL) ^
+                 (dim0 * 0xBF58476D1CE4E5B9ULL) ^ (dim2 * 0x94D049BB133111EBULL) ^
+                 (static_cast<uint64_t>(box0) * 0x2545F4914F6CDD1DULL) ^
+                 (static_cast<uint64_t>(box1) << 1) ^ static_cast<uint64_t>(swizzle) ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(device_id)) * 0x517CC1B727220A95ULL);
+    h ^= (h >> 27);
+    auto& set = sets[h & (kSets - 1)];
+    for (int w = 0; w < 4; ++w) {
+        if (set.ways[w].valid && set.ways[w].key == key) {
+            set.touch[w] = ++set.clock;
+            out_map = set.ways[w].map;
+            return true;
+        }
+    }
+    if (!encode_tma_3d_u8(out_map, ptr, dim0, dim1, dim2, box0, box1, swizzle)) return false;
+    int vic = 0;
+    for (int w = 0; w < 4; ++w) {
+        if (!set.ways[w].valid) { vic = w; break; }
+        if (set.touch[w] < set.touch[vic]) vic = w;
+    }
+    set.ways[vic].key   = key;
+    set.ways[vic].map   = out_map;
+    set.ways[vic].valid = true;
+    set.touch[vic]      = ++set.clock;
+    return true;
+}
+
+inline bool get_cached_tma_2d_z8(
+    CUtensorMap& out_map,
+    int32_t device_id,
+    const void* ptr,
+    uint64_t dim0, uint64_t dim1,
+    uint32_t box0, uint32_t box1,
+    CUtensorMapSwizzle swizzle
+) noexcept {
+    constexpr size_t kSets = 128; // 256 entries (2-way LRU, compact TLS footprint)
+    thread_local std::array<TmaMapCacheSet2Way, kSets> sets{};
+    const TmaMapCacheKey key{ptr, dim0, dim1, 0ULL, box0, box1, static_cast<uint32_t>(swizzle), device_id};
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    uint64_t h = static_cast<uint64_t>(p >> 4) ^ (dim1 * 0x9E3779B97F4A7C15ULL) ^
+                 (dim0 * 0xBF58476D1CE4E5B9ULL) ^
+                 (static_cast<uint64_t>(box0) * 0x2545F4914F6CDD1DULL) ^
+                 (static_cast<uint64_t>(box1) << 1) ^ static_cast<uint64_t>(swizzle) ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(device_id)) * 0x94D049BB133111EBULL);
+    h ^= (h >> 27);
+    auto& set = sets[h & (kSets - 1)];
+    for (int w = 0; w < 2; ++w) {
+        if (set.ways[w].valid && set.ways[w].key == key) {
+            set.lru = static_cast<uint8_t>(w ^ 1);
+            out_map = set.ways[w].map;
+            return true;
+        }
+    }
+    if (!encode_tma_2d_u8(out_map, ptr, dim0, dim1, box0, box1, swizzle)) return false;
+    const int vic = set.ways[0].valid ? (set.ways[1].valid ? static_cast<int>(set.lru) : 1) : 0;
+    set.ways[vic].key   = key;
+    set.ways[vic].map   = out_map;
+    set.ways[vic].valid = true;
+    set.lru             = static_cast<uint8_t>(vic ^ 1);
+    return true;
+}
+
 inline bool get_cached_tma_3d(
     CUtensorMap& out_map,
     int32_t device_id,
@@ -210,6 +313,9 @@ inline bool get_cached_tma_3d(
     uint32_t box0, uint32_t box1,
     CUtensorMapSwizzle swizzle
 ) noexcept {
+    if (optc_qwen4_z8_tma_cache()) {
+        return get_cached_tma_3d_z8(out_map, device_id, ptr, dim0, dim1, dim2, box0, box1, swizzle);
+    }
     constexpr size_t kCap = 512; // 40L * 6 banks = 240 weight descriptors -> 100% cache hit after layer 0!
     thread_local std::array<TmaMapCacheEntry, kCap> cache{};
     const TmaMapCacheKey key{ptr, dim0, dim1, dim2, box0, box1, static_cast<uint32_t>(swizzle), device_id};
@@ -245,6 +351,9 @@ inline bool get_cached_tma_2d(
     uint32_t box0, uint32_t box1,
     CUtensorMapSwizzle swizzle
 ) noexcept {
+    if (optc_qwen4_z8_tma_cache()) {
+        return get_cached_tma_2d_z8(out_map, device_id, ptr, dim0, dim1, box0, box1, swizzle);
+    }
     constexpr size_t kCap = 128;
     thread_local std::array<TmaMapCacheEntry, kCap> cache{};
     const TmaMapCacheKey key{ptr, dim0, dim1, 0ULL, box0, box1, static_cast<uint32_t>(swizzle), device_id};

@@ -11388,10 +11388,15 @@ public:
             rt.use_w3c_router_prefill_v2 = (use_w3c_router_prefill_v2 && !canonical_prefix_invariant);
             rt.use_w3c_moe_prefill_bm128 = (use_w3c_moe_prefill_bm128 && !canonical_prefix_invariant);
 
-            // Reuse dead pool_layer (dTmp + dTmp2 + dQsaBuf >= 288 MiB @ 8K) as non-atomic OutSlots (0 B extra arena!)
+            // Reuse dead pool_layer (dTmp + dTmp2 + dQsaBuf >= 288 MiB @ 8K, 544 MiB @ 16K) as non-atomic OutSlots (0 B extra arena!)
             const bool will_run_bm128 = rt.prefill_moe_one_term && rt.use_w3c_moe_prefill_bm128 && (T >= 512)
                                      && ((H % 128) == 0) && ((s.moe_intermediate % 128) == 0);
-            const int  env_h_stripe   = kernels::optc_moe_det_h_stripe_for_T(T);
+            const size_t dtmp_avail_bytes = (dTmp != nullptr && dQsaBuf != nullptr &&
+                                             reinterpret_cast<uintptr_t>(dQsaBuf) >= reinterpret_cast<uintptr_t>(dTmp))
+                ? ((reinterpret_cast<uintptr_t>(dQsaBuf) - reinterpret_cast<uintptr_t>(dTmp))
+                   + d_qsa_buf_bf16_cap_ * sizeof(__nv_bfloat16))
+                : 0ULL;
+            const int  env_h_stripe   = kernels::optc_moe_det_h_stripe_for_T_budget(T, K, H, dtmp_avail_bytes);
             const bool will_stripe_dtmp = will_run_bm128 && (K >= 1 && K <= 8) && (T > 1024)
                                        && (env_h_stripe >= 128) && ((env_h_stripe & 127) == 0) && ((H % env_h_stripe) == 0)
                                        && (is_static_mlp ? (dY != nullptr) : (rt.scratch.moe_out_slots != nullptr));
@@ -11399,11 +11404,6 @@ public:
             const size_t need_dtmp_bytes  = will_stripe_dtmp
                 ? (static_cast<size_t>(T) * K * env_h_stripe * sizeof(__nv_bfloat16))
                 : need_slots_bytes;
-            const size_t dtmp_avail_bytes = (dTmp != nullptr && dQsaBuf != nullptr &&
-                                             reinterpret_cast<uintptr_t>(dQsaBuf) >= reinterpret_cast<uintptr_t>(dTmp))
-                ? ((reinterpret_cast<uintptr_t>(dQsaBuf) - reinterpret_cast<uintptr_t>(dTmp))
-                   + d_qsa_buf_bf16_cap_ * sizeof(__nv_bfloat16))
-                : 0ULL;
             const size_t out_slots_cap_bytes = rt.scratch.moe_out_slots_bytes;
             __nv_bfloat16* prefill_out_slots = nullptr;
             if (dtmp_avail_bytes >= need_dtmp_bytes) {
@@ -11522,7 +11522,8 @@ public:
                     prefill_out_slots, use_det_slots, stripe_reduce_dst, &did_stripe_reduce,
                     want_router_gsh ? lw.shared_expert_gate : nullptr,
                     want_router_gsh ? rt.scratch.logits : nullptr,
-                    want_router_gsh ? &did_router_gsh : nullptr);
+                    want_router_gsh ? &did_router_gsh : nullptr,
+                    env_h_stripe);
             }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (use_det_slots && !did_stripe_reduce) {

@@ -551,6 +551,7 @@ struct DmtpStateSnapshotBox {
     DmtpStateSnapshotBox& operator=(const DmtpStateSnapshotBox& o);
     DmtpStateSnapshotBox(DmtpStateSnapshotBox&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
     DmtpStateSnapshotBox& operator=(DmtpStateSnapshotBox&& o) noexcept;
+    bool has_pinned_pending_x(size_t bytes) const noexcept;
 };
 
 // Opaque RAII box for Win32 `fast_boot::OverlappedJaneBootLoader`
@@ -808,6 +809,8 @@ struct EngineProxy {
     void record_generated_tokens(const int32_t* toks, int n);
     void fill_sample_params_struct(SampleParamsDevice& dst, bool apply_batch_pen) const noexcept;
     void wait_prefix_archive_done();
+    void wait_prefix_d2h_host();
+    void wait_prefix_d2h_host_nothrow() noexcept;
     void note_prefill_stream_synced() noexcept;
     bool begin_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1, bool save_l2 = false, bool defer_argmax_and_archive = false);
     void finalize_prefix_checkpoint_z1(int logits_row = 0);
@@ -1065,9 +1068,15 @@ struct DmtpDrafterProxy {
     void bind_target_vb1_embed(const EngineProxy& eng) noexcept;
     void reset_state(cudaStream_t stream = nullptr);
     void observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream = nullptr);
+    void observe_session_tokens_async_ckpt(const int32_t* tokens, int count, cudaStream_t fallback_st);
+    void fence_ckpt_mtp_on(cudaStream_t st) const;
+    void fence_ckpt_full_on(cudaStream_t st) const;
+    void fence_ckpt_for_draft_step(cudaStream_t st, bool writes_dmtp_swa) const;
+    void sync_ckpt_host() const;
+    void sync_ckpt_host_nothrow() const noexcept;
     void save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
-    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, bool sync = true) const;
-    void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
+    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, bool sync = true, const __nv_bfloat16* d_pending_x = nullptr, size_t pending_x_bytes = 0, bool use_async_ckpt_stream = false) const;
+    void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, __nv_bfloat16* d_pending_x_out = nullptr, size_t pending_x_bytes = 0, bool use_async_ckpt_stream = false);
     void restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream = nullptr, bool skip_swa = false, int32_t tap_T = -1, bool precomputed_fc_hid = false);
     static int tail_spec_max_T() noexcept;
@@ -1179,6 +1188,7 @@ int  dmtp_max_kv_env() noexcept;
 int  dmtp_prefill_tail_window() noexcept;
 bool mtp_fast_dispatch_y1_enabled() noexcept;
 bool tail_draft_overlap_y2_enabled() noexcept;
+bool z8_async_snap_enabled() noexcept;
 
 void launch_dmtp_copy_u32(const uint32_t* src, uint32_t* dst, int32_t n_words, cudaStream_t stream);
 void launch_dmtp_publish_step_out(const int32_t* d_drafts, int32_t* d_drafts_mapped, int32_t n_drafts, const DmtpDraftDist* d_dists, DmtpDraftDist* d_dists_mapped, int32_t n_dists, const DmtpTreeExtras* d_tree, DmtpTreeExtras* d_tree_mapped, cudaStream_t stream);
