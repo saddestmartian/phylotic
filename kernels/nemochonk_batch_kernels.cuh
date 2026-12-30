@@ -81,7 +81,42 @@ struct NemoBatchStateSlabDesc {
     size_t       gdp_conv_bytes = 0;
     int32_t      n_gdp_layers   = 0;
     int32_t      max_slots      = kNemoBatchMaxSlots;
+    int32_t      s_fp16         = 0;
 };
+
+__device__ __forceinline__ float4 gdp_load_s4_f16(const __half* p) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(p);
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ void gdp_store_s4_f16(__half* p, float4 v) {
+    auto clamp_f16 = [](float x) -> float { return fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    uint2 out;
+    *reinterpret_cast<__half2*>(&out.x) = __floats2half2_rn(clamp_f16(v.x), clamp_f16(v.y));
+    *reinterpret_cast<__half2*>(&out.y) = __floats2half2_rn(clamp_f16(v.z), clamp_f16(v.w));
+    *reinterpret_cast<uint2*>(p) = out;
+}
+
+static __global__ __launch_bounds__(256, 4)
+void nemo_batch_convert_solo_gdp_s_to_fp16_kernel(
+    const uint8_t* __restrict__ solo_base,
+    size_t                      solo_s_stride_bytes,
+    uint8_t*       __restrict__ dst_base,
+    size_t                      dst_s_stride_bytes,
+    size_t                      n_vec4_per_layer,
+    int                         n_gdp_layers
+) {
+    const int g = static_cast<int>(blockIdx.y);
+    if (g >= n_gdp_layers) return;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + static_cast<size_t>(threadIdx.x);
+    if (idx >= n_vec4_per_layer) return;
+    const float* src = reinterpret_cast<const float*>(solo_base + static_cast<size_t>(g) * solo_s_stride_bytes);
+    __half*      dst = reinterpret_cast<__half*>(dst_base + static_cast<size_t>(g) * dst_s_stride_bytes);
+    const float4 v = *reinterpret_cast<const float4*>(src + idx * 4ULL);
+    gdp_store_s4_f16(dst + idx * 4ULL, v);
+}
 
 struct NemoBatchGdpCommitCacheDesc {
     float*         k_norm           = nullptr; // [n_layers][T_cap, H, 3, 128] FP32
@@ -656,6 +691,7 @@ __device__ __forceinline__ void gdp_step_one_token_256(
 // Kernel #3: Batched GDP P=3 Householder Decode + Gated SiLU + RMSNorm (`B <= 64`)
 //   Grid: dim3(H, B), Block: 256, Static SMEM: 3,088 B (~3.0 KiB), 0 B spills!
 // ============================================================================
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 2)
 void nemo_batch_gdp_decode_fused_kernel(
     const float* __restrict__ q_tilde,
@@ -707,18 +743,31 @@ void nemo_batch_gdp_decode_fused_kernel(
     const float ow0       = (warp == 0) ? __ldg(o_norm_w + static_cast<size_t>(h) * DV + lane)      : 0.0f;
     const float ow1       = (warp == 0) ? __ldg(o_norm_w + static_cast<size_t>(h) * DV + lane + 32) : 0.0f;
 
-    float* S_live = reinterpret_cast<float*>(
-        slot_base + slab.off_gdp_S + static_cast<size_t>(gdp_layer_idx) * slab.gdp_s_bytes);
+    uint8_t* S_raw = slot_base + slab.off_gdp_S + static_cast<size_t>(gdp_layer_idx) * slab.gdp_s_bytes;
     const size_t row_s_off = (static_cast<size_t>(h) * DV + v_row) * DK + k_grp * 4;
 
-    float4 s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
-    float4 s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
-    float4 s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
-    float4 s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
-    float4 s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
-    float4 s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
-    float4 s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
-    float4 s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    float4 s0, s1, s2, s3, s4, s5, s6, s7;
+    if constexpr (S_FP16) {
+        const __half* S_h = reinterpret_cast<const __half*>(S_raw);
+        s0 = gdp_load_s4_f16(S_h + row_s_off +   0);
+        s1 = gdp_load_s4_f16(S_h + row_s_off +  16);
+        s2 = gdp_load_s4_f16(S_h + row_s_off +  32);
+        s3 = gdp_load_s4_f16(S_h + row_s_off +  48);
+        s4 = gdp_load_s4_f16(S_h + row_s_off +  64);
+        s5 = gdp_load_s4_f16(S_h + row_s_off +  80);
+        s6 = gdp_load_s4_f16(S_h + row_s_off +  96);
+        s7 = gdp_load_s4_f16(S_h + row_s_off + 112);
+    } else {
+        const float* S_live = reinterpret_cast<const float*>(S_raw);
+        s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
+        s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
+        s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
+        s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
+        s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
+        s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
+        s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
+        s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    }
 
     __shared__ float sh_q[DK];
     __shared__ float sh_k[P][DK];
@@ -735,14 +784,27 @@ void nemo_batch_gdp_decode_fused_kernel(
         sh_q, sh_k, sh_v, sh_o, sh_beta, sh_decay,
         s0, s1, s2, s3, s4, s5, s6, s7);
 
-    *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
-    *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    if constexpr (S_FP16) {
+        __half* S_h = reinterpret_cast<__half*>(S_raw);
+        gdp_store_s4_f16(S_h + row_s_off +   0, s0);
+        gdp_store_s4_f16(S_h + row_s_off +  16, s1);
+        gdp_store_s4_f16(S_h + row_s_off +  32, s2);
+        gdp_store_s4_f16(S_h + row_s_off +  48, s3);
+        gdp_store_s4_f16(S_h + row_s_off +  64, s4);
+        gdp_store_s4_f16(S_h + row_s_off +  80, s5);
+        gdp_store_s4_f16(S_h + row_s_off +  96, s6);
+        gdp_store_s4_f16(S_h + row_s_off + 112, s7);
+    } else {
+        float* S_live = reinterpret_cast<float*>(S_raw);
+        *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
+        *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    }
 }
 
 // ============================================================================
@@ -750,6 +812,7 @@ void nemo_batch_gdp_decode_fused_kernel(
 //   Grid: dim3(H, n_seqs), Block: 256, Static SMEM: 3,088 B (~3.0 KiB), 0 B spills!
 //   Loads `S` ONCE from HBM, streams all `len` tokens in registers, stores `S` ONCE!
 // ============================================================================
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 2)
 void nemo_batch_gdp_varlen_kernel(
     const float* __restrict__ q_tilde,
@@ -821,18 +884,31 @@ void nemo_batch_gdp_varlen_kernel(
     const float ow0       = (warp == 0) ? __ldg(o_norm_w + static_cast<size_t>(h) * DV + lane)      : 0.0f;
     const float ow1       = (warp == 0) ? __ldg(o_norm_w + static_cast<size_t>(h) * DV + lane + 32) : 0.0f;
 
-    float* S_live = reinterpret_cast<float*>(
-        slot_base + slab.off_gdp_S + static_cast<size_t>(gdp_layer_idx) * slab.gdp_s_bytes);
+    uint8_t* S_raw = slot_base + slab.off_gdp_S + static_cast<size_t>(gdp_layer_idx) * slab.gdp_s_bytes;
     const size_t row_s_off = (static_cast<size_t>(h) * DV + v_row) * DK + k_grp * 4;
 
-    float4 s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
-    float4 s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
-    float4 s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
-    float4 s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
-    float4 s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
-    float4 s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
-    float4 s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
-    float4 s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    float4 s0, s1, s2, s3, s4, s5, s6, s7;
+    if constexpr (S_FP16) {
+        const __half* S_h = reinterpret_cast<const __half*>(S_raw);
+        s0 = gdp_load_s4_f16(S_h + row_s_off +   0);
+        s1 = gdp_load_s4_f16(S_h + row_s_off +  16);
+        s2 = gdp_load_s4_f16(S_h + row_s_off +  32);
+        s3 = gdp_load_s4_f16(S_h + row_s_off +  48);
+        s4 = gdp_load_s4_f16(S_h + row_s_off +  64);
+        s5 = gdp_load_s4_f16(S_h + row_s_off +  80);
+        s6 = gdp_load_s4_f16(S_h + row_s_off +  96);
+        s7 = gdp_load_s4_f16(S_h + row_s_off + 112);
+    } else {
+        const float* S_live = reinterpret_cast<const float*>(S_raw);
+        s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
+        s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
+        s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
+        s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
+        s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
+        s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
+        s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
+        s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    }
 
     __shared__ float sh_q[DK];
     __shared__ float sh_k[P][DK];
@@ -855,14 +931,27 @@ void nemo_batch_gdp_varlen_kernel(
     }
 
     if (spec_read_only == 0) {
-        *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
-        *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
-        *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+        if constexpr (S_FP16) {
+            __half* S_h = reinterpret_cast<__half*>(S_raw);
+            gdp_store_s4_f16(S_h + row_s_off +   0, s0);
+            gdp_store_s4_f16(S_h + row_s_off +  16, s1);
+            gdp_store_s4_f16(S_h + row_s_off +  32, s2);
+            gdp_store_s4_f16(S_h + row_s_off +  48, s3);
+            gdp_store_s4_f16(S_h + row_s_off +  64, s4);
+            gdp_store_s4_f16(S_h + row_s_off +  80, s5);
+            gdp_store_s4_f16(S_h + row_s_off +  96, s6);
+            gdp_store_s4_f16(S_h + row_s_off + 112, s7);
+        } else {
+            float* S_live = reinterpret_cast<float*>(S_raw);
+            *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
+            *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
+            *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+        }
     }
 }
 
@@ -3432,6 +3521,7 @@ void nemo_batch_copy_paged_kv_pages_kernel(
 //   Replays exact `d_seq_n_commit[seq]` cached post-conv rows onto `S_live` + shifts `conv_live`.
 //   Dummy/invalid slots (`slot < 0 || slot >= slab.max_slots || nc <= 0`) exit immediately.
 // ============================================================================
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 2)
 void nemo_batch_gdp_spec_commit_kernel(
     NemoBatchStateSlabDesc slab,
@@ -3468,18 +3558,31 @@ void nemo_batch_gdp_spec_commit_kernel(
     const int H     = cache.H;
 
     // 1) Replay exact `nc` cached rows onto `S_live[g]` (0 B SMEM, L1 broadcast of `k_norm`)
-    float* S_live = reinterpret_cast<float*>(
-        slot_base + slab.off_gdp_S + static_cast<size_t>(g) * slab.gdp_s_bytes);
+    uint8_t* S_raw = slot_base + slab.off_gdp_S + static_cast<size_t>(g) * slab.gdp_s_bytes;
     const size_t row_s_off = (static_cast<size_t>(h) * DV + v_row) * DK + k_grp * 4;
 
-    float4 s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
-    float4 s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
-    float4 s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
-    float4 s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
-    float4 s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
-    float4 s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
-    float4 s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
-    float4 s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    float4 s0, s1, s2, s3, s4, s5, s6, s7;
+    if constexpr (S_FP16) {
+        const __half* S_h = reinterpret_cast<const __half*>(S_raw);
+        s0 = gdp_load_s4_f16(S_h + row_s_off +   0);
+        s1 = gdp_load_s4_f16(S_h + row_s_off +  16);
+        s2 = gdp_load_s4_f16(S_h + row_s_off +  32);
+        s3 = gdp_load_s4_f16(S_h + row_s_off +  48);
+        s4 = gdp_load_s4_f16(S_h + row_s_off +  64);
+        s5 = gdp_load_s4_f16(S_h + row_s_off +  80);
+        s6 = gdp_load_s4_f16(S_h + row_s_off +  96);
+        s7 = gdp_load_s4_f16(S_h + row_s_off + 112);
+    } else {
+        const float* S_live = reinterpret_cast<const float*>(S_raw);
+        s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
+        s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
+        s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
+        s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
+        s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
+        s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
+        s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
+        s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+    }
 
     const float* k_layer  = cache.k_norm     + static_cast<size_t>(g) * cache.k_layer_elems;
     const float* v_layer  = cache.v_tilde    + static_cast<size_t>(g) * cache.v_layer_elems;
@@ -3552,14 +3655,27 @@ void nemo_batch_gdp_spec_commit_kernel(
         }
     }
 
-    *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
-    *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    if constexpr (S_FP16) {
+        __half* S_h = reinterpret_cast<__half*>(S_raw);
+        gdp_store_s4_f16(S_h + row_s_off +   0, s0);
+        gdp_store_s4_f16(S_h + row_s_off +  16, s1);
+        gdp_store_s4_f16(S_h + row_s_off +  32, s2);
+        gdp_store_s4_f16(S_h + row_s_off +  48, s3);
+        gdp_store_s4_f16(S_h + row_s_off +  64, s4);
+        gdp_store_s4_f16(S_h + row_s_off +  80, s5);
+        gdp_store_s4_f16(S_h + row_s_off +  96, s6);
+        gdp_store_s4_f16(S_h + row_s_off + 112, s7);
+    } else {
+        float* S_live = reinterpret_cast<float*>(S_raw);
+        *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
+        *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    }
 
     // 2) Shift `conv_live[g]` by exact `nc` rows across all `H * 256` threads per `(seq, g)`
     const int d_tot = cache.d_tot;

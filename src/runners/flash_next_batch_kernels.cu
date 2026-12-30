@@ -75,6 +75,7 @@ static_assert(offsetof(FlashNextBatchStateSlabDesc, idx_k_raw_layer_bytes) == of
 static_assert(offsetof(FlashNextBatchStateSlabDesc, n_gdn_layers)          == offsetof(kb::FlashNextBatchStateSlabDesc, n_gdn_layers));
 static_assert(offsetof(FlashNextBatchStateSlabDesc, n_qsa_layers)          == offsetof(kb::FlashNextBatchStateSlabDesc, n_qsa_layers));
 static_assert(offsetof(FlashNextBatchStateSlabDesc, max_slots)             == offsetof(kb::FlashNextBatchStateSlabDesc, max_slots));
+static_assert(offsetof(FlashNextBatchStateSlabDesc, s_fp16)                == offsetof(kb::FlashNextBatchStateSlabDesc, s_fp16));
 
 static_assert(std::is_standard_layout_v<kb::FlashNextBatchSampleParamsDevice>);
 static_assert(sizeof(FlashNextBatchSampleParamsDevice)  == sizeof(kb::FlashNextBatchSampleParamsDevice));
@@ -165,6 +166,7 @@ inline kb::FlashNextBatchStateSlabDesc to_kb(const FlashNextBatchStateSlabDesc& 
     out.n_gdn_layers          = s.n_gdn_layers;
     out.n_qsa_layers          = s.n_qsa_layers;
     out.max_slots             = s.max_slots;
+    out.s_fp16                = s.s_fp16;
     return out;
 }
 
@@ -357,6 +359,19 @@ void launch_fn_batch_gdn_spec_commit(
     kb::launch_fn_batch_gdn_spec_commit(
         to_kb(slab), d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec, d_gdn_raw_spec,
         d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv, stream);
+}
+
+void launch_fn_batch_convert_solo_gdn_s_to_fp16(
+    const uint8_t* solo_base,
+    size_t         solo_s_layer_bytes,
+    uint8_t*       dst_base,
+    size_t         dst_s_layer_bytes,
+    int            Hv,
+    int            n_gdn_layers,
+    cudaStream_t   stream
+) {
+    kb::launch_fn_batch_convert_solo_gdn_s_to_fp16(
+        solo_base, solo_s_layer_bytes, dst_base, dst_s_layer_bytes, Hv, n_gdn_layers, stream);
 }
 
 // ============================================================================

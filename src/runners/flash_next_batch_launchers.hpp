@@ -123,6 +123,7 @@ struct FlashNextBatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;       // 36 on 125B, 3 on mini
     int32_t      n_qsa_layers          = 0;       // 12 on 125B, 1 on mini
     int32_t      max_slots             = kFnBatchMaxSlots;
+    int32_t      s_fp16                = 0;       // 0 = FP32 S (default), 1 = FP16 __half2 S (OPTC_FLASH_NEXT_BATCH_STATE_FP16)
 };
 static_assert(std::is_standard_layout_v<FlashNextBatchStateSlabDesc>);
 
@@ -357,6 +358,15 @@ extern void launch_fn_batch_gdn_spec_commit(
     const int32_t*                     d_seq_n_commit,  // [n_seqs]
     int n_seqs, int spec_cap, int n_gdn_layers, int Hk, int Hv,
     cudaStream_t stream = nullptr);
+
+extern void launch_fn_batch_convert_solo_gdn_s_to_fp16(
+    const uint8_t* solo_base,
+    size_t         solo_s_layer_bytes,
+    uint8_t*       dst_base,
+    size_t         dst_s_layer_bytes,
+    int            Hv,
+    int            n_gdn_layers,
+    cudaStream_t   stream = nullptr);
 
 // ============================================================================
 // Group C — Batched QSA K4V4 Paged Scatter, Indexer & Attention (Kernels 7..15)
