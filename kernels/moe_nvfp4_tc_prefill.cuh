@@ -4899,54 +4899,63 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
         M_q4_hi, M_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 }
 
+inline int optc_moe_det_h_stripe_explicit() noexcept {
+    static const int env_explicit = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
+        if (!v || !*v) return -1;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || parsed < 0 || parsed > 65536) return -1;
+        return static_cast<int>(parsed);
+    }();
+    return env_explicit;
+}
+
 // Wave Z8-P3 (`OPTC_QWEN4_Z8_MOE_STRIPE_WIDE`, default ON @ 36 MiB L2-resident cap, kill-switch =0):
 // Widens H-striped MoE `tc_down` + `reduce_stripe` strictly within dead `pool_layer` (`max_buf_bytes`)
 // and RTX 5090's L2 cache boundary (36 MiB keeps T=16384 at H_stripe=128 = 32 MiB L2-hot with ZERO 64K
 // regression while widening T<=8K / adaptive-K to 256/512/1024/2048 -> +10.3% 1K, +3.1% 8K, +1.1% 16K, 0-ULP!).
 // Modes (ignored if explicit `OPTC_MOE_DET_H_STRIPE` is set):
-//   0 / f / F / n / N : OFF (baseline: 128 for T>8192, 256 for T<=8192)
-//   unset / 1 / t / y : default ON at 36 MiB L2-resident budget
-//   N (> 1)           : explicit N MiB OutSlots budget (clamped to `max_buf_bytes`)
+//   0 / f / n / off   : OFF (baseline: 128 for T>8192, 256 for T<=8192)
+//   unset / 1 / t / y / on : default ON at 36 MiB L2-resident budget
+//   N (1..1024)       : explicit N MiB OutSlots budget (clamped to `1..1024` MiB and `max_buf_bytes`)
 inline int optc_qwen4_z8_moe_stripe_wide_mode() noexcept {
     static const int mode = []() -> int {
         const char* v = std::getenv("OPTC_QWEN4_Z8_MOE_STRIPE_WIDE");
         if (!v || !*v) return 36;
-        if ((v[0] == '0' && v[1] == '\0') ||
-            v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
-        if ((v[0] == '1' && v[1] == '\0') ||
-            v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 36;
-        const int parsed = std::atoi(v);
-        return (parsed > 0) ? parsed : 0;
+        if (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return 0;
+        if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 36;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return 36;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0') return 36;
+        if (parsed <= 0) return 0;
+        if (parsed == 1) return 36;
+        return (parsed > 1024) ? 1024 : static_cast<int>(parsed);
     }();
     return mode;
 }
 
 inline int optc_moe_det_h_stripe_for_T(int T) noexcept {
-    static const int env_h_stripe = []() -> int {
-        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
-        if (!v || !*v) return -1;
-        return std::atoi(v);
-    }();
+    const int env_h_stripe = optc_moe_det_h_stripe_explicit();
     if (env_h_stripe >= 0) return env_h_stripe;
     return (T > 8192) ? 128 : 256;
 }
 
 inline int optc_moe_det_h_stripe_for_T_budget(
-    int T, int K, int H, size_t max_buf_bytes
+    int T, int K, int H, size_t max_buf_bytes, int mode_override = -1
 ) noexcept {
-    static const int env_explicit = []() -> int {
-        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
-        if (!v || !*v) return -1;
-        return std::atoi(v);
-    }();
-    if (env_explicit >= 0) return env_explicit;
+    const int env_explicit = optc_moe_det_h_stripe_explicit();
+    if (env_explicit >= 0 && mode_override < 0) return env_explicit;
     const int base_stripe = (T > 8192) ? 128 : 256;
-    const int mode = optc_qwen4_z8_moe_stripe_wide_mode();
-    if (mode <= 0 || T <= 0 || K <= 0 || H < 128 || (H & 127) != 0) {
+    const int mode = (mode_override >= 0) ? mode_override : optc_qwen4_z8_moe_stripe_wide_mode();
+    if (mode <= 0 || max_buf_bytes == 0 || T <= 0 || K <= 0 || H < 128 || (H & 127) != 0) {
         return base_stripe;
     }
-    const size_t budget_bytes = static_cast<size_t>(mode) << 20;
-    const size_t cap_bytes = (max_buf_bytes > 0 && max_buf_bytes < budget_bytes) ? max_buf_bytes : budget_bytes;
+    const int clamped_mb = (mode > 1024) ? 1024 : mode;
+    const size_t budget_bytes = static_cast<size_t>(clamped_mb) << 20;
+    const size_t cap_bytes = (max_buf_bytes < budget_bytes) ? max_buf_bytes : budget_bytes;
     const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
     if (row_bytes == 0) return base_stripe;
     const size_t max_cols = cap_bytes / row_bytes;

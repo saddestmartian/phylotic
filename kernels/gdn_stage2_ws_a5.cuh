@@ -835,16 +835,21 @@ constexpr size_t stage2_ws_a5_smem_bytes() noexcept {
 }
 
 // Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default ON=1, kill-switch =0, CUDA-Graph safe):
-// Coalesced 128-bit `uint4` `Y_raw_bf16` epilogue via dead `sh_Q` in Stage 2 WS A5 (0 extra SMEM, 0 extra barriers, 0-ULP!).
-static inline bool optc_qwen4_z8_gdn_prefill_fast_a5() noexcept {
-    static const bool enabled = []() -> bool {
+// Standardized with `optc_qwen4_z8_gdn_prefill_fast()` (`0/f/n/off` -> false, `1/t/y/on` -> true).
+static inline bool& optc_qwen4_z8_gdn_prefill_fast_a5_state() noexcept {
+    static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_QWEN4_Z8_GDN_PREFILL_FAST");
         if (!v || !*v) return true;
-        return !(v[0] == '0' && v[1] == '\0') &&
-               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
+        return true;
     }();
     return enabled;
 }
+static inline bool optc_qwen4_z8_gdn_prefill_fast_a5() noexcept { return optc_qwen4_z8_gdn_prefill_fast_a5_state(); }
+static inline void optc_set_qwen4_z8_gdn_prefill_fast_a5(bool en) noexcept { optc_qwen4_z8_gdn_prefill_fast_a5_state() = en; }
 
 template <bool COALESCED_Y_EPILOGUE = false>
 static __global__ __launch_bounds__(384, 1)
@@ -1132,7 +1137,6 @@ void gdn_ck64_stage2_ws_a5_kernel(
             }
 
             const float eg0 = sh_expG[i0], eg1 = sh_expG[i1];
-            const bool v0_ok = (i0 < len), v1_ok = (i1 < len);
             if constexpr (COALESCED_Y_EPILOGUE) {
                 // `sh_Q` (16 KiB) is 100% dead between `bar 2` and `bar 5`: stage 16x32 BF16 per warp
                 // with 40-BF16 (80B) row stride (16B-aligned, conflict-free) -> coalesced 64B-line `uint4` stores!
@@ -1162,6 +1166,7 @@ void gdn_ck64_stage2_ws_a5_kernel(
                     }
                 }
             } else {
+                const bool v0_ok = (i0 < len), v1_ok = (i1 < len);
                 __nv_bfloat16* row_ptr0 = Y_raw_bf16 + (static_cast<size_t>(t0 + i0) * Hv + hv) * D + v0;
                 __nv_bfloat16* row_ptr1 = Y_raw_bf16 + (static_cast<size_t>(t0 + i1) * Hv + hv) * D + v0;
                 #pragma unroll
@@ -1239,13 +1244,14 @@ static inline void launch_stage2_y3(
     gdn_ck64_stage2_scan_y3_a5_kernel<<<dim3(Hv, 4), 256, 53888, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
 }
 
-static inline void launch_stage2_ws_a5(
+static inline cudaError_t launch_stage2_ws_a5(
     float* S, const __nv_bfloat16* Q, const __nv_bfloat16* K,
     const GdnCk64V2WsPod& ws, __nv_bfloat16* Y_raw_bf16,
-    int T, int Hk, int Hv, int nc, cudaStream_t stream
+    int T, int Hk, int Hv, int nc, cudaStream_t stream,
+    int coalesced_y_override = -1
 ) {
     static_assert(stage2_ws_a5_smem_bytes() == 54912, "stage2_ws_a5_smem_bytes mismatch");
-    if (T <= 0 || Hk <= 0 || Hv <= 0 || (Hv % Hk) != 0 || nc <= 0) return;
+    if (T <= 0 || Hk <= 0 || Hv <= 0 || (Hv % Hk) != 0 || nc <= 0) return cudaSuccess;
     static std::atomic<uint64_t> s_attr_mask{0ULL};
     int dev = 0;
     const bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
@@ -1255,23 +1261,28 @@ static inline void launch_stage2_ws_a5(
             gdn_ck64_stage2_ws_a5_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 54912);
         const cudaError_t e2 = cudaFuncSetAttribute(
             gdn_ck64_stage2_ws_a5_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 54912);
-        if (e1 == cudaSuccess && e2 == cudaSuccess) {
-            if (s1s2_carveout_env()) {
-                (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<false>,
-                                           cudaFuncAttributePreferredSharedMemoryCarveout,
-                                           cudaSharedmemCarveoutMaxShared);
-                (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<true>,
-                                           cudaFuncAttributePreferredSharedMemoryCarveout,
-                                           cudaSharedmemCarveoutMaxShared);
-            }
-            if (dev_ok) s_attr_mask.fetch_or(bit, std::memory_order_release);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            return (e1 != cudaSuccess) ? e1 : e2;
         }
+        if (s1s2_carveout_env()) {
+            (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<false>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<true>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+        }
+        if (dev_ok) s_attr_mask.fetch_or(bit, std::memory_order_release);
     }
-    if (optc_qwen4_z8_gdn_prefill_fast_a5()) {
+    const bool use_coalesced = (coalesced_y_override >= 0)
+        ? (coalesced_y_override != 0)
+        : optc_qwen4_z8_gdn_prefill_fast_a5();
+    if (use_coalesced) {
         gdn_ck64_stage2_ws_a5_kernel<true><<<dim3(Hv, 4), 384, 54912, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
     } else {
         gdn_ck64_stage2_ws_a5_kernel<false><<<dim3(Hv, 4), 384, 54912, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
     }
+    return cudaGetLastError();
 }
 
 } // namespace optc::kernels::gdn_a5
