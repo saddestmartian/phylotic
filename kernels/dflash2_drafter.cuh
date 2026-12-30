@@ -8822,7 +8822,9 @@ void dflash2_candidate_selector_tree_kernel(
             out_plan->parent_idx[i]    = -1;
             out_plan->depth[i]         = 0;
             out_plan->abs_pos[i]       = apos;
-            out_plan->kv_slot[i]       = apos;
+            // When DEDC prunes (`sz < B_eff`), give padded slots `[sz..B_eff-1]` distinct `apos + i`
+            // so callers that scatter all `B_eff` rows (e.g. Muse Global NoPE prep) never overwrite root 0!
+            out_plan->kv_slot[i]       = (DEDC_EN && i < B_eff) ? (apos + i) : apos;
             out_plan->ancestor_mask[i] = 0u;
             out_plan->conv_tap[i][0]   = -1;
             out_plan->conv_tap[i][1]   = -2;
