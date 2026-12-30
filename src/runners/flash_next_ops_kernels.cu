@@ -1163,6 +1163,7 @@ void fn_swiglu_half_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_moe_csr_reduce_kernel(
     const __half*  __restrict__ Y_down,
@@ -1175,12 +1176,14 @@ void fn_moe_csr_reduce_kernel(
     const int d2 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 2;
     if (d2 >= H) return;
     int eff_T = T;
-    if (d_active_T != nullptr) {
-        int32_t raw_t = T;
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-        eff_T = raw_t;
-        if (eff_T < 1) eff_T = 1;
-        if (eff_T > T) eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
     }
 
     for (int t = static_cast<int>(blockIdx.y); t < eff_T; t += static_cast<int>(gridDim.y)) {
@@ -1200,6 +1203,7 @@ void fn_moe_csr_reduce_kernel(
 }
 
 // Wave F4: 128-bit `uint4` (8 halves/thread) + SMEM-cached `slot[k]/w[k]` MoE CSR Reduce (0-bit exact!)
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_moe_csr_reduce_vec8_kernel(
     const __half*  __restrict__ Y_down,
@@ -1212,12 +1216,14 @@ void fn_moe_csr_reduce_vec8_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int d8  = (static_cast<int>(blockIdx.x) * 256 + tid) * 8;
     int eff_T = T;
-    if (d_active_T != nullptr) {
-        int32_t raw_t = T;
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-        eff_T = raw_t;
-        if (eff_T < 1) eff_T = 1;
-        if (eff_T > T) eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
     }
 
     __shared__ int32_t sh_slot[16];
@@ -1808,6 +1814,7 @@ static __device__ __forceinline__ void fn_st_release_sys_u32(volatile uint32_t* 
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(raw), "r"(val) : "memory");
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(32)
 void fn_ple_req_publish_kernel(
     const int32_t*      __restrict__ d_toks,
@@ -1819,13 +1826,15 @@ void fn_ple_req_publish_kernel(
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     int eff_T = T;
-    if (d_active_T != nullptr) {
-        int32_t raw_t = T;
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-        eff_T = raw_t;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
     }
-    if (eff_T < 1) eff_T = 1;
-    if (eff_T > T) eff_T = T;
     for (int i = tid; i < eff_T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
         d_ple_io->tok_ids[i] = d_toks[i];
         if (i < kPleTreeMaxT) {
@@ -1845,6 +1854,7 @@ void fn_ple_req_publish_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_ple_wait_copy_kernel(
     const PleHistDevice*      __restrict__ d_ple_hist,
@@ -1867,13 +1877,15 @@ void fn_ple_wait_copy_kernel(
     }
     __syncthreads();
     int eff_T = T;
-    if (d_active_T != nullptr) {
-        int32_t raw_t = T;
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-        eff_T = raw_t;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
     }
-    if (eff_T < 1) eff_T = 1;
-    if (eff_T > T) eff_T = T;
     const int n_u16 = eff_T * 16 * 31;
     const uint16_t* src = const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16));
     for (int i = tid; i < n_u16; i += 256) {
@@ -1887,6 +1899,7 @@ void fn_ple_wait_copy_kernel(
 //   - Polls isolated `ack_seq` cache line with `ld.acquire.sys.global.u32` + 128 ns `__nanosleep` backoff.
 //   - Copies `T * 992 B = T * 62` exact `uint4`s via `ld.relaxed.sys.global.v4.u32` (`LDG.E.128.STRONG.SYS`),
 //     architecturally bypassing L1/L2 so multi-lane host NVMe writes to mapped PCIe memory are 100% coherent!
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_ple_wait_copy_fast_kernel(
     const PleHistDevice*      d_ple_hist,
@@ -1913,13 +1926,15 @@ void fn_ple_wait_copy_fast_kernel(
     }
     __syncthreads();
     int eff_T = T;
-    if (d_active_T != nullptr) {
-        int32_t raw_t = T;
-        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
-        eff_T = raw_t;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
     }
-    if (eff_T < 1) eff_T = 1;
-    if (eff_T > T) eff_T = T;
     // 16 heads * 31 uint16 = 496 uint16 = 992 bytes = 62 exact uint4 per token!
     const int n_u4 = eff_T * 62;
     const uint4* src4 = reinterpret_cast<const uint4*>(
@@ -2486,7 +2501,7 @@ void ple_req_publish(
     const int32_t* d_toks, const int32_t* d_parent_idx,
     PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T, cudaStream_t stream
 ) {
-    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
+    fn_ple_req_publish_kernel<false><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
 }
 
 void ple_req_publish_active(
@@ -2494,7 +2509,11 @@ void ple_req_publish_active(
     PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T,
     const int32_t* d_active_T, cudaStream_t stream
 ) {
-    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, d_active_T);
+    if (d_active_T != nullptr) {
+        fn_ple_req_publish_kernel<true><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, d_active_T);
+    } else {
+        fn_ple_req_publish_kernel<false><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
+    }
 }
 
 void ple_wait_copy(
@@ -2503,10 +2522,10 @@ void ple_wait_copy(
     bool fast_mode
 ) {
     if (fast_mode) {
-        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
+        fn_ple_wait_copy_fast_kernel<false><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
         return;
     }
-    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
+    fn_ple_wait_copy_kernel<false><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
 }
 
 void ple_wait_copy_active(
@@ -2514,11 +2533,15 @@ void ple_wait_copy_active(
     uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq,
     const int32_t* d_active_T, cudaStream_t stream, bool fast_mode
 ) {
-    if (fast_mode) {
-        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+    if (d_active_T != nullptr) {
+        if (fast_mode) {
+            fn_ple_wait_copy_fast_kernel<true><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+            return;
+        }
+        fn_ple_wait_copy_kernel<true><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
         return;
     }
-    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+    ple_wait_copy(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, stream, fast_mode);
 }
 
 // ============================================================================
@@ -3467,11 +3490,11 @@ void moe_csr_reduce(
     if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
         ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
-        fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+        fn_moe_csr_reduce_vec8_kernel<false><<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
             Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
         return;
     }
-    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
+    fn_moe_csr_reduce_kernel<false><<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
         Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
 }
 
@@ -3479,16 +3502,20 @@ void moe_csr_reduce_active(
     const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
     __half* Y_moe, int T, int H, int K, const int32_t* d_active_T, cudaStream_t stream
 ) {
+    if (d_active_T == nullptr) {
+        moe_csr_reduce(Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, stream);
+        return;
+    }
     if (T <= 0 || H <= 0 || K <= 0) return;
     const int grid_y = (T < 65535) ? T : 65535;
     if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
         ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
-        fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+        fn_moe_csr_reduce_vec8_kernel<true><<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
             Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
         return;
     }
-    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
+    fn_moe_csr_reduce_kernel<true><<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
         Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
 }
 

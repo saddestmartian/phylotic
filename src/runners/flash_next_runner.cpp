@@ -374,7 +374,9 @@ static inline bool fn_boot_overlap_enabled() noexcept {
 }
 
 static inline bool fn_boot_prewarm_spec_enabled() noexcept {
-    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_PREWARM_SPEC", true);
+    // Wave F5-B1 Step 5b: Default OFF so SPEC_WHILE graphs capture cleanly AFTER streaming H2D finishes
+    // (preserves ~-500 ms boot win from overlapping reset_live_state + pinned pool + vckpt + 14 SAM graphs with 0.0% decode delta).
+    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_PREWARM_SPEC", false);
     return enabled;
 }
 
