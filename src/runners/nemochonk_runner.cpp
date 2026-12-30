@@ -524,6 +524,13 @@ inline bool optc_nemo_n8_phase_scratch_union() noexcept {
     return enabled;
 }
 
+// Wave N8-D4: Propagate coherent `d_active_T` (`d_tree_plan_->size`) into dense EXL3 decode + LM-head (`T in [2..16]`)
+// to skip dead `t >= eff_T` rows in cooperative `had_128`, `A` loads, Cluster/FSK reductions & logit writes! Default OFF (`0`).
+inline bool optc_nemo_n8_exl3_active_t() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_EXL3_ACTIVE_T", false);
+    return enabled;
+}
+
 inline size_t optc_nemo_moe_ws_bytes(int H) noexcept {
     static const int mb_ovr = []() -> int {
         const char* v = std::getenv("OPTC_NANO_MOE_WS_MB");
@@ -4248,7 +4255,8 @@ private:
         void* ws, size_t ws_bytes, cudaStream_t stream,
         nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
-        bool force_decode_t64 = false
+        bool force_decode_t64 = false,
+        const int32_t* d_active_T = nullptr
     ) {
         if (W.is_mxfp4()) {
             OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f16(
@@ -4266,11 +4274,12 @@ private:
         const bool narrow_bm64 = !force_decode_t64 && (T > 64) && (W.N <= 1536) && optc_nemo_n7_exl3_narrow_bm64();
         cudaError_t err = nemo_launch::exl3_mul1_gemm_f16_f16(
             X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
-            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64);
+            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64, d_active_T);
         OPTC_CK(err);
     }
 
-    void run_lm_head_f16_f32(const __half* X, float* Y, int T, cudaStream_t stream) {
+    void run_lm_head_f16_f32(const __half* X, float* Y, int T, cudaStream_t stream,
+                             const int32_t* d_active_T = nullptr) {
         if (lm_head_.is_mxfp4()) {
             OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f32(
                 X, lm_head_.mxfp4_q4, lm_head_.mxfp4_scales, Y, T, H_, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
@@ -4280,7 +4289,7 @@ private:
         } else {
             OPTC_CK(nemo_launch::exl3_mul1_gemm_decode_f16_f32(
                 X, lm_head_.trellis, lm_head_.suh, lm_head_.svh, Y, T, H_, V_,
-                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, d_active_T));
         }
     }
 
@@ -4302,9 +4311,10 @@ private:
         const __half* X, const Exl3LinearW& W, __half* Y, int T, cudaStream_t stream,
         nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
-        bool force_decode_t64 = false
+        bool force_decode_t64 = false,
+        const int32_t* d_active_T = nullptr
     ) {
-        run_exl3_linear_ws(X, W, Y, T, d_exl3_ws_, exl3_ws_bytes_, stream, epilogue, epilogue_param, force_decode_t64);
+        run_exl3_linear_ws(X, W, Y, T, d_exl3_ws_, exl3_ws_bytes_, stream, epilogue, epilogue_param, force_decode_t64, d_active_T);
     }
 
     enum class DsaIfKind : uint8_t {
@@ -4368,8 +4378,10 @@ private:
             }
             OPTC_CK(cudaEventRecord(ev_rtr_join_, st_rtr_));
 
+            const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
             run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
-                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                               Exl3Epilogue::NONE, 16.0f, false, exl3_at);
             OPTC_CK(cudaStreamWaitEvent(moe_stream, ev_rtr_join_, 0));
         } else {
             if (use_n7_router_pf) {
@@ -4394,8 +4406,10 @@ private:
             }
 
             if (!skip_latent_down) {
+                const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
                 run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
-                                   d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                                   d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                                   Exl3Epilogue::NONE, 16.0f, false, exl3_at);
             }
         }
 
@@ -4555,8 +4569,10 @@ private:
             T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
             optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
 
+        const int32_t* exl3_at_up = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
         run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
-                           d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                           d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                           Exl3Epilogue::NONE, 16.0f, false, exl3_at_up);
     }
 
     void run_dflash2_linear(const __nv_bfloat16* X, const DFlash2LinearW& W, __nv_bfloat16* Y, int T, cudaStream_t stream) {
@@ -4719,6 +4735,8 @@ private:
                                           ? &d_tree_plan_->size : nullptr;
         const int32_t* ops_active_T = (moe_active_T != nullptr && optc_nemo_n8_dedc_propagate())
                                           ? moe_active_T : nullptr;
+        const int32_t* exl3_active_T = (moe_active_T != nullptr && optc_nemo_n8_exl3_active_t())
+                                          ? moe_active_T : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -4809,13 +4827,13 @@ private:
                             {L.o_gate_proj.trellis, L.o_gate_proj.suh, L.o_gate_proj.svh, nullptr, d_gdp_z_,     L.o_gate_proj.N, L.o_gate_proj.bits_x2},
                         };
                         cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
-                            d_x_norm_, items, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
+                            d_x_norm_, items, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T);
                         OPTC_CK(err);
                     } else {
-                        run_exl3_linear(d_x_norm_, L.q_proj,      d_gdp_q_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                        run_exl3_linear(d_x_norm_, L.k_proj,      d_gdp_k_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                        run_exl3_linear(d_x_norm_, L.v_proj,      d_gdp_v_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                        run_exl3_linear(d_x_norm_, L.o_gate_proj, d_gdp_z_,     T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                        run_exl3_linear(d_x_norm_, L.q_proj,      d_gdp_q_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.k_proj,      d_gdp_k_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.v_proj,      d_gdp_v_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.o_gate_proj, d_gdp_z_,     T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                     }
 
                     // Lever #5 / Wave N7-4b: Fused dual small_proj (`beta + decay` in 1 launch!)
@@ -4897,7 +4915,7 @@ private:
                         }
                     }
 
-                    run_exl3_linear(d_gdp_o_in_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                    run_exl3_linear(d_gdp_o_in_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                 }
             } else {
                 QsaKvLayerState& kv = qsa_kv_[static_cast<size_t>(L.qsa_idx)];
@@ -5185,12 +5203,12 @@ private:
                         {L.v_proj.trellis, L.v_proj.suh, L.v_proj.svh, nullptr, d_qsa_v_, L.v_proj.N, L.v_proj.bits_x2},
                     };
                     cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
-                        d_x_norm_, items, 3, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
+                        d_x_norm_, items, 3, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T);
                     OPTC_CK(err);
                 } else {
-                    run_exl3_linear(d_x_norm_, L.q_proj, d_qsa_q_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.k_proj, d_qsa_k_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.v_proj, d_qsa_v_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                    run_exl3_linear(d_x_norm_, L.q_proj, d_qsa_q_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                    run_exl3_linear(d_x_norm_, L.k_proj, d_qsa_k_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                    run_exl3_linear(d_x_norm_, L.v_proj, d_qsa_v_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                 }
 
                 if (use_cold_kv) {
@@ -5496,7 +5514,7 @@ private:
                     }
                 }
 
-                run_exl3_linear(d_qsa_o_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                run_exl3_linear(d_qsa_o_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
             }
 
             // 1c) Post-Mixer WideResidual Write + FFN (`NONE`, `DENSE`, or `Shortcut Latent-MoE`)
@@ -5638,9 +5656,9 @@ private:
 
                 if (L.ffn == FfnKind::DENSE) {
                     run_exl3_linear(d_x_norm_, L.ffn_w1, d_dense_inter_, T, stream,
-                                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
+                                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16, exl3_active_T);
                     run_exl3_linear(d_dense_inter_, L.ffn_w2, d_ffn_out_, T, stream,
-                                    Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                    Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                 } else {
                     // PR #64 Lever N-1: When non-shortcut MoE shares post-ffn_norm `d_x_norm_` with `latent_down`,
                     // batch `{latent_down, shared_w1}` in ONE EXL3 batched_proj launch (strict TVD=0!).
@@ -5657,16 +5675,16 @@ private:
                              d_dense_inter_, L.shared_w1.N, L.shared_w1.bits_x2, Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_},
                         };
                         OPTC_CK(exl3_mul1_gemm_batched_proj_f16(
-                            d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode));
+                            d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T));
                         run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
-                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                         run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/true, moe_active_T);
                     } else {
                         // Shared expert reads POST-ATTENTION streams via `d_x_norm_`
                         run_exl3_linear(d_x_norm_, L.shared_w1, d_dense_inter_, T, stream,
-                                        Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
+                                        Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16, exl3_active_T);
                         run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
-                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
 
                         // Join Shortcut Routed-MoE branch (`d_ffn_out_`) before fused FFN write
                         if (use_moe_2stream) {
@@ -5756,7 +5774,7 @@ private:
                     streams_lm, d_readout_logit_, d_final_norm_w_, d_x_norm_, T_lm, H_, rms_norm_eps_, stream);
             }
 
-            run_lm_head_f16_f32(d_x_norm_, d_logits_, T_lm, stream);
+            run_lm_head_f16_f32(d_x_norm_, d_logits_, T_lm, stream, compute_all_logits ? exl3_active_T : nullptr);
         }
     }
 

@@ -765,7 +765,20 @@ __device__ __forceinline__ void had_128_warp_f32(
 
 namespace detail {
 
-template <typename InT, typename OutT, bool PRE_SCALE, bool POST_SCALE, int WARPS>
+// Coherent L2-cached device active_T clamp `[0, T_max]` for DEDC (`OPTC_NANO_N8_EXL3_ACTIVE_T`).
+__device__ __forceinline__ int exl3_load_eff_T(int T_max, const int32_t* d_active_T) {
+    if (d_active_T == nullptr) return T_max;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    int raw = 0;
+    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(raw) : "l"(d_active_T));
+#else
+    int raw = *d_active_T;
+#endif
+    if (raw < 0) return 0;
+    return (raw < T_max) ? raw : T_max;
+}
+
+template <typename InT, typename OutT, bool PRE_SCALE, bool POST_SCALE, int WARPS, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(WARPS * 32)
 void had_128_kernel(
     const InT*  __restrict__ in_ptr,
@@ -773,13 +786,20 @@ void had_128_kernel(
     const half* __restrict__ pre_scale,
     const half* __restrict__ post_scale,
     const int64_t num_vecs,
-    const int     blocks_per_row
+    const int     blocks_per_row,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     pdl_wait();
     const int warp = (WARPS == 1) ? 0 : (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int64_t vec = static_cast<int64_t>(blockIdx.x) * WARPS + warp;
-    if (vec >= num_vecs) {
+    int64_t eff_vecs = num_vecs;
+    if constexpr (HAS_ACTIVE_T) {
+        const int eff_rows = exl3_load_eff_T(0x3fffffff, d_active_T);
+        const int64_t cand = static_cast<int64_t>(eff_rows) * static_cast<int64_t>(blocks_per_row);
+        if (cand < eff_vecs) eff_vecs = cand;
+    }
+    if (vec >= eff_vecs) {
         pdl_trigger();
         return;
     }
@@ -885,15 +905,16 @@ void had_128_quant_int8_smem_kernel(
 
 } // namespace detail
 
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool ALLOW_ACTIVE_T = false>
 inline cudaError_t had_128_transform(
-    const InT*   in,
-    OutT*        out,
-    const half*  pre_scale,
-    const half*  post_scale,
-    int          rows,
-    int          cols,
-    cudaStream_t stream = nullptr
+    const InT*     in,
+    OutT*          out,
+    const half*    pre_scale,
+    const half*    post_scale,
+    int            rows,
+    int            cols,
+    cudaStream_t   stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (rows <= 0 || cols <= 0) return cudaSuccess;
     if ((cols & 127) != 0) return cudaErrorInvalidValue;
@@ -908,15 +929,23 @@ inline cudaError_t had_128_transform(
         constexpr bool Q = decltype(post_tag)::value;
         if (num_vecs >= 64) {
             const int grid = static_cast<int>((num_vecs + 7) >> 3);
+            if constexpr (ALLOW_ACTIVE_T) {
+                if (d_active_T != nullptr) {
+                    return detail::launch_exl3_kernel(
+                        enable_pdl, dim3(grid), dim3(256), 0, stream,
+                        detail::had_128_kernel<InT, OutT, P, Q, 8, true>,
+                        in, out, pre_scale, post_scale, num_vecs, blocks, d_active_T);
+                }
+            }
             return detail::launch_exl3_kernel(
                 enable_pdl, dim3(grid), dim3(256), 0, stream,
                 detail::had_128_kernel<InT, OutT, P, Q, 8>,
-                in, out, pre_scale, post_scale, num_vecs, blocks);
+                in, out, pre_scale, post_scale, num_vecs, blocks, static_cast<const int32_t*>(nullptr));
         } else {
             return detail::launch_exl3_kernel(
                 enable_pdl, dim3(static_cast<int>(num_vecs)), dim3(32), 0, stream,
                 detail::had_128_kernel<InT, OutT, P, Q, 1>,
-                in, out, pre_scale, post_scale, num_vecs, blocks);
+                in, out, pre_scale, post_scale, num_vecs, blocks, static_cast<const int32_t*>(nullptr));
         }
     };
 
@@ -1578,7 +1607,7 @@ __device__ __forceinline__ float4 exl3_ld_global_cg_f4(const float* ptr) {
     return v;
 }
 
-template <int BITS_X2, int ROWS, bool IS_CLUSTER, bool SPLIT_K, typename OutT, bool FUSED_SK = false>
+template <int BITS_X2, int ROWS, bool IS_CLUSTER, bool SPLIT_K, typename OutT, bool FUSED_SK = false, bool HAS_ACTIVE_T = false>
 __device__ __forceinline__ void exl3_mul1_decode_body(
     const half*     __restrict__ X_had,    // [T, K] FP16
     const uint16_t* __restrict__ trellis,  // [K/16, N/16, 8 * BITS_X2]
@@ -1596,7 +1625,8 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
     const float        inv_epilogue_param,
-    uint32_t* __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "ROWS must be 8, 16, or 32");
     static_assert(!(IS_CLUSTER && SPLIT_K), "IS_CLUSTER cannot combine with HBM SPLIT_K");
@@ -1660,15 +1690,6 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
     const uint32_t* A_h2 = reinterpret_cast<const uint32_t*>(X_had);
     const size_t a_row_stride_h2 = static_cast<size_t>(K >> 1);
 
-    const bool r0_ok = (g < T);
-    const bool r1_ok = (ROWS >= 16) && ((g + 8) < T);
-    const bool r2_ok = (ROWS == 32) && ((g + 16) < T);
-    const bool r3_ok = (ROWS == 32) && ((g + 24) < T);
-    const uint32_t* A_r0 = r0_ok ? (A_h2 + static_cast<size_t>(g) * a_row_stride_h2)      : nullptr;
-    const uint32_t* A_r1 = r1_ok ? (A_h2 + static_cast<size_t>(g + 8) * a_row_stride_h2)  : nullptr;
-    const uint32_t* A_r2 = r2_ok ? (A_h2 + static_cast<size_t>(g + 16) * a_row_stride_h2) : nullptr;
-    const uint32_t* A_r3 = r3_ok ? (A_h2 + static_cast<size_t>(g + 24) * a_row_stride_h2) : nullptr;
-
     // Prologue: issue STAGES - 1 static trellis prefetch stages BEFORE pdl_wait()!
     #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
@@ -1684,6 +1705,16 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
     }
 
     pdl_wait();
+
+    const int eff_T = HAS_ACTIVE_T ? exl3_load_eff_T(T, d_active_T) : T;
+    const bool r0_ok = (g < eff_T);
+    const bool r1_ok = (ROWS >= 16) && ((g + 8) < eff_T);
+    const bool r2_ok = (ROWS == 32) && ((g + 16) < eff_T);
+    const bool r3_ok = (ROWS == 32) && ((g + 24) < eff_T);
+    const uint32_t* A_r0 = r0_ok ? (A_h2 + static_cast<size_t>(g) * a_row_stride_h2)      : nullptr;
+    const uint32_t* A_r1 = r1_ok ? (A_h2 + static_cast<size_t>(g + 8) * a_row_stride_h2)  : nullptr;
+    const uint32_t* A_r2 = r2_ok ? (A_h2 + static_cast<size_t>(g + 16) * a_row_stride_h2) : nullptr;
+    const uint32_t* A_r3 = r3_ok ? (A_h2 + static_cast<size_t>(g + 24) * a_row_stride_h2) : nullptr;
 
     int rd_stage = 0;
     int wr_stage = STAGES - 1;
@@ -1763,13 +1794,13 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
             if (pass > 0) __syncthreads();
         }
         const int row_base = pass * 8;
-        if (row_base >= T) break;
+        if (row_base >= eff_T) break;
 
         const int mt = pass >> 1;
         const int hi = pass & 1;
 
         // Store this warp's partial sums into sh.red[wk][g][col]
-        if (row_base + g < T) {
+        if (row_base + g < eff_T) {
             #pragma unroll
             for (int f = 0; f < WNT * 2; ++f) {
                 const int col = wn * 64 + f * 8 + t4 * 2;
@@ -1782,7 +1813,7 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
 
         const int tok = row_base + warp;
         float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (tok < T) {
+        if (tok < eff_T) {
             #pragma unroll
             for (int k = 0; k < WK; ++k) {
                 const float4 v = reinterpret_cast<const float4*>(sh.red[k][warp])[lane];
@@ -1795,12 +1826,12 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
 
         if constexpr (IS_CLUSTER) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-            if (tok < T) {
+            if (tok < eff_T) {
                 reinterpret_cast<float4*>(sh.red[0][warp])[lane] = sum;
             }
             cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
             cluster.sync();
-            if (sk == 0 && tok < T) {
+            if (sk == 0 && tok < eff_T) {
                 for (int r = 1; r < SK; ++r) {
                     const float* peer_row = cluster.map_shared_rank(sh.red[0][warp], r);
                     const float4 pv = reinterpret_cast<const float4*>(peer_row)[lane];
@@ -1811,7 +1842,7 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
                 }
             }
             cluster.sync();
-            if (sk == 0 && tok < T) {
+            if (sk == 0 && tok < eff_T) {
                 had_128_warp_f32(sum.x, sum.y, sum.z, sum.w, lane, kHad128Scale);
                 if (svh != nullptr) {
                     float s0, s1, s2, s3;
@@ -1827,7 +1858,7 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
                 store4_from_f32(Y + static_cast<size_t>(tok) * N + nb * 128, lane, sum.x, sum.y, sum.z, sum.w);
             }
 #endif
-        } else if (tok < T) {
+        } else if (tok < eff_T) {
             if constexpr (SPLIT_K) {
                 float* dst = partials + ((static_cast<size_t>(global_nb) * T + tok) * SK + sk) * 128ULL;
                 if constexpr (FUSED_SK) {
@@ -1869,7 +1900,7 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
             if (svh != nullptr) load4_f32(svh + nb * 128, lane, sv0, sv1, sv2, sv3);
             float bi0 = 0.0f, bi1 = 0.0f, bi2 = 0.0f, bi3 = 0.0f;
             if (bias != nullptr) load4_f32(bias + nb * 128, lane, bi0, bi1, bi2, bi3);
-            for (int tok = warp; tok < T; tok += 8) {
+            for (int tok = warp; tok < eff_T; tok += 8) {
                 const float* src = partials + ((static_cast<size_t>(global_nb) * T + tok) * SK) * 128ULL;
                 float4 rsum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 for (int s = 0; s < SK; ++s) {
@@ -1887,7 +1918,7 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
     }
 }
 
-template <int BITS_X2, int ROWS, typename OutT>
+template <int BITS_X2, int ROWS, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_decode_fsk_kernel(
     const half*     __restrict__ X_had,
@@ -1903,15 +1934,16 @@ void exl3_mul1_decode_fsk_kernel(
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
     const float        inv_epilogue_param,
-    uint32_t* __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = blockIdx.y;
-    exl3_mul1_decode_body<BITS_X2, ROWS, false, true, OutT, true>(
-        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done);
+    exl3_mul1_decode_body<BITS_X2, ROWS, false, true, OutT, true, HAS_ACTIVE_T>(
+        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, bool SPLIT_K, typename OutT>
+template <int BITS_X2, int ROWS, bool SPLIT_K, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_decode_kernel(
     const half*     __restrict__ X_had,
@@ -1926,15 +1958,16 @@ void exl3_mul1_decode_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = SPLIT_K ? blockIdx.y : 0;
-    exl3_mul1_decode_body<BITS_X2, ROWS, false, SPLIT_K, OutT>(
-        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+    exl3_mul1_decode_body<BITS_X2, ROWS, false, SPLIT_K, OutT, false, HAS_ACTIVE_T>(
+        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, nullptr, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, typename OutT>
+template <int BITS_X2, int ROWS, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_decode_cluster_kernel(
     const half*     __restrict__ X_had,
@@ -1948,19 +1981,20 @@ void exl3_mul1_decode_cluster_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x / SK;
     const int sk = blockIdx.x % SK;
-    exl3_mul1_decode_body<BITS_X2, ROWS, true, false, OutT>(
-        X_had, trellis, svh, bias, Y, nullptr, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+    exl3_mul1_decode_body<BITS_X2, ROWS, true, false, OutT, false, HAS_ACTIVE_T>(
+        X_had, trellis, svh, bias, Y, nullptr, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, nullptr, d_active_T);
 }
 
 // Cooperative CTA-shared input-had_128 + trellis decode/verify body for T = 2..16 (single-launch!).
 // Cooperatively rotates X[0..T-1, ch_beg..ch_end) * suh ONCE per CTA into dynamic SMEM while
 // prologue trellis cp.async loads are in flight -> 64 regs (ROWS=8, 4 CTAs/SM) / 80 regs (ROWS=16, 3 CTAs/SM)
 // and ZERO had_128 / barriers inside the hot K-loop!
-template <int BITS_X2, int ROWS, bool IS_CLUSTER, bool SPLIT_K, typename InT, typename OutT, bool FUSED_SK = false>
+template <int BITS_X2, int ROWS, bool IS_CLUSTER, bool SPLIT_K, typename InT, typename OutT, bool FUSED_SK = false, bool HAS_ACTIVE_T = false>
 __device__ __forceinline__ void exl3_mul1_decode_coop_body(
     const InT*      __restrict__ X,
     const uint16_t* __restrict__ trellis,
@@ -1979,7 +2013,8 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
     const float        inv_epilogue_param,
-    uint32_t* __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     static_assert(ROWS == 1 || ROWS == 8 || ROWS == 16, "coop decode supports ROWS in {1, 8, 16}");
     static_assert(!(IS_CLUSTER && SPLIT_K), "IS_CLUSTER cannot combine with HBM SPLIT_K");
@@ -2043,8 +2078,9 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
 
     pdl_wait();
 
-    // 2. Cooperatively rotate X[0..T-1, ch_beg..ch_end) * suh ONCE across all 8 warps into sh_xh!
-    const int n_rows_coop = (ROWS == 1) ? 1 : T;
+    // 2. Cooperatively rotate X[0..eff_T-1, ch_beg..ch_end) * suh ONCE across all 8 warps into sh_xh!
+    const int eff_T = HAS_ACTIVE_T ? exl3_load_eff_T(T, d_active_T) : T;
+    const int n_rows_coop = (ROWS == 1) ? 1 : eff_T;
     const int total_jobs = n_rows_coop * n_ch;
     for (int job = warp; job < total_jobs; job += 8) {
         const int r    = (ROWS == 1) ? 0 : (job / n_ch);
@@ -2074,11 +2110,11 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
         }
     }
 
-    const bool r0_ok = (ROWS == 1) ? (g == 0) : (g < T);
+    const bool r0_ok = (ROWS == 1) ? (g == 0) : (g < eff_T);
     const uint32_t* xh_r0 = r0_ok
         ? reinterpret_cast<const uint32_t*>(sh_xh + ((ROWS == 1) ? 0 : g) * n_ch * 128)
         : nullptr;
-    const bool r1_ok = (ROWS == 16) && ((g + 8) < T);
+    const bool r1_ok = (ROWS == 16) && ((g + 8) < eff_T);
     const uint32_t* xh_r1 = (ROWS == 16 && r1_ok)
         ? reinterpret_cast<const uint32_t*>(sh_xh + (g + 8) * n_ch * 128)
         : nullptr;
@@ -2145,9 +2181,9 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
             if (pass > 0) __syncthreads();
         }
         const int row_base = pass * 8;
-        if (row_base >= T) break;
+        if (row_base >= eff_T) break;
 
-        if ((ROWS == 1) ? (g == 0) : (row_base + g < T)) {
+        if ((ROWS == 1) ? (g == 0) : (row_base + g < eff_T)) {
             const int gr = (ROWS == 1) ? 0 : g;
             #pragma unroll
             for (int f = 0; f < WNT * 2; ++f) {
@@ -2166,7 +2202,7 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
         __syncthreads();
 
         const int tok = row_base + warp;
-        const bool tok_ok = (ROWS == 1) ? (warp == 0) : (tok < T);
+        const bool tok_ok = (ROWS == 1) ? (warp == 0) : (tok < eff_T);
         float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (tok_ok) {
             #pragma unroll
@@ -2255,7 +2291,7 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
             if (svh != nullptr) load4_f32(svh + nb * 128, lane, sv0, sv1, sv2, sv3);
             float bi0 = 0.0f, bi1 = 0.0f, bi2 = 0.0f, bi3 = 0.0f;
             if (bias != nullptr) load4_f32(bias + nb * 128, lane, bi0, bi1, bi2, bi3);
-            for (int tok = warp; tok < T; tok += 8) {
+            for (int tok = warp; tok < eff_T; tok += 8) {
                 const float* src = partials + ((static_cast<size_t>(global_nb) * T + tok) * SK) * 128ULL;
                 float4 rsum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 for (int s = 0; s < SK; ++s) {
@@ -2273,7 +2309,7 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
     }
 }
 
-template <int BITS_X2, int ROWS, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, (ROWS == 1 && (BITS_X2 == 4 || BITS_X2 == 5 || BITS_X2 == 6 || BITS_X2 == 8 || BITS_X2 == 10)) ? 3 : 2)
 void exl3_mul1_decode_coop_fsk_kernel(
     const InT*      __restrict__ X,
@@ -2290,15 +2326,16 @@ void exl3_mul1_decode_coop_fsk_kernel(
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
     const float        inv_epilogue_param,
-    uint32_t* __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = blockIdx.y;
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, true, InT, OutT, true>(
-        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, true, InT, OutT, true, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, bool SPLIT_K, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, bool SPLIT_K, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, (ROWS == 1 && (BITS_X2 == 4 || BITS_X2 == 5 || BITS_X2 == 6 || BITS_X2 == 8 || BITS_X2 == 10)) ? 4 : 2)
 void exl3_mul1_decode_coop_kernel(
     const InT*      __restrict__ X,
@@ -2314,15 +2351,16 @@ void exl3_mul1_decode_coop_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = SPLIT_K ? blockIdx.y : 0;
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, SPLIT_K, InT, OutT>(
-        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, SPLIT_K, InT, OutT, false, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, nullptr, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, (ROWS == 1 && (BITS_X2 == 4 || BITS_X2 == 5 || BITS_X2 == 6 || BITS_X2 == 8 || BITS_X2 == 10)) ? 4 : 2)
 void exl3_mul1_decode_coop_cluster_kernel(
     const InT*      __restrict__ X,
@@ -2337,12 +2375,13 @@ void exl3_mul1_decode_coop_cluster_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int nb = blockIdx.x / SK;
     const int sk = blockIdx.x % SK;
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, true, false, InT, OutT>(
-        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, true, false, InT, OutT, false, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, nullptr, d_active_T);
 }
 
 // Tall-tile T=33..64 (ROWS=64, MT=4) dense decode/verify body:
@@ -2841,7 +2880,7 @@ void exl3_mul1_batched_decode_fused_cluster_kernel(
         X, trellis, suh, svh, bias, Y, nullptr, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p);
 }
 
-template <int BITS_X2, int ROWS, bool SPLIT_K, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, bool SPLIT_K, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_batched_decode_coop_kernel(
     const InT* __restrict__ X,
@@ -2849,21 +2888,22 @@ void exl3_mul1_batched_decode_coop_kernel(
     float*     __restrict__ partials,
     const int T,
     const int K,
-    const int SK
+    const int SK,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x;
     const int sk = SPLIT_K ? blockIdx.y : 0;
     const uint16_t* trellis; const half *suh, *svh, *bias; OutT* Y;
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, SPLIT_K, InT, OutT>(
-        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, SPLIT_K, InT, OutT, false, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, nullptr, d_active_T);
 }
 
 // PR #64 Lever 1c (`FN-3` / `N-1`): Single-launch last-CTA FSK for horizontally batched cooperative decode.
 // Replaces 2-launch `batched_decode_coop` + `batched_decode_reduce_had` with 128B-padded self-resetting turnstile
 // and exact deterministic `sk=0..SK-1` FP32 sum + `had_128 + svh + bias + epilogue` (`TVD=0`, `-48` launches/r!).
-template <int BITS_X2, int ROWS, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, (ROWS == 1 && (BITS_X2 == 4 || BITS_X2 == 5 || BITS_X2 == 6 || BITS_X2 == 8 || BITS_X2 == 10)) ? 3 : 2)
 void exl3_mul1_batched_decode_coop_fsk_kernel(
     const InT* __restrict__ X,
@@ -2872,52 +2912,56 @@ void exl3_mul1_batched_decode_coop_fsk_kernel(
     const int T,
     const int K,
     const int SK,
-    uint32_t*  __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x;
     const int sk = blockIdx.y;
     const uint16_t* trellis; const half *suh, *svh, *bias; OutT* Y;
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, true, InT, OutT, true>(
-        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, fsk_done);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, true, InT, OutT, true, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, fsk_done, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, typename InT, typename OutT>
+template <int BITS_X2, int ROWS, typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_batched_decode_coop_cluster_kernel(
     const InT* __restrict__ X,
     BatchedProjParams<OutT> pr,
     const int T,
     const int K,
-    const int SK
+    const int SK,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x / SK;
     const int sk = blockIdx.x % SK;
     const uint16_t* trellis; const half *suh, *svh, *bias; OutT* Y;
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
-    exl3_mul1_decode_coop_body<BITS_X2, ROWS, true, false, InT, OutT>(
-        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p);
+    exl3_mul1_decode_coop_body<BITS_X2, ROWS, true, false, InT, OutT, false, HAS_ACTIVE_T>(
+        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, nullptr, d_active_T);
 }
 
 // Single-launch batched input-had_128 for P in {1..4} projections sharing X[T, K] with independent suh[p].
 // Writes X_had_all[p, T, K] FP16 in workspace. Grid: (ceil(T * (K/128) / 8), P), Block: 256. PDL-safe!
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256)
 void exl3_mul1_batched_had_128_kernel(
     const InT* __restrict__ X,
     BatchedProjParams<OutT> pr,
     half*      __restrict__ X_had_all, // [P, T, K] FP16
     const int T,
-    const int K
+    const int K,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     pdl_wait();
     const int p = blockIdx.y;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int blocks = K >> 7;
-    const int num_vecs = T * blocks;
+    const int eff_T = HAS_ACTIVE_T ? exl3_load_eff_T(T, d_active_T) : T;
+    const int num_vecs = eff_T * blocks;
     const int vec = blockIdx.x * 8 + warp;
     if (vec >= num_vecs) {
         pdl_trigger();
@@ -2940,7 +2984,7 @@ void exl3_mul1_batched_had_128_kernel(
     store4_from_f32(X_had_all + (static_cast<size_t>(p) * T + r) * K + ch * 128, lane, v0, v1, v2, v3);
 }
 
-template <int BITS_X2, int ROWS, bool SPLIT_K, typename OutT>
+template <int BITS_X2, int ROWS, bool SPLIT_K, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_batched_decode_prerot_kernel(
     const half* __restrict__ X_had_all, // [P, T, K] FP16
@@ -2948,7 +2992,8 @@ void exl3_mul1_batched_decode_prerot_kernel(
     float*      __restrict__ partials,
     const int T,
     const int K,
-    const int SK
+    const int SK,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x;
     const int sk = SPLIT_K ? blockIdx.y : 0;
@@ -2956,12 +3001,12 @@ void exl3_mul1_batched_decode_prerot_kernel(
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     const int p = select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
     const half* X_had_p = X_had_all + static_cast<size_t>(p) * static_cast<size_t>(T) * K;
-    exl3_mul1_decode_body<BITS_X2, ROWS, false, SPLIT_K, OutT>(
-        X_had_p, trellis, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p);
+    exl3_mul1_decode_body<BITS_X2, ROWS, false, SPLIT_K, OutT, false, HAS_ACTIVE_T>(
+        X_had_p, trellis, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, nullptr, d_active_T);
 }
 
 // PR #64 Lever 1c: Single-launch last-CTA FSK for pre-rotated batched decode (`ROWS in {8, 16, 32}`).
-template <int BITS_X2, int ROWS, typename OutT>
+template <int BITS_X2, int ROWS, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_batched_decode_prerot_fsk_kernel(
     const half* __restrict__ X_had_all, // [P, T, K] FP16
@@ -2970,7 +3015,8 @@ void exl3_mul1_batched_decode_prerot_fsk_kernel(
     const int T,
     const int K,
     const int SK,
-    uint32_t*   __restrict__ fsk_done = nullptr
+    uint32_t*      __restrict__ fsk_done = nullptr,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x;
     const int sk = blockIdx.y;
@@ -2978,18 +3024,19 @@ void exl3_mul1_batched_decode_prerot_fsk_kernel(
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     const int p = select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
     const half* X_had_p = X_had_all + static_cast<size_t>(p) * static_cast<size_t>(T) * K;
-    exl3_mul1_decode_body<BITS_X2, ROWS, false, true, OutT, true>(
-        X_had_p, trellis, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, fsk_done);
+    exl3_mul1_decode_body<BITS_X2, ROWS, false, true, OutT, true, HAS_ACTIVE_T>(
+        X_had_p, trellis, svh, bias, Y, partials, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, fsk_done, d_active_T);
 }
 
-template <int BITS_X2, int ROWS, typename OutT>
+template <int BITS_X2, int ROWS, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_mul1_batched_decode_prerot_cluster_kernel(
     const half* __restrict__ X_had_all, // [P, T, K] FP16
     BatchedProjParams<OutT>  pr,
     const int T,
     const int K,
-    const int SK
+    const int SK,
+    const int32_t* __restrict__ d_active_T = nullptr
 ) {
     const int global_nb = blockIdx.x / SK;
     const int sk = blockIdx.x % SK;
@@ -2997,8 +3044,8 @@ void exl3_mul1_batched_decode_prerot_cluster_kernel(
     int N, local_nb; Exl3Epilogue ep; float ep_p, inv_ep_p;
     const int p = select_batched_proj(pr, global_nb, trellis, suh, svh, bias, Y, N, local_nb, ep, ep_p, inv_ep_p);
     const half* X_had_p = X_had_all + static_cast<size_t>(p) * static_cast<size_t>(T) * K;
-    exl3_mul1_decode_body<BITS_X2, ROWS, true, false, OutT>(
-        X_had_p, trellis, svh, bias, Y, nullptr, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p);
+    exl3_mul1_decode_body<BITS_X2, ROWS, true, false, OutT, false, HAS_ACTIVE_T>(
+        X_had_p, trellis, svh, bias, Y, nullptr, T, K, N, SK, local_nb, global_nb, sk, ep, ep_p, inv_ep_p, nullptr, d_active_T);
 }
 
 // Wave F1-C: Batched Tall-Tile T=33..64 (MT=4, 512 threads) sharing `X_had_all[P, T, K]` across P projections!
@@ -3280,7 +3327,7 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
 
 } // namespace detail
 
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool ALLOW_ACTIVE_T = false>
 inline cudaError_t exl3_mul1_gemm_decode(
     const InT*      X,
     const uint16_t* trellis,
@@ -3298,7 +3345,8 @@ inline cudaError_t exl3_mul1_gemm_decode(
     bool            input_already_had = false,
     Exl3Epilogue    epilogue          = Exl3Epilogue::NONE,
     float           epilogue_param    = 16.0f,
-    uint32_t*       fsk_done          = nullptr
+    uint32_t*       fsk_done          = nullptr,
+    const int32_t*  d_active_T        = nullptr
 ) {
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
     if (T > 64 || (K & 127) != 0 || (N & 127) != 0 || !is_supported_bits_x2(bits_x2)) {
@@ -3368,23 +3416,23 @@ inline cudaError_t exl3_mul1_gemm_decode(
                     return detail::launch_exl3_cluster_kernel(
                         enable_pdl, SK, dim3(n_chunks * SK), dim3(256), dyn_smem, stream,
                         detail::exl3_mul1_decode_coop_cluster_kernel<BX2, 1, InT, OutT>,
-                        X, trellis, suh, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param);
+                        X, trellis, suh, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                 } else if (SK == 1) {
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(n_chunks), dim3(256), dyn_smem, stream,
                         detail::exl3_mul1_decode_coop_kernel<BX2, 1, false, InT, OutT>,
-                        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param);
+                        X, trellis, suh, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                 } else if (use_fsk_t1) {
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                         detail::exl3_mul1_decode_coop_fsk_kernel<BX2, 1, InT, OutT>,
-                        X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
+                        X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, static_cast<const int32_t*>(nullptr));
                 } else {
                     cudaError_t err = detail::launch_exl3_kernel(
                         enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                         detail::exl3_mul1_decode_coop_kernel<BX2, 1, true, InT, OutT>,
                         X, trellis, suh, nullptr, nullptr, nullptr, partial_ptr, T, K, N, SK,
-                        Exl3Epilogue::NONE, epilogue_param, inv_ep_param);
+                        Exl3Epilogue::NONE, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                     if (err != cudaSuccess) return err;
                     const int red_grid = (n_chunks * T + 7) >> 3;
                     return detail::launch_exl3_kernel(
@@ -3439,28 +3487,48 @@ inline cudaError_t exl3_mul1_gemm_decode(
                 constexpr int BX2 = decltype(tag)::value;
                 auto launch_coop = [&](auto rows_tag) -> cudaError_t {
                     constexpr int R = decltype(rows_tag)::value;
+                    if constexpr (ALLOW_ACTIVE_T) {
+                        if (d_active_T != nullptr) {
+                            if (plan.use_cluster && SK > 1) {
+                                return detail::launch_exl3_cluster_kernel(
+                                    enable_pdl, SK, dim3(n_chunks * SK), dim3(256), dyn_smem, stream,
+                                    detail::exl3_mul1_decode_coop_cluster_kernel<BX2, R, InT, OutT, true>,
+                                    X, trellis, suh, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, d_active_T);
+                            } else if (SK == 1) {
+                                return detail::launch_exl3_kernel(
+                                    enable_pdl, dim3(n_chunks), dim3(256), dyn_smem, stream,
+                                    detail::exl3_mul1_decode_coop_kernel<BX2, R, false, InT, OutT, true>,
+                                    X, trellis, suh, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param, d_active_T);
+                            } else if ((R == 8 && use_fsk_t8) || (R == 16 && use_fsk_t16)) {
+                                return detail::launch_exl3_kernel(
+                                    enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
+                                    detail::exl3_mul1_decode_coop_fsk_kernel<BX2, R, InT, OutT, true>,
+                                    X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, d_active_T);
+                            }
+                        }
+                    }
                     if (plan.use_cluster && SK > 1) {
                         return detail::launch_exl3_cluster_kernel(
                             enable_pdl, SK, dim3(n_chunks * SK), dim3(256), dyn_smem, stream,
                             detail::exl3_mul1_decode_coop_cluster_kernel<BX2, R, InT, OutT>,
-                            X, trellis, suh, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param);
+                            X, trellis, suh, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                     } else if (SK == 1) {
                         return detail::launch_exl3_kernel(
                             enable_pdl, dim3(n_chunks), dim3(256), dyn_smem, stream,
                             detail::exl3_mul1_decode_coop_kernel<BX2, R, false, InT, OutT>,
-                            X, trellis, suh, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param);
+                            X, trellis, suh, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                     } else if constexpr (R == 8) {
                         if (use_fsk_t8) {
                             return detail::launch_exl3_kernel(
                                 enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                                 detail::exl3_mul1_decode_coop_fsk_kernel<BX2, 8, InT, OutT>,
-                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
+                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, static_cast<const int32_t*>(nullptr));
                         }
                         cudaError_t err = detail::launch_exl3_kernel(
                             enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                             detail::exl3_mul1_decode_coop_kernel<BX2, 8, true, InT, OutT>,
                             X, trellis, suh, nullptr, nullptr, nullptr, partial_ptr, T, K, N, SK,
-                            Exl3Epilogue::NONE, epilogue_param, inv_ep_param);
+                            Exl3Epilogue::NONE, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                         if (err != cudaSuccess) return err;
                         const int red_grid = (n_chunks * T + 7) >> 3;
                         return detail::launch_exl3_kernel(
@@ -3472,13 +3540,13 @@ inline cudaError_t exl3_mul1_gemm_decode(
                             return detail::launch_exl3_kernel(
                                 enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                                 detail::exl3_mul1_decode_coop_fsk_kernel<BX2, R, InT, OutT>,
-                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
+                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, static_cast<const int32_t*>(nullptr));
                         }
                         cudaError_t err = detail::launch_exl3_kernel(
                             enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                             detail::exl3_mul1_decode_coop_kernel<BX2, R, true, InT, OutT>,
                             X, trellis, suh, nullptr, nullptr, nullptr, partial_ptr, T, K, N, SK,
-                            Exl3Epilogue::NONE, epilogue_param, inv_ep_param);
+                            Exl3Epilogue::NONE, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                         if (err != cudaSuccess) return err;
                         const int red_grid = (n_chunks * T + 7) >> 3;
                         return detail::launch_exl3_kernel(
@@ -3514,7 +3582,7 @@ inline cudaError_t exl3_mul1_gemm_decode(
         }
     } else {
         if (x_had_ptr == nullptr) return cudaErrorInvalidValue;
-        cudaError_t err = had_128_transform<InT, half>(X, x_had_ptr, suh, nullptr, T, K, stream);
+        cudaError_t err = had_128_transform<InT, half, ALLOW_ACTIVE_T>(X, x_had_ptr, suh, nullptr, T, K, stream, d_active_T);
         if (err != cudaSuccess) return err;
         X_had_use = x_had_ptr;
     }
@@ -3525,28 +3593,49 @@ inline cudaError_t exl3_mul1_gemm_decode(
         constexpr int BX2 = decltype(tag)::value;
         auto launch_rows = [&](auto rows_tag) -> cudaError_t {
             constexpr int R = decltype(rows_tag)::value;
+            if constexpr (ALLOW_ACTIVE_T && (R == 8 || R == 16)) {
+                if (d_active_T != nullptr) {
+                    if (plan.use_cluster && SK > 1 && SK <= 8) {
+                        return detail::launch_exl3_cluster_kernel(
+                            enable_pdl, SK, dim3(n_chunks * SK), dim3(256), 0, stream,
+                            detail::exl3_mul1_decode_cluster_kernel<BX2, R, OutT, true>,
+                            X_had_use, trellis, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, d_active_T);
+                    }
+                    if (SK == 1) {
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, dim3(n_chunks), dim3(256), 0, stream,
+                            detail::exl3_mul1_decode_kernel<BX2, R, false, OutT, true>,
+                            X_had_use, trellis, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param, d_active_T);
+                    } else if (use_fsk_prerot) {
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, dim3(n_chunks, SK), dim3(256), 0, stream,
+                            detail::exl3_mul1_decode_fsk_kernel<BX2, R, OutT, true>,
+                            X_had_use, trellis, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, d_active_T);
+                    }
+                }
+            }
             if (plan.use_cluster && SK > 1 && SK <= 8) {
                 return detail::launch_exl3_cluster_kernel(
                     enable_pdl, SK, dim3(n_chunks * SK), dim3(256), 0, stream,
                     detail::exl3_mul1_decode_cluster_kernel<BX2, R, OutT>,
-                    X_had_use, trellis, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param);
+                    X_had_use, trellis, svh, bias, Y, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
             }
             if (SK == 1) {
                 return detail::launch_exl3_kernel(
                     enable_pdl, dim3(n_chunks), dim3(256), 0, stream,
                     detail::exl3_mul1_decode_kernel<BX2, R, false, OutT>,
-                    X_had_use, trellis, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param);
+                    X_had_use, trellis, svh, bias, Y, nullptr, T, K, N, 1, epilogue, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
             } else if (use_fsk_prerot) {
                 return detail::launch_exl3_kernel(
                     enable_pdl, dim3(n_chunks, SK), dim3(256), 0, stream,
                     detail::exl3_mul1_decode_fsk_kernel<BX2, R, OutT>,
-                    X_had_use, trellis, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
+                    X_had_use, trellis, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done, static_cast<const int32_t*>(nullptr));
             } else {
                 cudaError_t err = detail::launch_exl3_kernel(
                     enable_pdl, dim3(n_chunks, SK), dim3(256), 0, stream,
                     detail::exl3_mul1_decode_kernel<BX2, R, true, OutT>,
                     X_had_use, trellis, nullptr, nullptr, nullptr, partial_ptr, T, K, N, SK,
-                    Exl3Epilogue::NONE, epilogue_param, inv_ep_param);
+                    Exl3Epilogue::NONE, epilogue_param, inv_ep_param, static_cast<const int32_t*>(nullptr));
                 if (err != cudaSuccess) return err;
                 const int red_grid = (n_chunks * T + 7) >> 3;
                 return detail::launch_exl3_kernel(
@@ -9317,7 +9406,7 @@ inline cudaError_t exl3_mul1_gemm(
         stream, bias, prefill_mode, epilogue, epilogue_param);
 }
 
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool ALLOW_ACTIVE_T = false>
 inline cudaError_t exl3_mul1_gemm_batched_proj(
     const InT*                       X,
     const Exl3BatchedProjItem<OutT>* projs,
@@ -9327,7 +9416,8 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
     void*                            workspace,
     size_t                           workspace_bytes,
     cudaStream_t                     stream       = nullptr,
-    PrefillMode                      prefill_mode = PrefillMode::AUTO
+    PrefillMode                      prefill_mode = PrefillMode::AUTO,
+    const int32_t*                   d_active_T   = nullptr
 ) {
     if (num_projs <= 0 || T <= 0 || K <= 0) return cudaSuccess;
     if (projs == nullptr || (K & 127) != 0) return cudaErrorInvalidValue;
@@ -9347,9 +9437,9 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
     if (num_projs == 1) {
         const auto& q = projs[0];
         if (use_dec_t64) {
-            return exl3_mul1_gemm_decode<InT, OutT>(
+            return exl3_mul1_gemm_decode<InT, OutT, ALLOW_ACTIVE_T>(
                 X, q.trellis, q.suh, q.svh, q.Y, T, K, q.N, q.bits_x2,
-                workspace, workspace_bytes, stream, q.bias, false, q.epilogue, q.epilogue_param);
+                workspace, workspace_bytes, stream, q.bias, false, q.epilogue, q.epilogue_param, nullptr, d_active_T);
         }
         return exl3_mul1_gemm_prefill<InT, OutT>(
             X, q.trellis, q.suh, q.svh, q.Y, T, K, q.N, q.bits_x2,
@@ -9567,9 +9657,9 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
     if (!uniform_bx2) {
         for (int p = 0; p < num_projs; ++p) {
             const auto& q = projs[p];
-            cudaError_t err = exl3_mul1_gemm_decode<InT, OutT>(
+            cudaError_t err = exl3_mul1_gemm_decode<InT, OutT, ALLOW_ACTIVE_T>(
                 X, q.trellis, q.suh, q.svh, q.Y, T, K, q.N, q.bits_x2,
-                workspace, workspace_bytes, stream, q.bias, false, q.epilogue, q.epilogue_param);
+                workspace, workspace_bytes, stream, q.bias, false, q.epilogue, q.epilogue_param, nullptr, d_active_T);
             if (err != cudaSuccess) return err;
         }
         return cudaSuccess;
@@ -9632,12 +9722,12 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(total_n_chunks), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_kernel<BX2, 1, false, InT, OutT>,
-                        X, pr, nullptr, T, K, 1);
+                        X, pr, nullptr, T, K, 1, static_cast<const int32_t*>(nullptr));
                 } else {
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(total_n_chunks, SK), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_fsk_kernel<BX2, 1, InT, OutT>,
-                        X, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr));
+                        X, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr), static_cast<const int32_t*>(nullptr));
                 }
             }
             if (plan.use_cluster && SK > 1) {
@@ -9666,26 +9756,46 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
         if (use_coop) {
             auto launch_coop = [&](auto rows_tag) -> cudaError_t {
                 constexpr int R = decltype(rows_tag)::value;
+                if constexpr (ALLOW_ACTIVE_T) {
+                    if (d_active_T != nullptr) {
+                        if (plan.use_cluster && SK > 1) {
+                            return detail::launch_exl3_cluster_kernel(
+                                enable_pdl, SK, dim3(total_n_chunks * SK), dim3(256), coop_dyn_smem, stream,
+                                detail::exl3_mul1_batched_decode_coop_cluster_kernel<BX2, R, InT, OutT, true>,
+                                X, pr, T, K, SK, d_active_T);
+                        } else if (SK == 1) {
+                            return detail::launch_exl3_kernel(
+                                enable_pdl, dim3(total_n_chunks), dim3(256), coop_dyn_smem, stream,
+                                detail::exl3_mul1_batched_decode_coop_kernel<BX2, R, false, InT, OutT, true>,
+                                X, pr, nullptr, T, K, 1, d_active_T);
+                        } else if (use_batched_fsk) {
+                            return detail::launch_exl3_kernel(
+                                enable_pdl, dim3(total_n_chunks, SK), dim3(256), coop_dyn_smem, stream,
+                                detail::exl3_mul1_batched_decode_coop_fsk_kernel<BX2, R, InT, OutT, true>,
+                                X, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr), d_active_T);
+                        }
+                    }
+                }
                 if (plan.use_cluster && SK > 1) {
                     return detail::launch_exl3_cluster_kernel(
                         enable_pdl, SK, dim3(total_n_chunks * SK), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_cluster_kernel<BX2, R, InT, OutT>,
-                        X, pr, T, K, SK);
+                        X, pr, T, K, SK, static_cast<const int32_t*>(nullptr));
                 } else if (SK == 1) {
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(total_n_chunks), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_kernel<BX2, R, false, InT, OutT>,
-                        X, pr, nullptr, T, K, 1);
+                        X, pr, nullptr, T, K, 1, static_cast<const int32_t*>(nullptr));
                 } else if (use_batched_fsk) {
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(total_n_chunks, SK), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_fsk_kernel<BX2, R, InT, OutT>,
-                        X, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr));
+                        X, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr), static_cast<const int32_t*>(nullptr));
                 } else {
                     cudaError_t err = detail::launch_exl3_kernel(
                         enable_pdl, dim3(total_n_chunks, SK), dim3(256), coop_dyn_smem, stream,
                         detail::exl3_mul1_batched_decode_coop_kernel<BX2, R, true, InT, OutT>,
-                        X, pr, partial_ptr, T, K, SK);
+                        X, pr, partial_ptr, T, K, SK, static_cast<const int32_t*>(nullptr));
                     if (err != cudaSuccess) return err;
                     const int red_grid = (total_n_chunks * T + 7) >> 3;
                     return detail::launch_exl3_kernel(
@@ -9703,35 +9813,71 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
         {
             const int num_vecs = T * (K >> 7);
             const dim3 hgrid((num_vecs + 7) >> 3, num_projs);
-            cudaError_t e0 = detail::launch_exl3_kernel(
-                enable_pdl, hgrid, dim3(256), 0, stream,
-                detail::exl3_mul1_batched_had_128_kernel<InT, OutT>,
-                X, pr, x_had_all_ptr, T, K);
+            cudaError_t e0 = cudaSuccess;
+            if constexpr (ALLOW_ACTIVE_T) {
+                if (d_active_T != nullptr && T <= 16) {
+                    e0 = detail::launch_exl3_kernel(
+                        enable_pdl, hgrid, dim3(256), 0, stream,
+                        detail::exl3_mul1_batched_had_128_kernel<InT, OutT, true>,
+                        X, pr, x_had_all_ptr, T, K, d_active_T);
+                } else {
+                    e0 = detail::launch_exl3_kernel(
+                        enable_pdl, hgrid, dim3(256), 0, stream,
+                        detail::exl3_mul1_batched_had_128_kernel<InT, OutT>,
+                        X, pr, x_had_all_ptr, T, K, static_cast<const int32_t*>(nullptr));
+                }
+            } else {
+                e0 = detail::launch_exl3_kernel(
+                    enable_pdl, hgrid, dim3(256), 0, stream,
+                    detail::exl3_mul1_batched_had_128_kernel<InT, OutT>,
+                    X, pr, x_had_all_ptr, T, K, static_cast<const int32_t*>(nullptr));
+            }
             if (e0 != cudaSuccess) return e0;
         }
         auto launch_prerot = [&](auto rows_tag) -> cudaError_t {
             constexpr int R = decltype(rows_tag)::value;
+            if constexpr (ALLOW_ACTIVE_T && (R == 8 || R == 16)) {
+                if (d_active_T != nullptr) {
+                    if (plan.use_cluster && SK > 1 && SK <= 8) {
+                        return detail::launch_exl3_cluster_kernel(
+                            enable_pdl, SK, dim3(total_n_chunks * SK), dim3(256), 0, stream,
+                            detail::exl3_mul1_batched_decode_prerot_cluster_kernel<BX2, R, OutT, true>,
+                            x_had_all_ptr, pr, T, K, SK, d_active_T);
+                    }
+                    if (SK == 1) {
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, dim3(total_n_chunks), dim3(256), 0, stream,
+                            detail::exl3_mul1_batched_decode_prerot_kernel<BX2, R, false, OutT, true>,
+                            x_had_all_ptr, pr, nullptr, T, K, 1, d_active_T);
+                    } else if (use_batched_fsk) {
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, dim3(total_n_chunks, SK), dim3(256), 0, stream,
+                            detail::exl3_mul1_batched_decode_prerot_fsk_kernel<BX2, R, OutT, true>,
+                            x_had_all_ptr, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr), d_active_T);
+                    }
+                }
+            }
             if (plan.use_cluster && SK > 1 && SK <= 8) {
                 return detail::launch_exl3_cluster_kernel(
                     enable_pdl, SK, dim3(total_n_chunks * SK), dim3(256), 0, stream,
                     detail::exl3_mul1_batched_decode_prerot_cluster_kernel<BX2, R, OutT>,
-                    x_had_all_ptr, pr, T, K, SK);
+                    x_had_all_ptr, pr, T, K, SK, static_cast<const int32_t*>(nullptr));
             }
             if (SK == 1) {
                 return detail::launch_exl3_kernel(
                     enable_pdl, dim3(total_n_chunks), dim3(256), 0, stream,
                     detail::exl3_mul1_batched_decode_prerot_kernel<BX2, R, false, OutT>,
-                    x_had_all_ptr, pr, nullptr, T, K, 1);
+                    x_had_all_ptr, pr, nullptr, T, K, 1, static_cast<const int32_t*>(nullptr));
             } else if (use_batched_fsk) {
                 return detail::launch_exl3_kernel(
                     enable_pdl, dim3(total_n_chunks, SK), dim3(256), 0, stream,
                     detail::exl3_mul1_batched_decode_prerot_fsk_kernel<BX2, R, OutT>,
-                    x_had_all_ptr, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr));
+                    x_had_all_ptr, pr, partial_ptr, T, K, SK, static_cast<uint32_t*>(nullptr), static_cast<const int32_t*>(nullptr));
             } else {
                 cudaError_t err = detail::launch_exl3_kernel(
                     enable_pdl, dim3(total_n_chunks, SK), dim3(256), 0, stream,
                     detail::exl3_mul1_batched_decode_prerot_kernel<BX2, R, true, OutT>,
-                    x_had_all_ptr, pr, partial_ptr, T, K, SK);
+                    x_had_all_ptr, pr, partial_ptr, T, K, SK, static_cast<const int32_t*>(nullptr));
                 if (err != cudaSuccess) return err;
                 const int red_grid = (total_n_chunks * T + 7) >> 3;
                 return detail::launch_exl3_kernel(

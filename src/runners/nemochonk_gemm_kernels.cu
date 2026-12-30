@@ -2599,9 +2599,15 @@ cudaError_t exl3_mul1_gemm_f16_f16(
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
     uint32_t* fsk_done,
-    bool narrow_bm64
+    bool narrow_bm64,
+    const int32_t* d_active_T
 ) {
     const auto ep = to_exl3_epilogue(epilogue);
+    if (d_active_T != nullptr && T >= 2 && T <= 16) {
+        return kernels::exl3::exl3_mul1_gemm_decode<__half, __half, true>(
+            X, trellis, suh, svh, Y, T, K, N, bits_x2,
+            workspace, workspace_bytes, stream, nullptr, false, ep, epilogue_param, fsk_done, d_active_T);
+    }
     if (force_decode_t64 && T <= 64) {
         return kernels::exl3::exl3_mul1_gemm_decode<__half, __half>(
             X, trellis, suh, svh, Y, T, K, N, bits_x2,
@@ -2678,8 +2684,14 @@ cudaError_t exl3_mul1_gemm_f16_f16(
 cudaError_t exl3_mul1_gemm_decode_f16_f32(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     float* Y, int T, int K, int N, int bits_x2,
-    void* workspace, size_t workspace_bytes, cudaStream_t stream
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
+    if (d_active_T != nullptr && T >= 2 && T <= 16) {
+        return kernels::exl3::exl3_mul1_gemm_decode<__half, float, true>(
+            X, trellis, suh, svh, Y, T, K, N, bits_x2, workspace, workspace_bytes, stream,
+            nullptr, false, kernels::exl3::Exl3Epilogue::NONE, 16.0f, nullptr, d_active_T);
+    }
     return kernels::exl3::exl3_mul1_gemm_decode<__half, float>(
         X, trellis, suh, svh, Y, T, K, N, bits_x2, workspace, workspace_bytes, stream);
 }
@@ -2696,7 +2708,8 @@ cudaError_t exl3_mul1_gemm_decode_bf16_f32(
 cudaError_t exl3_mul1_gemm_batched_proj_f16(
     const __half* X, const Exl3BatchedProjItemHalf* projs, int num_projs,
     int T, int K, void* workspace, size_t workspace_bytes,
-    cudaStream_t stream, PrefillMode prefill_mode
+    cudaStream_t stream, PrefillMode prefill_mode,
+    const int32_t* d_active_T
 ) {
     const int mxf4_pf = optc_nemo_exl3_mxfp4_prefill_mode();
     // Wave N8-P1: Zero-FP64 + Horizontally-Batched + PDL EXL3->MXFP4 1T (`OPTC_NANO_N8_MXFP4_FAST=1`, default OFF!)
@@ -2960,6 +2973,10 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
         items[i].bits_x2        = projs[i].bits_x2;
         items[i].epilogue       = to_exl3_epilogue(projs[i].epilogue);
         items[i].epilogue_param = projs[i].epilogue_param;
+    }
+    if (d_active_T != nullptr && T >= 2 && T <= 16) {
+        return kernels::exl3::exl3_mul1_gemm_batched_proj<__half, __half, true>(
+            X, items, n_copy, T, K, workspace, workspace_bytes, stream, to_exl3_prefill_mode(prefill_mode), d_active_T);
     }
     return kernels::exl3::exl3_mul1_gemm_batched_proj<__half, __half>(
         X, items, n_copy, T, K, workspace, workspace_bytes, stream, to_exl3_prefill_mode(prefill_mode));

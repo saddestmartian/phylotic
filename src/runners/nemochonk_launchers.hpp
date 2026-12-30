@@ -305,12 +305,14 @@ extern cudaError_t exl3_mul1_gemm_f16_f16(
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
     uint32_t* fsk_done = nullptr,
-    bool narrow_bm64 = false);
+    bool narrow_bm64 = false,
+    const int32_t* d_active_T = nullptr);
 
 extern cudaError_t exl3_mul1_gemm_decode_f16_f32(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     float* Y, int T, int K, int N, int bits_x2,
-    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern cudaError_t exl3_mul1_gemm_decode_bf16_f32(
     const __nv_bfloat16* X, const uint16_t* trellis, const __half* suh, const __half* svh,
@@ -320,7 +322,8 @@ extern cudaError_t exl3_mul1_gemm_decode_bf16_f32(
 extern cudaError_t exl3_mul1_gemm_batched_proj_f16(
     const __half* X, const Exl3BatchedProjItemHalf* projs, int num_projs,
     int T, int K, void* workspace, size_t workspace_bytes,
-    cudaStream_t stream, PrefillMode prefill_mode);
+    cudaStream_t stream, PrefillMode prefill_mode,
+    const int32_t* d_active_T = nullptr);
 
 extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
