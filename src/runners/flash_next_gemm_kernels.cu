@@ -1,13 +1,15 @@
 // Flash-Next 125B EXL3 GEMM + DFlash-2 Drafter Kernel TU (`flash_next_gemm_kernels.cu`)
 // Disjoint CUDA TU (`sm_120a`, `-rdc=false`, Windows `/MT`): includes ONLY
-// `flash_next_launchers.hpp`, `exl3_mul1_gemm.cuh`, and `dflash2_drafter.cuh`.
+// `flash_next_launchers.hpp`, `exl3_mul1_gemm.cuh`, `mxfp4_ue8m0_ops.cuh`, and `dflash2_drafter.cuh`.
 
 #include "flash_next_launchers.hpp"
 
 #include "exl3_mul1_gemm.cuh"
+#include "mxfp4_ue8m0_ops.cuh"
 #include "dflash2_drafter.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 
@@ -233,11 +235,14 @@ static inline kernels::exl3::Exl3MoeCsrDesc to_exl3_csr(const Exl3MoeCsrDescPod&
 }
 
 // ============================================================================
-// Wave F4 Runtime Env Toggles (paired A/B on RTX 5090, 0-bit exact parity!)
-//   - OPTC_FN_F4_ALL      (default 0): master opt-in for F4 MoE prefill levers
-//   - OPTC_FN_MOE_W2_WIN  (default 1): L2-hot <=16 MiB tile-windowed PREQUANT_A on MoE W2 (Wave N6 verified!)
-//   - OPTC_FN_MOE_W1_WIN  (default 0): 4-warp L2-hot <=15 MiB tile-windowed PREQUANT_A on MoE W1 (auto ON if X_q > WS!)
-//   - OPTC_FN_MOE_BM128   (default 0): wider BM=128 x BN=128 x BK=64 2-CTA/SM in-SMEM EXL3 MoE INT8-TC prefill
+// Wave F4/F5 Runtime Env Toggles (paired A/B on RTX 5090!)
+//   - OPTC_FN_F4_ALL            (default 0): master opt-in for F4 MoE prefill levers
+//   - OPTC_FN_F5_ALL            (default 0): master opt-in for F5 prefill levers (EXL3->MXFP4 1T + MOE_BM128)
+//   - OPTC_FN_EXL3_MXFP4_PREFILL(default 0): F5-P1 fused horizontally-batched EXL3->MXFP4 dense prefill
+//                                            (0=OFF INT8-TC, 1=1T 823TF fused batched, 2=2T residual, 3=W4A8)
+//   - OPTC_FN_MOE_W2_WIN        (default 0): L2-hot <=16 MiB tile-windowed PREQUANT_A on MoE W2
+//   - OPTC_FN_MOE_W1_WIN        (default 0): 4-warp L2-hot <=15 MiB tile-windowed PREQUANT_A on MoE W1 (auto ON if X_q > WS!)
+//   - OPTC_FN_MOE_BM128         (default 0): wider BM=128 x BN=128 x BK=64 2-CTA/SM in-SMEM EXL3 MoE INT8-TC prefill
 // ============================================================================
 static inline bool fn_gemm_env_bool(const char* name, bool def_val) noexcept {
     const char* s = std::getenv(name);
@@ -245,9 +250,36 @@ static inline bool fn_gemm_env_bool(const char* name, bool def_val) noexcept {
     return std::atoi(s) != 0;
 }
 
+static inline bool fn_device_supports_sm120() noexcept {
+    static const bool supported = []() -> bool {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return major >= 12;
+    }();
+    return supported;
+}
+
 static inline bool fn_f4_all_enabled() noexcept {
     static const bool v = fn_gemm_env_bool("OPTC_FN_F4_ALL", false);
     return v;
+}
+
+static inline bool fn_f5_all_enabled() noexcept {
+    static const bool v = fn_gemm_env_bool("OPTC_FN_F5_ALL", false);
+    return v;
+}
+
+static inline int fn_exl3_mxfp4_prefill_mode() noexcept {
+    static const int mode = []() -> int {
+        if (!fn_device_supports_sm120()) return 0; // kind::mxf4.m16n8k64 requires Blackwell sm_120+
+        const char* s = std::getenv("OPTC_FN_EXL3_MXFP4_PREFILL");
+        if (!s || !*s) return fn_f5_all_enabled() ? 1 : 0; // Default OFF until RTX 5090 gated!
+        const int p = std::atoi(s);
+        return (p >= 0 && p <= 3) ? p : 0;
+    }();
+    return mode;
 }
 
 static inline bool fn_moe_w2_win_enabled() noexcept {
@@ -261,8 +293,842 @@ static inline bool fn_moe_w1_win_enabled() noexcept {
 }
 
 static inline bool fn_moe_bm128_enabled() noexcept {
-    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_BM128", fn_f4_all_enabled());
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_BM128", fn_f4_all_enabled() || fn_f5_all_enabled());
     return v;
+}
+
+static inline size_t fn_align256_gemm(size_t n) noexcept {
+    return (n + 255ULL) & ~255ULL;
+}
+
+// ============================================================================
+// Wave F5-P1: Fused Horizontally-Batched EXL3 -> Blackwell MXFP4 (`823 TF`) Dense Prefill
+//   - Covers ALL Flash-Next dense EXL3 projections (`T > 64`, `K % 128 == 0`, `N % 128 == 0`,
+//     `bits_x2 in {2,3,4,5,6,7,8,10}` incl. 1.5 bpw, both FP16 and BF16 inputs!):
+//       * GDN `in_qkv + in_z` (`N=10240+6144=16384`) & `out_proj` (`K=6144, N=2560`)
+//       * QSA `q + k + v + idx` (`N=12288+512+512+640=13952`) & `o_proj` (`BF16, K=6144, N=2560`)
+//       * Shared `gate + up` (`N=640+640=1280`) & `down_proj` (`K=640, N=2560`)
+//   - Strictly `34.0 KiB` static SMEM (`<= 48 KiB`, 2 CTAs/SM), `0 B` spills, `0 [R+UR]`, PDL-enabled!
+//   - True horizontal batching across up to 8 projections (even with mixed `bits_x2`!) eliminates
+//     64-CTA wave starvation on narrow `N=512/640` projections (`qsa_k/v/idx`, `shared_gate/up`).
+// ============================================================================
+struct FnBatchedMxfp4QuantDesc {
+    const __half* suh[4];
+    uint32_t*     xq[4];
+    uint8_t*      xsc[4];
+    int           n_uniq;
+};
+
+struct FnBatchedMxfp4ProjDesc {
+    const uint16_t* trellis[8];
+    const __half*   svh[8];
+    __half*         Y[8];
+    int             N[8];
+    int             chunk_off[9]; // Prefix sum of `N[p] >> 7`
+    int             proj_a_idx[8];
+    int             num_projs;
+};
+
+struct FnBatchedMxfp4XPtrs {
+    const uint32_t* xq[4];
+    const uint8_t*  xsc[4];
+};
+
+// Step 1a: Single-projection 0-SMEM 8-row `suh`-cached `X * suh * H_128 -> MXFP4` (FP16 or BF16 input)
+template <typename InT>
+static __global__ __launch_bounds__(256)
+void fn_exl3_had_128_quant_mxfp4_1t_kernel(
+    const InT*    __restrict__ X,
+    const __half* __restrict__ suh,
+    uint32_t*     __restrict__ X_q4, // [M, K/8]
+    uint8_t*      __restrict__ X_sc, // [M, K/32]
+    int M, int K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    using namespace kernels::mxfp4;
+    pdl_wait();
+    const int row0 = static_cast<int>(blockIdx.y) * 8;
+    const int blk  = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    if (row0 >= M || blk >= (K >> 7)) {
+        pdl_trigger();
+        return;
+    }
+
+    const int col = blk * 128;
+    float s0 = 1.0f, s1 = 1.0f, s2 = 1.0f, s3 = 1.0f;
+    if (suh != nullptr) load4_f32(suh + col, lane, s0, s1, s2, s3);
+
+    const int sub      = lane >> 3;
+    const int sl       = lane & 7;
+    const size_t gk    = static_cast<size_t>(blk * 4 + sub);
+    const size_t k_u32 = static_cast<size_t>(K >> 3);
+    const size_t k_s4  = static_cast<size_t>(K >> 5);
+
+    const int r_end = min(M, row0 + 8);
+    for (int row = row0; row < r_end; ++row) {
+        float x0, x1, x2, x3;
+        load4_f32(X + static_cast<size_t>(row) * K + col, lane, x0, x1, x2, x3);
+        if (suh != nullptr) {
+            x0 *= s0; x1 *= s1; x2 *= s2; x3 *= s3;
+        }
+        had_128_warp_f32(x0, x1, x2, x3, lane, kHad128Scale);
+
+        float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        const uint8_t sc    = ue8m0_from_amax_e2m1_dev(amax);
+        const float inv_sc  = ue8m0_inv_to_f32_dev(sc);
+        const uint32_t b01  = quant_e2m1x2_nodeq(x0 * inv_sc, x1 * inv_sc);
+        const uint32_t b23  = quant_e2m1x2_nodeq(x2 * inv_sc, x3 * inv_sc);
+        const uint32_t lo16 = b01 | (b23 << 8);
+        const uint32_t hi16 = __shfl_xor_sync(0xffffffffu, lo16, 1);
+        if ((sl & 1) == 0) {
+            X_q4[static_cast<size_t>(row) * k_u32 + gk * 4ULL + (sl >> 1)] = lo16 | (hi16 << 16);
+        }
+        if (sl == 0) {
+            X_sc[static_cast<size_t>(row) * k_s4 + gk] = sc;
+        }
+    }
+    pdl_trigger();
+}
+
+// Step 1b: Batched 0-SMEM 8-row X-quant: reads `X[row]` ONCE across up to 4 unique `suh` pointers!
+static __global__ __launch_bounds__(256)
+void fn_exl3_had_128_quant_mxfp4_1t_batched_kernel(
+    const __half* __restrict__ X,
+    FnBatchedMxfp4QuantDesc desc,
+    int M, int K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    using namespace kernels::mxfp4;
+    pdl_wait();
+    const int row0 = static_cast<int>(blockIdx.y) * 8;
+    const int blk  = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    if (row0 >= M || blk >= (K >> 7)) {
+        pdl_trigger();
+        return;
+    }
+
+    const int col = blk * 128;
+    float s0[4], s1[4], s2[4], s3[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        if (p < desc.n_uniq && desc.suh[p] != nullptr) {
+            load4_f32(desc.suh[p] + col, lane, s0[p], s1[p], s2[p], s3[p]);
+        } else {
+            s0[p] = s1[p] = s2[p] = s3[p] = 1.0f;
+        }
+    }
+
+    const int sub      = lane >> 3;
+    const int sl       = lane & 7;
+    const size_t gk    = static_cast<size_t>(blk * 4 + sub);
+    const size_t k_u32 = static_cast<size_t>(K >> 3);
+    const size_t k_s4  = static_cast<size_t>(K >> 5);
+
+    const int r_end = min(M, row0 + 8);
+    for (int row = row0; row < r_end; ++row) {
+        float bx0, bx1, bx2, bx3;
+        load4_f32(X + static_cast<size_t>(row) * K + col, lane, bx0, bx1, bx2, bx3);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            if (p >= desc.n_uniq) break;
+            float x0 = bx0 * s0[p], x1 = bx1 * s1[p], x2 = bx2 * s2[p], x3 = bx3 * s3[p];
+            had_128_warp_f32(x0, x1, x2, x3, lane, kHad128Scale);
+            float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const uint8_t sc    = ue8m0_from_amax_e2m1_dev(amax);
+            const float inv_sc  = ue8m0_inv_to_f32_dev(sc);
+            const uint32_t b01  = quant_e2m1x2_nodeq(x0 * inv_sc, x1 * inv_sc);
+            const uint32_t b23  = quant_e2m1x2_nodeq(x2 * inv_sc, x3 * inv_sc);
+            const uint32_t lo16 = b01 | (b23 << 8);
+            const uint32_t hi16 = __shfl_xor_sync(0xffffffffu, lo16, 1);
+            if ((sl & 1) == 0) {
+                desc.xq[p][static_cast<size_t>(row) * k_u32 + gk * 4ULL + (sl >> 1)] = lo16 | (hi16 << 16);
+            }
+            if (sl == 0) {
+                desc.xsc[p][static_cast<size_t>(row) * k_s4 + gk] = sc;
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+// Step 2a: Reconstruct EXL3 trellis slice (`bits_x2 <= 10`, incl. 1.5 bpw!) directly to MXFP4 (E2M1 + UE8M0 g32)
+template <int BITS_X2>
+static __global__ __launch_bounds__(256)
+void fn_exl3_reconstruct_mxfp4_nk_slice_kernel(
+    const uint16_t* __restrict__ trellis,
+    uint32_t*       __restrict__ W_q4,   // [N_slice, K/8]
+    uint8_t*        __restrict__ W_sc,   // [N_slice, K/32]
+    int n_tiles_full, int n_tile_offset, int K
+) {
+    using namespace kernels::exl3::detail;
+    using namespace kernels::mxfp4;
+    static_assert(BITS_X2 <= 10, "reconstruct_mxfp4 supports bits_x2 <= 10");
+    constexpr int kTileU16  = 8 * BITS_X2;
+    constexpr int kTileU32  = 4 * BITS_X2;
+    constexpr int kWarpInt4 = 2 * BITS_X2;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int kb   = static_cast<int>(blockIdx.y);
+    const int nb   = static_cast<int>(blockIdx.x);
+
+    __shared__ uint32_t s_packed[8][2][kTileU32];
+    __shared__ uint32_t s_out[32][36];
+
+    const uint16_t* gp = trellis +
+        (static_cast<size_t>(kb * 8 + warp) * n_tiles_full + n_tile_offset + nb * 2) * kTileU16;
+    if (lane < kWarpInt4) {
+        reinterpret_cast<int4*>(s_packed[warp])[lane] = reinterpret_cast<const int4*>(gp)[lane];
+    }
+    __syncwarp();
+
+    const DqLaneMeta<BITS_X2> meta(lane);
+    const int col0    = lane >> 2;
+    const int k_u16_0 = warp * 8 + (lane & 3);
+    const int k_u16_1 = k_u16_0 + 4;
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+        dq_extract_w8<BITS_X2>(s_packed[warp][ni], meta, w0, w1, w2, w3, w4, w5, w6, w7);
+        const uint32_t p01 = decode_mul1_i8_pair_u16(w0, w1);
+        const uint32_t p23 = decode_mul1_i8_pair_u16(w2, w3);
+        const uint32_t p45 = decode_mul1_i8_pair_u16(w4, w5);
+        const uint32_t p67 = decode_mul1_i8_pair_u16(w6, w7);
+
+        const int row_n0 = ni * 16 + col0;
+        const int row_n1 = row_n0 + 8;
+        uint16_t* d0 = reinterpret_cast<uint16_t*>(s_out[row_n0]);
+        uint16_t* d1 = reinterpret_cast<uint16_t*>(s_out[row_n1]);
+        d0[k_u16_0] = static_cast<uint16_t>(p01);
+        d0[k_u16_1] = static_cast<uint16_t>(p23);
+        d1[k_u16_0] = static_cast<uint16_t>(p45);
+        d1[k_u16_1] = static_cast<uint16_t>(p67);
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int row_n = tid >> 2;
+        const int g     = tid & 3;
+        const int8_t* src = reinterpret_cast<const int8_t*>(s_out[row_n]) + g * 32;
+        float vals[32];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float v = static_cast<float>(src[i]);
+            vals[i] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        const uint8_t sc   = ue8m0_from_amax_e2m1_dev(amax);
+        const float inv_sc = ue8m0_inv_to_f32_dev(sc);
+        uint32_t q[4];
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const int b = w * 8;
+            const uint32_t b0 = quant_e2m1x2_nodeq(vals[b + 0] * inv_sc, vals[b + 1] * inv_sc);
+            const uint32_t b1 = quant_e2m1x2_nodeq(vals[b + 2] * inv_sc, vals[b + 3] * inv_sc);
+            const uint32_t b2 = quant_e2m1x2_nodeq(vals[b + 4] * inv_sc, vals[b + 5] * inv_sc);
+            const uint32_t b3 = quant_e2m1x2_nodeq(vals[b + 6] * inv_sc, vals[b + 7] * inv_sc);
+            q[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        pdl_wait();
+        const size_t gn = static_cast<size_t>(nb * 32 + row_n);
+        const size_t gk = static_cast<size_t>(kb * 4 + g);
+        *reinterpret_cast<uint4*>(W_q4 + gn * static_cast<size_t>(K >> 3) + gk * 4ULL) =
+            make_uint4(q[0], q[1], q[2], q[3]);
+        W_sc[gn * static_cast<size_t>(K >> 5) + gk] = sc;
+    } else {
+        pdl_wait();
+    }
+    pdl_trigger();
+}
+
+// Step 2b: Horizontally-batched EXL3 -> MXFP4 reconstruction across uniform-`bits_x2` projections in ONE launch!
+template <int BITS_X2>
+static __global__ __launch_bounds__(256)
+void fn_exl3_reconstruct_mxfp4_nk_batched_kernel(
+    FnBatchedMxfp4ProjDesc desc,
+    uint32_t* __restrict__ W_q4, // [ch_cur * 128, K/8]
+    uint8_t*  __restrict__ W_sc, // [ch_cur * 128, K/32]
+    int ch_start, int K
+) {
+    using namespace kernels::exl3::detail;
+    using namespace kernels::mxfp4;
+    static_assert(BITS_X2 <= 10, "reconstruct_mxfp4_batched supports bits_x2 <= 10");
+    constexpr int kTileU16  = 8 * BITS_X2;
+    constexpr int kTileU32  = 4 * BITS_X2;
+    constexpr int kWarpInt4 = 2 * BITS_X2;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int kb   = static_cast<int>(blockIdx.y);
+    const int nb   = static_cast<int>(blockIdx.x);
+
+    const int global_ch = ch_start + (nb >> 2);
+    int proj = 0;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p < desc.num_projs && global_ch >= desc.chunk_off[p] && global_ch < desc.chunk_off[p + 1]) {
+            proj = p;
+        }
+    }
+    const int n_tiles_full = desc.N[proj] >> 4;
+    const int local_nb     = (global_ch - desc.chunk_off[proj]) * 4 + (nb & 3);
+    const uint16_t* const trellis = desc.trellis[proj];
+
+    __shared__ uint32_t s_packed[8][2][kTileU32];
+    __shared__ uint32_t s_out[32][36];
+
+    const uint16_t* gp = trellis +
+        (static_cast<size_t>(kb * 8 + warp) * n_tiles_full + local_nb * 2) * kTileU16;
+    if (lane < kWarpInt4) {
+        reinterpret_cast<int4*>(s_packed[warp])[lane] = reinterpret_cast<const int4*>(gp)[lane];
+    }
+    __syncwarp();
+
+    const DqLaneMeta<BITS_X2> meta(lane);
+    const int col0    = lane >> 2;
+    const int k_u16_0 = warp * 8 + (lane & 3);
+    const int k_u16_1 = k_u16_0 + 4;
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+        dq_extract_w8<BITS_X2>(s_packed[warp][ni], meta, w0, w1, w2, w3, w4, w5, w6, w7);
+        const uint32_t p01 = decode_mul1_i8_pair_u16(w0, w1);
+        const uint32_t p23 = decode_mul1_i8_pair_u16(w2, w3);
+        const uint32_t p45 = decode_mul1_i8_pair_u16(w4, w5);
+        const uint32_t p67 = decode_mul1_i8_pair_u16(w6, w7);
+
+        const int row_n0 = ni * 16 + col0;
+        const int row_n1 = row_n0 + 8;
+        uint16_t* d0 = reinterpret_cast<uint16_t*>(s_out[row_n0]);
+        uint16_t* d1 = reinterpret_cast<uint16_t*>(s_out[row_n1]);
+        d0[k_u16_0] = static_cast<uint16_t>(p01);
+        d0[k_u16_1] = static_cast<uint16_t>(p23);
+        d1[k_u16_0] = static_cast<uint16_t>(p45);
+        d1[k_u16_1] = static_cast<uint16_t>(p67);
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int row_n = tid >> 2;
+        const int g     = tid & 3;
+        const int8_t* src = reinterpret_cast<const int8_t*>(s_out[row_n]) + g * 32;
+        float vals[32];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float v = static_cast<float>(src[i]);
+            vals[i] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        const uint8_t sc   = ue8m0_from_amax_e2m1_dev(amax);
+        const float inv_sc = ue8m0_inv_to_f32_dev(sc);
+        uint32_t q[4];
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const int b = w * 8;
+            const uint32_t b0 = quant_e2m1x2_nodeq(vals[b + 0] * inv_sc, vals[b + 1] * inv_sc);
+            const uint32_t b1 = quant_e2m1x2_nodeq(vals[b + 2] * inv_sc, vals[b + 3] * inv_sc);
+            const uint32_t b2 = quant_e2m1x2_nodeq(vals[b + 4] * inv_sc, vals[b + 5] * inv_sc);
+            const uint32_t b3 = quant_e2m1x2_nodeq(vals[b + 6] * inv_sc, vals[b + 7] * inv_sc);
+            q[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        pdl_wait();
+        const size_t gn = static_cast<size_t>(nb * 32 + row_n);
+        const size_t gk = static_cast<size_t>(kb * 4 + g);
+        *reinterpret_cast<uint4*>(W_q4 + gn * static_cast<size_t>(K >> 3) + gk * 4ULL) =
+            make_uint4(q[0], q[1], q[2], q[3]);
+        W_sc[gn * static_cast<size_t>(K >> 5) + gk] = sc;
+    } else {
+        pdl_wait();
+    }
+    pdl_trigger();
+}
+
+// Step 3: Horizontally-Batched Fused `823 TF` MXFP4 GEMM (`BM=128, BN=128, BK=128`) +
+// Exact FP32 Hadamard-128 + `svh` -> direct FP16 `Y[p]` (`34.0 KiB` SMEM, 2 CTAs/SM, 0 B spills, 0 [R+UR]!)
+static __global__ __launch_bounds__(256, 2)
+void fn_exl3_batched_mxfp4_had_epilogue_gemm_bm128_kernel(
+    FnBatchedMxfp4XPtrs          xptrs,
+    const uint32_t* __restrict__ W_q4,   // [ch_cur * 128, K/8]
+    const uint8_t*  __restrict__ W_sc,   // [ch_cur * 128, K/32]
+    FnBatchedMxfp4ProjDesc       desc,
+    int M, int ch_cur, int ch_start, int K,
+    float post_scale
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    using namespace kernels::mxfp4;
+
+    pdl_wait();
+
+    int n_idx, m_idx;
+    l2_swizzle_2d(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, 8, n_idx, m_idx);
+    const int m_block = m_idx * 128;
+    const int n_block = n_idx * 128;
+    const int N_slice = ch_cur * 128;
+    if (m_block >= M || n_block >= N_slice) {
+        pdl_trigger();
+        return;
+    }
+
+    const int global_ch = ch_start + n_idx;
+    int proj = 0;
+    if (desc.num_projs > 1) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p < desc.num_projs && global_ch >= desc.chunk_off[p] && global_ch < desc.chunk_off[p + 1]) {
+                proj = p;
+            }
+        }
+    }
+    const int u_idx   = desc.proj_a_idx[proj];
+    const int local_n = (global_ch - desc.chunk_off[proj]) * 128;
+    const int64_t ldy = static_cast<int64_t>(desc.N[proj]);
+    const uint32_t* const X_q4 = xptrs.xq[u_idx];
+    const uint8_t*  const X_sc = xptrs.xsc[u_idx];
+    const __half*   const svh  = (desc.svh[proj] != nullptr) ? (desc.svh[proj] + local_n) : nullptr;
+    __half*         const Y_out = desc.Y[proj] + local_n;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm   = warp >> 2;
+    const int wn   = warp & 3;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    union alignas(16) ShMemFused {
+        struct {
+            uint32_t a[2][128][16]; // 16,384 B
+            uint32_t b[2][128][16]; // 16,384 B
+            uint32_t sa[2][128];    //  1,024 B
+            uint32_t sb[2][128];    //  1,024 B
+        } k;                        // 34,816 B (34.0 KiB <= 48 KiB -> 2 CTAs/SM!)
+        float ep[64][132];          // 33,792 B (2-pass exact FP32 Hadamard-128 epilogue!)
+    };
+    __shared__ alignas(16) ShMemFused sh;
+
+    float dd[4][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            dd[mi][ni][0] = dd[mi][ni][1] = dd[mi][ni][2] = dd[mi][ni][3] = 0.0f;
+
+    const int k_u32  = K >> 3;
+    const int k_s4   = K >> 7;
+    const int n_k128 = K >> 7;
+    const uint32_t* X_s32 = reinterpret_cast<const uint32_t*>(X_sc);
+    const uint32_t* W_s32 = reinterpret_cast<const uint32_t*>(W_sc);
+
+    const int r64   = tid >> 2;
+    const int c4    = (tid & 3) << 2;
+    const int sw_c4 = c4 ^ (((r64 >> 1) & 3) << 2);
+    const int mr0   = m_block + r64;
+    const int mr1   = m_block + 64 + r64;
+    const int nr0   = n_block + r64;
+    const int nr1   = n_block + 64 + r64;
+    const int mr0_b = (mr0 < M) ? 16 : 0;
+    const int mr1_b = (mr1 < M) ? 16 : 0;
+    const int nr0_b = (nr0 < N_slice) ? 16 : 0;
+    const int nr1_b = (nr1 < N_slice) ? 16 : 0;
+
+    const uint32_t* xp0 = X_q4 + static_cast<size_t>(mr0 < M ? mr0 : 0) * k_u32 + c4;
+    const uint32_t* xp1 = X_q4 + static_cast<size_t>(mr1 < M ? mr1 : 0) * k_u32 + c4;
+    const uint32_t* wp0 = W_q4 + static_cast<size_t>(nr0 < N_slice ? nr0 : 0) * k_u32 + c4;
+    const uint32_t* wp1 = W_q4 + static_cast<size_t>(nr1 < N_slice ? nr1 : 0) * k_u32 + c4;
+
+    const bool is_sa_thr = (tid < 128);
+    const int  s_row     = tid & 127;
+    const int  sg_row    = (is_sa_thr ? m_block : n_block) + s_row;
+    const int  sg_lim    = is_sa_thr ? M : N_slice;
+    const int  s_bytes   = (sg_row < sg_lim) ? 4 : 0;
+    const uint32_t* sp   = (is_sa_thr ? X_s32 : W_s32) + static_cast<size_t>(sg_row < sg_lim ? sg_row : 0) * k_s4;
+
+    auto issue_stage = [&](int stage, int k128) {
+        const size_t ku = static_cast<size_t>(k128) << 4;
+        cp_async_cg_16_pred(&sh.k.a[stage][r64][sw_c4],      xp0 + ku, mr0_b);
+        cp_async_cg_16_pred(&sh.k.a[stage][64 + r64][sw_c4], xp1 + ku, mr1_b);
+        cp_async_cg_16_pred(&sh.k.b[stage][r64][sw_c4],      wp0 + ku, nr0_b);
+        cp_async_cg_16_pred(&sh.k.b[stage][64 + r64][sw_c4], wp1 + ku, nr1_b);
+        if (is_sa_thr) cp_async_ca_4_pred(&sh.k.sa[stage][s_row], sp + k128, s_bytes);
+        else           cp_async_ca_4_pred(&sh.k.sb[stage][s_row], sp + k128, s_bytes);
+        kernels::mxfp4::cp_async_commit();
+    };
+
+    if (n_k128 > 0) {
+        issue_stage(0, 0);
+        kernels::mxfp4::cp_async_wait<0>();
+        __syncthreads();
+    }
+
+    const int a_sub     = (lane >> 4) << 2;
+    const int b_sub     = ((lane >> 3) & 1) << 2;
+    const int b_row_off = ((lane >> 4) << 3) + (lane & 7);
+    const int m_wbase   = wm * 64;
+    const int n_wbase   = wn * 32;
+    const int sa_off    = g + ((t & 1) << 3);
+
+    #pragma unroll 1
+    for (int k128 = 0; k128 < n_k128; ++k128) {
+        const int cur = k128 & 1;
+        const int nxt = cur ^ 1;
+        if (k128 + 1 < n_k128) issue_stage(nxt, k128 + 1);
+
+        uint32_t sb[4];
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) sb[ni] = sh.k.sb[cur][n_wbase + ni * 8 + g];
+        uint32_t sa[4];
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) sa[mi] = sh.k.sa[cur][m_wbase + mi * 16 + sa_off];
+
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int ko = kh << 3;
+            uint32_t b[4][2];
+            #pragma unroll
+            for (int ni2 = 0; ni2 < 2; ++ni2) {
+                const int ni0  = ni2 * 2;
+                const int b_lr = n_wbase + ni2 * 16 + b_row_off;
+                const int b_lc = (ko + b_sub) ^ (((b_lr >> 1) & 3) << 2);
+                const uint32_t ab = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.b[cur][b_lr][b_lc]));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b[ni0][0]), "=r"(b[ni0][1]), "=r"(b[ni0 + 1][0]), "=r"(b[ni0 + 1][1]) : "r"(ab));
+#else
+                b[ni0][0] = b[ni0][1] = b[ni0 + 1][0] = b[ni0 + 1][1] = 0u;
+#endif
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                uint32_t a[4];
+                const int a_lr = m_wbase + mi * 16 + (lane & 15);
+                const int a_lc = (ko + a_sub) ^ (((a_lr >> 1) & 3) << 2);
+                const uint32_t aa = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.a[cur][a_lr][a_lc]));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(aa));
+#else
+                a[0] = a[1] = a[2] = a[3] = 0u;
+#endif
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    if (kh == 0) mma_mxf4_ue8m0_m16n8k64<0>(dd[mi][ni], a, b[ni], sa[mi], sb[ni]);
+                    else         mma_mxf4_ue8m0_m16n8k64<2>(dd[mi][ni], a, b[ni], sa[mi], sb[ni]);
+                }
+            }
+        }
+        if (k128 + 1 < n_k128) {
+            kernels::mxfp4::cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+
+    pdl_trigger();
+
+    float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
+    if (svh != nullptr) load4_f32(svh, lane, sv0, sv1, sv2, sv3);
+
+    #pragma unroll
+    for (int half_p = 0; half_p < 2; ++half_p) {
+        __syncthreads();
+        #pragma unroll
+        for (int mi_loc = 0; mi_loc < 2; ++mi_loc) {
+            const int mi = half_p * 2 + mi_loc;
+            const int r0 = wm * 32 + mi_loc * 16 + g;
+            const int r1 = r0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int col = n_wbase + ni * 8 + t * 2;
+                *reinterpret_cast<float2*>(&sh.ep[r0][col]) = make_float2(dd[mi][ni][0], dd[mi][ni][1]);
+                *reinterpret_cast<float2*>(&sh.ep[r1][col]) = make_float2(dd[mi][ni][2], dd[mi][ni][3]);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const int r_ep  = warp + rr * 8;
+            const int r_loc = (r_ep < 32) ? (half_p * 32 + r_ep) : (64 + half_p * 32 + (r_ep - 32));
+            const int mg    = m_block + r_loc;
+            if (mg >= M) continue;
+            float4 vf = reinterpret_cast<const float4*>(sh.ep[r_ep])[lane];
+            had_128_warp_f32(vf.x, vf.y, vf.z, vf.w, lane, post_scale);
+            if (svh != nullptr) {
+                vf.x *= sv0; vf.y *= sv1; vf.z *= sv2; vf.w *= sv3;
+            }
+            store4_from_f32(Y_out + static_cast<size_t>(mg) * static_cast<size_t>(ldy), lane, vf.x, vf.y, vf.z, vf.w);
+        }
+    }
+}
+
+// Optional 2T / W4A8 ablation helpers (`OPTC_FN_EXL3_MXFP4_PREFILL=2` or `3`)
+template <typename InT>
+static __global__ __launch_bounds__(256)
+void fn_exl3_had_128_to_bf16_kernel(
+    const InT*     __restrict__ X,
+    const __half*  __restrict__ suh,
+    __nv_bfloat16* __restrict__ X_had_bf16,
+    int M, int K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    const int row  = static_cast<int>(blockIdx.y);
+    const int blk  = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    if (row >= M || blk >= (K >> 7)) return;
+
+    const int col = blk * 128;
+    float x0, x1, x2, x3;
+    load4_f32(X + static_cast<size_t>(row) * K + col, lane, x0, x1, x2, x3);
+    if (suh != nullptr) {
+        float s0, s1, s2, s3;
+        load4_f32(suh + col, lane, s0, s1, s2, s3);
+        x0 *= s0; x1 *= s1; x2 *= s2; x3 *= s3;
+    }
+    had_128_warp_f32(x0, x1, x2, x3, lane, kHad128Scale);
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0, x1);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(x2, x3);
+    uint2 out_u2;
+    out_u2.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out_u2.y = *reinterpret_cast<const uint32_t*>(&b1);
+    reinterpret_cast<uint2*>(X_had_bf16 + static_cast<size_t>(row) * K + col)[lane] = out_u2;
+}
+
+static __global__ __launch_bounds__(256)
+void fn_exl3_post_had_svh_bf16_to_f16_kernel(
+    const __nv_bfloat16* __restrict__ Y_bf16,
+    const __half*        __restrict__ svh,
+    __half*              __restrict__ Y_out,
+    int M, int N_slice, int64_t ldy,
+    float post_scale
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    const int row  = static_cast<int>(blockIdx.y);
+    const int blk  = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    if (row >= M || blk >= (N_slice >> 7)) return;
+
+    const int col = blk * 128;
+    const uint2 raw = reinterpret_cast<const uint2*>(Y_bf16 + static_cast<size_t>(row) * N_slice + col)[lane];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+    had_128_warp_f32(v0, v1, v2, v3, lane, post_scale);
+    if (svh != nullptr) {
+        float s0, s1, s2, s3;
+        load4_f32(svh + col, lane, s0, s1, s2, s3);
+        v0 *= s0; v1 *= s1; v2 *= s2; v3 *= s3;
+    }
+    store4_from_f32(Y_out + static_cast<size_t>(row) * static_cast<size_t>(ldy) + col, lane, v0, v1, v2, v3);
+}
+
+static inline cudaError_t launch_fn_exl3_reconstruct_mxfp4_slice(
+    const uint16_t* trellis, uint32_t* W_q4, uint8_t* W_sc,
+    int K, int N_full, int n_start, int n_cur, int bits_x2, bool enable_pdl, cudaStream_t stream
+) {
+    const dim3 grid(static_cast<unsigned>(n_cur / 32), static_cast<unsigned>(K / 128));
+    const int n_tiles_full = N_full >> 4;
+    const int n_tile_off   = n_start >> 4;
+    return kernels::exl3::detail::dispatch_bits_x2(bits_x2, [&](auto btag) -> cudaError_t {
+        constexpr int BX2 = decltype(btag)::value;
+        if constexpr (BX2 <= 10) {
+            return kernels::exl3::detail::launch_exl3_kernel(
+                enable_pdl, grid, dim3(256), 0, stream,
+                fn_exl3_reconstruct_mxfp4_nk_slice_kernel<BX2>,
+                trellis, W_q4, W_sc, n_tiles_full, n_tile_off, K);
+        }
+        return cudaErrorInvalidValue;
+    });
+}
+
+static inline cudaError_t launch_fn_exl3_reconstruct_mxfp4_batched(
+    const FnBatchedMxfp4ProjDesc& desc, uint32_t* W_q4, uint8_t* W_sc,
+    int ch_start, int ch_cur, int K, int bits_x2, bool enable_pdl, cudaStream_t stream
+) {
+    const dim3 grid(static_cast<unsigned>(ch_cur * 4), static_cast<unsigned>(K / 128));
+    return kernels::exl3::detail::dispatch_bits_x2(bits_x2, [&](auto btag) -> cudaError_t {
+        constexpr int BX2 = decltype(btag)::value;
+        if constexpr (BX2 <= 10) {
+            return kernels::exl3::detail::launch_exl3_kernel(
+                enable_pdl, grid, dim3(256), 0, stream,
+                fn_exl3_reconstruct_mxfp4_nk_batched_kernel<BX2>,
+                desc, W_q4, W_sc, ch_start, K);
+        }
+        return cudaErrorInvalidValue;
+    });
+}
+
+static inline cudaError_t launch_fn_exl3_batched_mxfp4_gemm(
+    const FnBatchedMxfp4XPtrs& xptrs, const uint32_t* W_q4, const uint8_t* W_sc,
+    const FnBatchedMxfp4ProjDesc& desc, int M, int ch_cur, int ch_start, int K,
+    float post_scale, bool enable_pdl, cudaStream_t stream
+) {
+    static std::atomic<bool> s_carveout_done{false};
+    if (!s_carveout_done.load(std::memory_order_relaxed)) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(fn_exl3_batched_mxfp4_had_epilogue_gemm_bm128_kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            s_carveout_done.store(true, std::memory_order_relaxed);
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(ch_cur), static_cast<unsigned>((M + 127) / 128));
+    return kernels::exl3::detail::launch_exl3_kernel(
+        enable_pdl, grid, dim3(256), 0, stream,
+        fn_exl3_batched_mxfp4_had_epilogue_gemm_bm128_kernel,
+        xptrs, W_q4, W_sc, desc, M, ch_cur, ch_start, K, post_scale);
+}
+
+template <typename InT>
+static inline cudaError_t run_fn_exl3_mxfp4_dense_single(
+    const InT* X, const uint16_t* trellis, const __half* suh, const __half* svh,
+    __half* Y, int M, int K, int N, int bits_x2,
+    void* ws, size_t ws_bytes, cudaStream_t stream, int mode, bool skip_x_quant = false
+) {
+    using namespace kernels::mxfp4;
+    if ((K & 127) != 0 || (N & 127) != 0 || bits_x2 > 10 ||
+        !kernels::exl3::is_supported_bits_x2(bits_x2) || ws == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const uintptr_t raw     = reinterpret_cast<uintptr_t>(ws);
+    const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
+    const size_t pad        = static_cast<size_t>(aligned - raw);
+    if (pad >= ws_bytes) return cudaErrorInvalidValue;
+    uint8_t* p = reinterpret_cast<uint8_t*>(aligned);
+    size_t rem = ws_bytes - pad;
+
+    const bool enable_pdl = (kernels::exl3::dispatch_control().enable_pdl != 0);
+    const float post_sc   = kernels::exl3::kMul1Int8Scale * kernels::exl3::kHad128Scale;
+
+    if (mode == 1) {
+        const size_t xq_b  = fn_align256_gemm(static_cast<size_t>(M) * (K >> 1));
+        const size_t xsc_b = fn_align256_gemm(static_cast<size_t>(M) * (K >> 5));
+        if (rem <= xq_b + xsc_b + (512ULL << 10)) return cudaErrorInvalidValue;
+        uint32_t* xq0 = reinterpret_cast<uint32_t*>(p); p += xq_b;  rem -= xq_b;
+        uint8_t*  xs0 = p;                              p += xsc_b; rem -= xsc_b;
+        if (!skip_x_quant) {
+            const int n_blks = K >> 7;
+            const dim3 g_q(static_cast<unsigned>((n_blks + 7) / 8), static_cast<unsigned>((M + 7) / 8));
+            cudaError_t eq = kernels::exl3::detail::launch_exl3_kernel(
+                enable_pdl, g_q, dim3(256), 0, stream,
+                fn_exl3_had_128_quant_mxfp4_1t_kernel<InT>,
+                X, suh, xq0, xs0, M, K);
+            if (eq != cudaSuccess) return eq;
+        }
+        const size_t bytes_per_n = (static_cast<size_t>(K) >> 1) + (static_cast<size_t>(K) >> 5) + 64ULL;
+        int max_slice_n = static_cast<int>((rem / bytes_per_n) & ~127ULL);
+        if (max_slice_n < 128) return cudaErrorInvalidValue;
+        if (max_slice_n > 32768) max_slice_n = 32768;
+        int slice_n = N;
+        if (N > max_slice_n) {
+            const int ns = (N + max_slice_n - 1) / max_slice_n;
+            slice_n = (((N + ns - 1) / ns + 127) / 128) * 128;
+            if (slice_n > max_slice_n) slice_n = max_slice_n;
+        }
+        const size_t wq_b = fn_align256_gemm(static_cast<size_t>(slice_n) * (K >> 1));
+        uint32_t* wq  = reinterpret_cast<uint32_t*>(p);
+        uint8_t*  wsc = p + wq_b;
+
+        FnBatchedMxfp4XPtrs xptrs{};
+        xptrs.xq[0]  = xq0;
+        xptrs.xsc[0] = xs0;
+        FnBatchedMxfp4ProjDesc desc{};
+        desc.trellis[0]    = trellis;
+        desc.svh[0]        = svh;
+        desc.Y[0]          = Y;
+        desc.N[0]          = N;
+        desc.chunk_off[0]  = 0;
+        desc.chunk_off[1]  = N >> 7;
+        desc.proj_a_idx[0] = 0;
+        desc.num_projs     = 1;
+
+        for (int n_start = 0; n_start < N; n_start += slice_n) {
+            const int n_cur = (n_start + slice_n <= N) ? slice_n : (N - n_start);
+            cudaError_t err = launch_fn_exl3_reconstruct_mxfp4_slice(
+                trellis, wq, wsc, K, N, n_start, n_cur, bits_x2, enable_pdl, stream);
+            if (err != cudaSuccess) return err;
+            err = launch_fn_exl3_batched_mxfp4_gemm(
+                xptrs, wq, wsc, desc, M, n_cur >> 7, n_start >> 7, K, post_sc, enable_pdl, stream);
+            if (err != cudaSuccess) return err;
+        }
+        return cudaSuccess;
+    }
+
+    // Modes 2 (2-Term Residual MXFP4) & 3 (W4A8 mxf8f6f4)
+    const size_t x_bf_b = fn_align256_gemm(static_cast<size_t>(M) * K * sizeof(__nv_bfloat16));
+    const size_t xq_b   = (mode == 3)
+        ? fn_align256_gemm(static_cast<size_t>(M) * K)
+        : fn_align256_gemm(static_cast<size_t>(M) * (K >> 1));
+    const size_t xsc_b  = fn_align256_gemm(static_cast<size_t>(M) * (K >> 5));
+    const size_t x_need = x_bf_b + ((mode == 2) ? (2ULL * (xq_b + xsc_b)) : (xq_b + xsc_b));
+    if (rem <= x_need + (1ULL << 20)) return cudaErrorInvalidValue;
+
+    __nv_bfloat16* x_bf = reinterpret_cast<__nv_bfloat16*>(p); p += x_bf_b; rem -= x_bf_b;
+    uint32_t* xq0 = reinterpret_cast<uint32_t*>(p); p += xq_b;  rem -= xq_b;
+    uint8_t*  xs0 = p;                              p += xsc_b; rem -= xsc_b;
+    uint32_t* xq1 = nullptr;
+    uint8_t*  xs1 = nullptr;
+    if (mode == 2) {
+        xq1 = reinterpret_cast<uint32_t*>(p); p += xq_b;  rem -= xq_b;
+        xs1 = p;                              p += xsc_b; rem -= xsc_b;
+    }
+    if (!skip_x_quant) {
+        const int n_blks = K >> 7;
+        const dim3 grid(static_cast<unsigned>((n_blks + 7) / 8), static_cast<unsigned>(M));
+        fn_exl3_had_128_to_bf16_kernel<InT><<<grid, 256, 0, stream>>>(X, suh, x_bf, M, K);
+        if (mode == 2) launch_quant_bf16_to_mxfp4_2t(x_bf, xq0, xs0, xq1, xs1, M, K, stream);
+        else           launch_quant_bf16_to_mxfp8_g32(x_bf, xq0, xs0, M, K, stream);
+    }
+
+    const size_t bytes_per_n = (static_cast<size_t>(K) >> 1) + (static_cast<size_t>(K) >> 5) +
+                               static_cast<size_t>(M) * sizeof(__nv_bfloat16) + 256ULL;
+    int max_slice_n = static_cast<int>((rem / bytes_per_n) & ~127ULL);
+    if (max_slice_n < 128) return cudaErrorInvalidValue;
+    if (max_slice_n > 16384) max_slice_n = 16384;
+    int slice_n = N;
+    if (N > max_slice_n) {
+        const int ns = (N + max_slice_n - 1) / max_slice_n;
+        slice_n = (((N + ns - 1) / ns + 127) / 128) * 128;
+        if (slice_n > max_slice_n) slice_n = max_slice_n;
+    }
+
+    const size_t wq_b  = fn_align256_gemm(static_cast<size_t>(slice_n) * (K >> 1));
+    const size_t wsc_b = fn_align256_gemm(static_cast<size_t>(slice_n) * (K >> 5));
+    uint32_t*      wq  = reinterpret_cast<uint32_t*>(p);
+    uint8_t*       wsc = p + wq_b;
+    __nv_bfloat16* ybf = reinterpret_cast<__nv_bfloat16*>(p + wq_b + wsc_b);
+
+    for (int n_start = 0; n_start < N; n_start += slice_n) {
+        const int n_cur = (n_start + slice_n <= N) ? slice_n : (N - n_start);
+        cudaError_t err = launch_fn_exl3_reconstruct_mxfp4_slice(
+            trellis, wq, wsc, K, N, n_start, n_cur, bits_x2, false, stream);
+        if (err != cudaSuccess) return err;
+        if (mode == 2) launch_mxfp4_dense_prefill_2t(xq0, xs0, xq1, xs1, wq, wsc, ybf, M, n_cur, K, 1.0f, stream);
+        else           launch_mxf8f6f4_dense_prefill(xq0, xs0, wq, wsc, ybf, M, n_cur, K, 1.0f, stream);
+        const int nb_out = n_cur >> 7;
+        const dim3 g_ep(static_cast<unsigned>((nb_out + 7) / 8), static_cast<unsigned>(M));
+        fn_exl3_post_had_svh_bf16_to_f16_kernel<<<g_ep, 256, 0, stream>>>(
+            ybf, (svh != nullptr) ? (svh + n_start) : nullptr, Y + n_start,
+            M, n_cur, static_cast<int64_t>(N), post_sc);
+    }
+    return cudaGetLastError();
 }
 
 // Wave F4-1: 4-warp (128-thread, 16 warps/SM) L2-hot tile-windowed `input_had_i8` kernel.
@@ -835,6 +1701,13 @@ cudaError_t exl3_gemm_f16_f16(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     __half* Y, int M, int K, int N, int bits_x2, void* ws, size_t ws_bytes, cudaStream_t stream
 ) {
+    const int mxf4_pf = fn_exl3_mxfp4_prefill_mode();
+    if (M > 64 && mxf4_pf > 0) {
+        cudaError_t emx = run_fn_exl3_mxfp4_dense_single<__half>(
+            X, trellis, suh, svh, Y, M, K, N, bits_x2, ws, ws_bytes, stream, mxf4_pf);
+        if (emx == cudaSuccess) return cudaSuccess;
+        if (emx != cudaErrorInvalidValue) return emx;
+    }
     return kernels::exl3::exl3_mul1_gemm<__half, __half>(
         X, trellis, suh, svh, Y, M, K, N, bits_x2, ws, ws_bytes, stream);
 }
@@ -843,6 +1716,13 @@ cudaError_t exl3_gemm_bf16_f16(
     const __nv_bfloat16* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     __half* Y, int M, int K, int N, int bits_x2, void* ws, size_t ws_bytes, cudaStream_t stream
 ) {
+    const int mxf4_pf = fn_exl3_mxfp4_prefill_mode();
+    if (M > 64 && mxf4_pf > 0) {
+        cudaError_t emx = run_fn_exl3_mxfp4_dense_single<__nv_bfloat16>(
+            X, trellis, suh, svh, Y, M, K, N, bits_x2, ws, ws_bytes, stream, mxf4_pf);
+        if (emx == cudaSuccess) return cudaSuccess;
+        if (emx != cudaErrorInvalidValue) return emx;
+    }
     return kernels::exl3::exl3_mul1_gemm<__nv_bfloat16, __half>(
         X, trellis, suh, svh, Y, M, K, N, bits_x2, ws, ws_bytes, stream);
 }
@@ -852,6 +1732,145 @@ cudaError_t exl3_gemm_batched_f16_f16(
     int M, int K, void* ws, size_t ws_bytes, cudaStream_t stream
 ) {
     if (n_items <= 0 || n_items > 8) return cudaErrorInvalidValue;
+
+    // Wave F5-P1: Horizontally-Batched EXL3 -> MXFP4 (`823 TF`) Dense Prefill (`M > 64`, default OFF!)
+    const int mxf4_pf = fn_exl3_mxfp4_prefill_mode();
+    if (M > 64 && mxf4_pf > 0 && (K & 127) == 0 && ws != nullptr) {
+        bool all_ok      = true;
+        bool uniform_bx2 = true;
+        const int bx2_0  = items[0].bits_x2;
+        int total_N      = 0;
+        FnBatchedMxfp4ProjDesc pdesc{};
+        FnBatchedMxfp4QuantDesc qdesc{};
+        pdesc.num_projs    = n_items;
+        pdesc.chunk_off[0] = 0;
+        qdesc.n_uniq       = 0;
+        bool batch_q_ok    = true;
+
+        for (int i = 0; i < n_items; ++i) {
+            if (items[i].bias != nullptr || items[i].N <= 0 || (items[i].N & 127) != 0 ||
+                items[i].bits_x2 > 10 || !kernels::exl3::is_supported_bits_x2(items[i].bits_x2)) {
+                all_ok = false;
+                break;
+            }
+            if (items[i].bits_x2 != bx2_0) uniform_bx2 = false;
+            pdesc.trellis[i]   = items[i].trellis;
+            pdesc.svh[i]       = items[i].svh;
+            pdesc.Y[i]         = items[i].Y;
+            pdesc.N[i]         = items[i].N;
+            total_N           += items[i].N;
+            pdesc.chunk_off[i + 1] = total_N >> 7;
+            int found = -1;
+            for (int u = 0; u < qdesc.n_uniq; ++u) {
+                if (qdesc.suh[u] == items[i].suh) { found = u; break; }
+            }
+            if (found < 0) {
+                if (qdesc.n_uniq >= 4) { batch_q_ok = false; break; }
+                found = qdesc.n_uniq;
+                qdesc.suh[qdesc.n_uniq++] = items[i].suh;
+            }
+            pdesc.proj_a_idx[i] = found;
+        }
+
+        if (all_ok && mxf4_pf == 1 && batch_q_ok) {
+            const uintptr_t raw     = reinterpret_cast<uintptr_t>(ws);
+            const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
+            const size_t pad        = static_cast<size_t>(aligned - raw);
+            const size_t xq_b       = fn_align256_gemm(static_cast<size_t>(M) * (K >> 1));
+            const size_t xsc_b      = fn_align256_gemm(static_cast<size_t>(M) * (K >> 5));
+            const size_t all_x_b    = static_cast<size_t>(qdesc.n_uniq) * (xq_b + xsc_b);
+            if (pad < ws_bytes && (ws_bytes - pad) > all_x_b + (512ULL << 10)) {
+                uint8_t* p = reinterpret_cast<uint8_t*>(aligned);
+                size_t rem = (ws_bytes - pad) - all_x_b;
+                FnBatchedMxfp4XPtrs xptrs{};
+                for (int u = 0; u < qdesc.n_uniq; ++u) {
+                    qdesc.xq[u]  = reinterpret_cast<uint32_t*>(p); p += xq_b;
+                    qdesc.xsc[u] = p;                              p += xsc_b;
+                    xptrs.xq[u]  = qdesc.xq[u];
+                    xptrs.xsc[u] = qdesc.xsc[u];
+                }
+                const size_t bytes_per_ch = 128ULL * ((static_cast<size_t>(K) >> 1) + (static_cast<size_t>(K) >> 5)) + 512ULL;
+                int max_slice_ch = static_cast<int>(rem / bytes_per_ch);
+                if (max_slice_ch >= 1) {
+                    if (max_slice_ch > 256) max_slice_ch = 256;
+                    const bool enable_pdl = (kernels::exl3::dispatch_control().enable_pdl != 0);
+                    const float post_sc   = kernels::exl3::kMul1Int8Scale * kernels::exl3::kHad128Scale;
+                    const int n_blks = K >> 7;
+                    const dim3 g_q(static_cast<unsigned>((n_blks + 7) / 8), static_cast<unsigned>((M + 7) / 8));
+                    cudaError_t eq = (qdesc.n_uniq == 1)
+                        ? kernels::exl3::detail::launch_exl3_kernel(
+                              enable_pdl, g_q, dim3(256), 0, stream,
+                              fn_exl3_had_128_quant_mxfp4_1t_kernel<__half>,
+                              X, qdesc.suh[0], qdesc.xq[0], qdesc.xsc[0], M, K)
+                        : kernels::exl3::detail::launch_exl3_kernel(
+                              enable_pdl, g_q, dim3(256), 0, stream,
+                              fn_exl3_had_128_quant_mxfp4_1t_batched_kernel,
+                              X, qdesc, M, K);
+                    if (eq != cudaSuccess) return eq;
+
+                    const int total_ch = total_N >> 7;
+                    int slice_ch = total_ch;
+                    if (total_ch > max_slice_ch) {
+                        const int ns = (total_ch + max_slice_ch - 1) / max_slice_ch;
+                        slice_ch = (total_ch + ns - 1) / ns;
+                        if (slice_ch > max_slice_ch) slice_ch = max_slice_ch;
+                    }
+                    const size_t wq_b = fn_align256_gemm(static_cast<size_t>(slice_ch * 128) * (K >> 1));
+                    uint32_t* wq  = reinterpret_cast<uint32_t*>(p);
+                    uint8_t*  wsc = p + wq_b;
+                    const size_t ch_wq_u32 = 128ULL * static_cast<size_t>(K >> 3);
+                    const size_t ch_wsc_u8 = 128ULL * static_cast<size_t>(K >> 5);
+
+                    for (int ch_start = 0; ch_start < total_ch; ch_start += slice_ch) {
+                        const int ch_cur = (ch_start + slice_ch <= total_ch) ? slice_ch : (total_ch - ch_start);
+                        if (uniform_bx2) {
+                            cudaError_t er = launch_fn_exl3_reconstruct_mxfp4_batched(
+                                pdesc, wq, wsc, ch_start, ch_cur, K, bx2_0, enable_pdl, stream);
+                            if (er != cudaSuccess) return er;
+                        } else {
+                            // Mixed bits_x2: reconstruct each overlapping projection directly into contiguous W_q4/W_sc,
+                            // then run ONE single horizontally-batched MXFP4 GEMM across all projections!
+                            const int ch_end = ch_start + ch_cur;
+                            for (int i = 0; i < n_items; ++i) {
+                                const int ov_beg = (std::max)(ch_start, pdesc.chunk_off[i]);
+                                const int ov_end = (std::min)(ch_end,   pdesc.chunk_off[i + 1]);
+                                if (ov_beg >= ov_end) continue;
+                                const int loc_n_beg = (ov_beg - pdesc.chunk_off[i]) * 128;
+                                const int loc_n_cur = (ov_end - ov_beg) * 128;
+                                const size_t dst_ch = static_cast<size_t>(ov_beg - ch_start);
+                                cudaError_t er = launch_fn_exl3_reconstruct_mxfp4_slice(
+                                    items[i].trellis,
+                                    wq  + dst_ch * ch_wq_u32,
+                                    wsc + dst_ch * ch_wsc_u8,
+                                    K, items[i].N, loc_n_beg, loc_n_cur, items[i].bits_x2, enable_pdl, stream);
+                                if (er != cudaSuccess) return er;
+                            }
+                        }
+                        cudaError_t eg = launch_fn_exl3_batched_mxfp4_gemm(
+                            xptrs, wq, wsc, pdesc, M, ch_cur, ch_start, K, post_sc, enable_pdl, stream);
+                        if (eg != cudaSuccess) return eg;
+                    }
+                    return cudaSuccess;
+                }
+            }
+        }
+        if (all_ok) {
+            const __half* last_suh = nullptr;
+            bool has_quant = false;
+            for (int i = 0; i < n_items; ++i) {
+                const bool reuse_x = has_quant && (items[i].suh == last_suh);
+                cudaError_t emx = run_fn_exl3_mxfp4_dense_single<__half>(
+                    X, items[i].trellis, items[i].suh, items[i].svh, items[i].Y,
+                    M, K, items[i].N, items[i].bits_x2, ws, ws_bytes, stream, mxf4_pf, reuse_x);
+                if (emx == cudaErrorInvalidValue) { all_ok = false; break; }
+                if (emx != cudaSuccess) return emx;
+                last_suh = items[i].suh;
+                has_quant = true;
+            }
+            if (all_ok) return cudaSuccess;
+        }
+    }
+
     kernels::exl3::Exl3BatchedProjItem<__half> local[8];
     for (int i = 0; i < n_items; ++i) {
         local[i] = {items[i].trellis, items[i].suh, items[i].svh, items[i].bias,

@@ -153,8 +153,19 @@ static inline int fn_tail_pages_default() noexcept {
     return 4;
 }
 
+static inline bool fn_prefill_chunk_explicit() noexcept {
+    const char* s = std::getenv("OPTC_FLASH_NEXT_PREFILL_CHUNK");
+    return (s != nullptr && s[0] != '\0');
+}
+
+static inline bool fn_prefill_chunk_auto_4096_enabled() noexcept {
+    const bool f5_all = fn_env_bool("OPTC_FN_F5_ALL", false);
+    return fn_env_bool("OPTC_FN_PREFILL_CHUNK_AUTO", f5_all);
+}
+
 static inline int fn_prefill_chunk_default() noexcept {
-    const int v = fn_env_int("OPTC_FLASH_NEXT_PREFILL_CHUNK", 2048);
+    const int def_chunk = fn_prefill_chunk_auto_4096_enabled() ? 4096 : 2048;
+    const int v = fn_env_int("OPTC_FLASH_NEXT_PREFILL_CHUNK", def_chunk);
     return (std::max)(64, (std::min)(v, 4096));
 }
 
@@ -964,6 +975,7 @@ public:
         num_kv_pages_   = (max_ctx_ + 511) / 512;
         tail_pages_     = fn_tail_pages_default();
         max_idx_blocks_ = (max_ctx_ + 3) / 4;
+        prefill_chunk_explicit_ = (cfg_.prefill_chunk_override > 0) || fn_prefill_chunk_explicit();
         prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
             ? (std::max)(32, (std::min)(cfg_.prefill_chunk_override, 4096))
             : fn_prefill_chunk_default();
@@ -2079,9 +2091,97 @@ private:
     }
 
     void allocate_runtime_arena() {
-        const int max_T = (std::max)(prefill_chunk_, 64);
-        const int max_slots = max_T * top_k_;
         const int n_taps = drafter_enabled_ ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
+
+        // Track E8-1: Optional calibrated DEFECT Track 2 Mode 1 DKM1 codebook (`192 KiB` for 12L x 2 Hkv x 8 KiB)
+        // Validate & load on host ONCE before sizing runtime_arena_ (survives VMM auto-shrink iterations!).
+        std::vector<__half2> h_defect_cb;
+        std::string resolved_dkm_path;
+        defect_kv_cb_hash_ = 0ULL;
+        d_defect_kv_cb_    = nullptr;
+        if (defect_kv_ && n_qsa_layers_ > 0) {
+            resolved_dkm_path = cfg_.defect_kv_codebook_path;
+            if (resolved_dkm_path.empty()) {
+                if (const char* env_dkm = std::getenv("OPTC_DEFECT_KV_CODEBOOK")) {
+                    if (env_dkm[0] != '\0') resolved_dkm_path = env_dkm;
+                }
+            }
+            if (!resolved_dkm_path.empty()) {
+                std::ifstream f(resolved_dkm_path, std::ios::binary);
+                if (!f) {
+                    throw std::runtime_error("FlashNextRunner DEFECT Main KV: cannot open DKM1 codebook: " + resolved_dkm_path);
+                }
+                char magic[4] = {};
+                uint32_t hdr_u[6] = {};
+                float cb_theta = 0.0f;
+                uint32_t res[4] = {};
+                f.read(magic, 4);
+                f.read(reinterpret_cast<char*>(hdr_u), sizeof(hdr_u));
+                f.read(reinterpret_cast<char*>(&cb_theta), sizeof(float));
+                f.read(reinterpret_cast<char*>(res), sizeof(res));
+                if (!f || std::memcmp(magic, "DKM1", 4) != 0 || hdr_u[0] != 1u ||
+                    hdr_u[1] != static_cast<uint32_t>(n_qsa_layers_) ||
+                    hdr_u[2] != static_cast<uint32_t>(qsa_hkv_) ||
+                    hdr_u[3] != 256u || hdr_u[4] != 64u || hdr_u[5] != 16u ||
+                    !std::isfinite(cb_theta) ||
+                    std::fabs(cb_theta - qsa_rope_theta_) > 1e-3f * (std::max)(1.0f, qsa_rope_theta_)) {
+                    throw std::runtime_error(
+                        "FlashNextRunner DEFECT Main KV: invalid or mismatched DKM1 codebook header/rope_theta in " +
+                        resolved_dkm_path);
+                }
+                constexpr size_t kCodebookElemsPerHkv = 128ULL * 16ULL;
+                const size_t n_h2 = static_cast<size_t>(n_qsa_layers_) * static_cast<size_t>(qsa_hkv_) * kCodebookElemsPerHkv;
+                h_defect_cb.resize(n_h2);
+                f.read(reinterpret_cast<char*>(h_defect_cb.data()), static_cast<std::streamsize>(n_h2 * sizeof(__half2)));
+                if (!f) {
+                    throw std::runtime_error(
+                        "FlashNextRunner DEFECT Main KV: truncated DKM1 centroid payload in " + resolved_dkm_path);
+                }
+                uint64_t h64 = 14695981039346656037ULL;
+                const uint8_t* cb_bytes = reinterpret_cast<const uint8_t*>(h_defect_cb.data());
+                for (size_t bi = 0; bi < n_h2 * sizeof(__half2); ++bi) {
+                    h64 ^= static_cast<uint64_t>(cb_bytes[bi]);
+                    h64 *= 1099511628211ULL;
+                }
+                defect_kv_cb_hash_ = (h64 == 0ULL) ? 1ULL : h64;
+            }
+        }
+
+        // Wave F5-P2: VMM-aware arena sizing loop (`4096 -> 2048 -> 1024 -> 512` auto-shrink when
+        // `OPTC_FN_PREFILL_CHUNK_AUTO=1` / `OPTC_FN_F5_ALL=1` and VRAM + future VMM KV is tight!).
+        int    max_T               = 0;
+        int    max_slots           = 0;
+        size_t total               = 0;
+        size_t gdn_S_one           = 0;
+        size_t gdn_s_layer_b       = 0;
+        size_t gdn_conv_layer_b    = 0;
+        size_t ple_conv_b          = 0;
+        size_t idx_k_raw_layer_b   = 0;
+        size_t slab_off_gdn_S      = 0;
+        size_t slab_off_gdn_conv   = 0;
+        size_t slab_off_ple_conv   = 0;
+        size_t slab_off_idx_k_raw  = 0;
+        size_t slab_total_b        = 0;
+        int    eff_kv_pages        = 0;
+        size_t k4v4_page_bytes     = 0;
+        size_t k4v4_sc_bytes       = 0;
+        size_t tail_one_bytes      = 0;
+        size_t idx_raw_bytes       = 0;
+        size_t idx_i8_bytes        = 0;
+        size_t idx_sc_bytes        = 0;
+        bool   use_vmm_k4v4        = false;
+        bool   use_vmm_sc          = false;
+        bool   use_vmm_blk_i8      = false;
+        bool   use_vmm_blk_sc      = false;
+        bool   use_contig_cold_pool = false;
+        bool   need_d3b_scratch    = false;
+        size_t dflash_ctx_kv_elems = 0;
+
+        for (;;) {
+        raw_ring_cap_  = (prefill_chunk_ > 2048) ? 8192 : 4096; // Power of 2 >= prefill_chunk_ + 64
+        raw_ring_mask_ = raw_ring_cap_ - 1;
+        max_T          = (std::max)(prefill_chunk_, 64);
+        max_slots      = max_T * top_k_;
 
         // Compute disjoint sublayer scratch union size (`PLE | GDN | QSA | MoE+Shared` NEVER run concurrently!)
         ple_ws_bytes_ = (std::max)(
@@ -2183,7 +2283,7 @@ private:
         max_batch_cap_ = (std::min)(fn_batch::kFnBatchMaxTokBudget, max_T);
 
         // Compute exact persistent + union arena size
-        size_t total = 0;
+        total = 0;
         auto add = [&](size_t nb) { total += fn_align256(nb); };
 
         // Core tokens/positions/streams/activations
@@ -2201,17 +2301,19 @@ private:
         add(static_cast<size_t>(fn_launch::kMaxSpecCap) * 4 * H_ * sizeof(__half));        // d_ple_normed_spec_
         add(sizeof(uint32_t));                                                              // d_ple_wait_seq_
 
-        // HC workspace
-        hc_ws_bytes_ = (std::max)(
-            fn_launch::hc_workspace_bytes(max_T, H_, hc_lowrank_),
-            fn_align256(static_cast<size_t>(max_T) * 4 * H_ * sizeof(float)) +
-            fn_align256(static_cast<size_t>(max_T) * hc_lowrank_ * sizeof(float)));
+        // HC workspace (reclaim 37.5 MiB unused generic fallback scratch at T=4096 when `use_fast_ops_` is active!)
+        hc_ws_bytes_ = use_fast_ops_
+            ? fn_launch::hc_workspace_bytes(max_T, H_, hc_lowrank_)
+            : (std::max)(
+                  fn_launch::hc_workspace_bytes(max_T, H_, hc_lowrank_),
+                  fn_align256(static_cast<size_t>(max_T) * 4 * H_ * sizeof(float)) +
+                  fn_align256(static_cast<size_t>(max_T) * hc_lowrank_ * sizeof(float)));
         add(hc_ws_bytes_);
 
-        // EXL3 workspaces: 64 MiB main (i8tc_bm64 @ pf_chunk=2048!) + dedicated shared-stream WS!
+        // EXL3 workspaces: 64 MiB main (i8tc_bm64/bm128 + MXFP4!) + dedicated shared-stream WS (16 MiB @ T=4096!)
         exl3_ws_bytes_ = 64ULL << 20;
         add(exl3_ws_bytes_);
-        exl3_ws_shared_bytes_ = (max_T >= 1024) ? (12ULL << 20) : (8ULL << 20);
+        exl3_ws_shared_bytes_ = (max_T >= 4096) ? (16ULL << 20) : ((max_T >= 1024) ? (12ULL << 20) : (8ULL << 20));
         add(exl3_ws_shared_bytes_);
 
         // Disjoint-lifetime sublayer scratch union (saves >500 MiB VRAM at pf_chunk=2048!)
@@ -2222,16 +2324,16 @@ private:
 
         // Contiguous SoloRecurrentSlab (`Slot[0]` zero-copy alias for `LazySlotStateSlab` = exact 110.30 MiB on 125B!):
         //   [d_gdn_S_all_, d_gdn_conv_all_, d_ple_conv_state_, d_solo_idx_k_raw_rem_] (each 256B-aligned!)
-        const size_t gdn_S_one        = static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_;
-        const size_t gdn_s_layer_b    = gdn_S_one * sizeof(float);
-        const size_t gdn_conv_layer_b = 3ULL * static_cast<size_t>(gdn_c_qkv_) * sizeof(__nv_bfloat16);
-        const size_t ple_conv_b       = static_cast<size_t>(4 * H_) * fn_batch::kFnBatchPleConvStateLen * sizeof(__half);
-        const size_t idx_k_raw_layer_b = static_cast<size_t>(fn_batch::kFnBatchIdxKRawRows) * static_cast<size_t>(idx_d_) * sizeof(float);
-        const size_t slab_off_gdn_S     = 0ULL;
-        const size_t slab_off_gdn_conv  = fn_align256(slab_off_gdn_S + static_cast<size_t>(n_gdn_layers_) * gdn_s_layer_b);
-        const size_t slab_off_ple_conv  = fn_align256(slab_off_gdn_conv + static_cast<size_t>(n_gdn_layers_) * gdn_conv_layer_b);
-        const size_t slab_off_idx_k_raw = fn_align256(slab_off_ple_conv + ple_conv_b);
-        const size_t slab_total_b       = fn_align256(slab_off_idx_k_raw + static_cast<size_t>(n_qsa_layers_) * idx_k_raw_layer_b);
+        gdn_S_one          = static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_;
+        gdn_s_layer_b      = gdn_S_one * sizeof(float);
+        gdn_conv_layer_b   = 3ULL * static_cast<size_t>(gdn_c_qkv_) * sizeof(__nv_bfloat16);
+        ple_conv_b         = static_cast<size_t>(4 * H_) * fn_batch::kFnBatchPleConvStateLen * sizeof(__half);
+        idx_k_raw_layer_b  = static_cast<size_t>(fn_batch::kFnBatchIdxKRawRows) * static_cast<size_t>(idx_d_) * sizeof(float);
+        slab_off_gdn_S     = 0ULL;
+        slab_off_gdn_conv  = fn_align256(slab_off_gdn_S + static_cast<size_t>(n_gdn_layers_) * gdn_s_layer_b);
+        slab_off_ple_conv  = fn_align256(slab_off_gdn_conv + static_cast<size_t>(n_gdn_layers_) * gdn_conv_layer_b);
+        slab_off_idx_k_raw = fn_align256(slab_off_ple_conv + ple_conv_b);
+        slab_total_b       = fn_align256(slab_off_idx_k_raw + static_cast<size_t>(n_qsa_layers_) * idx_k_raw_layer_b);
         add(slab_total_b);                                                                  // solo_recurrent_slab_base_
         add(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hk_ * gdn_d_ * sizeof(__nv_bfloat16)); // d_gdn_K_spec_
         add(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hv_ * gdn_d_ * sizeof(__nv_bfloat16)); // d_gdn_V_spec_
@@ -2247,79 +2349,27 @@ private:
 
         // QSA KV + Rolling FP16 Tail + Indexer state across all QSA layers
         add(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));                          // d_page_table_
-        const int    eff_kv_pages    = cold_kv_enabled_ ? ((cold_kv_hot_blocks_ + 127) / 128) : num_kv_pages_;
-        eff_kv_pages_                = eff_kv_pages;
-        const size_t k4v4_page_bytes = static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * qsa_blk_data_bytes();
-        const size_t k4v4_sc_bytes   = static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * qsa_blk_sc_bytes();
-
-        // Track E8-1: Optional calibrated DEFECT Track 2 Mode 1 DKM1 codebook (`192 KiB` for 12L x 2 Hkv x 8 KiB)
-        // Validate & load on host BEFORE sizing runtime_arena_ so malformed codebooks fail-closed cleanly!
-        std::vector<__half2> h_defect_cb;
-        std::string resolved_dkm_path;
-        defect_kv_cb_hash_ = 0ULL;
-        d_defect_kv_cb_    = nullptr;
-        if (defect_kv_ && n_qsa_layers_ > 0) {
-            resolved_dkm_path = cfg_.defect_kv_codebook_path;
-            if (resolved_dkm_path.empty()) {
-                if (const char* env_dkm = std::getenv("OPTC_DEFECT_KV_CODEBOOK")) {
-                    if (env_dkm[0] != '\0') resolved_dkm_path = env_dkm;
-                }
-            }
-            if (!resolved_dkm_path.empty()) {
-                std::ifstream f(resolved_dkm_path, std::ios::binary);
-                if (!f) {
-                    throw std::runtime_error("FlashNextRunner DEFECT Main KV: cannot open DKM1 codebook: " + resolved_dkm_path);
-                }
-                char magic[4] = {};
-                uint32_t hdr_u[6] = {};
-                float cb_theta = 0.0f;
-                uint32_t res[4] = {};
-                f.read(magic, 4);
-                f.read(reinterpret_cast<char*>(hdr_u), sizeof(hdr_u));
-                f.read(reinterpret_cast<char*>(&cb_theta), sizeof(float));
-                f.read(reinterpret_cast<char*>(res), sizeof(res));
-                if (!f || std::memcmp(magic, "DKM1", 4) != 0 || hdr_u[0] != 1u ||
-                    hdr_u[1] != static_cast<uint32_t>(n_qsa_layers_) ||
-                    hdr_u[2] != static_cast<uint32_t>(qsa_hkv_) ||
-                    hdr_u[3] != 256u || hdr_u[4] != 64u || hdr_u[5] != 16u ||
-                    !std::isfinite(cb_theta) ||
-                    std::fabs(cb_theta - qsa_rope_theta_) > 1e-3f * (std::max)(1.0f, qsa_rope_theta_)) {
-                    throw std::runtime_error(
-                        "FlashNextRunner DEFECT Main KV: invalid or mismatched DKM1 codebook header/rope_theta in " +
-                        resolved_dkm_path);
-                }
-                constexpr size_t kCodebookElemsPerHkv = 128ULL * 16ULL;
-                const size_t n_h2 = static_cast<size_t>(n_qsa_layers_) * static_cast<size_t>(qsa_hkv_) * kCodebookElemsPerHkv;
-                h_defect_cb.resize(n_h2);
-                f.read(reinterpret_cast<char*>(h_defect_cb.data()), static_cast<std::streamsize>(n_h2 * sizeof(__half2)));
-                if (!f) {
-                    throw std::runtime_error(
-                        "FlashNextRunner DEFECT Main KV: truncated DKM1 centroid payload in " + resolved_dkm_path);
-                }
-                uint64_t h64 = 14695981039346656037ULL;
-                const uint8_t* cb_bytes = reinterpret_cast<const uint8_t*>(h_defect_cb.data());
-                for (size_t bi = 0; bi < n_h2 * sizeof(__half2); ++bi) {
-                    h64 ^= static_cast<uint64_t>(cb_bytes[bi]);
-                    h64 *= 1099511628211ULL;
-                }
-                defect_kv_cb_hash_ = (h64 == 0ULL) ? 1ULL : h64;
-                add(n_h2 * sizeof(__half2)); // d_defect_kv_cb_
-            }
+        eff_kv_pages    = cold_kv_enabled_ ? ((cold_kv_hot_blocks_ + 127) / 128) : num_kv_pages_;
+        eff_kv_pages_   = eff_kv_pages;
+        k4v4_page_bytes = static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * qsa_blk_data_bytes();
+        k4v4_sc_bytes   = static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * qsa_blk_sc_bytes();
+        if (!h_defect_cb.empty()) {
+            add(h_defect_cb.size() * sizeof(__half2)); // d_defect_kv_cb_
         }
-        const size_t tail_one_bytes  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
-        const size_t idx_raw_bytes   = static_cast<size_t>(raw_ring_cap_) * 128ULL * sizeof(float);
-        const size_t idx_i8_bytes    = static_cast<size_t>(max_idx_blocks_) * 32ULL * sizeof(int32_t);
-        const size_t idx_sc_bytes    = static_cast<size_t>(max_idx_blocks_) * sizeof(float);
+        tail_one_bytes  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
+        idx_raw_bytes   = static_cast<size_t>(raw_ring_cap_) * 128ULL * sizeof(float);
+        idx_i8_bytes    = static_cast<size_t>(max_idx_blocks_) * 32ULL * sizeof(int32_t);
+        idx_sc_bytes    = static_cast<size_t>(max_idx_blocks_) * sizeof(float);
 
         // Wave 2B Lever #4: Per-layer CUDA VMM lazy backing for linearly-indexed QSA KV pages/scales/blocks.
         // Guarded by OPTC_VMM_KV (default ON=1; =0 reverts cleanly to static StaticVramArena allocation!).
         // Track D3b (`A7-v2`): Under Cold-KV, allocate 1 contiguous GPU Hot-LRU pool (`qsa_KV_k4v4_pool_` / `qsa_KV_sc_pool_`)
         // sliced evenly across `n_qsa_layers_` (0 B extra VRAM!) to enable 100% pool sharing during Row-Major `layer_prefill`!
-        const bool use_vmm_k4v4   = vmm_kv_enabled_ && !cold_kv_enabled_;
-        const bool use_vmm_sc     = vmm_kv_enabled_ && !cold_kv_enabled_ && (k4v4_sc_bytes > VmmLazyKvArena::kDefaultChunkBytes);
-        const bool use_vmm_blk_i8 = vmm_kv_enabled_ && (idx_i8_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
-        const bool use_vmm_blk_sc = vmm_kv_enabled_ && (idx_sc_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
-        const bool use_contig_cold_pool = cold_kv_enabled_ && !defect_kv_ && n_qsa_layers_ > 0;
+        use_vmm_k4v4   = vmm_kv_enabled_ && !cold_kv_enabled_;
+        use_vmm_sc     = vmm_kv_enabled_ && !cold_kv_enabled_ && (k4v4_sc_bytes > VmmLazyKvArena::kDefaultChunkBytes);
+        use_vmm_blk_i8 = vmm_kv_enabled_ && (idx_i8_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
+        use_vmm_blk_sc = vmm_kv_enabled_ && (idx_sc_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
+        use_contig_cold_pool = cold_kv_enabled_ && !defect_kv_ && n_qsa_layers_ > 0;
         if (use_contig_cold_pool) {
             add(static_cast<size_t>(n_qsa_layers_) * k4v4_page_bytes); // qsa_KV_k4v4_pool_
             if (k4v4_sc_bytes > 0ULL) {
@@ -2328,7 +2378,7 @@ private:
         }
 
         // Track D3b (`A7-v2`): Dedicated Cold-KV / StrideKV persistent scratch (disjoint from `d_phase_scratch_` union!)
-        const bool need_d3b_scratch = cold_kv_enabled_ || (kv_retrieve_stride_ > 1);
+        need_d3b_scratch = cold_kv_enabled_ || (kv_retrieve_stride_ > 1);
         if (need_d3b_scratch && n_qsa_layers_ > 0) {
             add(static_cast<size_t>(fn_launch::kMaxSpecCap) * H_ * sizeof(__half));                              // d_pf_h_in_
             add(static_cast<size_t>(n_qsa_layers_) * idx_h_ * idx_d_ * sizeof(__half));                          // d_idx_q_prev_
@@ -2378,7 +2428,7 @@ private:
         add(sizeof(int32_t));                                                               // d_n_commit_tmp_
 
         // DFlash-2 Runtime Scratch + KV Rings
-        size_t dflash_ctx_kv_elems = 0;
+        dflash_ctx_kv_elems = 0;
         if (drafter_enabled_) {
             const int B_max = fn_launch::kSpecMaxB;
             const int H_d   = dflash_cfg_.H;
@@ -2432,6 +2482,35 @@ private:
         }
 
         total += (4ULL << 20);
+
+        if (!prefill_chunk_explicit_ && fn_prefill_chunk_auto_4096_enabled() && prefill_chunk_ > 256) {
+            size_t free_b = 0, tot_b = 0;
+            if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                size_t vmm_future_kv_bytes = 0ULL;
+                if (vmm_kv_enabled_ && n_qsa_layers_ > 0) {
+                    constexpr size_t kVmmGran = VmmLazyKvArena::kDefaultChunkBytes;
+                    auto align_vmm = [](size_t b) -> size_t {
+                        return (b == 0ULL) ? 0ULL : ((b + kVmmGran - 1ULL) & ~(kVmmGran - 1ULL));
+                    };
+                    size_t pl_b = 0ULL;
+                    if (use_vmm_k4v4)   pl_b += align_vmm(k4v4_page_bytes);
+                    if (use_vmm_sc)     pl_b += align_vmm(k4v4_sc_bytes);
+                    if (use_vmm_blk_i8) pl_b += align_vmm(idx_i8_bytes);
+                    if (use_vmm_blk_sc) pl_b += align_vmm(idx_sc_bytes);
+                    const size_t vmm_headroom = (tot_b >= (20ULL << 30)) ? (96ULL << 20) : (64ULL << 20);
+                    vmm_future_kv_bytes = static_cast<size_t>(n_qsa_layers_) * pl_b + vmm_headroom;
+                }
+                const size_t vram_reserve = (tot_b >= (20ULL << 30)) ? (1180ULL << 20) : (256ULL << 20);
+                const size_t eff_reserve  = (std::max)(vram_reserve, vmm_future_kv_bytes);
+                if (total + eff_reserve > free_b) {
+                    prefill_chunk_ /= 2;
+                    continue;
+                }
+            }
+        }
+        break;
+        } // end VMM-aware prefill_chunk auto-shrink loop
+
         runtime_arena_ = std::make_unique<StaticVramArena>(total);
         auto& A = *runtime_arena_;
 
@@ -13767,6 +13846,7 @@ private:
     int   raw_ring_cap_        = 4096;
     int   raw_ring_mask_       = 4095;
     int   prefill_chunk_       = 2048;
+    bool  prefill_chunk_explicit_ = false;
     int   idx_score_batch_cap_ = 64;
     size_t idx_score_buf_floats_ = 0;
     int   qsa_splits_          = 16;
