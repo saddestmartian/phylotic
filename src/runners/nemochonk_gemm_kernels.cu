@@ -3089,7 +3089,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
                         : launch_bm64_pq(std::false_type{}, x_q_buf, scale_buf, d_total_tiles, d_work, grid, -1);
                 }
 
-                // Case 2 (W2): L2-streaming LDG.256.EF + STG.128 + zero-VIMNMX tile-windowed quantizer (up to 96 tiles = 24 MiB L2-hot!)
+                // Case 2 (W2): L2-streaming LDG.256.EF + STG.128 + zero-VIMNMX tile-windowed quantizer (capped at 64 tiles = 16 MiB L2-hot!)
                 const int w2_mode = (moe_w2_prefill_mode_ovr >= 0) ? moe_w2_prefill_mode_ovr : ctrl.moe_w2_prefill_mode;
                 const bool pq_fits = (ws_rem >= xq_bytes + sc_bytes + wl_bytes);
                 const bool want_pq = pq_fits && !(x_is_pre_rotated && (w2_mode == 0 || w2_mode == 2));
@@ -3100,7 +3100,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
                     const size_t win_overhead  = wl_bytes + sc_bytes;
                     const int max_win_tiles = (ws_rem > win_overhead + tile_xq_bytes)
                         ? static_cast<int>((ws_rem - win_overhead) / tile_xq_bytes) : 0;
-                    const int cap_tiles     = (max_win_tiles < 96) ? max_win_tiles : 96;
+                    const int cap_tiles     = (max_win_tiles < 64) ? max_win_tiles : 64;
                     const int win_tiles_eff = (max_tiles < cap_tiles) ? max_tiles : cap_tiles;
                     if (win_tiles_eff >= 32) {
                         int32_t* d_total_tiles      = reinterpret_cast<int32_t*>(ws_base);
