@@ -111,6 +111,20 @@ inline bool optc_nano_n8_gdp_prefill_fast() noexcept {
     return enabled;
 }
 
+// Wave N8-P5 (`OPTC_NANO_N8_PREFILL_OPS_FAST`, default 0 for A/B):
+// Attacks the next two big #104 nsys prefill blocks (`138.67 ms` = `15.7%` of Nano prefill):
+//  1) `nemo_n8_nope_mqa_prefill_k8v8_fast_kernel` (`84.96 ms` = `9.6%`): 256-thread (8-warp, 2x occupancy)
+//     BK=32 2-stage cp.async K8V8 Flash-MQA with MaxShared 2-CTA/SM (`<= 46 KiB`), PDL overlap, `ldmatrix.x4`
+//     on XOR-swizzled `sh_Q` & bank-free `sh_P[16][40]`, `vsc*64` folded into `sh_P`, exact IEEE-754
+//     `PRMT+XOR+HSUB2` `int8->half2` dequant, half-warp broadcast page lookup, and `o[4][4]`.
+//  2) `wide_residual_write_then_read_rmsnorm_prefill256_kernel` (`53.71 ms` = `6.1%`): 192-thread (6-warp)
+//     Blackwell 256-bit `LDG.256.EF` (`s0..2_in`) + `STG.256.CS` (`s0..2_out`) + `LDG.128.CS` (`update`/`update_add`)
+//     + L2-hot `STG.128` (`out_a`/`out_b`) + late-loaded `rmsnorm_w` (eliminates 75-151 MB L2 thrash!).
+inline bool optc_nano_n8_prefill_ops_fast() noexcept {
+    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_PREFILL_OPS_FAST", false);
+    return enabled;
+}
+
 __device__ __forceinline__ float4 nemo_ld128_evict_f32x4(const float* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     float4 out;
@@ -902,6 +916,316 @@ __device__ __forceinline__ void wr_store4_f32(OutT* dst, float r0, float r1, flo
         *reinterpret_cast<uint2*>(dst) = raw;
     } else {
         *reinterpret_cast<float4*>(dst) = make_float4(r0, r1, r2, r3);
+    }
+}
+
+// Wave N8-P5: 8-element vectorized streaming load (`LDG.128.CS` for f16/bf16, `LDG.256.EF` for fp32)
+// and 8-element vectorized store (`STG.128` L2-cached for `out_a`/`out_b`, `STG.128.CS` for `tap_out`).
+template <typename ElemT>
+__device__ __forceinline__ void wr_load8_evict_f32(const ElemT* ptr, float4& lo, float4& hi) {
+    if constexpr (std::is_same_v<ElemT, __half>) {
+        uint4 raw;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr) : "memory");
+#else
+        raw = *reinterpret_cast<const uint4*>(ptr);
+#endif
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        const float2 f2 = __half22float2(h2[2]);
+        const float2 f3 = __half22float2(h2[3]);
+        lo = make_float4(f0.x, f0.y, f1.x, f1.y);
+        hi = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else if constexpr (std::is_same_v<ElemT, __nv_bfloat16>) {
+        uint4 raw;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr) : "memory");
+#else
+        raw = *reinterpret_cast<const uint4*>(ptr);
+#endif
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        lo = make_float4(f0.x, f0.y, f1.x, f1.y);
+        hi = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        nemo_ld256_evict_f32x8(ptr, lo, hi);
+    }
+}
+
+template <typename OutT>
+__device__ __forceinline__ void wr_store8_f32(OutT* dst, const float4& lo, const float4& hi) {
+    if constexpr (std::is_same_v<OutT, __half>) {
+        uint4 raw;
+        auto* h2 = reinterpret_cast<__half2*>(&raw);
+        h2[0] = __floats2half2_rn(lo.x, lo.y);
+        h2[1] = __floats2half2_rn(lo.z, lo.w);
+        h2[2] = __floats2half2_rn(hi.x, hi.y);
+        h2[3] = __floats2half2_rn(hi.z, hi.w);
+        *reinterpret_cast<uint4*>(dst) = raw;
+    } else if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        uint4 raw;
+        auto* b2 = reinterpret_cast<__nv_bfloat162*>(&raw);
+        b2[0] = __floats2bfloat162_rn(lo.x, lo.y);
+        b2[1] = __floats2bfloat162_rn(lo.z, lo.w);
+        b2[2] = __floats2bfloat162_rn(hi.x, hi.y);
+        b2[3] = __floats2bfloat162_rn(hi.z, hi.w);
+        *reinterpret_cast<uint4*>(dst) = raw;
+    } else {
+        *reinterpret_cast<float4*>(dst)     = lo;
+        *reinterpret_cast<float4*>(dst + 4) = hi;
+    }
+}
+
+__device__ __forceinline__ void wr_store8_bf16_cs(__nv_bfloat16* dst, const float4& lo, const float4& hi) {
+    uint4 raw;
+    auto* b2 = reinterpret_cast<__nv_bfloat162*>(&raw);
+    b2[0] = __floats2bfloat162_rn(lo.x, lo.y);
+    b2[1] = __floats2bfloat162_rn(lo.z, lo.w);
+    b2[2] = __floats2bfloat162_rn(hi.x, hi.y);
+    b2[3] = __floats2bfloat162_rn(hi.z, hi.w);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("st.global.cs.v4.u32 [%4], {%0,%1,%2,%3};\n"
+                 :: "r"(raw.x), "r"(raw.y), "r"(raw.z), "r"(raw.w), "l"(dst) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = raw;
+#endif
+}
+
+// Wave N8-P5: Blackwell 256-bit Streaming Prefill WideResidual Write + Read(s) + RMSNorm (`H=3072`, `S=3`, `T>=256`).
+// Eliminates `75.5..151 MB` L2 write/read thrash via `LDG.256.EF` (`s0..2_in`) + `STG.256.CS` (`s0..2_out`) +
+// `LDG.128.CS` (`update`/`update_add`), keeps `out_a`/`out_b` L2-hot via `STG.128`, late-loads L1/L2-hot `rmsnorm_w`
+// (`12 KiB`) after reduction (<= 56 regs -> 6 CTAs/SM = 1152 threads/SM!), and overlaps with PDL!
+template <typename UpdT, typename AddT, typename OutT, bool DUAL_READ, bool FUSE_TAP>
+__global__ __launch_bounds__(192, 4)
+void wide_residual_write_then_read_rmsnorm_prefill256_kernel(
+    const float* __restrict__ streams_in,       // [T, 3, 3072] FP32 (32B aligned)
+    float* __restrict__ streams_out,            // [T, 3, 3072] FP32 (32B aligned, may alias streams_in)
+    const UpdT* __restrict__ update,            // [T, 3072] (16B aligned)
+    const AddT* __restrict__ update_add,        // optional [T, 3072] (16B aligned)
+    const float* __restrict__ write_logit,      // [3] FP32
+    const float* __restrict__ retention_logit,  // [3] FP32
+    const float* __restrict__ read_logit_a,     // [3] FP32
+    const float* __restrict__ rmsnorm_w_a,      // [3072] FP32 (nullptr -> raw read)
+    OutT* __restrict__ out_a,                   // [T, 3072] (16B aligned)
+    const float* __restrict__ read_logit_b,     // [3] FP32 (DUAL_READ)
+    const float* __restrict__ rmsnorm_w_b,      // [3072] FP32 (DUAL_READ)
+    OutT* __restrict__ out_b,                   // [T, 3072] (DUAL_READ, 16B aligned)
+    int T, float max_forget, float eps,
+    __nv_bfloat16* __restrict__ tap_out,
+    const float* __restrict__ tap_read_logit,
+    int tap_slot, int tap_n_taps
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const int tid  = static_cast<int>(threadIdx.x); // 0..191
+    const int warp = tid >> 5;                      // 0..5
+    const int lane = tid & 31;                      // 0..31
+
+    // Preload small constant logits BEFORE pdl_wait()!
+    const float w0 = 2.0f * sigmoid_f32(write_logit[0]);
+    const float w1 = 2.0f * sigmoid_f32(write_logit[1]);
+    const float w2 = 2.0f * sigmoid_f32(write_logit[2]);
+
+    const float g0 = 1.0f - max_forget * sigmoid_f32(-retention_logit[0]);
+    const float g1 = 1.0f - max_forget * sigmoid_f32(-retention_logit[1]);
+    const float g2 = 1.0f - max_forget * sigmoid_f32(-retention_logit[2]);
+
+    const float a0 = sigmoid_f32(read_logit_a[0]);
+    const float a1 = sigmoid_f32(read_logit_a[1]);
+    const float a2 = sigmoid_f32(read_logit_a[2]);
+
+    const float b0 = DUAL_READ ? sigmoid_f32(read_logit_b[0]) : 0.0f;
+    const float b1 = DUAL_READ ? sigmoid_f32(read_logit_b[1]) : 0.0f;
+    const float b2 = DUAL_READ ? sigmoid_f32(read_logit_b[2]) : 0.0f;
+
+    float t0 = 1.0f / 3.0f, t1 = 1.0f / 3.0f, t2 = 1.0f / 3.0f;
+    if constexpr (FUSE_TAP) {
+        if (tap_read_logit != nullptr) {
+            t0 = sigmoid_f32(tap_read_logit[0]);
+            t1 = sigmoid_f32(tap_read_logit[1]);
+            t2 = sigmoid_f32(tap_read_logit[2]);
+        }
+    }
+
+    constexpr int H = 3072;
+    const size_t t_off  = static_cast<size_t>(t) * H;
+    const float* s0_in  = streams_in  + (static_cast<size_t>(t) * 3ULL + 0ULL) * H;
+    const float* s1_in  = streams_in  + (static_cast<size_t>(t) * 3ULL + 1ULL) * H;
+    const float* s2_in  = streams_in  + (static_cast<size_t>(t) * 3ULL + 2ULL) * H;
+    float*       s0_out = streams_out + (static_cast<size_t>(t) * 3ULL + 0ULL) * H;
+    float*       s1_out = streams_out + (static_cast<size_t>(t) * 3ULL + 1ULL) * H;
+    float*       s2_out = streams_out + (static_cast<size_t>(t) * 3ULL + 2ULL) * H;
+    OutT* out_a_row = out_a + t_off;
+    OutT* out_b_row = DUAL_READ ? (out_b + t_off) : nullptr;
+    __nv_bfloat16* tap_row = (FUSE_TAP && tap_out != nullptr)
+        ? (tap_out + (static_cast<size_t>(t) * tap_n_taps + tap_slot) * H) : nullptr;
+
+    __shared__ float sh_red_a[6];
+    __shared__ float sh_red_b[6];
+
+    const int idx0 = tid * 8;         // 0..1528
+    const int idx1 = (tid + 192) * 8; // 1536..3064
+
+    nemo_pdl_wait();
+
+    auto upd_and_mix8 = [&](int idx, float4& ya_lo, float4& ya_hi, float4& yb_lo, float4& yb_hi) {
+        float4 u_lo, u_hi;
+        wr_load8_evict_f32(update + t_off + idx, u_lo, u_hi);
+        if (update_add != nullptr) {
+            float4 a_lo, a_hi;
+            wr_load8_evict_f32(update_add + t_off + idx, a_lo, a_hi);
+            u_lo.x += a_lo.x; u_lo.y += a_lo.y; u_lo.z += a_lo.z; u_lo.w += a_lo.w;
+            u_hi.x += a_hi.x; u_hi.y += a_hi.y; u_hi.z += a_hi.z; u_hi.w += a_hi.w;
+        }
+        float4 x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi;
+        nemo_ld256_evict_f32x8(s0_in + idx, x0_lo, x0_hi);
+        nemo_ld256_evict_f32x8(s1_in + idx, x1_lo, x1_hi);
+        nemo_ld256_evict_f32x8(s2_in + idx, x2_lo, x2_hi);
+
+        const float4 n0_lo = make_float4(fmaf(g0, x0_lo.x, w0 * u_lo.x), fmaf(g0, x0_lo.y, w0 * u_lo.y),
+                                         fmaf(g0, x0_lo.z, w0 * u_lo.z), fmaf(g0, x0_lo.w, w0 * u_lo.w));
+        const float4 n0_hi = make_float4(fmaf(g0, x0_hi.x, w0 * u_hi.x), fmaf(g0, x0_hi.y, w0 * u_hi.y),
+                                         fmaf(g0, x0_hi.z, w0 * u_hi.z), fmaf(g0, x0_hi.w, w0 * u_hi.w));
+        const float4 n1_lo = make_float4(fmaf(g1, x1_lo.x, w1 * u_lo.x), fmaf(g1, x1_lo.y, w1 * u_lo.y),
+                                         fmaf(g1, x1_lo.z, w1 * u_lo.z), fmaf(g1, x1_lo.w, w1 * u_lo.w));
+        const float4 n1_hi = make_float4(fmaf(g1, x1_hi.x, w1 * u_hi.x), fmaf(g1, x1_hi.y, w1 * u_hi.y),
+                                         fmaf(g1, x1_hi.z, w1 * u_hi.z), fmaf(g1, x1_hi.w, w1 * u_hi.w));
+        const float4 n2_lo = make_float4(fmaf(g2, x2_lo.x, w2 * u_lo.x), fmaf(g2, x2_lo.y, w2 * u_lo.y),
+                                         fmaf(g2, x2_lo.z, w2 * u_lo.z), fmaf(g2, x2_lo.w, w2 * u_lo.w));
+        const float4 n2_hi = make_float4(fmaf(g2, x2_hi.x, w2 * u_hi.x), fmaf(g2, x2_hi.y, w2 * u_hi.y),
+                                         fmaf(g2, x2_hi.z, w2 * u_hi.z), fmaf(g2, x2_hi.w, w2 * u_hi.w));
+
+        nemo_stg256_cs_f32x8(s0_out + idx, n0_lo, n0_hi);
+        nemo_stg256_cs_f32x8(s1_out + idx, n1_lo, n1_hi);
+        nemo_stg256_cs_f32x8(s2_out + idx, n2_lo, n2_hi);
+
+        if constexpr (FUSE_TAP) {
+            if (tap_row != nullptr) {
+                const float4 tp_lo = make_float4(
+                    fmaf(t0, n0_lo.x, fmaf(t1, n1_lo.x, t2 * n2_lo.x)),
+                    fmaf(t0, n0_lo.y, fmaf(t1, n1_lo.y, t2 * n2_lo.y)),
+                    fmaf(t0, n0_lo.z, fmaf(t1, n1_lo.z, t2 * n2_lo.z)),
+                    fmaf(t0, n0_lo.w, fmaf(t1, n1_lo.w, t2 * n2_lo.w)));
+                const float4 tp_hi = make_float4(
+                    fmaf(t0, n0_hi.x, fmaf(t1, n1_hi.x, t2 * n2_hi.x)),
+                    fmaf(t0, n0_hi.y, fmaf(t1, n1_hi.y, t2 * n2_hi.y)),
+                    fmaf(t0, n0_hi.z, fmaf(t1, n1_hi.z, t2 * n2_hi.z)),
+                    fmaf(t0, n0_hi.w, fmaf(t1, n1_hi.w, t2 * n2_hi.w)));
+                wr_store8_bf16_cs(tap_row + idx, tp_lo, tp_hi);
+            }
+        }
+
+        ya_lo = make_float4(
+            fmaf(a0, n0_lo.x, fmaf(a1, n1_lo.x, a2 * n2_lo.x)),
+            fmaf(a0, n0_lo.y, fmaf(a1, n1_lo.y, a2 * n2_lo.y)),
+            fmaf(a0, n0_lo.z, fmaf(a1, n1_lo.z, a2 * n2_lo.z)),
+            fmaf(a0, n0_lo.w, fmaf(a1, n1_lo.w, a2 * n2_lo.w)));
+        ya_hi = make_float4(
+            fmaf(a0, n0_hi.x, fmaf(a1, n1_hi.x, a2 * n2_hi.x)),
+            fmaf(a0, n0_hi.y, fmaf(a1, n1_hi.y, a2 * n2_hi.y)),
+            fmaf(a0, n0_hi.z, fmaf(a1, n1_hi.z, a2 * n2_hi.z)),
+            fmaf(a0, n0_hi.w, fmaf(a1, n1_hi.w, a2 * n2_hi.w)));
+
+        if constexpr (DUAL_READ) {
+            yb_lo = make_float4(
+                fmaf(b0, n0_lo.x, fmaf(b1, n1_lo.x, b2 * n2_lo.x)),
+                fmaf(b0, n0_lo.y, fmaf(b1, n1_lo.y, b2 * n2_lo.y)),
+                fmaf(b0, n0_lo.z, fmaf(b1, n1_lo.z, b2 * n2_lo.z)),
+                fmaf(b0, n0_lo.w, fmaf(b1, n1_lo.w, b2 * n2_lo.w)));
+            yb_hi = make_float4(
+                fmaf(b0, n0_hi.x, fmaf(b1, n1_hi.x, b2 * n2_hi.x)),
+                fmaf(b0, n0_hi.y, fmaf(b1, n1_hi.y, b2 * n2_hi.y)),
+                fmaf(b0, n0_hi.z, fmaf(b1, n1_hi.z, b2 * n2_hi.z)),
+                fmaf(b0, n0_hi.w, fmaf(b1, n1_hi.w, b2 * n2_hi.w)));
+        }
+    };
+
+    float4 ya0_lo, ya0_hi, ya1_lo, ya1_hi;
+    float4 yb0_lo = make_float4(0.f, 0.f, 0.f, 0.f), yb0_hi = yb0_lo;
+    float4 yb1_lo = yb0_lo, yb1_hi = yb0_lo;
+    upd_and_mix8(idx0, ya0_lo, ya0_hi, yb0_lo, yb0_hi);
+    upd_and_mix8(idx1, ya1_lo, ya1_hi, yb1_lo, yb1_hi);
+
+    float inv_a = 1.0f, inv_b = 1.0f;
+    const bool need_norm_a = (rmsnorm_w_a != nullptr);
+    const bool need_norm_b = DUAL_READ && (rmsnorm_w_b != nullptr);
+    if (need_norm_a || need_norm_b) {
+        float ssa = 0.0f, ssb = 0.0f;
+        if (need_norm_a) {
+            ssa = fmaf(ya0_lo.x, ya0_lo.x, ssa); ssa = fmaf(ya0_lo.y, ya0_lo.y, ssa);
+            ssa = fmaf(ya0_lo.z, ya0_lo.z, ssa); ssa = fmaf(ya0_lo.w, ya0_lo.w, ssa);
+            ssa = fmaf(ya0_hi.x, ya0_hi.x, ssa); ssa = fmaf(ya0_hi.y, ya0_hi.y, ssa);
+            ssa = fmaf(ya0_hi.z, ya0_hi.z, ssa); ssa = fmaf(ya0_hi.w, ya0_hi.w, ssa);
+            ssa = fmaf(ya1_lo.x, ya1_lo.x, ssa); ssa = fmaf(ya1_lo.y, ya1_lo.y, ssa);
+            ssa = fmaf(ya1_lo.z, ya1_lo.z, ssa); ssa = fmaf(ya1_lo.w, ya1_lo.w, ssa);
+            ssa = fmaf(ya1_hi.x, ya1_hi.x, ssa); ssa = fmaf(ya1_hi.y, ya1_hi.y, ssa);
+            ssa = fmaf(ya1_hi.z, ya1_hi.z, ssa); ssa = fmaf(ya1_hi.w, ya1_hi.w, ssa);
+        }
+        if constexpr (DUAL_READ) {
+            if (need_norm_b) {
+                ssb = fmaf(yb0_lo.x, yb0_lo.x, ssb); ssb = fmaf(yb0_lo.y, yb0_lo.y, ssb);
+                ssb = fmaf(yb0_lo.z, yb0_lo.z, ssb); ssb = fmaf(yb0_lo.w, yb0_lo.w, ssb);
+                ssb = fmaf(yb0_hi.x, yb0_hi.x, ssb); ssb = fmaf(yb0_hi.y, yb0_hi.y, ssb);
+                ssb = fmaf(yb0_hi.z, yb0_hi.z, ssb); ssb = fmaf(yb0_hi.w, yb0_hi.w, ssb);
+                ssb = fmaf(yb1_lo.x, yb1_lo.x, ssb); ssb = fmaf(yb1_lo.y, yb1_lo.y, ssb);
+                ssb = fmaf(yb1_lo.z, yb1_lo.z, ssb); ssb = fmaf(yb1_lo.w, yb1_lo.w, ssb);
+                ssb = fmaf(yb1_hi.x, yb1_hi.x, ssb); ssb = fmaf(yb1_hi.y, yb1_hi.y, ssb);
+                ssb = fmaf(yb1_hi.z, yb1_hi.z, ssb); ssb = fmaf(yb1_hi.w, yb1_hi.w, ssb);
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            ssa += __shfl_down_sync(0xffffffffu, ssa, o);
+            if constexpr (DUAL_READ) ssb += __shfl_down_sync(0xffffffffu, ssb, o);
+        }
+        if (lane == 0) {
+            sh_red_a[warp] = ssa;
+            if constexpr (DUAL_READ) sh_red_b[warp] = ssb;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float sa = (lane < 6) ? sh_red_a[lane] : 0.0f;
+            float sb = (DUAL_READ && lane < 6) ? sh_red_b[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                sa += __shfl_down_sync(0xffffffffu, sa, o);
+                if constexpr (DUAL_READ) sb += __shfl_down_sync(0xffffffffu, sb, o);
+            }
+            if (lane == 0) {
+                sh_red_a[0] = rsqrtf(sa * (1.0f / 3072.0f) + eps);
+                if constexpr (DUAL_READ) sh_red_b[0] = rsqrtf(sb * (1.0f / 3072.0f) + eps);
+            }
+        }
+        __syncthreads();
+        inv_a = sh_red_a[0];
+        if constexpr (DUAL_READ) inv_b = sh_red_b[0];
+    }
+
+    // Signal downstream EXL3 GEMM prologue while we emit L2-hot out_a/out_b!
+    nemo_pdl_trigger();
+
+    auto emit8 = [&](OutT* dst_row, bool do_norm, const float* w_ptr, int idx, const float4& y_lo, const float4& y_hi, float inv) {
+        if (do_norm) {
+            const float4 g_lo = *reinterpret_cast<const float4*>(w_ptr + idx);
+            const float4 g_hi = *reinterpret_cast<const float4*>(w_ptr + idx + 4);
+            wr_store8_f32(dst_row + idx,
+                make_float4(y_lo.x * inv * g_lo.x, y_lo.y * inv * g_lo.y, y_lo.z * inv * g_lo.z, y_lo.w * inv * g_lo.w),
+                make_float4(y_hi.x * inv * g_hi.x, y_hi.y * inv * g_hi.y, y_hi.z * inv * g_hi.z, y_hi.w * inv * g_hi.w));
+        } else {
+            wr_store8_f32(dst_row + idx, y_lo, y_hi);
+        }
+    };
+    emit8(out_a_row, need_norm_a, rmsnorm_w_a, idx0, ya0_lo, ya0_hi, inv_a);
+    emit8(out_a_row, need_norm_a, rmsnorm_w_a, idx1, ya1_lo, ya1_hi, inv_a);
+    if constexpr (DUAL_READ) {
+        emit8(out_b_row, need_norm_b, rmsnorm_w_b, idx0, yb0_lo, yb0_hi, inv_b);
+        emit8(out_b_row, need_norm_b, rmsnorm_w_b, idx1, yb1_lo, yb1_hi, inv_b);
     }
 }
 
@@ -1937,6 +2261,31 @@ inline void wide_residual_write_then_read_rmsnorm(
         }
         return;
     }
+    if (!fuse_had && !has_act && T >= 256 && H == 3072 && optc_nano_n8_prefill_ops_fast()) {
+        const bool aligned256 =
+            ((reinterpret_cast<uintptr_t>(streams_in) | reinterpret_cast<uintptr_t>(streams_out)) & 31u) == 0u &&
+            ((reinterpret_cast<uintptr_t>(update) | reinterpret_cast<uintptr_t>(out) |
+              (update_add ? reinterpret_cast<uintptr_t>(update_add) : 0u) |
+              (tap_out ? reinterpret_cast<uintptr_t>(tap_out) : 0u)) & 15u) == 0u;
+        if (aligned256) {
+            if (fuse_tap) {
+                nemo_launch_pdl(
+                    dim3(T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_prefill256_kernel<UpdT, AddT, OutT, false, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
+                    tap_out, tap_read_logit, tap_slot, tap_n_taps);
+            } else {
+                nemo_launch_pdl(
+                    dim3(T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_prefill256_kernel<UpdT, AddT, OutT, false, false>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
+                    nullptr, nullptr, 0, 0);
+            }
+            return;
+        }
+    }
     if (fuse_had) {
         if (fuse_tap) {
             nemo_launch_pdl(
@@ -2045,6 +2394,32 @@ inline void wide_residual_write_then_dual_read_rmsnorm(
                 nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr);
         }
         return;
+    }
+    if (!has_act && T >= 256 && H == 3072 && optc_nano_n8_prefill_ops_fast()) {
+        const bool aligned256 =
+            ((reinterpret_cast<uintptr_t>(streams_in) | reinterpret_cast<uintptr_t>(streams_out)) & 31u) == 0u &&
+            ((reinterpret_cast<uintptr_t>(update) | reinterpret_cast<uintptr_t>(out_a) |
+              reinterpret_cast<uintptr_t>(out_b) |
+              (update_add ? reinterpret_cast<uintptr_t>(update_add) : 0u) |
+              (tap_out ? reinterpret_cast<uintptr_t>(tap_out) : 0u)) & 15u) == 0u;
+        if (aligned256) {
+            if (fuse_tap) {
+                nemo_launch_pdl(
+                    dim3(T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_prefill256_kernel<UpdT, AddT, OutT, true, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
+                    tap_out, tap_read_logit, tap_slot, tap_n_taps);
+            } else {
+                nemo_launch_pdl(
+                    dim3(T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_prefill256_kernel<UpdT, AddT, OutT, true, false>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
+                    nullptr, nullptr, 0, 0);
+            }
+            return;
+        }
     }
     if (has_act) {
         if (fuse_tap) {
@@ -7332,6 +7707,17 @@ inline void gdp_prefill_chunked(
     const GdpPrefillWorkspaceF16 ws = gdp_bind_prefill_workspace_ct32_f16(workspace, T, H, 128, 64, 3);
     dim3 g1(num_chunks, H);
     if (optc_nano_n8_gdp_prefill_fast() && nemo_pdl_supported()) {
+        static const bool maxshared_ok = []() -> bool {
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void)cudaGetLastError();
+            return true;
+        }();
+        (void)maxshared_ok;
         static const bool fast_fp16 = []() -> bool {
             const char* v = std::getenv("OPTC_NANO_GDP_S2_FAST_FP16");
             if (!v || !*v) return false;
