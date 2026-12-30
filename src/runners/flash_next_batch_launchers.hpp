@@ -123,7 +123,7 @@ struct FlashNextBatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;       // 36 on 125B, 3 on mini
     int32_t      n_qsa_layers          = 0;       // 12 on 125B, 1 on mini
     int32_t      max_slots             = kFnBatchMaxSlots;
-    int32_t      s_fp16                = 0;       // 0 = FP32 S (default), 1 = FP16 __half2 S (OPTC_FLASH_NEXT_BATCH_STATE_FP16)
+    int32_t      s_fp16                = 0;       // 1 = FP16 __half2 S (default, opt-out OPTC_FLASH_NEXT_BATCH_STATE_FP16=0), 0 = FP32 S
 };
 static_assert(std::is_standard_layout_v<FlashNextBatchStateSlabDesc>);
 

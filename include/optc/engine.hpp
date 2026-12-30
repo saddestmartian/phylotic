@@ -53,9 +53,13 @@ namespace optc {
 
 inline bool optc_env_bool(const char* name, bool default_val) {
     const char* v = std::getenv(name);
-    if (!v || !*v) return default_val;
+    if (!v) return default_val;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (!*v) return default_val;
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
     if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
     return default_val;
 }
 
@@ -11385,10 +11389,7 @@ public:
 
         // 5) Large-T TC Prefill (Wave 3C Router v2 + 1-Term BM=128 GU+SwiGLU + Coalesced Deterministic Down!)
         if (!canonical_prefix_invariant && use_tc_prefill && rt.scratch.moe_tc_max_T >= T && T >= 64) {
-            // Wave D1b Lever Q-D2 (`OPTC_QWEN4_BATCH_SPEC_T_MOE=1`): eliminate 2-Term MoE cliff at T=65..256 on batch-spec verify!
-            static const bool d1b_spec_1t_moe = optc_env_bool("OPTC_QWEN4_BATCH_SPEC_T_MOE", false);
-            const int one_term_min_T = (spec_read_only && d1b_spec_1t_moe) ? 64 : 512;
-            rt.prefill_moe_one_term      = (use_1term_moe_prefill && T >= one_term_min_T && !canonical_prefix_invariant);
+            rt.prefill_moe_one_term      = (use_1term_moe_prefill && T >= 512 && !canonical_prefix_invariant);
             rt.use_w3c_router_prefill_v2 = (use_w3c_router_prefill_v2 && !canonical_prefix_invariant);
             rt.use_w3c_moe_prefill_bm128 = (use_w3c_moe_prefill_bm128 && !canonical_prefix_invariant);
 

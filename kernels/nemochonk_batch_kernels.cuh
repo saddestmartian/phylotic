@@ -91,8 +91,16 @@ __device__ __forceinline__ float4 gdp_load_s4_f16(const __half* p) {
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
+__device__ __forceinline__ float4 gdp_round_s4_f16(float4 v) {
+    auto r1 = [](float x) -> float {
+        const float cl = isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f);
+        return __half2float(__float2half_rn(cl));
+    };
+    return make_float4(r1(v.x), r1(v.y), r1(v.z), r1(v.w));
+}
+
 __device__ __forceinline__ void gdp_store_s4_f16(__half* p, float4 v) {
-    auto clamp_f16 = [](float x) -> float { return fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    auto clamp_f16 = [](float x) -> float { return isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f); };
     uint2 out;
     *reinterpret_cast<__half2*>(&out.x) = __floats2half2_rn(clamp_f16(v.x), clamp_f16(v.y));
     *reinterpret_cast<__half2*>(&out.y) = __floats2half2_rn(clamp_f16(v.z), clamp_f16(v.w));
@@ -927,6 +935,14 @@ void nemo_batch_gdp_varlen_kernel(
             sh_q, sh_k, sh_v, sh_o, sh_beta, sh_decay,
             s0, s1, s2, s3, s4, s5, s6, s7,
             k_norm_cache, v_tilde_cache, beta_decay_cache);
+        if constexpr (S_FP16) {
+            if (spec_read_only != 0 && t + 1 < r_end) {
+                s0 = gdp_round_s4_f16(s0); s1 = gdp_round_s4_f16(s1);
+                s2 = gdp_round_s4_f16(s2); s3 = gdp_round_s4_f16(s3);
+                s4 = gdp_round_s4_f16(s4); s5 = gdp_round_s4_f16(s5);
+                s6 = gdp_round_s4_f16(s6); s7 = gdp_round_s4_f16(s7);
+            }
+        }
         if (t + 1 < r_end) __syncthreads();
     }
 
@@ -3651,6 +3667,14 @@ void nemo_batch_gdp_spec_commit_kernel(
                 s5.x = fmaf(delta, k5.x, s5.x); s5.y = fmaf(delta, k5.y, s5.y); s5.z = fmaf(delta, k5.z, s5.z); s5.w = fmaf(delta, k5.w, s5.w);
                 s6.x = fmaf(delta, k6.x, s6.x); s6.y = fmaf(delta, k6.y, s6.y); s6.z = fmaf(delta, k6.z, s6.z); s6.w = fmaf(delta, k6.w, s6.w);
                 s7.x = fmaf(delta, k7.x, s7.x); s7.y = fmaf(delta, k7.y, s7.y); s7.z = fmaf(delta, k7.z, s7.z); s7.w = fmaf(delta, k7.w, s7.w);
+            }
+        }
+        if constexpr (S_FP16) {
+            if (j + 1 < nc) {
+                s0 = gdp_round_s4_f16(s0); s1 = gdp_round_s4_f16(s1);
+                s2 = gdp_round_s4_f16(s2); s3 = gdp_round_s4_f16(s3);
+                s4 = gdp_round_s4_f16(s4); s5 = gdp_round_s4_f16(s5);
+                s6 = gdp_round_s4_f16(s6); s7 = gdp_round_s4_f16(s7);
             }
         }
     }

@@ -10616,10 +10616,12 @@ private:
             return;
         }
 
-        // Wave D1b Lever Q-D1 (`OPTC_QWEN4_BATCH_STATE_FP16=1`, opt-in default 0):
-        // Batch-isolated FP16 (__half2) GDN recurrent state S (60 -> 30 MiB/slot, -1.88 GiB @ c=64, 0 solo impact!).
-        const bool batch_gdn_fp16 = optc_env_bool("OPTC_QWEN4_BATCH_STATE_FP16", false)
+        // Batch-isolated FP16 (__half2) GDN recurrent state S (default ON, opt-out `OPTC_QWEN4_BATCH_STATE_FP16=0`):
+        // 60 -> 30 MiB/slot (-1.88 GiB @ c=64, 0 solo impact, 1K->1M batched needles PASS).
+        const bool batch_gdn_fp16 = optc_env_bool("OPTC_QWEN4_BATCH_STATE_FP16", true)
                                  && (slab_info_.n_gdn_layers > 0)
+                                 && (shape_.gdn_head_dim == 128)
+                                 && (slab_info_.gdn_s_layer_bytes > 0ULL)
                                  && ((slab_info_.gdn_s_layer_bytes % 512ULL) == 0ULL)
                                  && (slab_info_.off_gdn_conv >= slab_info_.off_gdn_S);
         if (batch_gdn_fp16) {
@@ -10830,11 +10832,12 @@ private:
             if (force_malloc_fallback) {
                 printf("[OPTC-SERVER] Qwen4 Batched DMTP Speculation disabled (OPTC_VMM_KV=0 fallback allocator; requires VMM for 0 B idle VRAM)\n");
             } else {
-                const int32_t env_q4_max_slots = optc_env_int("OPTC_QWEN4_BATCH_SPEC_MAX_SLOTS", q4_batch::kQwen4BatchMaxSlots);
+                constexpr int32_t kQwen4BatchSpecHardMaxSlots = 32;
+                const int32_t env_q4_max_slots = optc_env_int("OPTC_QWEN4_BATCH_SPEC_MAX_SLOTS", kQwen4BatchSpecHardMaxSlots);
                 const int32_t env_bs_max_slots = optc_env_int("OPTC_BATCH_SPEC_MAX_SLOTS", 0);
                 const int32_t req_max_slots    = (env_bs_max_slots > 0) ? env_bs_max_slots : env_q4_max_slots;
                 qwen4_batch_spec_max_slots_    = std::max<int32_t>(
-                    2, std::min<int32_t>({req_max_slots, q4_batch::kQwen4BatchMaxSlots, batch_max_slots_configured_}));
+                    2, std::min<int32_t>({req_max_slots, kQwen4BatchSpecHardMaxSlots, q4_batch::kQwen4BatchMaxSlots, batch_max_slots_configured_}));
 
                 const int32_t mtp_kv_dim = drafter_dmtp->mtp_qsa_kv_heads * drafter_dmtp->mtp_qsa_head_dim;
                 size_t off_mtp_kv = 0ULL, dmtp_slot_bytes = 0ULL;

@@ -1608,8 +1608,10 @@ __device__ __forceinline__ void qwen4_batch_gdn_store_s64(
             __half2* h2 = reinterpret_cast<__half2*>(&u);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                const float v0 = fminf(fmaxf(s_reg[i * 8 + p * 2 + 0], -65504.0f), 65504.0f);
-                const float v1 = fminf(fmaxf(s_reg[i * 8 + p * 2 + 1], -65504.0f), 65504.0f);
+                const float raw0 = s_reg[i * 8 + p * 2 + 0];
+                const float raw1 = s_reg[i * 8 + p * 2 + 1];
+                const float v0 = isnan(raw0) ? raw0 : fminf(fmaxf(raw0, -65504.0f), 65504.0f);
+                const float v1 = isnan(raw1) ? raw1 : fminf(fmaxf(raw1, -65504.0f), 65504.0f);
                 h2[p] = __floats2half2_rn(v0, v1);
             }
             s_u4[i] = u;
@@ -1940,6 +1942,16 @@ void qwen4_batch_gdn_varlen_prefill_kernel(
             }
             __syncthreads();
         }
+        if constexpr (SPEC_READ_ONLY && FP16_S) {
+            if (t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < D / 2; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
+            }
+        }
     }
 
     if constexpr (!SPEC_READ_ONLY) {
@@ -2098,6 +2110,16 @@ void qwen4_batch_gdn_spec_commit_kernel(
                 s_reg[idx + 1]  = fmaf(delta_r, kf.y, s_reg[idx + 1]);
             }
         }
+        if constexpr (FP16_S) {
+            if (t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < D / 2; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
+            }
+        }
     }
 
     qwen4_batch_gdn_store_s64<FP16_S>(slab, slot, gi, hv, r, c0, s_reg);
@@ -2178,10 +2200,10 @@ void qwen4_batch_convert_solo_gdn_s_to_fp16_kernel(
     const size_t  step = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t i = idx0; i < n_vec4; i += step) {
         const float4 v = __ldg(src4 + i);
-        const float x0 = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
-        const float x1 = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
-        const float x2 = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
-        const float x3 = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
+        const float x0 = isnan(v.x) ? v.x : fminf(fmaxf(v.x, -65504.0f), 65504.0f);
+        const float x1 = isnan(v.y) ? v.y : fminf(fmaxf(v.y, -65504.0f), 65504.0f);
+        const float x2 = isnan(v.z) ? v.z : fminf(fmaxf(v.z, -65504.0f), 65504.0f);
+        const float x3 = isnan(v.w) ? v.w : fminf(fmaxf(v.w, -65504.0f), 65504.0f);
         const __half2 h01 = __floats2half2_rn(x0, x1);
         const __half2 h23 = __floats2half2_rn(x2, x3);
         uint2 out;

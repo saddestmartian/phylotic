@@ -10955,7 +10955,20 @@ private:
     bool can_solo_promote_fit(int32_t committed_pos) const noexcept {
         if (!batch_ready_ || batch_max_slots_configured_ < 2) return false;
         if (batch_slots_[0].active) return false;
-        if (n_qsa_layers_ <= 0) return true;
+        size_t est_extra_tot = 0ULL;
+        if (state_slab_.is_valid()) {
+            const auto st_s = state_slab_.stats();
+            if (!st_s.slot0_aliased) {
+                if (st_s.active_slots >= st_s.max_slots) return false;
+                if (st_s.active_slots >= st_s.committed_slabs && st_s.slot_stride_bytes > 0ULL) {
+                    est_extra_tot += paged_kv_align_up_any(
+                        st_s.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                }
+            }
+        }
+        if (n_qsa_layers_ <= 0) {
+            return (est_extra_tot == 0ULL) || check_unified_vram_headroom_locked(est_extra_tot);
+        }
         if (!qsa_kv_pool_.is_valid()) return false;
         const int32_t n_pages = (committed_pos > 0) ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens) : 0;
         const auto st_p = qsa_kv_pool_.stats();
@@ -10964,17 +10977,11 @@ private:
         if (n_pages > avail_phys || n_pages > avail_lease) return false;
         const int new_commit_pages = (std::max)(0, (st_p.active_pages + n_pages) - st_p.committed_pages);
         if (st_p.using_vmm && new_commit_pages > 0) {
-            size_t est_extra = paged_kv_align_up_any(
+            est_extra_tot += paged_kv_align_up_any(
                 static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
                 VmmLazyKvArena::kDefaultChunkBytes);
-            if (batch_state_fp16_ && batch_slot_slab_bytes_ > 0ULL) {
-                est_extra += paged_kv_align_up_any(batch_slot_slab_bytes_, VmmLazyKvArena::kDefaultChunkBytes);
-            }
-            if (!check_unified_vram_headroom_locked(est_extra)) return false;
-        } else if (batch_state_fp16_ && batch_slot_slab_bytes_ > 0ULL) {
-            const size_t est_slab = paged_kv_align_up_any(batch_slot_slab_bytes_, VmmLazyKvArena::kDefaultChunkBytes);
-            if (!check_unified_vram_headroom_locked(est_slab)) return false;
         }
+        if (est_extra_tot > 0ULL && !check_unified_vram_headroom_locked(est_extra_tot)) return false;
         return true;
     }
 
@@ -13744,15 +13751,7 @@ private:
         const size_t static_used   = static_vram_base_bytes_ + (64ULL << 20);
         const size_t avail_dynamic = (safe_total > static_used) ? (safe_total - static_used) : 0ULL;
 
-        batch_state_fp16_ = []() -> bool {
-            const char* v = std::getenv("OPTC_FLASH_NEXT_BATCH_STATE_FP16");
-            if (!v || !*v) return false;
-            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
-            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
-            if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
-            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
-            return false;
-        }();
+        batch_state_fp16_ = optc_env_bool_flag("OPTC_FLASH_NEXT_BATCH_STATE_FP16", true);
         const int max_slots_hw   = (std::max)(1, (std::min)(fn_batch::kFnBatchMaxSlots, max_batch_cap_));
         const int base_auto_slots = default_auto_max_slots("flash_next_exl3", vram_gib);
         const int max_slots_auto = (std::max)(1, (std::min)(batch_state_fp16_ ? (base_auto_slots * 2) : base_auto_slots, max_slots_hw));
@@ -13797,7 +13796,7 @@ private:
             ? (static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_ * sizeof(__half))
             : solo_slab_info_.gdn_s_layer_bytes;
         const size_t batch_off_gdn_conv = batch_state_fp16_
-            ? fn_align256(static_cast<size_t>(n_gdn_layers_) * batch_gdn_s_layer_b)
+            ? fn_align256(solo_slab_info_.off_gdn_S + static_cast<size_t>(n_gdn_layers_) * batch_gdn_s_layer_b)
             : solo_slab_info_.off_gdn_conv;
         const size_t tail_bytes = (solo_slab_info_.total_bytes > solo_slab_info_.off_gdn_conv)
             ? (solo_slab_info_.total_bytes - solo_slab_info_.off_gdn_conv)

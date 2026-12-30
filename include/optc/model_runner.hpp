@@ -546,6 +546,29 @@ inline int32_t batch_spec_parse_nonneg_env_int(const char* name) noexcept {
 
 } // namespace detail
 
+inline bool optc_env_bool_flag(const char* name, bool default_val) noexcept {
+    const char* v = detail::batch_spec_getenv(name);
+    if (!v) return default_val;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end != '\0') ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    if (v == end) return default_val;
+    if (detail::batch_spec_ascii_iequals(v, end, "0") ||
+        detail::batch_spec_ascii_iequals(v, end, "off") ||
+        detail::batch_spec_ascii_iequals(v, end, "false") ||
+        detail::batch_spec_ascii_iequals(v, end, "no")) {
+        return false;
+    }
+    if (detail::batch_spec_ascii_iequals(v, end, "1") ||
+        detail::batch_spec_ascii_iequals(v, end, "on") ||
+        detail::batch_spec_ascii_iequals(v, end, "true") ||
+        detail::batch_spec_ascii_iequals(v, end, "yes")) {
+        return true;
+    }
+    return default_val;
+}
+
 inline BatchSpecEnvMode optc_batch_spec_env_mode() noexcept {
     const char* v = detail::batch_spec_getenv("OPTC_BATCH_SPEC");
     if (!v) return BatchSpecEnvMode::Auto;

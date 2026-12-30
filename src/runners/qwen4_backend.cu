@@ -2270,6 +2270,9 @@ bool dmtp_wide_ingest_batched(
 
     if (!need_wide_chunk) {
         d.raw->ingest_taps_and_mtp_batched(d_taps_5xTxH, d_x_Tx4H, T_verify, raw_slab, raw_seqs, n_seqs, stream);
+        // Ensure pinned `batch_sc_.h_ing_meta` H2D DMA completes before returning so the next step
+        // (e.g. wide-chunk growth or anchor restore) cannot overwrite `h_ing_meta` mid-transfer.
+        OPTC_CK(cudaStreamSynchronize(stream));
         if (ws_ptr != nullptr && d_x_Tx4H != nullptr) {
             uint8_t clear_mask = 0;
             for (int32_t i = 0; i < n_seqs; ++i) {

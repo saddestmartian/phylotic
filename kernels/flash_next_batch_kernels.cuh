@@ -1341,7 +1341,7 @@ __device__ __forceinline__ void fn_gdn_load_s64_f16(const __half* p, float s_reg
 }
 
 __device__ __forceinline__ void fn_gdn_store_s64_f16(__half* p, const float s_reg[64]) {
-    auto clamp_f16 = [](float x) -> float { return fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    auto clamp_f16 = [](float x) -> float { return isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f); };
     uint4* p4 = reinterpret_cast<uint4*>(p);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1374,7 +1374,7 @@ void fn_batch_convert_solo_gdn_s_to_fp16_kernel(
     __half*      dst = reinterpret_cast<__half*>(dst_base + static_cast<size_t>(g) * dst_s_layer_bytes);
     const float4 v0 = *reinterpret_cast<const float4*>(src + idx * 8ULL + 0ULL);
     const float4 v1 = *reinterpret_cast<const float4*>(src + idx * 8ULL + 4ULL);
-    auto clamp_f16 = [](float x) -> float { return fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    auto clamp_f16 = [](float x) -> float { return isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f); };
     uint4 out;
     auto* h2 = reinterpret_cast<__half2*>(&out);
     h2[0] = __floats2half2_rn(clamp_f16(v0.x), clamp_f16(v0.y));
@@ -1659,6 +1659,16 @@ void fn_batch_gdn_varlen_prefill_kernel(
             const float out_r = (y_r * sh_norm[0] * g_w) * sig_z;
             Y_out[(static_cast<size_t>(t) * Hv + hv) * D + r] = __float2half_rn(out_r);
         }
+        if constexpr (S_FP16) {
+            if (spec_read_only != 0 && t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < 64; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
+            }
+        }
         __syncthreads();
     }
 
@@ -1799,6 +1809,16 @@ void fn_batch_gdn_spec_commit_kernel(
                 const int ci = i * 8 + p * 2;
                 s_reg[ci + 0] = fmaf(delta_r, kf.x, s_reg[ci + 0]);
                 s_reg[ci + 1] = fmaf(delta_r, kf.y, s_reg[ci + 1]);
+            }
+        }
+        if constexpr (S_FP16) {
+            if (t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < 64; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
             }
         }
     }

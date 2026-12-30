@@ -130,7 +130,7 @@ struct NemoBatchStateSlabDesc {
     size_t       gdp_conv_bytes = 0;       // align256(3 * d_tot * 2): 101,376 (Nano) / 8,448 (Mini)
     int32_t      n_gdp_layers   = 0;       // 32 (Nano) / 2 (Mini)
     int32_t      max_slots      = kNemoBatchMaxSlots;
-    int32_t      s_fp16         = 0;       // 0 = FP32 S (default), 1 = FP16 __half2 S (OPTC_NEMO_BATCH_STATE_FP16)
+    int32_t      s_fp16         = 0;       // 1 = FP16 __half2 S (default, opt-out OPTC_NEMO_BATCH_STATE_FP16=0), 0 = FP32 S
 };
 
 // Dedicated batched-speculation GDP read-only commit cache (`T_cap = 32`, NEVER aliases solo SAM cache!).
