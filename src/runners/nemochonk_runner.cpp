@@ -518,16 +518,16 @@ inline bool optc_nemo_snap_phase2_defer() noexcept {
 
 // Wave N8-P2: Disjoint main-stream phase scratch union (`GDP_2048 | QSA+DSA | dense_inter | dflash_ctx`)
 // + intra-GDP `raw | ws` union (saves ~698 MiB @ T_max=4096 with ZERO `st_moe_` aliasing -> keeps `pf_chunk=4096`
-// + `N7-BM128` alive on 512K K8V8!). Default OFF (`0`) for paired A/B first.
+// + `N7-BM128` alive on 512K K8V8!). Default ON (`1`), `=0` opt-out.
 inline bool optc_nemo_n8_phase_scratch_union() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_PHASE_SCRATCH_UNION", false);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_PHASE_SCRATCH_UNION", true);
     return enabled;
 }
 
 // Wave N8-D4: Propagate coherent `d_active_T` (`d_tree_plan_->size`) into dense EXL3 decode + LM-head (`T in [2..16]`)
-// to skip dead `t >= eff_T` rows in cooperative `had_128`, `A` loads, Cluster/FSK reductions & logit writes! Default OFF (`0`).
+// to skip dead `t >= eff_T` rows in cooperative `had_128`, `A` loads, Cluster/FSK reductions & logit writes! Default ON (`1`), `=0` opt-out.
 inline bool optc_nemo_n8_exl3_active_t() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_EXL3_ACTIVE_T", false);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_EXL3_ACTIVE_T", true);
     return enabled;
 }
 
@@ -720,10 +720,10 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
     return val;
 }
 
-// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default 0 for A/B):
+// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default ON, `=0` opt-out):
 // Propagates dynamic `d_tree_plan_->size` via zero-tax templated `HAS_ACTIVE_T` into Nano's hottest decode stages.
 inline bool optc_nemo_n8_dedc_propagate() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", false);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", true);
     return enabled;
 }
 

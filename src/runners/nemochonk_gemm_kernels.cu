@@ -860,23 +860,23 @@ inline int optc_nemo_exl3_mxfp4_prefill_mode() noexcept {
 }
 
 // Wave N8-P1: Zero-FP64 (`cvt.rp.satfinite.ue8m0x2.f32` + 3-cycle INT32 `iamax`) +
-// Horizontally-Batched (`{Q,K,V}` / `{q,k,v,z}`) + PDL EXL3->MXFP4 1T Dense Prefill (default OFF for paired A/B!).
+// Horizontally-Batched (`{Q,K,V}` / `{q,k,v,z}`) + PDL EXL3->MXFP4 1T Dense Prefill (default ON on sm_120+, `=0` opt-out).
 inline bool optc_nemo_n8_mxfp4_fast() noexcept {
     static const bool enabled = []() -> bool {
         if (!nemo_device_supports_sm120()) return false;
         const char* v = std::getenv("OPTC_NANO_N8_MXFP4_FAST");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return std::atoi(v) != 0;
     }();
     return enabled;
 }
 
-// Wave N8-P3: 0-SMEM Register-Only L_dim=768 MoE `input_had_i8` (0 binary search, suh reg-cached, 48 warps/SM)
-// + Blackwell LDG.256.EF / STG.128 / `cvt.rni.sat.s8.f32` W2 `quant_tile_win` (both BM=64 & BM=128, default OFF!).
+// Wave N8-P3: 1.5 KiB-SMEM Register-Only L_dim=768 MoE `input_had_i8` (0 binary search, suh CTA-cached, 48 warps/SM)
+// + Blackwell LDG.256.EF / STG.128 / `cvt.rni.sat.s8.f32` W2 `quant_tile_win` (both BM=64 & BM=128, default ON, `=0` opt-out).
 inline bool optc_nemo_n8_moe_had_fast() noexcept {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_NANO_N8_MOE_HAD_FAST");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return std::atoi(v) != 0;
     }();
     return enabled;
@@ -2712,7 +2712,7 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
     const int32_t* d_active_T
 ) {
     const int mxf4_pf = optc_nemo_exl3_mxfp4_prefill_mode();
-    // Wave N8-P1: Zero-FP64 + Horizontally-Batched + PDL EXL3->MXFP4 1T (`OPTC_NANO_N8_MXFP4_FAST=1`, default OFF!)
+    // Wave N8-P1: Zero-FP64 + Horizontally-Batched + PDL EXL3->MXFP4 1T (`OPTC_NANO_N8_MXFP4_FAST`, default ON on sm_120+)
     if (T > 64 && mxf4_pf == 1 && optc_nemo_n8_mxfp4_fast() && prefill_mode != PrefillMode::FP16_TC &&
         num_projs > 0 && num_projs <= 8 && K > 0 && (K & 127) == 0 && workspace != nullptr) {
         bool all_ok      = true;
@@ -2999,7 +2999,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
         next_ptr = &next_k;
     }
 
-    // Wave N8-P3: Fast BM=64 MoE prefill input_had (0-SMEM K=768) & L2-streaming W2 quant_tile_win (`OPTC_NANO_N8_MOE_HAD_FAST=1`, default OFF!)
+    // Wave N8-P3: Fast BM=64 MoE prefill input_had (K=768) & L2-streaming W2 quant_tile_win (`OPTC_NANO_N8_MOE_HAD_FAST`, default ON)
     if (optc_nemo_n8_moe_had_fast() &&
         csr.max_active > 0 && max_slots >= 2048 && K > 0 && N > 0 &&
         (K & 127) == 0 && (N & 127) == 0 &&
