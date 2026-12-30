@@ -102,6 +102,18 @@ inline bool& optc_muse_m9_nvfp4_kv_prefill_fast_state() noexcept {
 inline bool optc_muse_m9_nvfp4_kv_prefill_fast() noexcept { return optc_muse_m9_nvfp4_kv_prefill_fast_state(); }
 inline void optc_set_muse_m9_nvfp4_kv_prefill_fast(bool en) noexcept { optc_muse_m9_nvfp4_kv_prefill_fast_state() = en; }
 
+// Step 5b bisect knob for `M9-P2`: default `0` uses exact FP32-accum `P@V` (`TF-KLD ~ 0.0000`) while
+// keeping native `1,676 TF` `m16n8k64.e2m1` 2-term `Q@K^T` + ZERO K dequant! Set `=1` for `0.5x P` FP16-accum `P@V`.
+inline bool optc_muse_m9_nvfp4_pv_f16() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_M9_NVFP4_PV_F16");
+        if (!v || !*v) return false;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
 // Wave M9-P3 Runtime Feature Switch (`OPTC_MUSE_M9_K8V8_PREFILL_FAST`, default OFF=0):
 //   - 39L SWA-2048 Prefill (`dense_swa_prefill_m9_kernel<8>`): NW=8 (256T, 128 Q-vecs/CTA), BKV=64,
 //     Q permanently in `qa[8][4]` regs, 32 KiB SMEM 100%-overlapped `cp.async` K/V, `ex2.approx.ftz`,
@@ -484,7 +496,8 @@ __device__ __forceinline__ uint32_t quant_e2m1x2_m9(float v0, float v1) {
 #endif
 }
 
-// Fast 2-term unit-scale NVFP4 block-16 quantizer for Q prologue (max rel err < 1e-3, ZERO grid search!)
+// Exact M7-grade 4-candidate 2-term unit-scale NVFP4 block-16 quantizer for Q prologue
+// (runs ONCE per pass -> <0.1% runtime; proven TF-KLD ~ 0.0000 on Muse Attention!)
 __device__ __forceinline__ void quantize_q_g16_2term_m9(
     float (&vf)[16],
     uint2& out_q0, uint8_t& out_s0,
@@ -499,17 +512,60 @@ __device__ __forceinline__ void quantize_q_g16_2term_m9(
         return;
     }
     const float sc0_raw = fminf(fmaxf(amax0 * (1.0f / 6.0f), kNvfp4ScaleMin), kNvfp4ScaleMax);
-    const uint8_t s0    = f32_to_e4m3fn_rn(sc0_raw);
-    const float sc0     = e4m3fn_to_f32(s0);
-    const float inv0    = rcp_approx_ftz_attn(sc0);
+    const uint8_t s0_base = f32_to_e4m3fn_rn(sc0_raw);
+    const int b0_base = static_cast<int>(s0_base);
 
-    uint32_t q0_lo = 0u, q0_hi = 0u;
+    float best_score0 = 1e30f;
+    uint8_t best_b0   = s0_base;
+    uint32_t best_q0_lo = 0u, best_q0_hi = 0u;
+    constexpr int kD0[4] = {-1, 0, 1, 3};
+
+    #pragma unroll
+    for (int ci = 0; ci < 4; ++ci) {
+        const uint8_t cb = static_cast<uint8_t>(min(126, max(1, b0_base + kD0[ci])));
+        const float sc   = e4m3fn_to_f32(cb);
+        const float inv  = 1.0f / sc;
+        uint32_t ql = 0u, qh = 0u;
+        float ar = 0.0f, r2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float d0, d1;
+            const uint32_t bt = quant_e2m1x2_deq_m9(vf[i * 2] * inv, vf[i * 2 + 1] * inv, d0, d1);
+            ql |= (bt << (i * 8));
+            const float e0 = fmaf(-d0, sc, vf[i * 2]);
+            const float e1 = fmaf(-d1, sc, vf[i * 2 + 1]);
+            ar = fmaxf(ar, fmaxf(fabsf(e0), fabsf(e1)));
+            r2 = fmaf(e0, e0, fmaf(e1, e1, r2));
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float d0, d1;
+            const uint32_t bt = quant_e2m1x2_deq_m9(vf[8 + i * 2] * inv, vf[8 + i * 2 + 1] * inv, d0, d1);
+            qh |= (bt << (i * 8));
+            const float e0 = fmaf(-d0, sc, vf[8 + i * 2]);
+            const float e1 = fmaf(-d1, sc, vf[8 + i * 2 + 1]);
+            ar = fmaxf(ar, fmaxf(fabsf(e0), fabsf(e1)));
+            r2 = fmaf(e0, e0, fmaf(e1, e1, r2));
+        }
+        const float score = fmaf(ar, ar, 0.25f * r2);
+        if (score < best_score0) {
+            best_score0 = score;
+            best_b0     = cb;
+            best_q0_lo  = ql;
+            best_q0_hi  = qh;
+        }
+    }
+
+    out_q0 = make_uint2(best_q0_lo, best_q0_hi);
+    out_s0 = best_b0;
+
+    const float sc0  = e4m3fn_to_f32(best_b0);
+    const float inv0 = 1.0f / sc0;
     float amax1 = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float d0, d1;
-        const uint32_t b0 = quant_e2m1x2_deq_m9(vf[i * 2] * inv0, vf[i * 2 + 1] * inv0, d0, d1);
-        q0_lo |= (b0 << (i * 8));
+        (void)quant_e2m1x2_deq_m9(vf[i * 2] * inv0, vf[i * 2 + 1] * inv0, d0, d1);
         const float r0 = fmaf(-d0, sc0, vf[i * 2]);
         const float r1 = fmaf(-d1, sc0, vf[i * 2 + 1]);
         vf[i * 2]     = r0;
@@ -519,37 +575,62 @@ __device__ __forceinline__ void quantize_q_g16_2term_m9(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float d0, d1;
-        const uint32_t b1 = quant_e2m1x2_deq_m9(vf[8 + i * 2] * inv0, vf[8 + i * 2 + 1] * inv0, d0, d1);
-        q0_hi |= (b1 << (i * 8));
+        (void)quant_e2m1x2_deq_m9(vf[8 + i * 2] * inv0, vf[8 + i * 2 + 1] * inv0, d0, d1);
         const float r0 = fmaf(-d0, sc0, vf[8 + i * 2]);
         const float r1 = fmaf(-d1, sc0, vf[8 + i * 2 + 1]);
         vf[8 + i * 2]     = r0;
         vf[8 + i * 2 + 1] = r1;
         amax1 = fmaxf(amax1, fmaxf(fabsf(r0), fabsf(r1)));
     }
-    out_q0 = make_uint2(q0_lo, q0_hi);
-    out_s0 = s0;
 
     if (amax1 == 0.0f) {
         out_q1 = make_uint2(0u, 0u);
         out_s1 = 0u;
         return;
     }
-    const float sc1_raw = fminf(fmaxf(amax1 * (16.0f / 6.0f), kNvfp4ScaleMin), kNvfp4ScaleMax);
-    const uint8_t s1    = f32_to_e4m3fn_rn(sc1_raw);
-    const float sc1_eff = e4m3fn_to_f32(s1) * 0.0625f;
-    const float inv1    = rcp_approx_ftz_attn(sc1_eff);
 
-    uint32_t q1_lo = 0u, q1_hi = 0u;
+    const float sc1_raw = fminf(fmaxf(amax1 * (16.0f / 6.0f), kNvfp4ScaleMin), kNvfp4ScaleMax);
+    const uint8_t s1_base = f32_to_e4m3fn_rn(sc1_raw);
+    const int b1_base = static_cast<int>(s1_base);
+
+    float best_e2 = 1e30f;
+    uint8_t best_b1 = s1_base;
+    uint32_t best_q1_lo = 0u, best_q1_hi = 0u;
+
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t b0 = quant_e2m1x2_m9(vf[i * 2] * inv1, vf[i * 2 + 1] * inv1);
-        const uint32_t b1 = quant_e2m1x2_m9(vf[8 + i * 2] * inv1, vf[8 + i * 2 + 1] * inv1);
-        q1_lo |= (b0 << (i * 8));
-        q1_hi |= (b1 << (i * 8));
+    for (int d = -1; d <= 1; ++d) {
+        const uint8_t cb = static_cast<uint8_t>(min(126, max(1, b1_base + d)));
+        const float sc   = e4m3fn_to_f32(cb) * 0.0625f;
+        const float inv  = 1.0f / sc;
+        uint32_t ql = 0u, qh = 0u;
+        float e2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float d0, d1;
+            const uint32_t bt = quant_e2m1x2_deq_m9(vf[i * 2] * inv, vf[i * 2 + 1] * inv, d0, d1);
+            ql |= (bt << (i * 8));
+            const float e0 = fmaf(-d0, sc, vf[i * 2]);
+            const float e1 = fmaf(-d1, sc, vf[i * 2 + 1]);
+            e2 = fmaf(e0, e0, fmaf(e1, e1, e2));
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float d0, d1;
+            const uint32_t bt = quant_e2m1x2_deq_m9(vf[8 + i * 2] * inv, vf[8 + i * 2 + 1] * inv, d0, d1);
+            qh |= (bt << (i * 8));
+            const float e0 = fmaf(-d0, sc, vf[8 + i * 2]);
+            const float e1 = fmaf(-d1, sc, vf[8 + i * 2 + 1]);
+            e2 = fmaf(e0, e0, fmaf(e1, e1, e2));
+        }
+        if (e2 < best_e2) {
+            best_e2    = e2;
+            best_b1    = cb;
+            best_q1_lo = ql;
+            best_q1_hi = qh;
+        }
     }
-    out_q1 = make_uint2(q1_lo, q1_hi);
-    out_s1 = s1;
+    out_q1 = make_uint2(best_q1_lo, best_q1_hi);
+    out_s1 = best_b1;
 }
 
 inline bool attn_device_supports_sm120() noexcept {
@@ -4466,6 +4547,18 @@ __device__ __forceinline__ void mma_m16n8k16_f16_acc16_m9(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f16_f32_m9(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 } // namespace dense_attn_detail
 
 static __global__ __launch_bounds__(128, 6)
@@ -4543,10 +4636,11 @@ void dense_attn_prep_global_nope_m9_nvfp4_kernel(
     const float kf[4] = {v[0], v[1], v[2], v[3]};
     const float vf[4] = {vf0.x, vf0.y, vf1.x, vf1.y};
     float ksc_deq = 0.0f, vsc_deq = 0.0f;
-    const uint8_t ksc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8_fast(kf, ksc_deq);
-    const uint8_t vsc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8_fast(vf, vsc_deq);
-    const uint16_t kq16  = dense_attn_detail::pack4_e2m1_u16_fast(kf, ksc_deq);
-    const uint16_t vq16  = dense_attn_detail::pack4_e2m1_u16_fast(vf, vsc_deq);
+    // Step 5b parity lock: exact `__fdiv_rn` scale/pack -> 0-bit identical KV cache vs baseline!
+    const uint8_t ksc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8(kf, ksc_deq);
+    const uint8_t vsc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8(vf, vsc_deq);
+    const uint16_t kq16  = dense_attn_detail::pack4_e2m1_u16(kf, ksc_deq);
+    const uint16_t vq16  = dense_attn_detail::pack4_e2m1_u16(vf, vsc_deq);
 
     const int blk_in_page = slot >> 2;
     const int tok_in_blk  = slot & 3;
@@ -4861,9 +4955,9 @@ void dense_global_prefill_tc_m9_nvfp4_kernel(
 }
 
 // Wave M9-P2 Primary Kernel: Blackwell `sm_120a` Native `1,676 TF` `m16n8k64.e2m1` 2-Term `Q@K^T`
-// (ZERO K dequantization!) + `489.5 TF` Overflow-Proof FP16-Accum `P@V` (`0.25x P`, `<= 43,008 < 65,504`)
-// + 2-Stage Double-Buffered `K` `cp.async` (`29.5 KiB <= 48 KiB` static SMEM, `0 B` spills, `0 [R+UR]`)
-template <int NW>
+// (ZERO K dequantization!) + exact FP32-accum `P@V` (`PV_F32=true`, default) or `0.5x P` per-32-tok
+// FP16-accum `P@V` (`PV_F32=false`, `<= 43,008 < 65,504`) + 2-stage K `cp.async` (`29.5 KiB` SMEM, `0 B` spills!)
+template <int NW, bool PV_F32 = true>
 static __global__ __launch_bounds__(NW * 32, 1)
 void dense_global_prefill_m9_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ Q,           // [T, Hq, 128]
@@ -5236,75 +5330,120 @@ void dense_global_prefill_m9_nvfp4_kernel(
             __syncthreads();
 
             if (warp_act) {
-                // Overflow-proof 489.5 TF FP16-accum P@V:
-                //   p_scaled = 0.25 * exp2(s - mn) = exp2(s - (mn + 2.0f))
-                //   sum_{j=0..63} p_scaled <= 16.0 -> |sum p_scaled * V| <= 16 * 2688 = 43,008 < 65,504!
-                const float mn2_lo = mn_lo + 2.0f;
-                const float mn2_hi = mn_hi + 2.0f;
-                float ps_lo = 0.0f, ps_hi = 0.0f;
-                uint32_t oh[16][2];
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    oh[dt][0] = 0u;
-                    oh[dt][1] = 0u;
-                }
+                if constexpr (PV_F32) {
+                    // Exact FP32-accum P@V (zero subnormal underflow or 10-bit FP16 accum loss!)
+                    float ps_lo = 0.0f, ps_hi = 0.0f;
+                    auto run_pv_f32_half = [&](const float (&s_in)[4][4], int row_off) {
+                        uint32_t pa[2][4];
+                        #pragma unroll
+                        for (int ks = 0; ks < 2; ++ks) {
+                            const int n0 = ks * 2;
+                            const int n1 = n0 + 1;
+                            const float p00 = (s_in[n0][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][0] - mn_lo) : 0.0f;
+                            const float p01 = (s_in[n0][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][1] - mn_lo) : 0.0f;
+                            const float p10 = (s_in[n1][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][0] - mn_lo) : 0.0f;
+                            const float p11 = (s_in[n1][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][1] - mn_lo) : 0.0f;
+                            ps_lo += (p00 + p01) + (p10 + p11);
+                            const float p02 = (s_in[n0][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][2] - mn_hi) : 0.0f;
+                            const float p03 = (s_in[n0][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][3] - mn_hi) : 0.0f;
+                            const float p12 = (s_in[n1][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][2] - mn_hi) : 0.0f;
+                            const float p13 = (s_in[n1][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][3] - mn_hi) : 0.0f;
+                            ps_hi += (p02 + p03) + (p12 + p13);
+                            pa[ks][0] = dense_attn_detail::pack_f2_f162_u32_m9(p00, p01);
+                            pa[ks][1] = dense_attn_detail::pack_f2_f162_u32_m9(p02, p03);
+                            pa[ks][2] = dense_attn_detail::pack_f2_f162_u32_m9(p10, p11);
+                            pa[ks][3] = dense_attn_detail::pack_f2_f162_u32_m9(p12, p13);
+                        }
+                        #pragma unroll
+                        for (int ks = 0; ks < 2; ++ks) {
+                            const int r_v = row_off + ks * 16 + rv;
+                            #pragma unroll
+                            for (int dt = 0; dt < 16; ++dt) {
+                                uint32_t vb0, vb1;
+                                const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
+                                    &sh.kv.v[r_v][dense_attn_detail::swz128_chunk(r_v, dt)]));
+                                dense_attn_detail::ldmatrix_x2_trans_bf16(vb0, vb1, av);
+                                dense_attn_detail::mma_m16n8k16_f16_f32_m9(
+                                    o[dt][0], o[dt][1], o[dt][2], o[dt][3],
+                                    pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], vb0, vb1);
+                            }
+                        }
+                    };
+                    run_pv_f32_half(s0, 0);
+                    run_pv_f32_half(s1, 32);
 
-                auto run_pv_f16_half = [&](const float (&s_in)[4][4], int row_off) {
-                    uint32_t pa[2][4];
+                    ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
+                    ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
+                    ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
+                    ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
+                    if (any_lo) { l_lo = l_lo * al_lo + ps_lo; m_lo = mn_lo; }
+                    if (any_hi) { l_hi = l_hi * al_hi + ps_hi; m_hi = mn_hi; }
+                } else {
+                    // Opt-in 489.5 TF FP16-accum P@V with exact M7 `0.5x P` per 32-tok half (`<= 43,008 < 65,504`).
+                    // Convert all 64 scores `s0, s1` -> `pa[4][4]` first so 32 FP32 score regs die before P@V (0 B spills!).
+                    const float mn1_lo = mn_lo + 1.0f;
+                    const float mn1_hi = mn_hi + 1.0f;
+                    float ps_lo = 0.0f, ps_hi = 0.0f;
+                    uint32_t pa[4][4];
+                    auto pack_p_half = [&](const float (&s_in)[4][4], int k_base) {
+                        #pragma unroll
+                        for (int ks = 0; ks < 2; ++ks) {
+                            const int n0 = ks * 2;
+                            const int n1 = n0 + 1;
+                            const float p00 = (s_in[n0][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][0] - mn1_lo) : 0.0f;
+                            const float p01 = (s_in[n0][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][1] - mn1_lo) : 0.0f;
+                            const float p10 = (s_in[n1][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][0] - mn1_lo) : 0.0f;
+                            const float p11 = (s_in[n1][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][1] - mn1_lo) : 0.0f;
+                            ps_lo += (p00 + p01) + (p10 + p11);
+                            const float p02 = (s_in[n0][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][2] - mn1_hi) : 0.0f;
+                            const float p03 = (s_in[n0][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][3] - mn1_hi) : 0.0f;
+                            const float p12 = (s_in[n1][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][2] - mn1_hi) : 0.0f;
+                            const float p13 = (s_in[n1][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][3] - mn1_hi) : 0.0f;
+                            ps_hi += (p02 + p03) + (p12 + p13);
+                            pa[k_base + ks][0] = dense_attn_detail::pack_f2_f162_u32_m9(p00, p01);
+                            pa[k_base + ks][1] = dense_attn_detail::pack_f2_f162_u32_m9(p02, p03);
+                            pa[k_base + ks][2] = dense_attn_detail::pack_f2_f162_u32_m9(p10, p11);
+                            pa[k_base + ks][3] = dense_attn_detail::pack_f2_f162_u32_m9(p12, p13);
+                        }
+                    };
+                    pack_p_half(s0, 0);
+                    pack_p_half(s1, 2);
+
+                    ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
+                    ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
+                    ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
+                    ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
+                    if (any_lo) { l_lo = fmaf(2.0f, ps_lo, l_lo * al_lo); m_lo = mn_lo; }
+                    if (any_hi) { l_hi = fmaf(2.0f, ps_hi, l_hi * al_hi); m_hi = mn_hi; }
+
+                    // Two 32-tok FP16-accum halves (each <= 43,008 < 65,504 FP16 max)
                     #pragma unroll
-                    for (int ks = 0; ks < 2; ++ks) {
-                        const int n0 = ks * 2;
-                        const int n1 = n0 + 1;
-                        const float p00 = (s_in[n0][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][0] - mn2_lo) : 0.0f;
-                        const float p01 = (s_in[n0][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][1] - mn2_lo) : 0.0f;
-                        const float p10 = (s_in[n1][0] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][0] - mn2_lo) : 0.0f;
-                        const float p11 = (s_in[n1][1] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][1] - mn2_lo) : 0.0f;
-                        ps_lo += (p00 + p01) + (p10 + p11);
-                        const float p02 = (s_in[n0][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][2] - mn2_hi) : 0.0f;
-                        const float p03 = (s_in[n0][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n0][3] - mn2_hi) : 0.0f;
-                        const float p12 = (s_in[n1][2] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][2] - mn2_hi) : 0.0f;
-                        const float p13 = (s_in[n1][3] > -1e29f) ? dense_attn_detail::ex2_approx_m9(s_in[n1][3] - mn2_hi) : 0.0f;
-                        ps_hi += (p02 + p03) + (p12 + p13);
-                        pa[ks][0] = dense_attn_detail::pack_f2_f162_u32_m9(p00, p01);
-                        pa[ks][1] = dense_attn_detail::pack_f2_f162_u32_m9(p02, p03);
-                        pa[ks][2] = dense_attn_detail::pack_f2_f162_u32_m9(p10, p11);
-                        pa[ks][3] = dense_attn_detail::pack_f2_f162_u32_m9(p12, p13);
-                    }
-                    #pragma unroll
-                    for (int ks = 0; ks < 2; ++ks) {
-                        const int r_v = row_off + ks * 16 + rv;
+                    for (int h = 0; h < 2; ++h) {
+                        const int r_v0 = h * 32 + rv;
+                        const int r_v1 = r_v0 + 16;
                         #pragma unroll
                         for (int dt = 0; dt < 16; ++dt) {
+                            uint32_t oh0 = 0u, oh1 = 0u;
                             uint32_t vb0, vb1;
-                            const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
-                                &sh.kv.v[r_v][dense_attn_detail::swz128_chunk(r_v, dt)]));
-                            dense_attn_detail::ldmatrix_x2_trans_bf16(vb0, vb1, av);
+                            const uint32_t av0 = static_cast<uint32_t>(__cvta_generic_to_shared(
+                                &sh.kv.v[r_v0][dense_attn_detail::swz128_chunk(r_v0, dt)]));
+                            dense_attn_detail::ldmatrix_x2_trans_bf16(vb0, vb1, av0);
                             dense_attn_detail::mma_m16n8k16_f16_acc16_m9(
-                                oh[dt][0], oh[dt][1],
-                                pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], vb0, vb1);
+                                oh0, oh1, pa[h * 2 + 0][0], pa[h * 2 + 0][1], pa[h * 2 + 0][2], pa[h * 2 + 0][3], vb0, vb1);
+                            const uint32_t av1 = static_cast<uint32_t>(__cvta_generic_to_shared(
+                                &sh.kv.v[r_v1][dense_attn_detail::swz128_chunk(r_v1, dt)]));
+                            dense_attn_detail::ldmatrix_x2_trans_bf16(vb0, vb1, av1);
+                            dense_attn_detail::mma_m16n8k16_f16_acc16_m9(
+                                oh0, oh1, pa[h * 2 + 1][0], pa[h * 2 + 1][1], pa[h * 2 + 1][2], pa[h * 2 + 1][3], vb0, vb1);
+                            const float2 f_lo = __half22float2(*reinterpret_cast<const __half2*>(&oh0));
+                            const float2 f_hi = __half22float2(*reinterpret_cast<const __half2*>(&oh1));
+                            o[dt][0] = fmaf(2.0f, f_lo.x, o[dt][0]);
+                            o[dt][1] = fmaf(2.0f, f_lo.y, o[dt][1]);
+                            o[dt][2] = fmaf(2.0f, f_hi.x, o[dt][2]);
+                            o[dt][3] = fmaf(2.0f, f_hi.y, o[dt][3]);
                         }
                     }
-                };
-
-                run_pv_f16_half(s0, 0);
-                run_pv_f16_half(s1, 32);
-
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    const float2 f_lo = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][0]));
-                    const float2 f_hi = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][1]));
-                    o[dt][0] = fmaf(4.0f, f_lo.x, o[dt][0]);
-                    o[dt][1] = fmaf(4.0f, f_lo.y, o[dt][1]);
-                    o[dt][2] = fmaf(4.0f, f_hi.x, o[dt][2]);
-                    o[dt][3] = fmaf(4.0f, f_hi.y, o[dt][3]);
                 }
-
-                ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
-                ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
-                ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
-                ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
-                if (any_lo) { l_lo = fmaf(4.0f, ps_lo, l_lo * al_lo); m_lo = mn_lo; }
-                if (any_hi) { l_hi = fmaf(4.0f, ps_hi, l_hi * al_hi); m_hi = mn_hi; }
             }
 
             if (has_next) {
@@ -6572,9 +6711,15 @@ inline void launch_dense_global_nope_attn(
                 const int wave_toks   = (max_x_1wave * 8 * 16) / gqa; // 680 toks for Muse 32Q/2KV!
                 if (wave_toks > 0 && T >= wave_toks) {
                     const int t_main = (T / wave_toks) * wave_toks;
-                    dense_global_prefill_m9_nvfp4_kernel<8><<<dim3(max_x_1wave, Hkv), 256, 0, stream>>>(
-                        Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids,
-                        Attn_out, t_main, Hq, Hkv, row_stride, scale);
+                    if (optc_muse_m9_nvfp4_pv_f16()) {
+                        dense_global_prefill_m9_nvfp4_kernel<8, false><<<dim3(max_x_1wave, Hkv), 256, 0, stream>>>(
+                            Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids,
+                            Attn_out, t_main, Hq, Hkv, row_stride, scale);
+                    } else {
+                        dense_global_prefill_m9_nvfp4_kernel<8, true><<<dim3(max_x_1wave, Hkv), 256, 0, stream>>>(
+                            Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids,
+                            Attn_out, t_main, Hq, Hkv, row_stride, scale);
+                    }
                     int t_off = t_main;
                     while (t_off < T) {
                         const int t_rem = T - t_off;

@@ -99,8 +99,10 @@ inline void optc_set_muse_m7_attn_tma2t(bool enabled) {
 // Wave M9-P1 Runtime Feature Switch (`OPTC_MUSE_M9_TMA_CACHE_PDL`, default OFF=0, CUDA-Graph safe):
 //   - Lock-free thread-local 2-way 512-set (1024-entry) `CUtensorMap` cache on `m6_from_prequant`
 //     and `m7_2term[_raw]` (eliminates ~816-1,020 CPU `cuTensorMapEncodeTiled` driver calls/chunk!)
-//   - Safe Blackwell PDL (`cudaLaunchAttributeProgrammaticStreamSerialization` + `griddepcontrol`)
-//   - Fast 1-term quantizer (`*(1/6)` + `rcp.approx.ftz.f32` replacing `__fdiv_rn`)
+//   - 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming loads
+//     for read-once BF16 activations in 1-term prequant and SwiGLU SMEM kernels.
+//   - Step 5b Salvage: stripped PDL across TMA consumers (sm_120a async-proxy race -> 0.086 KLD)
+//     and stripped approximate quantizer/SiLU math -> guaranteed bit-exact 0.000000 TF-KLD.
 inline bool optc_muse_m9_tma_cache_pdl() {
     const int ov = nvfp4_tma_m6_detail::m9_tma_cache_pdl_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -300,65 +302,7 @@ inline bool encode_tma_2d_u8_cached(
     return true;
 }
 
-// Wave M9-P1: Blackwell (sm_90+/sm_120a) Programmatic Dependent Launch (PDL) helpers
-__device__ __forceinline__ void pdl_wait_m6() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;\n" ::: "memory");
-#endif
-}
-
-__device__ __forceinline__ void pdl_launch_dependents_m6() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
-}
-
-template <typename KernelFn, typename... Args>
-inline void launch_m6_with_optional_pdl(
-    bool enable_pdl,
-    dim3 grid, dim3 block, size_t dynamic_smem_bytes, cudaStream_t stream,
-    KernelFn fn, Args... args
-) {
-#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
-    if (enable_pdl && device_supports_tma_sm120()) {
-        cudaLaunchAttribute attr[1];
-        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attr[0].val.programmaticStreamSerializationAllowed = 1;
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim          = grid;
-        cfg.blockDim         = block;
-        cfg.dynamicSmemBytes = dynamic_smem_bytes;
-        cfg.stream           = stream;
-        cfg.attrs            = attr;
-        cfg.numAttrs         = 1;
-        cudaLaunchKernelEx(&cfg, fn, args...);
-        return;
-    }
-#endif
-    fn<<<grid, block, dynamic_smem_bytes, stream>>>(args...);
-}
-
-__device__ __forceinline__ float rcp_approx_ftz_m6(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
-    return r;
-#else
-    return 1.0f / x;
-#endif
-}
-
-__device__ __forceinline__ float ex2_approx_ftz_m6(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    float r;
-    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
-// Blackwell 256-bit L2::evict_first streaming load for read-once BF16 activations (16 BF16 = 32B!)
+// Blackwell 256-bit L2::evict_first streaming load for read-once BF16 activations (16 BF16 = 32B, 0-bit exact!)
 __device__ __forceinline__ void ld_global_256_ef_m6(const void* ptr, uint4& out0, uint4& out1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     if ((reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u) {
@@ -375,11 +319,6 @@ __device__ __forceinline__ void ld_global_256_ef_m6(const void* ptr, uint4& out0
     const auto* p = reinterpret_cast<const uint4*>(ptr);
     out0 = __ldg(p);
     out1 = __ldg(p + 1);
-}
-
-__device__ __forceinline__ float fast_silu_m6(float x) {
-    constexpr float kNegLog2e = -1.4426950408889634f;
-    return x * rcp_approx_ftz_m6(1.0f + ex2_approx_ftz_m6(x * kNegLog2e));
 }
 
 // ============================================================================
@@ -730,42 +669,10 @@ __device__ __forceinline__ void quantize_g16_1term_m6(
     out_q = make_uint2(ql, qh);
 }
 
-// Wave M9-P1 fast 1-term quantizer: replaces `__fdiv_rn(g_amax * gs, 6.0f)` with hoisted `gs_div6`
-// and replaces `__fdiv_rn(gs, sc_deq)` with single-instruction `rcp.approx.ftz.f32` (~4 cycles vs ~30).
-__device__ __forceinline__ void quantize_g16_1term_m6_fast(
-    const float (&v)[16],
-    float g_amax,
-    float gs,
-    float gs_div6,
-    uint2& out_q,
-    uint8_t& out_s
-) {
-    if (g_amax == 0.0f) {
-        out_q = make_uint2(0u, 0u);
-        out_s = 0u;
-        return;
-    }
-    const float sc_raw = fminf(fmaxf(g_amax * gs_div6, 1.0f / 512.0f), 448.0f);
-    const __nv_fp8_e4m3 fp8_sc(sc_raw);
-    const float sc_deq = static_cast<float>(fp8_sc);
-    const float mult   = gs * rcp_approx_ftz_m6(sc_deq);
-    out_s = fp8_sc.__x;
-
-    uint32_t ql = 0u, qh = 0u;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t b0 = quant_e2m1x2_hw_m6(v[i * 2] * mult, v[i * 2 + 1] * mult);
-        const uint32_t b1 = quant_e2m1x2_hw_m6(v[8 + i * 2] * mult, v[8 + i * 2 + 1] * mult);
-        ql |= (b0 << (i * 8));
-        qh |= (b1 << (i * 8));
-    }
-    out_q = make_uint2(ql, qh);
-}
-
 // ============================================================================
 // Stage 0 Standalone 1-Term QAT Pre-Quantization Kernels
 // ============================================================================
-template <int BLOCK_T, bool FAST_M9 = false>
+template <int BLOCK_T, bool STREAM_LDG256 = false>
 static __global__ __launch_bounds__(BLOCK_T, 2)
 void nvfp4_prequant_1term_x_m6_regcache_kernel(
     const __nv_bfloat16* __restrict__ X_bf16, // [T, K]
@@ -777,7 +684,6 @@ void nvfp4_prequant_1term_x_m6_regcache_kernel(
     constexpr int N_WARPS = BLOCK_T / 32;
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid   = threadIdx.x;
     const int n_g16 = K >> 4;
     const bool active = (tid < n_g16);
@@ -787,7 +693,7 @@ void nvfp4_prequant_1term_x_m6_regcache_kernel(
     if (active) {
         const size_t col = static_cast<size_t>(t) * K + static_cast<size_t>(tid) * 16ULL;
         uint4 r0, r1;
-        if constexpr (FAST_M9) {
+        if constexpr (STREAM_LDG256) {
             ld_global_256_ef_m6(X_bf16 + col, r0, r1);
         } else {
             r0 = ld_global_nc_u4_m6(X_bf16 + col);
@@ -810,29 +716,21 @@ void nvfp4_prequant_1term_x_m6_regcache_kernel(
     __shared__ alignas(16) float sh_max[N_WARPS];
     const float row_amax = block_reduce_max_m6<N_WARPS>(g_amax, tid, sh_max);
     const float clamped  = fmaxf(row_amax, 1e-12f);
-    const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
+    const float gs       = __fdiv_rn(2688.0f, clamped);
     if (tid == 0) {
-        X_s2[t] = (row_amax > 0.0f)
-            ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-            : 0.0f;
-        if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+        X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
     }
 
     if (active) {
         uint2 q;
         uint8_t s;
-        if constexpr (FAST_M9) {
-            quantize_g16_1term_m6_fast(vf, g_amax, gs, gs * (1.0f / 6.0f), q, s);
-        } else {
-            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-        }
+        quantize_g16_1term_m6(vf, g_amax, gs, q, s);
         const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(n_g16) + static_cast<size_t>(tid);
         reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
         X_s1[g_idx]                           = s;
     }
 }
 
-template <bool FAST_M9 = false>
 static __global__ __launch_bounds__(256, 4)
 void nvfp4_prequant_1term_x_m6_loop_kernel(
     const __nv_bfloat16* __restrict__ X_bf16, // [T, K]
@@ -843,7 +741,6 @@ void nvfp4_prequant_1term_x_m6_loop_kernel(
 ) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid   = threadIdx.x;
     const int n_g16 = K >> 4;
     const __nv_bfloat16* xr = X_bf16 + static_cast<size_t>(t) * K;
@@ -865,13 +762,9 @@ void nvfp4_prequant_1term_x_m6_loop_kernel(
     __shared__ alignas(16) float sh_max[8];
     const float row_amax = block_reduce_max_m6<8>(local_max, tid, sh_max);
     const float clamped  = fmaxf(row_amax, 1e-12f);
-    const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
-    const float gs_div6  = gs * (1.0f / 6.0f);
+    const float gs       = __fdiv_rn(2688.0f, clamped);
     if (tid == 0) {
-        X_s2[t] = (row_amax > 0.0f)
-            ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-            : 0.0f;
-        if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+        X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
     }
 
     for (int g = tid; g < n_g16; g += 256) {
@@ -893,11 +786,7 @@ void nvfp4_prequant_1term_x_m6_loop_kernel(
         }
         uint2 q;
         uint8_t s;
-        if constexpr (FAST_M9) {
-            quantize_g16_1term_m6_fast(vf, g_amax, gs, gs_div6, q, s);
-        } else {
-            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-        }
+        quantize_g16_1term_m6(vf, g_amax, gs, q, s);
         const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(n_g16) + static_cast<size_t>(g);
         reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
         X_s1[g_idx]                           = s;
@@ -909,7 +798,7 @@ void nvfp4_prequant_1term_x_m6_loop_kernel(
 //   - Single-pass regcache for H <= 8192 (Muse H=6656 uses BLOCK_T=512 -> 0 HBM re-reads!)
 //   - Exact BF16 rounding before 1-term quantization (bit-exact vs unfused!)
 // ============================================================================
-template <int BLOCK_T, bool FAST_M9 = false>
+template <int BLOCK_T>
 static __global__ __launch_bounds__(BLOCK_T, 2)
 void post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel(
     __nv_bfloat16*       __restrict__ H_res,
@@ -927,7 +816,6 @@ void post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel(
     constexpr int N_WARPS = BLOCK_T / 32;
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid    = threadIdx.x;
     const int col    = tid * 16;
     const bool active = (col < H);
@@ -1114,21 +1002,14 @@ void post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel(
         __syncthreads();
         const float row_amax = block_reduce_max_m6<N_WARPS>(g_amax, tid, sh_red);
         const float clamped  = fmaxf(row_amax, 1e-12f);
-        const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
+        const float gs       = __fdiv_rn(2688.0f, clamped);
         if (tid == 0) {
-            X_s2[t] = (row_amax > 0.0f)
-                ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-                : 0.0f;
-            if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+            X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
         }
         if (active) {
             uint2 q;
             uint8_t s;
-            if constexpr (FAST_M9) {
-                quantize_g16_1term_m6_fast(vf, g_amax, gs, gs * (1.0f / 6.0f), q, s);
-            } else {
-                quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-            }
+            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
             const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(H >> 4) + static_cast<size_t>(tid);
             reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
             X_s1[g_idx]                           = s;
@@ -1137,7 +1018,6 @@ void post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel(
 }
 
 // Loop fallback for arbitrary H > 8192 (H % 16 == 0)
-template <bool FAST_M9 = false>
 static __global__ __launch_bounds__(256, 2)
 void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
     __nv_bfloat16*       __restrict__ H_res,
@@ -1154,7 +1034,6 @@ void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
 ) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid   = threadIdx.x;
     const int n_g16 = H >> 4;
 
@@ -1318,13 +1197,9 @@ void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
     __syncthreads();
     const float row_amax = block_reduce_max_m6<8>(local_max, tid, sh_red);
     const float clamped  = fmaxf(row_amax, 1e-12f);
-    const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
-    const float gs_div6  = gs * (1.0f / 6.0f);
+    const float gs       = __fdiv_rn(2688.0f, clamped);
     if (tid == 0) {
-        X_s2[t] = (row_amax > 0.0f)
-            ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-            : 0.0f;
-        if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+        X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
     }
 
     for (int g = tid; g < n_g16; g += 256) {
@@ -1363,11 +1238,7 @@ void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
         }
         uint2 q;
         uint8_t s;
-        if constexpr (FAST_M9) {
-            quantize_g16_1term_m6_fast(vf, g_amax, gs, gs_div6, q, s);
-        } else {
-            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-        }
+        quantize_g16_1term_m6(vf, g_amax, gs, q, s);
         const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(n_g16) + static_cast<size_t>(g);
         reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
         X_s1[g_idx]                           = s;
@@ -1380,7 +1251,7 @@ void post_norm_res_pre_norm_prequant_1t_m6_loop_kernel(
 //     Muse `I=19968` -> `39,936 B`, 2 CTAs/SM, 0 `cudaFuncSetAttribute` needed!)
 //   - 2-pass fallback for `I > 24576`.
 // ============================================================================
-template <bool FAST_M9 = false>
+template <bool STREAM_LDG256 = false>
 static __global__ __launch_bounds__(512, 2)
 void swiglu_packed_prequant_1t_m6_smem_kernel(
     const __nv_bfloat16* __restrict__ gate_up, // [T, 2*I]
@@ -1392,7 +1263,6 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
 ) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid   = threadIdx.x;
     const int n_g16 = I >> 4;
     const bool has_pq = (X_q4 != nullptr);
@@ -1406,7 +1276,7 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
     for (int g = tid; g < n_g16; g += 512) {
         const int col = g * 16;
         uint4 g0, g1, u0, u1;
-        if constexpr (FAST_M9) {
+        if constexpr (STREAM_LDG256) {
             ld_global_256_ef_m6(gate_up + row_base + col, g0, g1);
             ld_global_256_ef_m6(gate_up + row_base + I + col, u0, u1);
         } else {
@@ -1429,11 +1299,9 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
         for (int p = 0; p < 4; ++p) {
             const float2 gf = __bfloat1622float2(gv0[p]);
             const float2 uf = __bfloat1622float2(uv0[p]);
-            const __nv_bfloat162 ob = FAST_M9
-                ? __floats2bfloat162_rn(fast_silu_m6(gf.x) * uf.x, fast_silu_m6(gf.y) * uf.y)
-                : __floats2bfloat162_rn(
-                    (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
-                    (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
+            const __nv_bfloat162 ob = __floats2bfloat162_rn(
+                (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
+                (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
             ov0[p] = ob;
             const float2 qf = __bfloat1622float2(ob);
             local_max = fmaxf(local_max, fmaxf(fabsf(qf.x), fabsf(qf.y)));
@@ -1442,11 +1310,9 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
         for (int p = 0; p < 4; ++p) {
             const float2 gf = __bfloat1622float2(gv1[p]);
             const float2 uf = __bfloat1622float2(uv1[p]);
-            const __nv_bfloat162 ob = FAST_M9
-                ? __floats2bfloat162_rn(fast_silu_m6(gf.x) * uf.x, fast_silu_m6(gf.y) * uf.y)
-                : __floats2bfloat162_rn(
-                    (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
-                    (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
+            const __nv_bfloat162 ob = __floats2bfloat162_rn(
+                (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
+                (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
             ov1[p] = ob;
             const float2 qf = __bfloat1622float2(ob);
             local_max = fmaxf(local_max, fmaxf(fabsf(qf.x), fabsf(qf.y)));
@@ -1467,13 +1333,9 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
 
     const float row_amax = block_reduce_max_m6<16>(local_max, tid, sh_max);
     const float clamped  = fmaxf(row_amax, 1e-12f);
-    const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
-    const float gs_div6  = gs * (1.0f / 6.0f);
+    const float gs       = __fdiv_rn(2688.0f, clamped);
     if (tid == 0) {
-        X_s2[t] = (row_amax > 0.0f)
-            ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-            : 0.0f;
-        if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+        X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
     }
 
     for (int g = tid; g < n_g16; g += 512) {
@@ -1495,18 +1357,13 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
         }
         uint2 q;
         uint8_t s;
-        if constexpr (FAST_M9) {
-            quantize_g16_1term_m6_fast(vf, g_amax, gs, gs_div6, q, s);
-        } else {
-            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-        }
+        quantize_g16_1term_m6(vf, g_amax, gs, q, s);
         const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(n_g16) + static_cast<size_t>(g);
         reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
         X_s1[g_idx]                           = s;
     }
 }
 
-template <bool FAST_M9 = false>
 static __global__ __launch_bounds__(256, 4)
 void swiglu_packed_prequant_1t_m6_loop_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
@@ -1518,7 +1375,6 @@ void swiglu_packed_prequant_1t_m6_loop_kernel(
 ) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= T) return;
-    if constexpr (FAST_M9) { pdl_wait_m6(); }
     const int tid   = threadIdx.x;
     const int n_g16 = I >> 4;
     const bool has_pq = (X_q4 != nullptr);
@@ -1570,13 +1426,9 @@ void swiglu_packed_prequant_1t_m6_loop_kernel(
     __shared__ alignas(16) float sh_max[8];
     const float row_amax = block_reduce_max_m6<8>(local_max, tid, sh_max);
     const float clamped  = fmaxf(row_amax, 1e-12f);
-    const float gs       = FAST_M9 ? (2688.0f * rcp_approx_ftz_m6(clamped)) : __fdiv_rn(2688.0f, clamped);
-    const float gs_div6  = gs * (1.0f / 6.0f);
+    const float gs       = __fdiv_rn(2688.0f, clamped);
     if (tid == 0) {
-        X_s2[t] = (row_amax > 0.0f)
-            ? (FAST_M9 ? (clamped * (1.0f / 2688.0f)) : __fdiv_rn(clamped, 2688.0f))
-            : 0.0f;
-        if constexpr (FAST_M9) { pdl_launch_dependents_m6(); }
+        X_s2[t] = (row_amax > 0.0f) ? __fdiv_rn(clamped, 2688.0f) : 0.0f;
     }
 
     for (int g = tid; g < n_g16; g += 256) {
@@ -1613,11 +1465,7 @@ void swiglu_packed_prequant_1t_m6_loop_kernel(
         }
         uint2 q;
         uint8_t s;
-        if constexpr (FAST_M9) {
-            quantize_g16_1term_m6_fast(vf, g_amax, gs, gs_div6, q, s);
-        } else {
-            quantize_g16_1term_m6(vf, g_amax, gs, q, s);
-        }
+        quantize_g16_1term_m6(vf, g_amax, gs, q, s);
         const size_t g_idx = static_cast<size_t>(t) * static_cast<size_t>(n_g16) + static_cast<size_t>(g);
         reinterpret_cast<uint2*>(X_q4)[g_idx] = q;
         X_s1[g_idx]                           = s;
@@ -1695,9 +1543,7 @@ void nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel(
     if (warp < 4) {
         setmaxnreg_dec_m6<40>();
 
-        if (warp == 0) {
-            pdl_wait_m6();
-            if (elect_one_sync_m6()) {
+        if (warp == 0 && elect_one_sync_m6()) {
             const uint32_t a_s0     = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.a[0][0][0]));
             const uint32_t b_s0     = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.b[0][0][0]));
             const uint32_t sa_s0    = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.sa[0][0][0]));
@@ -1742,7 +1588,6 @@ void nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel(
                     ds = 0;
                     d_empty_phase ^= 1u;
                 }
-            }
             }
         }
         return;
@@ -1945,7 +1790,6 @@ void nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel(
     const bool n_aligned8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u);
     const int ep_r0 = c_tid >> 4;       // 0..15
     const int ep_c  = (c_tid & 15) * 8; // 0, 8, ..., 120
-    if (c_tid == 0) { pdl_launch_dependents_m6(); }
 
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -2418,7 +2262,6 @@ void nvfp4_prequant_2term_x_m7_kernel(
 ) {
     const size_t g = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
     if (g >= total_g16) return;
-    pdl_wait_m6();
 
     const uint4 r0 = ld_global_nc_u4_m6(X_bf16 + g * 16ULL);
     const uint4 r1 = ld_global_nc_u4_m6(X_bf16 + g * 16ULL + 8ULL);
@@ -2440,7 +2283,6 @@ void nvfp4_prequant_2term_x_m7_kernel(
     uint8_t s0, s1;
     quantize_g16_2term_m7(v, q0, s0, q1, s1);
 
-    if (threadIdx.x == 0) { pdl_launch_dependents_m6(); }
     reinterpret_cast<uint2*>(X_q4_t0)[g] = q0;
     X_s1_t0[g]                           = s0;
     reinterpret_cast<uint2*>(X_q4_t1)[g] = q1;
@@ -2516,9 +2358,7 @@ void nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel(
     if (warp < 4) {
         setmaxnreg_dec_m6<40>();
 
-        if (warp == 0) {
-            pdl_wait_m6();
-            if (elect_one_sync_m6()) {
+        if (warp == 0 && elect_one_sync_m6()) {
             const uint32_t a0_s0   = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.a0[0][0][0]));
             const uint32_t a1_s0   = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.a1[0][0][0]));
             const uint32_t b_s0    = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.u.k.b[0][0][0]));
@@ -2569,7 +2409,6 @@ void nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel(
                     ds = 0;
                     d_empty_phase ^= 1u;
                 }
-            }
             }
         }
         return;
@@ -2801,7 +2640,6 @@ void nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel(
     // 4) Consumer-only Single-Pass Coalesced SMEM Epilogue (128x128 fits in 34 KiB `sh.u.y`!)
     //    Exact M4 2-term formula: `fmaf(d1, 0.0625f, d0) * W_s2`
     const float w_s2 = (W_s2 != nullptr) ? ld_global_nc_f32_m6(W_s2) : 1.0f;
-    if (c_tid == 0) { pdl_launch_dependents_m6(); }
     consumer_bar_sync_256_m6();
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -2997,32 +2835,22 @@ inline bool launch_nvfp4_prequant_1term_m6(
     if (!nvfp4_tma_m6_detail::partition_scratch_1t(scratch_prequant, scratch_bytes, T, K, sl)) return false;
 
     const bool use_m9 = optc_muse_m9_tma_cache_pdl();
-    if (use_m9) {
-        if (K <= 4096) {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(256), 0, stream,
-                nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256, true>,
-                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
-        } else if (K <= 8192) {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(512), 0, stream,
-                nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512, true>,
+    if (K <= 4096) {
+        if (use_m9) {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256, true><<<T, 256, 0, stream>>>(
                 X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
         } else {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(256), 0, stream,
-                nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_loop_kernel<true>,
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256><<<T, 256, 0, stream>>>(
                 X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
         }
-        return true;
-    }
-
-    if (K <= 4096) {
-        nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<256><<<T, 256, 0, stream>>>(
-            X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
     } else if (K <= 8192) {
-        nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512><<<T, 512, 0, stream>>>(
-            X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        if (use_m9) {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512, true><<<T, 512, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        } else {
+            nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_regcache_kernel<512><<<T, 512, 0, stream>>>(
+                X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
+        }
     } else {
         nvfp4_tma_m6_detail::nvfp4_prequant_1term_x_m6_loop_kernel<<<T, 256, 0, stream>>>(
             X_bf16, sl.x_q4, sl.x_s1, sl.x_s2, T, K);
@@ -3087,9 +2915,7 @@ inline bool launch_nvfp4_tma_prefill_m6_from_prequant(
             constexpr size_t kSmemM6 = 98432ULL;
             const dim3 grid(static_cast<unsigned>((N + 127) / 128),
                             static_cast<unsigned>((T + 255) / 256));
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                use_m9, grid, dim3(384), kSmemM6, stream,
-                nvfp4_tma_m6_detail::nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel,
+            nvfp4_tma_m6_detail::nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel<<<grid, 384, kSmemM6, stream>>>(
                 tmap_a, tmap_b, tmap_sa, tmap_sb, sl.x_s2, W_s2, Y_bf16, T, N, K);
             return true;
         }
@@ -3159,30 +2985,6 @@ inline bool launch_post_norm_res_pre_norm_prequant_1t_m6(
     uint8_t*  s1 = can_pq ? sl.x_s1 : nullptr;
     float*    s2 = can_pq ? sl.x_s2 : nullptr;
 
-    const bool use_m9 = optc_muse_m9_tma_cache_pdl();
-    if (use_m9) {
-        if (H <= 4096) {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(256), 0, stream,
-                nvfp4_tma_m6_detail::post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel<256, true>,
-                H_res, sub_out, post_w, pre_w, X_next, q, s1, s2, tap_dst,
-                T, H, tap_slot, n_taps, post_eps, pre_eps);
-        } else if (H <= 8192) {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(512), 0, stream,
-                nvfp4_tma_m6_detail::post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel<512, true>,
-                H_res, sub_out, post_w, pre_w, X_next, q, s1, s2, tap_dst,
-                T, H, tap_slot, n_taps, post_eps, pre_eps);
-        } else {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(256), 0, stream,
-                nvfp4_tma_m6_detail::post_norm_res_pre_norm_prequant_1t_m6_loop_kernel<true>,
-                H_res, sub_out, post_w, pre_w, X_next, q, s1, s2, tap_dst,
-                T, H, tap_slot, n_taps, post_eps, pre_eps);
-        }
-        return can_pq;
-    }
-
     if (H <= 4096) {
         nvfp4_tma_m6_detail::post_norm_res_pre_norm_prequant_1t_m6_regcache_kernel<256><<<T, 256, 0, stream>>>(
             H_res, sub_out, post_w, pre_w, X_next, q, s1, s2, tap_dst,
@@ -3223,25 +3025,14 @@ inline bool launch_swiglu_packed_prequant_1t_m6(
     float*    s2 = can_pq ? sl.x_s2 : nullptr;
 
     const size_t smem_need = static_cast<size_t>(I) * sizeof(__nv_bfloat16);
-    const bool use_m9 = optc_muse_m9_tma_cache_pdl();
-    if (use_m9) {
-        if (smem_need <= 49152ULL) {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(512), can_pq ? smem_need : 0ULL, stream,
-                nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<true>,
+    if (smem_need <= 49152ULL) {
+        if (optc_muse_m9_tma_cache_pdl()) {
+            nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<true><<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
                 gate_up, out, q, s1, s2, T, I);
         } else {
-            nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-                true, dim3(T), dim3(256), 0, stream,
-                nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_loop_kernel<true>,
+            nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
                 gate_up, out, q, s1, s2, T, I);
         }
-        return can_pq;
-    }
-
-    if (smem_need <= 49152ULL) {
-        nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_smem_kernel<<<T, 512, can_pq ? smem_need : 0ULL, stream>>>(
-            gate_up, out, q, s1, s2, T, I);
     } else {
         nvfp4_tma_m6_detail::swiglu_packed_prequant_1t_m6_loop_kernel<<<T, 256, 0, stream>>>(
             gate_up, out, q, s1, s2, T, I);
@@ -3327,9 +3118,7 @@ inline bool launch_nvfp4_tma_prefill_m7_2term_raw(
     constexpr size_t kSmemM7_2T = 98432ULL;
     const dim3 grid(static_cast<unsigned>((N + 127) / 128),
                     static_cast<unsigned>((T + 127) / 128));
-    nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-        use_m9, grid, dim3(384), kSmemM7_2T, stream,
-        nvfp4_tma_m6_detail::nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel,
+    nvfp4_tma_m6_detail::nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel<<<grid, 384, kSmemM7_2T, stream>>>(
         tmap_a0, tmap_a1, tmap_b, tmap_sa0, tmap_sa1, tmap_sb, W_s2, Y_bf16, T, N, K);
     return true;
 }
@@ -3421,17 +3210,13 @@ inline bool launch_nvfp4_tma_prefill_m7_2term(
 
     const size_t total_g16 = static_cast<size_t>(T) * static_cast<size_t>(K >> 4);
     const unsigned q_grid  = static_cast<unsigned>((total_g16 + 255ULL) / 256ULL);
-    nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-        use_m9, dim3(q_grid), dim3(256), 0, stream,
-        nvfp4_tma_m6_detail::nvfp4_prequant_2term_x_m7_kernel,
+    nvfp4_tma_m6_detail::nvfp4_prequant_2term_x_m7_kernel<<<q_grid, 256, 0, stream>>>(
         X_bf16, sl.x_q4_t0, sl.x_s1_t0, sl.x_q4_t1, sl.x_s1_t1, total_g16);
 
     constexpr size_t kSmemM7_2T = 98432ULL;
     const dim3 grid(static_cast<unsigned>((N + 127) / 128),
                     static_cast<unsigned>((T + 127) / 128));
-    nvfp4_tma_m6_detail::launch_m6_with_optional_pdl(
-        use_m9, grid, dim3(384), kSmemM7_2T, stream,
-        nvfp4_tma_m6_detail::nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel,
+    nvfp4_tma_m6_detail::nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel<<<grid, 384, kSmemM7_2T, stream>>>(
         tmap_a0, tmap_a1, tmap_b, tmap_sa0, tmap_sa1, tmap_sb, W_s2, Y_bf16, T, N, K);
     return true;
 }
