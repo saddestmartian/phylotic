@@ -497,11 +497,24 @@ def _run_numpy_self_test() -> None:
         dummy_tok = type("DummyTok", (), {"encode": lambda _self, s, add_special_tokens=False: list(range(len(s.split())))})()
         seqs_st = load_token_sequences(tr_p, dummy_tok, seq_len=16, max_seqs=4)
         assert len(seqs_st) == 2 and len(seqs_st[0]) == 16
+        # Verify oblique ablation overlay parser (valid + fail-closed mismatch)
+        ov_p = td_p / "oblique.safetensors"
+        u_np = rng.standard_normal((16, 1)).astype(np.float32)
+        v_np = rng.standard_normal((32, 1)).astype(np.float32)
+        save_safetensors_numpy({"L24_attn_out_U": u_np, "L24_attn_out_V": v_np}, ov_p, {"name": "ULR_test"})
+        ov_t, _ = pj.load_delta_tensors_with_meta(ov_p)
+        pairs = _parse_oblique_pairs(ov_t)
+        assert len(pairs) == 1 and pairs[0][0] == 24 and (pairs[0][1] @ pairs[0][2].T).shape == (16, 32)
+        try:
+            _parse_oblique_pairs({"L24_attn_out_U": u_np})
+            raise AssertionError("Expected ValueError for unmatched U/V pair")
+        except ValueError:
+            pass
 
     print(
         f"[PASS] train_b8_lite_qwen4 --self-test (numpy fallback, torch not installed) OK: "
         f"|U_16| {u_base:.2f} -> {u_sticky:.2f}, jaccard {j_base:.3f} -> {j_sticky:.3f}, "
-        f"safetensors+patcher+steps+multimodal-keys ({len(delta)} tensors) OK"
+        f"safetensors+patcher+steps+multimodal-keys+oblique-graft ({len(delta)} tensors) OK"
     )
 
 
@@ -564,9 +577,10 @@ def run_self_test() -> None:
 
     assert final_m["mean_U16"] < base_m["mean_U16"], f"|U_16| failed to drop: {base_m['mean_U16']:.2f} -> {final_m['mean_U16']:.2f}"
 
-    # Verify safetensors export + round-trip loading
+    # Verify safetensors export + round-trip loading + oblique ablation graft math
     with tempfile.TemporaryDirectory() as td:
-        dp = Path(td) / "b8_lite_delta.safetensors"
+        td_p = Path(td)
+        dp = td_p / "b8_lite_delta.safetensors"
         export_b8lite_delta(trainable, dp, {"val_kld": round(float(final_kl.item()), 6), "mean_U16": round(final_m["mean_U16"], 2)})
         assert dp.is_file() and dp.stat().st_size > 1024
         # Load via patch_jane_b8lite's pure-NumPy safetensors reader
@@ -575,6 +589,23 @@ def run_self_test() -> None:
         loaded = pj.load_delta_tensors(dp)
         assert "layers.0.mlp.gate.weight" in loaded
         assert "layers.0.mlp.shared_gate_up.weight" in loaded
+
+        # Verify exact rank-1 oblique abliteration graft (W' = W - U @ V^T) + fail-closed check
+        class _DummyGdn(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Module()])
+                self.layers[0].linear_attn = nn.Module()
+                self.layers[0].linear_attn.out_proj = nn.Linear(32, 16, bias=False)
+        gm = _DummyGdn()
+        w0 = gm.layers[0].linear_attn.out_proj.weight.detach().clone()
+        u_np = np.ones((16, 1), dtype=np.float32) * 0.25
+        v_np = np.ones((32, 1), dtype=np.float32) * 0.5
+        ov_p = td_p / "oblique_test.safetensors"
+        save_safetensors_numpy({"L0_attn_out_U": u_np, "L0_attn_out_V": v_np}, ov_p)
+        ov_res = apply_oblique_ablation_overlay(gm, str(ov_p))
+        assert ov_res["layers"] == [0]
+        assert torch.allclose(gm.layers[0].linear_attn.out_proj.weight, w0 - 0.125, atol=1e-6)
 
     print(
         f"[PASS] train_b8_lite_qwen4 --self-test OK: "
@@ -585,21 +616,112 @@ def run_self_test() -> None:
     )
 
 
+def _parse_oblique_pairs(tensors: Dict[str, np.ndarray]) -> List[Tuple[int, np.ndarray, np.ndarray]]:
+    """Parse `L{li}_attn_out_U` / `L{li}_attn_out_V` rank-k oblique abliteration factors (fail-closed)."""
+    u_map: Dict[int, np.ndarray] = {}
+    v_map: Dict[int, np.ndarray] = {}
+    for k, arr in tensors.items():
+        if k.startswith("L") and k.endswith("_attn_out_U"):
+            lid = int(k[1 : -len("_attn_out_U")])
+            u_map[lid] = arr
+        elif k.startswith("L") and k.endswith("_attn_out_V"):
+            lid = int(k[1 : -len("_attn_out_V")])
+            v_map[lid] = arr
+        else:
+            raise ValueError(f"Unexpected tensor key `{k}` in oblique ablation overlay")
+    if not u_map or set(u_map.keys()) != set(v_map.keys()):
+        raise ValueError(f"Mismatched U/V layer keys in oblique overlay: U={sorted(u_map)} V={sorted(v_map)}")
+    pairs: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    for lid in sorted(u_map.keys()):
+        u, v = u_map[lid], v_map[lid]
+        if u.ndim != 2 or v.ndim != 2 or u.shape[1] != v.shape[1]:
+            raise ValueError(f"Invalid oblique factor shapes at L{lid}: U={u.shape}, V={v.shape}")
+        if not (np.all(np.isfinite(u)) and np.all(np.isfinite(v))):
+            raise ValueError(f"Non-finite values in oblique overlay at L{lid}")
+        pairs.append((lid, u, v))
+    return pairs
+
+
+def resolve_oblique_ablation_path(spec: str) -> Path:
+    """Resolve local `.safetensors` path or `hf_org/repo:filename` spec via `huggingface_hub`."""
+    p = Path(spec)
+    if p.is_file():
+        return p
+    is_win_drive = len(spec) >= 2 and spec[1] == ":" and spec[0].isalpha()
+    if ":" in spec and not is_win_drive:
+        repo_id, filename = spec.split(":", 1)
+        from huggingface_hub import hf_hub_download
+        local_p = Path(hf_hub_download(repo_id=repo_id, filename=filename))
+        return local_p
+    raise FileNotFoundError(f"Oblique ablation overlay not found: {spec}")
+
+
+def apply_oblique_ablation_overlay(model: "nn.Module", overlay_spec: str) -> Dict[str, Any]:
+    """Apply exact rank-k oblique abliteration (`W <- W - U @ V^T`) to `layers.{l}.linear_attn.out_proj.weight`."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import patch_jane_b8lite as pj
+
+    ov_path = resolve_oblique_ablation_path(overlay_spec)
+    tensors, meta = pj.load_delta_tensors_with_meta(ov_path)
+    pairs = _parse_oblique_pairs(tensors)
+
+    param_by_norm: Dict[str, Tuple[str, nn.Parameter]] = {}
+    for pname, param in model.named_parameters():
+        if _is_non_text_path(pname):
+            continue
+        param_by_norm[normalize_b8lite_key(pname)] = (pname, param)
+
+    # Phase 1: Validate all target keys & shapes before mutating any weight (fail-closed)
+    targets: List[Tuple[int, str, nn.Parameter, np.ndarray, np.ndarray]] = []
+    for lid, u_arr, v_arr in pairs:
+        norm_k = f"layers.{lid}.linear_attn.out_proj.weight"
+        if norm_k not in param_by_norm:
+            raise KeyError(f"Oblique overlay target `{norm_k}` not found in model parameters")
+        raw_name, param = param_by_norm[norm_k]
+        exp_shape = (int(u_arr.shape[0]), int(v_arr.shape[0]))
+        if tuple(param.shape) != exp_shape:
+            raise ValueError(f"Shape mismatch for `{raw_name}`: model={tuple(param.shape)} vs UV^T={exp_shape}")
+        targets.append((lid, raw_name, param, u_arr, v_arr))
+
+    # Phase 2: Exact FP32 rank-k update -> cast back to param dtype
+    max_delta = 0.0
+    applied_layers: List[int] = []
+    with torch.no_grad():
+        for lid, _raw_name, param, u_arr, v_arr in targets:
+            u_t = torch.from_numpy(u_arr).to(device=param.device, dtype=torch.float32)
+            v_t = torch.from_numpy(v_arr).to(device=param.device, dtype=torch.float32)
+            delta = u_t @ v_t.T
+            max_delta = max(max_delta, float(delta.abs().max().item()))
+            param.data.copy_((param.data.float() - delta).to(dtype=param.dtype))
+            applied_layers.append(lid)
+
+    return {
+        "overlay": str(overlay_spec),
+        "resolved_path": str(ov_path),
+        "layers": applied_layers,
+        "max_abs_delta": round(max_delta, 6),
+        "metadata": meta,
+    }
+
+
 def load_hf_model_and_tokenizer(model_dir: str, device: "torch.device") -> Tuple["nn.Module", Any]:
-    """Load either multimodal Qwen4 (`Qwen4MoeForConditionalGeneration`) or standard CausalLM in BF16."""
+    """Load Qwen4 text-only (`Qwen4MoeForCausalLM`, auto-ignoring vision/MTP) or multimodal/CausalLM in BF16."""
     import transformers
     from transformers import AutoConfig, AutoTokenizer
 
     cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
     archs = list(getattr(cfg, "architectures", None) or [])
+    model_type = str(getattr(cfg, "model_type", "") or "").lower()
+    is_qwen4 = (model_type == "qwen4_moe") or any("Qwen4Moe" in a for a in archs)
     is_mm = hasattr(cfg, "text_config") or any(
         ("ConditionalGeneration" in a or "Multimodal" in a or "VL" in a) for a in archs
     )
-    cls_names = (
-        ["AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForCausalLM"]
-        if is_mm
-        else ["AutoModelForCausalLM", "AutoModelForMultimodalLM", "AutoModelForImageTextToText"]
-    )
+    if is_qwen4:
+        cls_names = ["Qwen4MoeForCausalLM", "AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForCausalLM"]
+    elif is_mm:
+        cls_names = ["AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForCausalLM"]
+    else:
+        cls_names = ["AutoModelForCausalLM", "AutoModelForMultimodalLM", "AutoModelForImageTextToText"]
     last_err: Optional[Exception] = None
     model = None
     for cname in cls_names:
@@ -642,6 +764,14 @@ def run_b300_training(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     print(f"[B8-Lite] Loading {args.model_dir} (BF16) on {device}...", flush=True)
     model, tok = load_hf_model_and_tokenizer(args.model_dir, device)
+    oblique_info: Optional[Dict[str, Any]] = None
+    if args.oblique_ablation:
+        oblique_info = apply_oblique_ablation_overlay(model, args.oblique_ablation)
+        print(
+            f"[B8-Lite] Grafted oblique ablation overlay ({args.oblique_ablation}) -> "
+            f"layers={oblique_info['layers']} max_abs_delta={oblique_info['max_abs_delta']}",
+            flush=True,
+        )
     model.config.use_cache = False
     if hasattr(model.config, "text_config") and model.config.text_config is not None:
         model.config.text_config.use_cache = False
@@ -803,6 +933,7 @@ def run_b300_training(args: argparse.Namespace) -> int:
         "best_gated": best_metrics,
         "kld_gate": args.kld_gate,
         "gate_passed": gate_passed,
+        "oblique_ablation": oblique_info,
         "history": history,
     }
     (out_dir / "b8_lite_eval.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -814,6 +945,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="B8-Lite 1x B300 Router + Shared-Expert KL-Distillation Trainer")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--model-dir", type=str, default="")
+    ap.add_argument(
+        "--oblique-ablation",
+        type=str,
+        default="",
+        help="Optional rank-1 oblique abliteration `.safetensors` path or `hf_org/repo:filename` "
+        "(e.g. satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated:oblique-ablation.safetensors)",
+    )
     ap.add_argument("--traces", type=str, default="")
     ap.add_argument("--out-dir", type=str, default="b8_lite_out")
     ap.add_argument("--steps", type=int, default=600)
