@@ -76,12 +76,12 @@ inline bool optc_nano_fuse_wr_had() noexcept {
     return enabled;
 }
 
-// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default 0 for A/B):
+// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default ON; set =0 to opt out):
 // Propagate dynamic `d_tree_plan_->size` via zero-tax templated `HAS_ACTIVE_T` + coherent `ld.global.cg.s32`
 // into `nano_small_proj_ldg256_h3072`, `wide_residual_write_then_read_rmsnorm_cluster`, `latent_moe_reduce_rmsnorm_cluster4`,
 // and `launch_sample_logits` so pruned DEDC tree rounds skip dead tokens with 0 overhead on `T=1`/non-DEDC!
 inline bool optc_nano_n8_dedc_propagate() noexcept {
-    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", false);
+    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", true);
     return enabled;
 }
 
