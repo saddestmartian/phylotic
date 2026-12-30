@@ -347,8 +347,8 @@ std::string hf_repo_for_family(const std::string& family, const std::string& fil
             : "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL";
     }
     if (family == "mistral5-nano") {
-        if (is_h2 || is_unc) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored";
-        return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER";
+        if (is_h2) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-H2-Uncensored";
+        return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored";
     }
     if (family == "flash-next") {
         return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN";

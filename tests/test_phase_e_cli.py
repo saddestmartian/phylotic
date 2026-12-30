@@ -32,7 +32,7 @@ class TestPhaseECliPresets(unittest.TestCase):
 
         spec_n, var_n, _ = cli.resolve_model_preset("nemochonk", "h2-uncensored")
         self.assertEqual(spec_n.key, "mistral5-nano")
-        self.assertEqual(var_n.repo_id, "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored")
+        self.assertEqual(var_n.repo_id, "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-H2-Uncensored")
         self.assertEqual(var_n.model_file, "mistral5-nano-95b-h2-uncensored-exl3.jane")
         self.assertEqual(var_n.tokenizer_file, "tokenizer.json")
 
@@ -74,7 +74,7 @@ class TestPhaseECliPresets(unittest.TestCase):
             p1 = cli.build_pull_plan(a1)
             self.assertEqual(p1["preset"], "mistral5-nano")
             self.assertEqual(p1["variant"], "h2-uncensored")
-            self.assertEqual(p1["downloads"][0]["repo_id"], "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored")
+            self.assertEqual(p1["downloads"][0]["repo_id"], "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-H2-Uncensored")
             self.assertIn("tokenizer.json", p1["downloads"][0]["allow_patterns"])
             self.assertIn("mistral5-nano-95b-dflash2.jane", p1["downloads"][0]["allow_patterns"])
 
@@ -132,7 +132,7 @@ class TestPhaseECliPresets(unittest.TestCase):
             q4_dir.mkdir()
             (q4_dir / "qwen4-35b-a3b-mdd.jane").write_bytes(b"JANE")
             (q4_dir / "qwen4-35b-a3b-mdd-ple-df11.bin").write_bytes(b"PLE")
-            (q4_dir / "qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane").write_bytes(b"JANE")
+            (q4_dir / "qwen4-35b-a3b-mdd-dmtp-b16.jane").write_bytes(b"JANE")
             (q4_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
 
             a_2m = ap.parse_args(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--max-slots", "64", "--vocab-block", "--loop-gate", "--dry-run"])
