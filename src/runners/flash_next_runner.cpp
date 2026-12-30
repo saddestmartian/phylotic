@@ -40,6 +40,33 @@ extern void ple_wait_copy_active(
     const int32_t* d_active_T, cudaStream_t stream, bool fast_mode);
 extern fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool defer_cleanup_async);
 extern void fast_boot_join_async_cleanup(FastBootHandle* h) noexcept;
+extern cudaError_t hc_read_fast_active(
+    const __nv_bfloat16* X_hc4, const float* gamma,
+    HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
+    __half* h_out, float* post_out, void* ws, int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T);
+extern cudaError_t hc_write_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T);
+extern cudaError_t hc_write_and_read_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w,
+    const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
+    __half* next_h_out, float* next_post_out, void* ws, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T);
+extern cudaError_t hc_final_collapse_fast_active(
+    const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
+    __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream,
+    const int32_t* d_active_T);
+extern cudaError_t gdn_ab_proj_active(
+    const __half* h_in, const __half* w_a, __half* a_raw, int hv_a,
+    const __half* w_b, __half* b_raw, int hv_b, int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T);
+extern void moe_csr_reduce_active(
+    const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
+    __half* Y_moe, int T, int H, int K, const int32_t* d_active_T, cudaStream_t stream);
 } // namespace optc::fn_launch
 
 #include <cuda_bf16.h>
@@ -361,6 +388,13 @@ static inline bool fn_dedc_greedy_enabled() noexcept {
     // Wave F5-D1 Step 5b Salvage: Flash-Next greedy uses tau=0.18 (5.56x sharpened) + flat ~0.16 ms/node slope.
     // Default OFF on greedy graphs -> 0% greedy regression & 100% greedy_eq=TRUE while retaining sampled DEDC wins!
     return fn_env_bool("OPTC_DFLASH_TREE_DEDC_GREEDY", false);
+}
+
+static inline bool fn_dedc_propagate_ops_enabled() noexcept {
+    // Wave F5-D2: Propagate `d_tree_plan_->size` into HC read/write/collapse, GDN ab_proj, router_proj, moe_csr_reduce
+    // so pruned tree rounds cut an extra ~340-460 us/r (-4..5% ms/r) beyond MoE+GDN+QSA+PLE!
+    static const bool enabled = fn_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", false);
+    return enabled;
 }
 
 static inline bool fn_vmm_kv_enabled() noexcept {
@@ -3570,9 +3604,16 @@ private:
         __half* h_out,
         float* post_out,
         int T,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const int32_t* d_active_T = nullptr
     ) {
         if (use_fast_ops_) {
+            if (d_active_T != nullptr) {
+                OPTC_CK(fn_launch::hc_read_fast_active(
+                    d_x_hc4_, M.gamma, M.w_down, M.w_up, M.w_inj,
+                    h_out, post_out, d_hc_ws_, T, rms_norm_eps_, stream, d_active_T));
+                return;
+            }
             OPTC_CK(fn_launch::hc_read_fast(
                 d_x_hc4_, M.gamma, M.w_down, M.w_up, M.w_inj,
                 h_out, post_out, d_hc_ws_, T, rms_norm_eps_, stream));
@@ -3592,9 +3633,16 @@ private:
         int tap_n_taps,
         cudaStream_t stream,
         const __half* y_add_gate_x = nullptr,
-        const __half* y_add_gate_w = nullptr
+        const __half* y_add_gate_w = nullptr,
+        const int32_t* d_active_T = nullptr
     ) {
         if (use_fast_ops_) {
+            if (d_active_T != nullptr) {
+                OPTC_CK(fn_launch::hc_write_fast_active(
+                    d_x_hc4_, y_out, d_post_w_, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
+                    y_add_gate_x, y_add_gate_w, d_active_T));
+                return;
+            }
             OPTC_CK(fn_launch::hc_write_fast(
                 d_x_hc4_, y_out, d_post_w_, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
                 y_add_gate_x, y_add_gate_w));
@@ -3616,26 +3664,41 @@ private:
         int tap_n_taps,
         cudaStream_t stream,
         const __half* y_add_gate_x = nullptr,
-        const __half* y_add_gate_w = nullptr
+        const __half* y_add_gate_w = nullptr,
+        const int32_t* d_active_T = nullptr
     ) {
         if (use_fast_ops_) {
+            if (d_active_T != nullptr) {
+                OPTC_CK(fn_launch::hc_write_and_read_fast_active(
+                    d_x_hc4_, y_out, d_post_w_, next_M.gamma, next_M.w_down, next_M.w_up, next_M.w_inj,
+                    next_h_out, next_post_out, d_hc_ws_, T, y_add, tap_out, tap_slot, tap_n_taps, rms_norm_eps_, stream,
+                    y_add_gate_x, y_add_gate_w, d_active_T));
+                return;
+            }
             OPTC_CK(fn_launch::hc_write_and_read_fast(
                 d_x_hc4_, y_out, d_post_w_, next_M.gamma, next_M.w_down, next_M.w_up, next_M.w_inj,
                 next_h_out, next_post_out, d_hc_ws_, T, y_add, tap_out, tap_slot, tap_n_taps, rms_norm_eps_, stream,
                 y_add_gate_x, y_add_gate_w));
             return;
         }
-        run_hc_write(y_out, y_add, T, tap_out, tap_slot, tap_n_taps, stream, y_add_gate_x, y_add_gate_w);
-        run_hc_read(next_M, next_h_out, next_post_out, T, stream);
+        run_hc_write(y_out, y_add, T, tap_out, tap_slot, tap_n_taps, stream, y_add_gate_x, y_add_gate_w, d_active_T);
+        run_hc_read(next_M, next_h_out, next_post_out, T, stream, d_active_T);
     }
 
     void run_hc_final_collapse(
         const __nv_bfloat16* x_src,
         __half* lm_in_out,
         int T_lm,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const int32_t* d_active_T = nullptr
     ) {
         if (use_fast_ops_) {
+            if (d_active_T != nullptr) {
+                OPTC_CK(fn_launch::hc_final_collapse_fast_active(
+                    x_src, final_hc_.gamma, final_hc_.w_down, final_hc_.w_up,
+                    lm_in_out, d_hc_ws_, T_lm, rms_norm_eps_, stream, d_active_T));
+                return;
+            }
             OPTC_CK(fn_launch::hc_final_collapse_fast(
                 x_src, final_hc_.gamma, final_hc_.w_down, final_hc_.w_up,
                 lm_in_out, d_hc_ws_, T_lm, rms_norm_eps_, stream));
@@ -3797,6 +3860,8 @@ private:
             tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
         const int32_t* ple_active_T_fwd = (fn_ple_dedc_trim_enabled() && (tree_dedc_active_fwd || tree_tau_can_prune_fwd))
                                               ? &d_tree_plan_->size : nullptr;
+        const int32_t* ops_active_T_fwd = (fn_dedc_propagate_ops_enabled() && (tree_dedc_active_fwd || tree_tau_can_prune_fwd))
+                                              ? &d_tree_plan_->size : nullptr;
 
         // If running inside WHILE / SPEC_WHILE CUDA Graph, publish PLE request IMMEDIATELY so host services it during Layer 0!
         // (Skipped when Wave F3-0 early publish already issued `req_seq` in `while_epilogue` / `if_draft_body`!)
@@ -3842,7 +3907,7 @@ private:
 
             // A) Attention / GDN Sublayer HC Read (only when not fused into previous layer's MLP HC write!)
             if (need_attn_hc_read) {
-                run_hc_read(L.attn_hc, d_h_in_, d_post_w_, T, stream);
+                run_hc_read(L.attn_hc, d_h_in_, d_post_w_, T, stream, ops_active_T_fwd);
                 need_attn_hc_read = false;
             }
 
@@ -3862,8 +3927,14 @@ private:
                 OPTC_CK(fn_launch::exl3_gemm_batched_f16_f16(
                     d_h_in_, qkvz_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream));
 
-                OPTC_CK(fn_launch::gdn_ab_proj(
-                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream));
+                if (ops_active_T_fwd != nullptr) {
+                    OPTC_CK(fn_launch::gdn_ab_proj_active(
+                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_,
+                        T, H_, stream, ops_active_T_fwd));
+                } else {
+                    OPTC_CK(fn_launch::gdn_ab_proj(
+                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream));
+                }
 
                 __nv_bfloat16* K_dst    = is_spec_verify ? (d_gdn_K_spec_    + static_cast<size_t>(g) * fn_launch::kMaxSpecCap * gdn_hk_ * gdn_d_) : d_gdn_K_;
                 __nv_bfloat16* V_dst    = is_spec_verify ? (d_gdn_V_spec_    + static_cast<size_t>(g) * fn_launch::kMaxSpecCap * gdn_hv_ * gdn_d_) : d_gdn_V_;
@@ -4473,10 +4544,11 @@ private:
 
             // B+C) Fused Attention/GDN HC Writeback + MoE Sublayer HC Read!
             if (use_fused_hc) {
-                run_hc_write_and_read(d_sub_out_, nullptr, L.mlp_hc, d_h_in_, d_post_w_, T, nullptr, 0, 0, stream);
+                run_hc_write_and_read(d_sub_out_, nullptr, L.mlp_hc, d_h_in_, d_post_w_, T, nullptr, 0, 0, stream,
+                                      nullptr, nullptr, ops_active_T_fwd);
             } else {
-                run_hc_write(d_sub_out_, nullptr, T, nullptr, 0, 0, stream);
-                run_hc_read(L.mlp_hc, d_h_in_, d_post_w_, T, stream);
+                run_hc_write(d_sub_out_, nullptr, T, nullptr, 0, 0, stream, nullptr, nullptr, ops_active_T_fwd);
+                run_hc_read(L.mlp_hc, d_h_in_, d_post_w_, T, stream, ops_active_T_fwd);
             }
 
             // Track D3b (`A7-v2`): L-3 Pre-FFN Early Q Tap + Sync Prefetch Plan + Async `st_io_` Fork!
@@ -4612,7 +4684,12 @@ private:
                     L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
             }
 
-            fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+            if (ops_active_T_fwd != nullptr) {
+                fn_launch::moe_csr_reduce_active(
+                    d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, ops_active_T_fwd, stream);
+            } else {
+                fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+            }
 
             // E) Join overlapped `st_shared_` (or run inline when overlap disabled)
             if (overlap_shared) {
@@ -4633,14 +4710,14 @@ private:
             const __half* sh_gw = fuse_shared_gate ? L.shared_gate_w : nullptr;
             if (use_fused_hc && !is_slice_last && !next_is_ple) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, layers_[static_cast<size_t>(l + 1)].attn_hc,
-                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
+                                      d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw, ops_active_T_fwd);
                 need_attn_hc_read = false;
             } else if (use_fused_hc && is_model_last && compute_logits && (compute_all_logits || T == 1)) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, final_hc_,
-                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
+                                      d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw, ops_active_T_fwd);
                 fused_final_collapse = true;
             } else {
-                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw);
+                run_hc_write(d_sub_out_, d_shared_out_, T, tap_ptr, tap_s, n_taps, stream, sh_gx, sh_gw, ops_active_T_fwd);
                 need_attn_hc_read = true;
             }
         }
@@ -4651,7 +4728,7 @@ private:
             if (!fused_final_collapse) {
                 const int row_off = compute_all_logits ? 0 : (T - 1);
                 const __nv_bfloat16* x_lm = d_x_hc4_ + static_cast<size_t>(row_off) * 4 * H_;
-                run_hc_final_collapse(x_lm, d_h_in_, T_lm, stream);
+                run_hc_final_collapse(x_lm, d_h_in_, T_lm, stream, compute_all_logits ? ops_active_T_fwd : nullptr);
             }
             OPTC_CK(fn_launch::exl3_gemm_decode_f16_f32(
                 d_h_in_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,

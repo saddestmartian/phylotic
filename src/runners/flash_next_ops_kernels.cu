@@ -137,6 +137,11 @@ static inline bool fn_ops_ple_split_overlap_enabled() noexcept {
     return enabled;
 }
 
+static inline bool fn_ops_dedc_propagate_ops_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", false);
+    return enabled;
+}
+
 static inline int fn_ops_ple_hot_cache_mb() noexcept {
     static const int mb = (std::max)(0, (std::min)(1024, fn_ops_env_int("OPTC_FN_PLE_HOT_CACHE_MB", 256)));
     return mb;
@@ -1164,12 +1169,21 @@ void fn_moe_csr_reduce_kernel(
     const int32_t* __restrict__ tok_slot_map,
     const float*   __restrict__ raw_w,
     __half*        __restrict__ Y_moe,
-    int T, int H, int K
+    int T, int H, int K,
+    const int32_t*              d_active_T = nullptr
 ) {
     const int d2 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 2;
     if (d2 >= H) return;
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        int32_t raw_t = T;
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+        eff_T = raw_t;
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
 
-    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+    for (int t = static_cast<int>(blockIdx.y); t < eff_T; t += static_cast<int>(gridDim.y)) {
         float a0 = 0.0f, a1 = 0.0f;
         const int32_t* sm = tok_slot_map + static_cast<size_t>(t) * K;
         const float*   rw = raw_w        + static_cast<size_t>(t) * K;
@@ -1192,15 +1206,24 @@ void fn_moe_csr_reduce_vec8_kernel(
     const int32_t* __restrict__ tok_slot_map,
     const float*   __restrict__ raw_w,
     __half*        __restrict__ Y_moe,
-    int T, int H, int K
+    int T, int H, int K,
+    const int32_t*              d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     const int d8  = (static_cast<int>(blockIdx.x) * 256 + tid) * 8;
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        int32_t raw_t = T;
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+        eff_T = raw_t;
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
 
     __shared__ int32_t sh_slot[16];
     __shared__ float   sh_w[16];
 
-    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+    for (int t = static_cast<int>(blockIdx.y); t < eff_T; t += static_cast<int>(gridDim.y)) {
         if (tid < K) {
             sh_slot[tid] = __ldg(tok_slot_map + static_cast<size_t>(t) * K + tid);
             sh_w[tid]    = __ldg(raw_w        + static_cast<size_t>(t) * K + tid);
@@ -2240,6 +2263,17 @@ cudaError_t hc_read_fast(
         h_out, post_out, ws, T, eps, stream);
 }
 
+cudaError_t hc_read_fast_active(
+    const __nv_bfloat16* X_hc4, const float* gamma,
+    HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
+    __half* h_out, float* post_out, void* ws, int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_read<__nv_bfloat16, __half, float, false>(
+        X_hc4, gamma, to_hc_view(w_down), to_hc_view(w_up), to_hc_view(w_inj),
+        h_out, post_out, ws, T, eps, stream, -1, d_active_T);
+}
+
 void hc_read_generic(
     const __nv_bfloat16* X_hc4, const float* gamma,
     HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
@@ -2268,6 +2302,16 @@ cudaError_t hc_write_fast(
         y_add_gate_x, y_add_gate_w);
 }
 
+cudaError_t hc_write_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_write<__nv_bfloat16, __half, __half>(
+        X_hc4, y_out, post_w, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
+        y_add_gate_x, y_add_gate_w, d_active_T);
+}
+
 void hc_write_generic(
     __nv_bfloat16* X_hc4, const __half* y_out, const __half* y_add, const float* post_w,
     __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, int T, int H, cudaStream_t stream
@@ -2291,12 +2335,36 @@ cudaError_t hc_write_and_read_fast(
         -1, y_add_gate_x, y_add_gate_w);
 }
 
+cudaError_t hc_write_and_read_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w,
+    const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
+    __half* next_h_out, float* next_post_out, void* ws, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+        X_hc4, y_out, post_w, next_gamma,
+        to_hc_view(next_w_down), to_hc_view(next_w_up), to_hc_view(next_w_inj),
+        next_h_out, next_post_out, ws, T, y_add, tap_out, tap_slot, tap_n_taps, eps, stream,
+        -1, y_add_gate_x, y_add_gate_w, d_active_T);
+}
+
 cudaError_t hc_final_collapse_fast(
     const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
     __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream
 ) {
     return kernels::flash_next::flash_next_hc_final_collapse<__nv_bfloat16, __half, float, false>(
         x_src, gamma, to_hc_view(w_down), to_hc_view(w_up), lm_in_out, ws, T_lm, eps, stream);
+}
+
+cudaError_t hc_final_collapse_fast_active(
+    const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
+    __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_final_collapse<__nv_bfloat16, __half, float, false>(
+        x_src, gamma, to_hc_view(w_down), to_hc_view(w_up), lm_in_out, ws, T_lm, eps, stream, -1, d_active_T);
 }
 
 void hc_final_collapse_generic(
@@ -2470,7 +2538,8 @@ cudaError_t router_topk_csr(
     int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E);
     int32_t* cursor = counts + E;
 
-    cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
+    const int32_t* proj_active_T = fn_ops_dedc_propagate_ops_enabled() ? d_active_T : nullptr;
+    cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream, proj_active_T);
     if (err != cudaSuccess) return err;
 
     const kernels::flash_next::MoeRouterPrunePod fn_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
@@ -2630,6 +2699,15 @@ cudaError_t gdn_ab_proj(
 ) {
     return kernels::flash_next::flash_next_gdn_ab_proj<__half, __half, __half>(
         h_in, w_a, a_raw, hv_a, w_b, b_raw, hv_b, T, H, stream);
+}
+
+cudaError_t gdn_ab_proj_active(
+    const __half* h_in, const __half* w_a, __half* a_raw, int hv_a,
+    const __half* w_b, __half* b_raw, int hv_b, int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_gdn_ab_proj<__half, __half, __half>(
+        h_in, w_a, a_raw, hv_a, w_b, b_raw, hv_b, T, H, stream, d_active_T);
 }
 
 cudaError_t gdn_conv1d_silu_tree_plan(
@@ -3390,11 +3468,28 @@ void moe_csr_reduce(
         ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
         fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
-            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
+            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
         return;
     }
     fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
-        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
+        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
+}
+
+void moe_csr_reduce_active(
+    const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
+    __half* Y_moe, int T, int H, int K, const int32_t* d_active_T, cudaStream_t stream
+) {
+    if (T <= 0 || H <= 0 || K <= 0) return;
+    const int grid_y = (T < 65535) ? T : 65535;
+    if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
+        ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
+        fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
+        return;
+    }
+    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
+        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
 }
 
 // ============================================================================
