@@ -414,8 +414,12 @@ void test_lm_head_m1_tc_parity_and_graph(uint32_t& rng) {
     const float softcap = 20.0f;
     auto W = make_random_nvfp4(V, H, rng, 0.05f);
 
+    const bool saved_wide = optc::kernels::optc_muse_m9_lm_head_wide();
     optc::kernels::optc_set_muse_lmhead_tc(true);
-    for (int T : {15, 16}) {
+    optc::kernels::optc_set_muse_m9_lm_head_wide(true);
+    // Sweep narrow (T<=16), wide <2> (17..32), wide <3> (33..48), wide <4> (49..64),
+    // and T=65 (64 + tc==1 tail chunking) + opt-out (`OPTC_MUSE_M9_LM_HEAD_WIDE=0`) parity!
+    for (int T : {15, 16, 17, 32, 33, 48, 49, 63, 64, 65}) {
         std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * H);
         std::vector<double> x_f64(static_cast<size_t>(T) * H);
         for (size_t i = 0; i < h_x.size(); ++i) {
@@ -449,7 +453,8 @@ void test_lm_head_m1_tc_parity_and_graph(uint32_t& rng) {
         OPTC_CK(cudaMemcpy(d_s1, W.s1.data(), W.s1.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
         OPTC_CK(cudaMemcpy(d_s2, &W.s2,       sizeof(float), cudaMemcpyHostToDevice));
 
-        // Softcapped target verify logits
+        // Softcapped target verify logits (wide=1 default)
+        optc::kernels::optc_set_muse_m9_lm_head_wide(true);
         optc::kernels::launch_nvfp4_lm_head_f32(d_x, d_q4, d_s1, d_s2, d_lg, T, V, H, mult, softcap);
         OPTC_CK(cudaDeviceSynchronize());
         std::vector<float> h_lg(static_cast<size_t>(T) * V);
@@ -459,6 +464,25 @@ void test_lm_head_m1_tc_parity_and_graph(uint32_t& rng) {
         snprintf(lbl, sizeof(lbl), "M1-1_lmhead_tc_cap_T%d_V%d", T, V);
         check_f32_vs_fp64(h_lg, ref_cap, 0.002, 0.99999, lbl);
 
+        // Opt-out (`wide=0`) parity check against FP64 ref + wide=1 output
+        if (T > 16) {
+            optc::kernels::optc_set_muse_m9_lm_head_wide(false);
+            OPTC_CK(cudaMemset(d_lg, 0, h_lg.size() * sizeof(float)));
+            optc::kernels::launch_nvfp4_lm_head_f32(d_x, d_q4, d_s1, d_s2, d_lg, T, V, H, mult, softcap);
+            OPTC_CK(cudaDeviceSynchronize());
+            std::vector<float> h_lg_off(static_cast<size_t>(T) * V);
+            OPTC_CK(cudaMemcpy(h_lg_off.data(), d_lg, h_lg_off.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            snprintf(lbl, sizeof(lbl), "M9-D3_lmhead_optout_cap_T%d_V%d", T, V);
+            check_f32_vs_fp64(h_lg_off, ref_cap, 0.002, 0.99999, lbl);
+            double max_w_diff = 0.0;
+            for (size_t i = 0; i < h_lg.size(); ++i) {
+                const double d = std::fabs(static_cast<double>(h_lg[i]) - static_cast<double>(h_lg_off[i]));
+                if (d > max_w_diff) max_w_diff = d;
+            }
+            CHECK(max_w_diff <= 1e-4, "M9-D3 wide=1 vs wide=0 diff too large at T=%d: %.6g", T, max_w_diff);
+            optc::kernels::optc_set_muse_m9_lm_head_wide(true);
+        }
+
         // Raw DFlash-2 unary logits (mult=1.0, softcap=0.0)
         optc::kernels::launch_nvfp4_lm_head_f32(d_x, d_q4, d_s1, d_s2, d_lg, T, V, H, 1.0f, 0.0f);
         OPTC_CK(cudaDeviceSynchronize());
@@ -466,29 +490,32 @@ void test_lm_head_m1_tc_parity_and_graph(uint32_t& rng) {
         snprintf(lbl, sizeof(lbl), "M1-1_lmhead_tc_raw_T%d_V%d", T, V);
         check_f32_vs_fp64(h_lg, ref_raw, 0.002, 0.99999, lbl);
 
-        // 10x CUDA Graph determinism (diff_bits == 0)
-        cudaStream_t st = nullptr;
-        OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        optc::kernels::launch_nvfp4_lm_head_f32(d_x, d_q4, d_s1, d_s2, d_lg, T, V, H, mult, softcap, st);
-        OPTC_CK(cudaStreamEndCapture(st, &graph));
-        OPTC_CK(cudaGraphInstantiate(&exec, graph, 0));
-        std::vector<uint32_t> ref_bits(static_cast<size_t>(T) * V), cur_bits(static_cast<size_t>(T) * V);
-        for (int r = 0; r < 10; ++r) {
-            OPTC_CK(cudaMemsetAsync(d_lg, 0, cur_bits.size() * sizeof(float), st));
-            OPTC_CK(cudaGraphLaunch(exec, st));
-            OPTC_CK(cudaStreamSynchronize(st));
-            OPTC_CK(cudaMemcpy(cur_bits.data(), d_lg, cur_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            if (r == 0) ref_bits = cur_bits;
-            else CHECK(ref_bits == cur_bits, "M1-1 10x Graph diff_bits != 0 at T=%d replay %d", T, r);
+        // 10x CUDA Graph determinism (diff_bits == 0) across narrow, wide <2/3/4>, and T=65 tail
+        if (T == 15 || T == 16 || T == 32 || T == 48 || T == 64 || T == 65) {
+            cudaStream_t st = nullptr;
+            OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            optc::kernels::launch_nvfp4_lm_head_f32(d_x, d_q4, d_s1, d_s2, d_lg, T, V, H, mult, softcap, st);
+            OPTC_CK(cudaStreamEndCapture(st, &graph));
+            OPTC_CK(cudaGraphInstantiate(&exec, graph, 0));
+            std::vector<uint32_t> ref_bits(static_cast<size_t>(T) * V), cur_bits(static_cast<size_t>(T) * V);
+            for (int r = 0; r < 10; ++r) {
+                OPTC_CK(cudaMemsetAsync(d_lg, 0, cur_bits.size() * sizeof(float), st));
+                OPTC_CK(cudaGraphLaunch(exec, st));
+                OPTC_CK(cudaStreamSynchronize(st));
+                OPTC_CK(cudaMemcpy(cur_bits.data(), d_lg, cur_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                if (r == 0) ref_bits = cur_bits;
+                else CHECK(ref_bits == cur_bits, "M1-1/M9-D3 10x Graph diff_bits != 0 at T=%d replay %d", T, r);
+            }
+            OPTC_CK(cudaGraphExecDestroy(exec));
+            OPTC_CK(cudaGraphDestroy(graph));
+            OPTC_CK(cudaStreamDestroy(st));
         }
-        OPTC_CK(cudaGraphExecDestroy(exec));
-        OPTC_CK(cudaGraphDestroy(graph));
-        OPTC_CK(cudaStreamDestroy(st));
     }
-    printf("  [PASS] M1-1 lm_head TC T=15,16 parity (cos>=0.99999, max_abs<=0.002) + 10x Graph diff_bits==0\n");
+    optc::kernels::optc_set_muse_m9_lm_head_wide(saved_wide);
+    printf("  [PASS] M1-1/M9-D3 lm_head TC T={15,16,17,32,33,48,49,63,64,65} wide+optout parity (cos>=0.99999, max_abs<=0.002) + 10x Graph diff_bits==0\n");
 }
 
 void test_prefill_m1_tc_parity_and_graph(uint32_t& rng) {

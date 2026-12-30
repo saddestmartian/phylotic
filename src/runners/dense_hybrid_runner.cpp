@@ -5222,9 +5222,9 @@ public:
             }
         }
 
-        // Wave M4-4a: Capture async end-of-decode SWA checkpoint (turn boundary!) on st_aux_
-        // AFTER user response & decode_ms are complete -> 0 ms decode latency overhead, enables
-        // 99% Global KV reuse on Turn N+1 edits/retries!
+        // Wave M4-4a / M9-S1: Capture async end-of-decode SWA checkpoint (turn boundary!) on st_ckpt_
+        // (or st_aux_ when M9-S1 opt-out=0) AFTER user response & decode_ms are complete -> 0 ms decode
+        // latency overhead, enables 99% Global KV reuse on Turn N+1 edits/retries!
         if (use_partial_prefix_reuse_ && has_any_swa_ckpt_enabled()) {
             const int end_pos = static_cast<int>(live_tokens_.size());
             const bool draft_ok = !has_drafter_ || (live_draft_ctx_len_ == end_pos);
@@ -6427,6 +6427,9 @@ public:
         res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H));
         res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H));
 
+        // Drain any in-flight async SWA checkpoint D2H before mutating KV/scratch state during tap extraction!
+        sync_swa_ckpt_if_pending();
+
         // Disable Dead-L51 skip during tap extraction so Layer 51 ALWAYS updates `d_h_` for `anchor_hidden_bf16`!
         const bool saved_skip_l51 = use_skip_dead_l51_;
         use_skip_dead_l51_ = false;
@@ -6435,7 +6438,10 @@ public:
             bool skip_l51;
             ~DenseTapGuard() {
                 if (self) {
-                    cudaStreamSynchronize(self->st_main_);
+                    if (self->st_ckpt_) (void)cudaStreamSynchronize(self->st_ckpt_);
+                    if (self->st_main_) (void)cudaStreamSynchronize(self->st_main_);
+                    self->swa_ckpt_in_flight_        = false;
+                    self->swa_ckpt_logits_in_flight_ = false;
                     self->use_skip_dead_l51_ = skip_l51;
                     self->invalidate_live_vram_state();
                     self->reset_kv_and_counts();
@@ -11058,38 +11064,45 @@ private:
         const bool use_ckpt_stream = optc_muse_m9_async_swa_snap() && (st_ckpt_ != nullptr);
         cudaStream_t copy_st = use_ckpt_stream ? st_ckpt_ : st_aux_;
 
-        OPTC_CK(cudaEventRecord(ev_prefill_done_, st_main_));
-        OPTC_CK(cudaStreamWaitEvent(copy_st, ev_prefill_done_, 0));
+        try {
+            OPTC_CK(cudaEventRecord(ev_prefill_done_, st_main_));
+            OPTC_CK(cudaStreamWaitEvent(copy_st, ev_prefill_done_, 0));
 
-        // Under Wave M9-S1, copy `d_logits_` (800 KiB, <0.03 ms) FIRST and signal `ev_logits_ckpt_done_`
-        // so FSM masking & Round-0 decode never stall behind 128 MiB of SWA ring copies!
-        if (use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
-            OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
-                                    static_cast<size_t>(shape_.vocab_size) * sizeof(float),
-                                    cudaMemcpyDeviceToHost, copy_st));
-            OPTC_CK(cudaEventRecord(ev_logits_ckpt_done_, copy_st));
-            swa_ckpt_logits_in_flight_ = true;
-        }
-        for (int s = 0; s < n_swa_; ++s) {
-            uint16_t* dst_k = ck.pinned_swa_kv + static_cast<size_t>(2 * s) * swa_ring_elems_;
-            uint16_t* dst_v = ck.pinned_swa_kv + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
-            OPTC_CK(cudaMemcpyAsync(dst_k, d_swa_k_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
-            OPTC_CK(cudaMemcpyAsync(dst_v, d_swa_v_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
-        }
-        if (has_drafter_ && has_draft_ctx && ck.pinned_draft_swa_kv != nullptr) {
-            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
-                uint16_t* dst_k = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
-                uint16_t* dst_v = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
-                OPTC_CK(cudaMemcpyAsync(dst_k, d_draft_swa_k_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
-                OPTC_CK(cudaMemcpyAsync(dst_v, d_draft_swa_v_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+            // Under Wave M9-S1, copy `d_logits_` (800 KiB, <0.03 ms) FIRST and signal `ev_logits_ckpt_done_`
+            // so FSM masking never stalls behind 128 MiB of SWA ring copies!
+            if (use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
+                                        static_cast<size_t>(shape_.vocab_size) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, copy_st));
+                OPTC_CK(cudaEventRecord(ev_logits_ckpt_done_, copy_st));
+                swa_ckpt_logits_in_flight_ = true;
             }
+            for (int s = 0; s < n_swa_; ++s) {
+                uint16_t* dst_k = ck.pinned_swa_kv + static_cast<size_t>(2 * s) * swa_ring_elems_;
+                uint16_t* dst_v = ck.pinned_swa_kv + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
+                OPTC_CK(cudaMemcpyAsync(dst_k, d_swa_k_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                OPTC_CK(cudaMemcpyAsync(dst_v, d_swa_v_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+            }
+            if (has_drafter_ && has_draft_ctx && ck.pinned_draft_swa_kv != nullptr) {
+                for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                    uint16_t* dst_k = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
+                    uint16_t* dst_v = ck.pinned_draft_swa_kv + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
+                    OPTC_CK(cudaMemcpyAsync(dst_k, d_draft_swa_k_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                    OPTC_CK(cudaMemcpyAsync(dst_v, d_draft_swa_v_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy_st));
+                }
+            }
+            if (!use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
+                                        static_cast<size_t>(shape_.vocab_size) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, copy_st));
+            }
+            OPTC_CK(cudaEventRecord(ev_swa_ckpt_done_, copy_st));
+        } catch (...) {
+            if (copy_st) (void)cudaStreamSynchronize(copy_st);
+            swa_ckpt_in_flight_        = false;
+            swa_ckpt_logits_in_flight_ = false;
+            throw;
         }
-        if (!use_ckpt_stream && capture_logits && ck.pinned_last_logits != nullptr) {
-            OPTC_CK(cudaMemcpyAsync(ck.pinned_last_logits, d_logits_,
-                                    static_cast<size_t>(shape_.vocab_size) * sizeof(float),
-                                    cudaMemcpyDeviceToHost, copy_st));
-        }
-        OPTC_CK(cudaEventRecord(ev_swa_ckpt_done_, copy_st));
         swa_ckpt_in_flight_  = true;
         ck.seq_len           = seq_len;
         ck.swa_max_written   = std::max(seq_len, live_swa_max_written_);

@@ -97,8 +97,8 @@ inline void optc_set_muse_t1_pdl(bool en) noexcept { optc_muse_t1_pdl_state() = 
 // Wave M9-D3 (`OPTC_MUSE_M9_LM_HEAD_WIDE`, default ON=1, `=0` opt-out):
 // Widens `nvfp4_lm_head_tc_f32` from `t_off += 16` (4x redundant ~2.2 GB weight sweeps on SAM K=63!)
 // to single-sweep `T <= 64` + safe PDL (`+4.31%` SAM K8V8 / `+4.23%` SAM NVFP4, `TF-KLD = 0.000000`, `4/4` exact!).
-inline bool optc_muse_m9_lm_head_wide() noexcept {
-    static const bool enabled = []() -> bool {
+inline bool& optc_muse_m9_lm_head_wide_state() noexcept {
+    static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_MUSE_M9_LM_HEAD_WIDE");
         if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
@@ -106,6 +106,8 @@ inline bool optc_muse_m9_lm_head_wide() noexcept {
     }();
     return enabled;
 }
+inline bool optc_muse_m9_lm_head_wide() noexcept { return optc_muse_m9_lm_head_wide_state(); }
+inline void optc_set_muse_m9_lm_head_wide(bool en) noexcept { optc_muse_m9_lm_head_wide_state() = en; }
 
 namespace nvfp4_dense_detail {
 
@@ -142,8 +144,10 @@ inline void launch_with_optional_pdl(
         cfg.stream           = st;
         cfg.attrs            = attr;
         cfg.numAttrs         = 1;
-        (void)cudaLaunchKernelEx(&cfg, fn, args...);
-        return;
+        const cudaError_t err = cudaLaunchKernelEx(&cfg, fn, args...);
+        if (err == cudaSuccess) return;
+        // Clear unsupported-attribute/ex launch error cleanly and fall back to standard launch!
+        (void)cudaGetLastError();
     }
 #else
     (void)enable_pdl;
@@ -1922,7 +1926,7 @@ void nvfp4_lm_head_tc_f32_kernel(
     emit_tile(v_base + 8, acc1);
 }
 
-// Wave M9-D3: Single-Sweep Wide Blackwell m16n8k16 BF16-act x NVFP4 TC LM Head (`T <= 64`, 0-ULP FP32 parity!)
+// Wave M9-D3: Single-Sweep Wide Blackwell m16n8k16 BF16-act x NVFP4 TC LM Head (`T <= 64`, exact FP32-accum parity vs narrow TC LM Head!)
 //   - Cuts SAM K=63 (`T_b=64`) NVFP4 `lm_head` HBM weight reads by 4x (`3.02 GB -> 755 MiB`, 1 pass vs 4!)
 //   - Keeps full LDG.256 streaming `W_q4` + LDG.32 `W_s1` once per K=256 tile; double-buffers `sh_x[2][T_MAX][128]`
 //     (`16 / 24 / 32 KiB <= 48 KiB`, 0-way XOR bank conflict!) across two K=128 sub-tiles per weight load.
