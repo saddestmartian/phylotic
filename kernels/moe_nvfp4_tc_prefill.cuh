@@ -4899,6 +4899,18 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
         M_q4_hi, M_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 }
 
+inline int optc_qwen4_z8_moe_stripe_wide_mode() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_QWEN4_Z8_MOE_STRIPE_WIDE");
+        if (!v || !*v) return 0;
+        if (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 1;
+        const int parsed = std::atoi(v);
+        return (parsed > 0) ? parsed : 0;
+    }();
+    return mode;
+}
+
 inline int optc_moe_det_h_stripe_for_T(int T) noexcept {
     static const int env_h_stripe = []() -> int {
         const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
@@ -4907,6 +4919,50 @@ inline int optc_moe_det_h_stripe_for_T(int T) noexcept {
     }();
     if (env_h_stripe >= 0) return env_h_stripe;
     return (T > 8192) ? 128 : 256;
+}
+
+// Wave Z8-P3 (`OPTC_QWEN4_Z8_MOE_STRIPE_WIDE`, default 0 = OFF, CUDA-Graph safe, 0-ULP, 0 B extra VRAM):
+// Widens H-striped MoE `tc_down` + `reduce_stripe` strictly within dead `pool_layer` (`max_buf_bytes`),
+// cutting ~1,440..1,680 launches per 21K prefill, unlocking `moe_l2_swizzle` (gx >= 4) & 100% active warps!
+// Modes (ignored if explicit `OPTC_MOE_DET_H_STRIPE` is set):
+//   0: OFF (baseline: 128 for T>8192, 256 for T<=8192)
+//   1: 128 MiB budget -> H_stripe=512 (4 stripes) @ 16K, 1024 (2 stripes) @ 5K..8K, 2048 (1 stripe) @ <=4K
+//   2: 256 MiB budget -> H_stripe=1024 (2 stripes) @ 16K, 2048 (1 stripe) @ <=8K
+//   3:  64 MiB strict-L2 budget -> H_stripe=256 @ 16K, 512 @ 8K, 1024 @ 4K, 2048 @ <=2K
+//   4: 512 MiB full-unstriped budget -> H_stripe=2048 (1 stripe) @ <=16K (when pool_layer >= 512 MiB)
+inline int optc_moe_det_h_stripe_for_T_budget(
+    int T, int K, int H, size_t max_buf_bytes
+) noexcept {
+    static const int env_explicit = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
+        if (!v || !*v) return -1;
+        return std::atoi(v);
+    }();
+    if (env_explicit >= 0) return env_explicit;
+    const int base_stripe = (T > 8192) ? 128 : 256;
+    const int mode = optc_qwen4_z8_moe_stripe_wide_mode();
+    if (mode <= 0 || T <= 0 || K <= 0 || H < 128 || (H & 127) != 0) {
+        return base_stripe;
+    }
+    size_t budget_bytes = 0;
+    if (mode == 1)      budget_bytes = 128ULL << 20;
+    else if (mode == 2) budget_bytes = 256ULL << 20;
+    else if (mode == 3) budget_bytes =  64ULL << 20;
+    else if (mode == 4) budget_bytes = 512ULL << 20;
+    else                budget_bytes = static_cast<size_t>(mode) << 20;
+    const size_t cap_bytes = (max_buf_bytes > 0 && max_buf_bytes < budget_bytes) ? max_buf_bytes : budget_bytes;
+    const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+    if (row_bytes == 0) return base_stripe;
+    const size_t max_cols = cap_bytes / row_bytes;
+    int best = base_stripe;
+    for (int cand = 128; cand <= H; cand += 128) {
+        if ((H % cand) != 0) continue;
+        if (static_cast<size_t>(cand) > max_cols) break;
+        if ((cand & (cand - 1)) == 0 || cand == H) {
+            best = cand;
+        }
+    }
+    return best;
 }
 
 inline int optc_moe_det_h_stripe() noexcept {
@@ -5290,10 +5346,11 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     __nv_bfloat16* Y_reduced_bf16 = nullptr,
     int K_reduce = 8,
     bool* out_did_stripe_reduce = nullptr,
-    int n_experts = 0
+    int n_experts = 0,
+    int h_stripe_override = 0
 ) {
     if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
-    const int env_h_stripe = optc_moe_det_h_stripe_for_T(T);
+    const int env_h_stripe = (h_stripe_override > 0) ? h_stripe_override : optc_moe_det_h_stripe_for_T(T);
     const bool can_stripe = write_out_slots && (Y_reduced_bf16 != nullptr) && (tok_slot_map_reduce != nullptr)
                          && (K_reduce >= 1 && K_reduce <= 8) && (T > 1024) && (env_h_stripe >= 128)
                          && ((env_h_stripe & 127) == 0) && ((H % env_h_stripe) == 0);

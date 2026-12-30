@@ -550,7 +550,8 @@ public:
         bool* out_did_stripe_reduce = nullptr,
         const __nv_bfloat16* w_sh_gate = nullptr,
         float* gsh_out = nullptr,
-        bool* out_did_gsh = nullptr
+        bool* out_did_gsh = nullptr,
+        int h_stripe_override = 0
     ) {
         if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
         if (out_did_gsh != nullptr) *out_did_gsh = false;
@@ -601,7 +602,7 @@ public:
                 scratch.d_U_active,
                 /*swizzle_l2=*/true, -1, -1, -1, -1, -1, -1, write_out_slots,
                 scratch.tok_slot_map, reduced_bf16_out, K, out_did_stripe_reduce,
-                shape.n_experts
+                shape.n_experts, h_stripe_override
             );
         } else if (prefill_moe_one_term) {
             kernels::launch_moe_nvfp4_tc_prefill_to_bf16<false>(
