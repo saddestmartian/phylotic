@@ -1,8 +1,8 @@
 // Wave N8 L1 GPU Parity Test (`tests/test_n8_prefill_parity.cu`)
 // Direct element-by-element A/B verification of the shipped Wave N8 ops kernels (`kernels/nemochonk_ops.cuh`):
-//   1. `N8-P4` `gdp_prefill_wy_ct32_stage1_fast_kernel` & `stage2_dv4_cluster_fast_kernel` vs legacy (36 checks, 0-ULP!)
-//   2. `N8-D1` `wide_residual_write_then_read_rmsnorm` `HAS_ACTIVE_T` propagation (`d_active_T < T_cap`, 0-ULP!)
-//   3. `N8-D3` `gdp_decode_fused_tree_dvsplit_nocluster_fused_fast_kernel` (`TB_MAX=8`) vs legacy (`TB_MAX=4`, 0-ULP!)
+//   1. `N8-P4` `gdp_prefill_wy_ct32_stage1_fast_kernel` & `stage2_dv4_cluster_fast_kernel` vs legacy (36 checks, exact `0.0` tol!)
+//   2. `N8-D1` `wide_residual_write_then_read_rmsnorm` `HAS_ACTIVE_T` propagation (`d_active_T < T_cap`, exact `0.0` tol!)
+//   3. `N8-D3` `gdp_decode_fused_tree_dvsplit_nocluster_fused_fast_kernel` (`TB_MAX=8`) vs legacy (`TB_MAX=4`, exact `0.0` tol!)
 // Never exits early — runs all 3 suites and prints exact max_abs, rel_l2, and worst mismatch coordinates.
 
 #include "nemochonk_ops.cuh"
@@ -220,28 +220,31 @@ int test_n8_p4_gdp_wy_prefill() {
             std::vector<float> vf(n), vr(n);
             CUDA_CHECK(cudaMemcpy(vf.data(), pf, n * sizeof(float), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(vr.data(), pr, n * sizeof(float), cudaMemcpyDeviceToHost));
-            if (compare_vec(name, vf, vr, tol, d1, d2).max_abs > tol) ++fails;
+            const auto st = compare_vec(name, vf, vr, tol, d1, d2);
+            if (st.n_nan > 0 || st.max_abs > tol) ++fails;
         };
         auto cmp_dev_f16 = [&](const char* name, const __half* pf, const __half* pr, size_t n, int d1, int d2, double tol) {
             std::vector<__half> vf(n), vr(n);
             CUDA_CHECK(cudaMemcpy(vf.data(), pf, n * sizeof(__half), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(vr.data(), pr, n * sizeof(__half), cudaMemcpyDeviceToHost));
-            if (compare_vec(name, vf, vr, tol, d1, d2).max_abs > tol) ++fails;
+            const auto st = compare_vec(name, vf, vr, tol, d1, d2);
+            if (st.n_nan > 0 || st.max_abs > tol) ++fails;
         };
         auto cmp_dev_i16 = [&](const char* name, const int16_t* pf, const int16_t* pr, size_t n, int d1, int d2, double tol) {
             std::vector<int16_t> vf(n), vr(n);
             CUDA_CHECK(cudaMemcpy(vf.data(), pf, n * sizeof(int16_t), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(vr.data(), pr, n * sizeof(int16_t), cudaMemcpyDeviceToHost));
-            if (compare_vec(name, vf, vr, tol, d1, d2).max_abs > tol) ++fails;
+            const auto st = compare_vec(name, vf, vr, tol, d1, d2);
+            if (st.n_nan > 0 || st.max_abs > tol) ++fails;
         };
 
-        cmp_dev_f32("S1 ws_G_last",  ws_f.G_last,  ws_r.G_last,  static_cast<size_t>(nc) * H, 1, H, 1e-6);
-        cmp_dev_f32("S1 ws_ks_sc",   ws_f.ks_sc,   ws_r.ks_sc,   static_cast<size_t>(nc) * H * CL, H, CL, 1e-6);
-        cmp_dev_f32("S1 ws_Qs",      ws_f.Qs,      ws_r.Qs,      static_cast<size_t>(nc) * H * CT * DK, CT, DK, 1e-6);
-        cmp_dev_f32("S1 ws_QK",      ws_f.QK,      ws_r.QK,      static_cast<size_t>(nc) * H * CT * CL, CT, CL, 1e-6);
-        cmp_dev_f16("S1 ws_KsT",     ws_f.KsT,     ws_r.KsT,     static_cast<size_t>(nc) * H * DK * CL, DK, CL, 1e-6);
-        cmp_dev_f16("S1 ws_W",       ws_f.W,       ws_r.W,       static_cast<size_t>(nc) * H * CL * DK, CL, DK, 1e-6);
-        cmp_dev_f32("S1 ws_U_scale", ws_f.U_scale, ws_r.U_scale, static_cast<size_t>(nc) * H * DV, H, DV, 1e-6);
+        cmp_dev_f32("S1 ws_G_last",  ws_f.G_last,  ws_r.G_last,  static_cast<size_t>(nc) * H, 1, H, 0.0);
+        cmp_dev_f32("S1 ws_ks_sc",   ws_f.ks_sc,   ws_r.ks_sc,   static_cast<size_t>(nc) * H * CL, H, CL, 0.0);
+        cmp_dev_f32("S1 ws_Qs",      ws_f.Qs,      ws_r.Qs,      static_cast<size_t>(nc) * H * CT * DK, CT, DK, 0.0);
+        cmp_dev_f32("S1 ws_QK",      ws_f.QK,      ws_r.QK,      static_cast<size_t>(nc) * H * CT * CL, CT, CL, 0.0);
+        cmp_dev_f16("S1 ws_KsT",     ws_f.KsT,     ws_r.KsT,     static_cast<size_t>(nc) * H * DK * CL, DK, CL, 0.0);
+        cmp_dev_f16("S1 ws_W",       ws_f.W,       ws_r.W,       static_cast<size_t>(nc) * H * CL * DK, CL, DK, 0.0);
+        cmp_dev_f32("S1 ws_U_scale", ws_f.U_scale, ws_r.U_scale, static_cast<size_t>(nc) * H * DV, H, DV, 0.0);
         cmp_dev_i16("S1 ws_UT",      ws_f.UT,      ws_r.UT,      static_cast<size_t>(nc) * H * DV * CL, DV, CL, 0.0);
 
         gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half, false><<<g2, 256, 0, nullptr>>>(
@@ -260,10 +263,14 @@ int test_n8_p4_gdp_wy_prefill() {
         d_out_ref.d2h(or_v); d_out_s2iso.d2h(os2_v); d_out_e2e.d2h(oe2e_v);
         d_Sout_ref.d2h(sr_v); d_Sout_s2iso.d2h(ss2_v); d_Sout_e2e.d2h(se2e_v);
 
-        if (compare_vec("S2-iso out (ws_ref)",  os2_v,  or_v, 1e-5, H, DV).max_abs > 1e-5) ++fails;
-        if (compare_vec("S2-iso S_out(ws_ref)", ss2_v,  sr_v, 1e-5, DV, DK).max_abs > 1e-5) ++fails;
-        if (compare_vec("S1+S2 E2E out",        oe2e_v, or_v, 1e-5, H, DV).max_abs > 1e-5) ++fails;
-        if (compare_vec("S1+S2 E2E S_out",      se2e_v, sr_v, 1e-5, DV, DK).max_abs > 1e-5) ++fails;
+        auto check_exact = [&](const char* lbl, const auto& fv, const auto& rv, int d1, int d2) {
+            const auto st = compare_vec(lbl, fv, rv, 0.0, d1, d2);
+            if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+        };
+        check_exact("S2-iso out (ws_ref)",  os2_v,  or_v, H, DV);
+        check_exact("S2-iso S_out(ws_ref)", ss2_v,  sr_v, DV, DK);
+        check_exact("S1+S2 E2E out",        oe2e_v, or_v, H, DV);
+        check_exact("S1+S2 E2E S_out",      se2e_v, sr_v, DV, DK);
     }
     return fails;
 }

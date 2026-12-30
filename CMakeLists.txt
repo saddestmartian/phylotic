@@ -864,9 +864,6 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/nemochonk_batch_kernels.cu
         )
         phylotic_add_cuda_test(test_n8_prefill_parity tests/test_n8_prefill_parity.cu inner nano)
-        target_sources(test_n8_prefill_parity PRIVATE
-            src/runners/nemochonk_ops_kernels.cu
-        )
     endif()
 
     if(_scope_flash_next)

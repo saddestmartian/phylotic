@@ -2388,7 +2388,6 @@ void gdp_causal_conv1d_silu_k4_tiled_vec4_kernel(
     nemo_pdl_trigger();
 }
 
-// Wave N8-P4a: Low-Reg Vectorized `conv1d_silu` (`4x uint2` BF16 `conv_w`, templated `HAS_BIAS=false`, `LDG.64.EF` single-use input)
 template <typename InT = __half, typename ConvWT = __nv_bfloat16, typename StateT = float, typename OutT = float>
 inline void gdp_causal_conv1d_silu(
     const InT* q_raw, const InT* k_raw, const InT* v_raw,
@@ -6056,7 +6055,7 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
 #endif
 }
 
-// Wave N8-P4b: GDP WY CT=32 Stage 1 Fast Kernel (PDL + Warp-Parallel Prefix Scan + LDG.128.EF single-use q/k/v!)
+// Wave N8-P4b: GDP WY CT=32 Stage 1 Fast Kernel (parallel 32-lane softplus/exp + 0-ULP sequential prefix scan + LDG.128.EF!)
 template <typename QkvT, typename GateT>
 __global__ __launch_bounds__(256, 2)
 void gdp_prefill_wy_ct32_stage1_fast_kernel(
@@ -6627,7 +6626,7 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
 //   2. `W48[1]` prefetched during `sub=0` `Delta[0..47]` reduction (disjoint `sh_work.sw.W48` vs `part48`)!
 //   3. `Qs + QK` fused into ONE pass (`30,720 B <= 38,144 B`) -> -1 barrier/chunk + concurrent HBM latency hiding!
 //   4. `Kn` (`24 KB`) loaded via 100%-thread `cp.async` (0 idle lanes vs 25% idle!) hidden behind `sh_delta` scaling!
-//   5. PDL (`nemo_pdl_wait`/`nemo_pdl_trigger`) overlaps prologue `S_in` + `o_norm_w` loads behind Stage 1 tail!
+//   5. Stream-coherent standard launch (no PDL/L1-const hazard across 32 consecutive GDP layers sharing `d_gdp_ws_`).
 template <typename GateT, typename OutT, bool FAST_FP16_OUT = false>
 __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(256, 2)
 void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
@@ -6671,7 +6670,7 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
     const int dv_loc = tid & 15;                      // 0..15
     const int tok0_t = (tid >> 4) * 2;                // 0, 2, ..., 30
 
-    // Preload `S_in` & `o_norm_w` BEFORE `nemo_pdl_wait()` (100% read-only across Stage 1)!
+    // Load initial recurrent state `S_in` & per-head `o_norm_w` before chunk loop
     float s[2][4];
     s[0][0] = 0.0f; s[0][1] = 0.0f; s[0][2] = 0.0f; s[0][3] = 0.0f;
     s[1][0] = 0.0f; s[1][1] = 0.0f; s[1][2] = 0.0f; s[1][3] = 0.0f;
