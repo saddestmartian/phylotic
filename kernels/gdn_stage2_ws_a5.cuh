@@ -834,6 +834,19 @@ constexpr size_t stage2_ws_a5_smem_bytes() noexcept {
     return 16384 + 16384 + 8192 + 5120 + 4096 + 4096 + 640; // 54,912 B (53.625 KiB)
 }
 
+// Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default OFF=0, CUDA-Graph safe):
+// Coalesced 128-bit `uint4` `Y_raw_bf16` epilogue via dead `sh_Q` in Stage 2 WS A5 (0 extra SMEM, 0 extra barriers, 0-ULP!).
+static inline bool optc_qwen4_z8_gdn_prefill_fast_a5() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_QWEN4_Z8_GDN_PREFILL_FAST");
+        if (!v || !*v) return false;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+template <bool COALESCED_Y_EPILOGUE = false>
 static __global__ __launch_bounds__(384, 1)
 void gdn_ck64_stage2_ws_a5_kernel(
     float* __restrict__ S,
@@ -1120,22 +1133,52 @@ void gdn_ck64_stage2_ws_a5_kernel(
 
             const float eg0 = sh_expG[i0], eg1 = sh_expG[i1];
             const bool v0_ok = (i0 < len), v1_ok = (i1 < len);
-            __nv_bfloat16* row_ptr0 = Y_raw_bf16 + (static_cast<size_t>(t0 + i0) * Hv + hv) * D + v0;
-            __nv_bfloat16* row_ptr1 = Y_raw_bf16 + (static_cast<size_t>(t0 + i1) * Hv + hv) * D + v0;
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int col = nt * 8 + t * 2;
-                const float2 yf0 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][0]));
-                const float2 pf0 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][0]));
-                if (v0_ok) {
-                    *reinterpret_cast<__nv_bfloat162*>(row_ptr0 + col) =
+            if constexpr (COALESCED_Y_EPILOGUE) {
+                // `sh_Q` (16 KiB) is 100% dead between `bar 2` and `bar 5`: stage 16x32 BF16 per warp
+                // with 40-BF16 (80B) row stride (16B-aligned, conflict-free) -> coalesced 64B-line `uint4` stores!
+                auto* sh_y = reinterpret_cast<__nv_bfloat16(*)[40]>(sh_Q);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int col = nt * 8 + t * 2;
+                    const float2 yf0 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][0]));
+                    const float2 pf0 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][0]));
+                    *reinterpret_cast<__nv_bfloat162*>(&sh_y[i0][col]) =
                         __floats2bfloat162_rn(fmaf(yf0.x, eg0, pf0.x), fmaf(yf0.y, eg0, pf0.y));
-                }
-                const float2 yf1 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][1]));
-                const float2 pf1 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][1]));
-                if (v1_ok) {
-                    *reinterpret_cast<__nv_bfloat162*>(row_ptr1 + col) =
+                    const float2 yf1 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][1]));
+                    const float2 pf1 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][1]));
+                    *reinterpret_cast<__nv_bfloat162*>(&sh_y[i1][col]) =
                         __floats2bfloat162_rn(fmaf(yf1.x, eg1, pf1.x), fmaf(yf1.y, eg1, pf1.y));
+                }
+                __syncwarp();
+                #pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int idx = lane + pass * 32; // 0..63 (16 rows x 4 uint4/row)
+                    const int rr  = idx >> 2;         // 0..15
+                    const int cc  = (idx & 3) * 8;    // 0, 8, 16, 24
+                    if (r0 + rr < len) {
+                        *reinterpret_cast<uint4*>(
+                            Y_raw_bf16 + (static_cast<size_t>(t0 + r0 + rr) * Hv + hv) * D + v0 + cc) =
+                            *reinterpret_cast<const uint4*>(&sh_y[r0 + rr][cc]);
+                    }
+                }
+            } else {
+                __nv_bfloat16* row_ptr0 = Y_raw_bf16 + (static_cast<size_t>(t0 + i0) * Hv + hv) * D + v0;
+                __nv_bfloat16* row_ptr1 = Y_raw_bf16 + (static_cast<size_t>(t0 + i1) * Hv + hv) * D + v0;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int col = nt * 8 + t * 2;
+                    const float2 yf0 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][0]));
+                    const float2 pf0 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][0]));
+                    if (v0_ok) {
+                        *reinterpret_cast<__nv_bfloat162*>(row_ptr0 + col) =
+                            __floats2bfloat162_rn(fmaf(yf0.x, eg0, pf0.x), fmaf(yf0.y, eg0, pf0.y));
+                    }
+                    const float2 yf1 = __half22float2(*reinterpret_cast<const __half2*>(&y_h[nt][1]));
+                    const float2 pf1 = __half22float2(*reinterpret_cast<const __half2*>(&p_h[nt][1]));
+                    if (v1_ok) {
+                        *reinterpret_cast<__nv_bfloat162*>(row_ptr1 + col) =
+                            __floats2bfloat162_rn(fmaf(yf1.x, eg1, pf1.x), fmaf(yf1.y, eg1, pf1.y));
+                    }
                 }
             }
 
@@ -1209,17 +1252,26 @@ static inline void launch_stage2_ws_a5(
     const uint64_t bit = dev_ok ? (1ULL << static_cast<unsigned>(dev)) : 0ULL;
     if (!dev_ok || (s_attr_mask.load(std::memory_order_acquire) & bit) == 0ULL) {
         const cudaError_t e1 = cudaFuncSetAttribute(
-            gdn_ck64_stage2_ws_a5_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 54912);
-        if (e1 == cudaSuccess) {
+            gdn_ck64_stage2_ws_a5_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 54912);
+        const cudaError_t e2 = cudaFuncSetAttribute(
+            gdn_ck64_stage2_ws_a5_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 54912);
+        if (e1 == cudaSuccess && e2 == cudaSuccess) {
             if (s1s2_carveout_env()) {
-                (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel,
+                (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<false>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+                (void)cudaFuncSetAttribute(gdn_ck64_stage2_ws_a5_kernel<true>,
                                            cudaFuncAttributePreferredSharedMemoryCarveout,
                                            cudaSharedmemCarveoutMaxShared);
             }
             if (dev_ok) s_attr_mask.fetch_or(bit, std::memory_order_release);
         }
     }
-    gdn_ck64_stage2_ws_a5_kernel<<<dim3(Hv, 4), 384, 54912, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
+    if (optc_qwen4_z8_gdn_prefill_fast_a5()) {
+        gdn_ck64_stage2_ws_a5_kernel<true><<<dim3(Hv, 4), 384, 54912, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
+    } else {
+        gdn_ck64_stage2_ws_a5_kernel<false><<<dim3(Hv, 4), 384, 54912, stream>>>(S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
+    }
 }
 
 } // namespace optc::kernels::gdn_a5
