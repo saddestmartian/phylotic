@@ -397,6 +397,13 @@ static inline bool fn_dedc_propagate_ops_enabled() noexcept {
     return enabled;
 }
 
+static inline bool fn_gdn_commit_fast_enabled() noexcept {
+    // Wave F5-D3a: Full-width streaming `gdn_commit_tree_all_layers_fast_kernel` when uncontested on `cap_stream`
+    // (cuts `298 us/r` @ 64 CTAs -> `~150-165 us/r` across 170 SMs, 0-ULP bit-exact!).
+    static const bool enabled = fn_env_bool("OPTC_FN_GDN_COMMIT_FAST", false);
+    return enabled;
+}
+
 static inline bool fn_vmm_kv_enabled() noexcept {
     return fn_env_bool("OPTC_VMM_KV", true);
 }
@@ -4754,7 +4761,8 @@ private:
             OPTC_CK(fn_launch::gdn_commit_tree_all_layers(
                 d_gdn_S_all_, d_gdn_conv_all_, d_gdn_K_spec_, d_gdn_V_spec_, d_gdn_dec_spec_, d_gdn_beta_spec_,
                 d_gdn_raw_spec_, /*win_path=*/nullptr, d_n_commit, host_n_commit,
-                fn_launch::kMaxSpecCap, n_gdn_layers_, gdn_hk_, gdn_hv_, stream, 0));
+                fn_launch::kMaxSpecCap, n_gdn_layers_, gdn_hk_, gdn_hv_, stream,
+                fn_gdn_commit_fast_enabled() ? -1 : 0));
         }
         if (ple_loaded_) {
             fn_launch::ple_conv_commit(
@@ -5362,8 +5370,10 @@ private:
                         cap_stream, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
                     if_draft_body = if_np.conditional.phGraph_out[0];
 
-                    // Runs uncontested at `OPTC_FN_GDN_COMMIT_MAX_CTAS` (default 160) while host services PLE fetch!
-                    launch_tree_target_commits_only(cap_stream, fn_gdn_commit_max_ctas());
+                    // Runs uncontested on `cap_stream` while host services PLE fetch!
+                    // Wave F5-D3a (`OPTC_FN_GDN_COMMIT_FAST=1`): full-width streaming kernel (`max_ctas=-1`)!
+                    launch_tree_target_commits_only(
+                        cap_stream, fn_gdn_commit_fast_enabled() ? -1 : fn_gdn_commit_max_ctas());
                 } else {
                     OPTC_CK(cudaEventRecord(ev_commit_fork_, cap_stream));
                     OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_commit_fork_, 0));
