@@ -199,7 +199,8 @@ static inline bool fn_prefill_chunk_explicit() noexcept {
 }
 
 static inline bool fn_prefill_chunk_auto_4096_enabled() noexcept {
-    const bool f5_all = fn_env_bool("OPTC_FN_F5_ALL", false);
+    // Wave F5-P2 verified winner (with -357 MiB VRAM salvage): default ON (`=0` rolls back cleanly to T_chunk=2048).
+    const bool f5_all = fn_env_bool("OPTC_FN_F5_ALL", true);
     return fn_env_bool("OPTC_FN_PREFILL_CHUNK_AUTO", f5_all);
 }
 
