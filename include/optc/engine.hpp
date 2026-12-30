@@ -53,9 +53,13 @@ namespace optc {
 
 inline bool optc_env_bool(const char* name, bool default_val) {
     const char* v = std::getenv(name);
-    if (!v || !*v) return default_val;
+    if (!v) return default_val;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (!*v) return default_val;
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
     if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
     return default_val;
 }
 
@@ -3647,6 +3651,7 @@ public:
     int32_t                                     batch_graph_bt_stride_         = 0;
     void* const*                                batch_graph_slab_ptrs_         = nullptr;
     q4_batch::Qwen4BatchKvMode                  batch_graph_kv_mode_           = q4_batch::QWEN4_KV_K8V8;
+    int32_t                                     batch_graph_gdn_s_fp16_        = 0;
     // Track D3b A2: Batched Cold-KV DeepSelect-v2 (`c>1`, lazy init, 0 B extra hot VRAM!)
     enum class ColdHotLruOwner : uint8_t { None = 0, Solo = 1, Batch = 2 };
     ColdHotLruOwner                             cold_hot_lru_owner_            = ColdHotLruOwner::None;
@@ -21563,6 +21568,7 @@ public:
         batch_graph_max_slots_    = 0;
         batch_graph_bt_stride_    = 0;
         batch_graph_slab_ptrs_    = nullptr;
+        batch_graph_gdn_s_fp16_   = 0;
         batch_graph_cold_kv_ptr_  = nullptr;
     }
 
@@ -22505,6 +22511,7 @@ public:
                     : 0;
                 const bool use_batch_gdn_v2 = (!is_decode)
                                            && (!spec_read_only)
+                                           && (slab.gdn_s_fp16 == 0)
                                            && (n_seqs == 1)
                                            && (single_seq_slot_ptr != nullptr)
                                            && !force_serial_gdn
@@ -23500,6 +23507,7 @@ public:
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
             batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
             batch_graph_kv_mode_      != kv_mode ||
+            batch_graph_gdn_s_fp16_   != slab.gdn_s_fp16 ||
             batch_graph_cold_kv_ptr_  != batch_cold_kv_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
@@ -23508,6 +23516,7 @@ public:
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
             batch_graph_kv_mode_      = kv_mode;
+            batch_graph_gdn_s_fp16_   = slab.gdn_s_fp16;
             batch_graph_cold_kv_ptr_  = batch_cold_kv_.get();
         }
         if (batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr) return;
@@ -23639,6 +23648,7 @@ public:
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
             batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
             batch_graph_kv_mode_      != kv_mode ||
+            batch_graph_gdn_s_fp16_   != slab.gdn_s_fp16 ||
             batch_graph_cold_kv_ptr_  != batch_cold_kv_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
@@ -23647,6 +23657,7 @@ public:
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
             batch_graph_kv_mode_      = kv_mode;
+            batch_graph_gdn_s_fp16_   = slab.gdn_s_fp16;
             batch_graph_cold_kv_ptr_  = batch_cold_kv_.get();
         }
     }
@@ -24414,6 +24425,7 @@ public:
                                    && !optc_env_bool("OPTC_QWEN4_BATCH_NO_GRAPH", false)
                                    && optc_env_bool("OPTC_QWEN4_BATCH_SPEC_GRAPH", true)
                                    && (batch_graph_slab_ptrs_ == slab.d_slot_ptrs)
+                                   && (batch_graph_gdn_s_fp16_ == slab.gdn_s_fp16)
                                    && (batch_graph_kv_pool_base_ == kv_desc.pool_base)
                                    && (batch_graph_block_tables_ == kv_desc.d_block_tables)
                                    && (batch_graph_max_slots_ == kv_desc.max_slots)
@@ -24485,8 +24497,28 @@ public:
         int32_t committed_pos
     ) {
         wait_pending_commit_on(st_main);
+        // Wave D1b Lever Q-D1: When batch slots use FP16 GDN S (`solo_slot0_alias == nullptr`),
+        // convert solo FP32 `gdn_S_all` -> Slot[0] FP16 `slab.gdn_S` and copy `gdn_conv` + `ple_conv`!
+        if (slab.gdn_s_fp16 != 0) {
+            const int n_gdn = static_cast<int>(gdn_S.size());
+            const size_t gdn_conv_elems = (n_gdn > 0)
+                ? (static_cast<size_t>(2 * rt.shape.gdn_k_heads + rt.shape.gdn_v_heads) *
+                   static_cast<size_t>(rt.shape.gdn_head_dim) * 3ULL)
+                : 0ULL;
+            const size_t ple_conv_elems = (ple.enabled && dPleConvState != nullptr)
+                ? (static_cast<size_t>(4 * rt.shape.hidden_size) * 12ULL)
+                : 0ULL;
+            q4_batch::launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+                gdn_S_all, gdn_conv_all, ple.enabled ? dPleConvState : nullptr,
+                slab, /*slot_id=*/0, n_gdn, rt.shape.gdn_v_heads,
+                gdn_conv_elems, ple_conv_elems, st_main);
+        }
+
         const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
-        if (committed_pos <= 0 || n_qsa <= 0) return;
+        if (committed_pos <= 0 || n_qsa <= 0) {
+            if (slab.gdn_s_fp16 != 0) OPTC_CK(cudaStreamSynchronize(st_main));
+            return;
+        }
 
         if (static_cast<size_t>(n_qsa) > d_solo_qsa_layer_srcs_cap_) {
             if (d_solo_qsa_layer_srcs_ != nullptr) {

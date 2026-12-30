@@ -74,6 +74,7 @@ struct Qwen4BatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;       // 30 on 35B, 3 on mini_m8
     int32_t      n_qsa_layers          = 0;       // 10 on 35B, 1 on mini_m8
     int32_t      max_slots             = kQwen4BatchMaxSlots;
+    int32_t      gdn_s_fp16            = 0;       // Wave D1b Q-D1: 1 => FP16 (__half2) GDN S storage (30 MiB/slot, FP32 in-reg)
 };
 
 // Device-resident per-step metadata uploaded once per batch step (fixed address for bucketed CUDA Graphs).
@@ -275,6 +276,21 @@ void launch_qwen4_batch_gdn_spec_commit(
     const int32_t*                 d_seq_n_commit,       // [n_seqs]
     int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv,
     cudaStream_t stream = nullptr);
+
+// 6c. Wave D1b Lever Q-D1: Solo FP32 recurrent state -> Slot[0] FP16 batch slab migration
+//     Converts solo `gdn_S_all` FP32 -> clamped FP16 in `slab.gdn_s_fp16_ptr(slot_id, gi)` AND copies
+//     `gdn_conv_all` + `ple_conv` into `slab` so `supports_solo_promotion` stays ON with 0 TTFT stall!
+void launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+    const float*                   solo_gdn_S_all,
+    const __nv_bfloat16*           solo_gdn_conv_all,
+    const __nv_bfloat16*           solo_ple_conv,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            slot_id,
+    int                            n_gdn_layers,
+    int                            Hv,
+    size_t                         gdn_conv_layer_elems,
+    size_t                         ple_conv_elems,
+    cudaStream_t                   stream = nullptr);
 
 // ============================================================================
 // Group C — Batched QSA Paged KV Scatter, Indexer & Attention (Kernels 7..12)

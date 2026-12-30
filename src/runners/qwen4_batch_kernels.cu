@@ -87,6 +87,7 @@ static_assert(offsetof(Qwen4BatchStateSlabDesc, idx_k_raw_layer_bytes) == offset
 static_assert(offsetof(Qwen4BatchStateSlabDesc, n_gdn_layers)          == offsetof(kb::Qwen4BatchStateSlabDesc, n_gdn_layers));
 static_assert(offsetof(Qwen4BatchStateSlabDesc, n_qsa_layers)          == offsetof(kb::Qwen4BatchStateSlabDesc, n_qsa_layers));
 static_assert(offsetof(Qwen4BatchStateSlabDesc, max_slots)             == offsetof(kb::Qwen4BatchStateSlabDesc, max_slots));
+static_assert(offsetof(Qwen4BatchStateSlabDesc, gdn_s_fp16)            == offsetof(kb::Qwen4BatchStateSlabDesc, gdn_s_fp16));
 
 static_assert(std::is_standard_layout_v<Qwen4BatchSampleParamsDevice>);
 static_assert(std::is_standard_layout_v<kb::Qwen4BatchSampleParamsDevice>);
@@ -177,6 +178,7 @@ inline kb::Qwen4BatchStateSlabDesc to_kb(const Qwen4BatchStateSlabDesc& s) noexc
     out.n_gdn_layers          = s.n_gdn_layers;
     out.n_qsa_layers          = s.n_qsa_layers;
     out.max_slots             = s.max_slots;
+    out.gdn_s_fp16            = s.gdn_s_fp16;
     return out;
 }
 
@@ -366,6 +368,23 @@ void launch_qwen4_batch_gdn_spec_commit(
     kb::launch_qwen4_batch_gdn_spec_commit(
         to_kb(slab), spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
         d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv, stream);
+}
+
+void launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+    const float*                   solo_gdn_S_all,
+    const __nv_bfloat16*           solo_gdn_conv_all,
+    const __nv_bfloat16*           solo_ple_conv,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            slot_id,
+    int                            n_gdn_layers,
+    int                            Hv,
+    size_t                         gdn_conv_layer_elems,
+    size_t                         ple_conv_elems,
+    cudaStream_t                   stream
+) {
+    kb::launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+        solo_gdn_S_all, solo_gdn_conv_all, solo_ple_conv, to_kb(slab),
+        slot_id, n_gdn_layers, Hv, gdn_conv_layer_elems, ple_conv_elems, stream);
 }
 
 // ============================================================================

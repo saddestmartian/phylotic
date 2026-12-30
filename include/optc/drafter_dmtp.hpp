@@ -8736,8 +8736,9 @@ void dmtp_batch_ctx_kv_write_kernel(
     if (r >= n_rows) return;
 
     const int32_t slot = __ldg(kv_slot + r);
-    if (slot < 0 || slot >= slab.max_slots) return;
+    if (slot < 0 || slot >= slab.max_slots || slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[slot] == nullptr) return;
     const int32_t pos  = __ldg(abs_pos + r);
+    if (pos < 0) return;
     const int32_t ring = pos % slab.rcap_dmtp;
 
     const __nv_bfloat16* row = kv_raw + static_cast<size_t>(r) * (2 * kDmtpKvDim);
@@ -8783,8 +8784,9 @@ void dmtp_batch_mtp_kv_scatter_kernel(
     if (r >= n_rows) return;
 
     const int32_t slot = __ldg(kv_slot + r);
-    if (slot < 0 || slot >= slab.max_slots) return;
+    if (slot < 0 || slot >= slab.max_slots || slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[slot] == nullptr) return;
     const int32_t pos  = __ldg(abs_pos + r);
+    if (pos < 0) return;
     const int32_t ring = pos % slab.rcap_mtp;
     const int C_q  = Hq * D;
     const int C_kv = Hkv * D;
@@ -8858,11 +8860,11 @@ void dmtp_batch_mtp_attn_kernel(
     if (hq >= Hq || seq >= n_seqs) return;
 
     const int32_t slot = __ldg(seq_kv_slot + seq);
-    if (slot < 0 || slot >= slab.max_slots) return;
+    if (slot < 0 || slot >= slab.max_slots || slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[slot] == nullptr) return;
 
     const int32_t pos      = __ldg(seq_mtp_pos + seq);
     const int32_t pos_base = __ldg(seq_pos_base + seq);
-    const int32_t lo       = max(pos_base, pos - slab.w_mtp + 1);
+    const int32_t lo       = max(0, max(pos_base, pos - slab.w_mtp + 1));
     const int32_t kvh      = hq / (Hq / Hkv);
     const int32_t C_kv     = Hkv * D;
     const int32_t d0       = lane * 8;
@@ -9248,7 +9250,7 @@ void dmtp_batch_attn_split_kernel(
     const int frontier = __ldg(seq_frontier + seq);
     const int pos_base = __ldg(seq_pos_base + seq);
 
-    const int32_t my_lo   = max(pos_base, frontier + s_loc - slab.w_dmtp);
+    const int32_t my_lo   = max(0, max(pos_base, frontier + s_loc - slab.w_dmtp));
     const int32_t ctx_cnt = max(0, frontier - my_lo);
     const int32_t total_k = ctx_cnt + B_seq;
 
@@ -9259,7 +9261,8 @@ void dmtp_batch_attn_split_kernel(
     float* out = split_ws +
         ((static_cast<int64_t>(j) * kDmtpQHeads + kvh * kGroupHeads + h) * splits + split) * kDmtpSplitStride;
 
-    if (k_begin >= k_end || kv_slot < 0 || kv_slot >= slab.max_slots) {
+    if (k_begin >= k_end || kv_slot < 0 || kv_slot >= slab.max_slots ||
+        slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[kv_slot] == nullptr) {
         if (lane == 0) {
             out[kDmtpHeadDim]     = dmtp_neg_inf();
             out[kDmtpHeadDim + 1] = 0.0f;

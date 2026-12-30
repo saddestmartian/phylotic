@@ -461,7 +461,7 @@ static void test_adaptive_policy_and_env() {
         }
     }
 
-    // OPTC_BATCH_SPEC_MAX_SLOTS clamped to [2..8]
+    // OPTC_BATCH_SPEC_MAX_SLOTS clamped to [2..32]; effective max slots also bounded by caps.batch_spec_max_slots
     {
         ScopedEnv ms1("OPTC_BATCH_SPEC_MAX_SLOTS", "1");
         CHECK(optc_batch_spec_max_slots(8) == 2);
@@ -476,9 +476,18 @@ static void test_adaptive_policy_and_env() {
     }
     {
         ScopedEnv ms20("OPTC_BATCH_SPEC_MAX_SLOTS", "20");
-        CHECK(optc_batch_spec_max_slots(8) == 8);
+        CHECK(optc_batch_spec_max_slots(8) == 20);
+        CHECK(optc_batch_spec_effective_max_slots(caps) == 8);
         CHECK(compute_adaptive_batch_spec_k(caps, 8, 0) == 3);
         CHECK(compute_adaptive_batch_spec_k(caps, 9, 0) == 0);
+    }
+    {
+        ScopedEnv ms64("OPTC_BATCH_SPEC_MAX_SLOTS", "64");
+        CHECK(optc_batch_spec_max_slots(8) == 32);
+        BatchCapabilities wide_caps = caps;
+        wide_caps.batch_spec_max_slots = 32;
+        CHECK(optc_batch_spec_effective_max_slots(wide_caps) == 32);
+        CHECK(optc_batch_spec_effective_max_slots(caps) == 8);
     }
 
     // OPTC_BATCH_SPEC_K_LOW clamped so 4*(K+1) <= 32 (K <= 7), K_HIGH clamped so 8*(K+1) <= 32 (K <= 3)

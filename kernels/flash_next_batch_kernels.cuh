@@ -97,10 +97,17 @@ struct FlashNextBatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;
     int32_t      n_qsa_layers          = 0;
     int32_t      max_slots             = kFnBatchMaxSlots;
+    int32_t      s_fp16                = 0;
 
     __device__ __forceinline__ float* gdn_s_ptr(int32_t slot_id, int32_t gdn_layer_idx) const noexcept {
         uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot_id]);
         return reinterpret_cast<float*>(
+            base + off_gdn_S + static_cast<size_t>(gdn_layer_idx) * gdn_s_layer_bytes);
+    }
+
+    __device__ __forceinline__ __half* gdn_s_ptr_f16(int32_t slot_id, int32_t gdn_layer_idx) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot_id]);
+        return reinterpret_cast<__half*>(
             base + off_gdn_S + static_cast<size_t>(gdn_layer_idx) * gdn_s_layer_bytes);
     }
 
@@ -1318,7 +1325,83 @@ inline void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
         n_seqs, Hk, Hv, q_scale, eps, spec_read_only ? 1 : 0, d_gdn_raw_spec_layer);
 }
 
+__device__ __forceinline__ void fn_gdn_load_s64_f16(const __half* p, float s_reg[64]) {
+    const uint4* p4 = reinterpret_cast<const uint4*>(p);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint4 raw = p4[i];
+        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            s_reg[i * 8 + j * 2 + 0] = f.x;
+            s_reg[i * 8 + j * 2 + 1] = f.y;
+        }
+    }
+}
+
+__device__ __forceinline__ void fn_gdn_store_s64_f16(__half* p, const float s_reg[64]) {
+    auto clamp_f16 = [](float x) -> float { return isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    uint4* p4 = reinterpret_cast<uint4*>(p);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint4 out;
+        auto* h2 = reinterpret_cast<__half2*>(&out);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h2[j] = __floats2half2_rn(
+                clamp_f16(s_reg[i * 8 + j * 2 + 0]),
+                clamp_f16(s_reg[i * 8 + j * 2 + 1]));
+        }
+        p4[i] = out;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void fn_batch_convert_solo_gdn_s_to_fp16_kernel(
+    const uint8_t* __restrict__ solo_base,
+    size_t                      solo_s_layer_bytes,
+    uint8_t*       __restrict__ dst_base,
+    size_t                      dst_s_layer_bytes,
+    size_t                      n_vec8_per_layer,
+    int                         n_gdn_layers
+) {
+    const int g = static_cast<int>(blockIdx.y);
+    if (g >= n_gdn_layers) return;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256ULL + static_cast<size_t>(threadIdx.x);
+    if (idx >= n_vec8_per_layer) return;
+    const float* src = reinterpret_cast<const float*>(solo_base + static_cast<size_t>(g) * solo_s_layer_bytes);
+    __half*      dst = reinterpret_cast<__half*>(dst_base + static_cast<size_t>(g) * dst_s_layer_bytes);
+    const float4 v0 = *reinterpret_cast<const float4*>(src + idx * 8ULL + 0ULL);
+    const float4 v1 = *reinterpret_cast<const float4*>(src + idx * 8ULL + 4ULL);
+    auto clamp_f16 = [](float x) -> float { return isnan(x) ? x : fminf(fmaxf(x, -65504.0f), 65504.0f); };
+    uint4 out;
+    auto* h2 = reinterpret_cast<__half2*>(&out);
+    h2[0] = __floats2half2_rn(clamp_f16(v0.x), clamp_f16(v0.y));
+    h2[1] = __floats2half2_rn(clamp_f16(v0.z), clamp_f16(v0.w));
+    h2[2] = __floats2half2_rn(clamp_f16(v1.x), clamp_f16(v1.y));
+    h2[3] = __floats2half2_rn(clamp_f16(v1.z), clamp_f16(v1.w));
+    *reinterpret_cast<uint4*>(dst + idx * 8ULL) = out;
+}
+
+inline void launch_fn_batch_convert_solo_gdn_s_to_fp16(
+    const uint8_t* solo_base,
+    size_t         solo_s_layer_bytes,
+    uint8_t*       dst_base,
+    size_t         dst_s_layer_bytes,
+    int            Hv,
+    int            n_gdn_layers,
+    cudaStream_t   stream = nullptr
+) {
+    if (solo_base == nullptr || dst_base == nullptr || Hv <= 0 || n_gdn_layers <= 0) return;
+    const size_t n_vec8 = (static_cast<size_t>(Hv) * 128ULL * 128ULL) / 8ULL;
+    const unsigned blocks = static_cast<unsigned>((n_vec8 + 255ULL) / 256ULL);
+    fn_batch_convert_solo_gdn_s_to_fp16_kernel<<<dim3(blocks, static_cast<unsigned>(n_gdn_layers)), 256, 0, stream>>>(
+        solo_base, solo_s_layer_bytes, dst_base, dst_s_layer_bytes, n_vec8, n_gdn_layers);
+}
+
 // Kernel 5: Batched GDN Delta-Rule Decode Step + Plain-Weight RMSNorm + Sigmoid Gate (FP16 Z/Y, NO WHT-64, 0 B spills)
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 1)
 void fn_batch_gdn_decode_step_kernel(
     FlashNextBatchStateSlabDesc              slab,
@@ -1362,16 +1445,20 @@ void fn_batch_gdn_decode_step_kernel(
         sh_k[tid] = __bfloat162float(__ldg(K + (static_cast<size_t>(b) * Hk + hk) * D + tid));
     }
 
-    float*  S_base = slab.gdn_s_ptr(slot, gdn_layer_idx);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
-    float   s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
+    const size_t s_elem_off = (static_cast<size_t>(hv) * D + r) * D + c0;
+    float s_reg[D / 2];
+    if constexpr (S_FP16) {
+        fn_gdn_load_s64_f16(slab.gdn_s_ptr_f16(slot, gdn_layer_idx) + s_elem_off, s_reg);
+    } else {
+        const float4* s_ptr4 = reinterpret_cast<const float4*>(slab.gdn_s_ptr(slot, gdn_layer_idx) + s_elem_off);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            const float4 v4 = s_ptr4[i];
+            s_reg[i * 4 + 0] = v4.x;
+            s_reg[i * 4 + 1] = v4.y;
+            s_reg[i * 4 + 2] = v4.z;
+            s_reg[i * 4 + 3] = v4.w;
+        }
     }
     __syncthreads();
 
@@ -1398,9 +1485,14 @@ void fn_batch_gdn_decode_step_kernel(
     }
     const float y_r = y_part + __shfl_xor_sync(0xffffffffu, y_part, 1);
 
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    if constexpr (S_FP16) {
+        fn_gdn_store_s64_f16(slab.gdn_s_ptr_f16(slot, gdn_layer_idx) + s_elem_off, s_reg);
+    } else {
+        float4* s_ptr4 = reinterpret_cast<float4*>(slab.gdn_s_ptr(slot, gdn_layer_idx) + s_elem_off);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        }
     }
 
     float ss = (hlf == 0) ? (y_r * y_r) : 0.0f;
@@ -1443,11 +1535,17 @@ inline void launch_fn_batch_gdn_decode_step(
 ) {
     if (B <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(B));
-    fn_batch_gdn_decode_step_kernel<<<grid, 256, 0, stream>>>(
-        slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out, d_row_to_slot, B, Hk, Hv, eps);
+    if (slab.s_fp16 != 0) {
+        fn_batch_gdn_decode_step_kernel<true><<<grid, 256, 0, stream>>>(
+            slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out, d_row_to_slot, B, Hk, Hv, eps);
+    } else {
+        fn_batch_gdn_decode_step_kernel<false><<<grid, 256, 0, stream>>>(
+            slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out, d_row_to_slot, B, Hk, Hv, eps);
+    }
 }
 
 // Kernel 6: Batched GDN Varlen Prefill / Read-Only Verify Recurrence + Plain-Weight RMSNorm + Sigmoid Gate (0 B spills)
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 1)
 void fn_batch_gdn_varlen_prefill_kernel(
     FlashNextBatchStateSlabDesc              slab,
@@ -1494,16 +1592,20 @@ void fn_batch_gdn_varlen_prefill_kernel(
     __shared__ float sh_k[D];
     __shared__ float sh_norm[8];
 
-    float*  S_base = slab.gdn_s_ptr(slot, gdn_layer_idx);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
-    float   s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
+    const size_t s_elem_off = (static_cast<size_t>(hv) * D + r) * D + c0;
+    float s_reg[D / 2];
+    if constexpr (S_FP16) {
+        fn_gdn_load_s64_f16(slab.gdn_s_ptr_f16(slot, gdn_layer_idx) + s_elem_off, s_reg);
+    } else {
+        const float4* s_ptr4 = reinterpret_cast<const float4*>(slab.gdn_s_ptr(slot, gdn_layer_idx) + s_elem_off);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            const float4 v4 = s_ptr4[i];
+            s_reg[i * 4 + 0] = v4.x;
+            s_reg[i * 4 + 1] = v4.y;
+            s_reg[i * 4 + 2] = v4.z;
+            s_reg[i * 4 + 3] = v4.w;
+        }
     }
 
     const float g_w = __ldg(norm_w + r);
@@ -1557,13 +1659,28 @@ void fn_batch_gdn_varlen_prefill_kernel(
             const float out_r = (y_r * sh_norm[0] * g_w) * sig_z;
             Y_out[(static_cast<size_t>(t) * Hv + hv) * D + r] = __float2half_rn(out_r);
         }
+        if constexpr (S_FP16) {
+            if (spec_read_only != 0 && t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < 64; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
+            }
+        }
         __syncthreads();
     }
 
     if (spec_read_only == 0) {
-        #pragma unroll
-        for (int i = 0; i < D / 8; ++i) {
-            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        if constexpr (S_FP16) {
+            fn_gdn_store_s64_f16(slab.gdn_s_ptr_f16(slot, gdn_layer_idx) + s_elem_off, s_reg);
+        } else {
+            float4* s_ptr4 = reinterpret_cast<float4*>(slab.gdn_s_ptr(slot, gdn_layer_idx) + s_elem_off);
+            #pragma unroll
+            for (int i = 0; i < D / 8; ++i) {
+                s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+            }
         }
     }
 }
@@ -1588,12 +1705,19 @@ inline void launch_fn_batch_gdn_varlen_prefill(
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs));
-    fn_batch_gdn_varlen_prefill_kernel<<<grid, 256, 0, stream>>>(
-        slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, spec_read_only ? 1 : 0);
+    if (slab.s_fp16 != 0) {
+        fn_batch_gdn_varlen_prefill_kernel<true><<<grid, 256, 0, stream>>>(
+            slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out,
+            d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, spec_read_only ? 1 : 0);
+    } else {
+        fn_batch_gdn_varlen_prefill_kernel<false><<<grid, 256, 0, stream>>>(
+            slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out,
+            d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, spec_read_only ? 1 : 0);
+    }
 }
 
 // Kernel 6b: Batched GDN State `S` Post-Verify Selective Commit (0 B SMEM, 0 B spills, 0 B checkpoint slab!)
+template <bool S_FP16 = false>
 static __global__ __launch_bounds__(256, 1)
 void fn_batch_gdn_spec_commit_kernel(
     FlashNextBatchStateSlabDesc              slab,
@@ -1628,16 +1752,20 @@ void fn_batch_gdn_spec_commit_kernel(
     const int hlf = tid & 1;  // 0 or 1
     const int c0  = hlf * (D / 2);
 
-    float*  S_base = slab.gdn_s_ptr(slot, g);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
-    float   s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
+    const size_t s_elem_off = (static_cast<size_t>(hv) * D + r) * D + c0;
+    float s_reg[D / 2];
+    if constexpr (S_FP16) {
+        fn_gdn_load_s64_f16(slab.gdn_s_ptr_f16(slot, g) + s_elem_off, s_reg);
+    } else {
+        const float4* s_ptr4 = reinterpret_cast<const float4*>(slab.gdn_s_ptr(slot, g) + s_elem_off);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            const float4 v4 = s_ptr4[i];
+            s_reg[i * 4 + 0] = v4.x;
+            s_reg[i * 4 + 1] = v4.y;
+            s_reg[i * 4 + 2] = v4.z;
+            s_reg[i * 4 + 3] = v4.w;
+        }
     }
 
     const __nv_bfloat16* K_layer    = d_gdn_K_spec    + static_cast<size_t>(g) * spec_cap * Hk * D;
@@ -1683,11 +1811,26 @@ void fn_batch_gdn_spec_commit_kernel(
                 s_reg[ci + 1] = fmaf(delta_r, kf.y, s_reg[ci + 1]);
             }
         }
+        if constexpr (S_FP16) {
+            if (t + 1 < t_end) {
+                #pragma unroll
+                for (int c = 0; c < 64; ++c) {
+                    const float raw = s_reg[c];
+                    const float cl  = isnan(raw) ? raw : fminf(fmaxf(raw, -65504.0f), 65504.0f);
+                    s_reg[c] = __half2float(__float2half_rn(cl));
+                }
+            }
+        }
     }
 
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    if constexpr (S_FP16) {
+        fn_gdn_store_s64_f16(slab.gdn_s_ptr_f16(slot, g) + s_elem_off, s_reg);
+    } else {
+        float4* s_ptr4 = reinterpret_cast<float4*>(slab.gdn_s_ptr(slot, g) + s_elem_off);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        }
     }
 }
 
@@ -1752,9 +1895,15 @@ inline void launch_fn_batch_gdn_spec_commit(
 ) {
     if (n_seqs <= 0 || n_gdn_layers <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid_s(static_cast<unsigned>(Hv), static_cast<unsigned>(n_gdn_layers), static_cast<unsigned>(n_seqs));
-    fn_batch_gdn_spec_commit_kernel<<<grid_s, 256, 0, stream>>>(
-        slab, d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec,
-        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv);
+    if (slab.s_fp16 != 0) {
+        fn_batch_gdn_spec_commit_kernel<true><<<grid_s, 256, 0, stream>>>(
+            slab, d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec,
+            d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv);
+    } else {
+        fn_batch_gdn_spec_commit_kernel<false><<<grid_s, 256, 0, stream>>>(
+            slab, d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec,
+            d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv);
+    }
     const int C_qkv = (2 * Hk + Hv) * 128;
     const dim3 grid_c(static_cast<unsigned>((C_qkv + 255) / 256), static_cast<unsigned>(n_gdn_layers), static_cast<unsigned>(n_seqs));
     fn_batch_gdn_conv_spec_commit_kernel<<<grid_c, 256, 0, stream>>>(

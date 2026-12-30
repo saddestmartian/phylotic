@@ -103,6 +103,7 @@ static_assert(offsetof(NemoBatchStateSlabDesc, off_gdp_conv)   == offsetof(kb::N
 static_assert(offsetof(NemoBatchStateSlabDesc, gdp_conv_bytes) == offsetof(kb::NemoBatchStateSlabDesc, gdp_conv_bytes));
 static_assert(offsetof(NemoBatchStateSlabDesc, n_gdp_layers)   == offsetof(kb::NemoBatchStateSlabDesc, n_gdp_layers));
 static_assert(offsetof(NemoBatchStateSlabDesc, max_slots)      == offsetof(kb::NemoBatchStateSlabDesc, max_slots));
+static_assert(offsetof(NemoBatchStateSlabDesc, s_fp16)         == offsetof(kb::NemoBatchStateSlabDesc, s_fp16));
 
 static_assert(std::is_standard_layout_v<NemoBatchSampleParamsDevice>);
 static_assert(std::is_standard_layout_v<kb::NemoBatchSampleParamsDevice>);
@@ -204,6 +205,7 @@ inline kb::NemoBatchStateSlabDesc to_kb(const NemoBatchStateSlabDesc& s) noexcep
     out.gdp_conv_bytes = s.gdp_conv_bytes;
     out.n_gdp_layers   = s.n_gdp_layers;
     out.max_slots      = s.max_slots;
+    out.s_fp16         = s.s_fp16;
     return out;
 }
 
@@ -332,11 +334,19 @@ void launch_nemo_batch_gdp_decode_fused(
 ) {
     if (B <= 0 || H <= 0) return;
     dim3 grid(H, B);
-    kb::nemo_batch_gdp_decode_fused_kernel<<<grid, 256, 0, stream>>>(
-        q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
-        A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
-        d_row_slot_ids, out, B, H, rms_norm_eps,
-        has_decay_lower_bound, decay_lower_bound);
+    if (slab.s_fp16 != 0) {
+        kb::nemo_batch_gdp_decode_fused_kernel<true><<<grid, 256, 0, stream>>>(
+            q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
+            A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
+            d_row_slot_ids, out, B, H, rms_norm_eps,
+            has_decay_lower_bound, decay_lower_bound);
+    } else {
+        kb::nemo_batch_gdp_decode_fused_kernel<false><<<grid, 256, 0, stream>>>(
+            q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
+            A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
+            d_row_slot_ids, out, B, H, rms_norm_eps,
+            has_decay_lower_bound, decay_lower_bound);
+    }
 }
 
 void launch_nemo_batch_gdp_varlen(
@@ -367,13 +377,23 @@ void launch_nemo_batch_gdp_varlen(
 ) {
     if (n_seqs <= 0 || H <= 0) return;
     dim3 grid(H, n_seqs);
-    kb::nemo_batch_gdp_varlen_kernel<<<grid, 256, 0, stream>>>(
-        q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
-        A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
-        d_seq_slot_ids, d_seq_row_offsets, d_seq_row_lens,
-        out, n_seqs, H, rms_norm_eps,
-        has_decay_lower_bound, decay_lower_bound,
-        spec_read_only ? 1 : 0, k_norm_cache, v_tilde_cache, beta_decay_cache);
+    if (slab.s_fp16 != 0) {
+        kb::nemo_batch_gdp_varlen_kernel<true><<<grid, 256, 0, stream>>>(
+            q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
+            A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
+            d_seq_slot_ids, d_seq_row_offsets, d_seq_row_lens,
+            out, n_seqs, H, rms_norm_eps,
+            has_decay_lower_bound, decay_lower_bound,
+            spec_read_only ? 1 : 0, k_norm_cache, v_tilde_cache, beta_decay_cache);
+    } else {
+        kb::nemo_batch_gdp_varlen_kernel<false><<<grid, 256, 0, stream>>>(
+            q_tilde, k_tilde, v_tilde, z_gate, b_raw, a_raw,
+            A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
+            d_seq_slot_ids, d_seq_row_offsets, d_seq_row_lens,
+            out, n_seqs, H, rms_norm_eps,
+            has_decay_lower_bound, decay_lower_bound,
+            spec_read_only ? 1 : 0, k_norm_cache, v_tilde_cache, beta_decay_cache);
+    }
 }
 
 // ============================================================================
@@ -799,8 +819,29 @@ void launch_nemo_batch_gdp_spec_commit(
 ) {
     if (n_seqs <= 0 || cache.n_layers <= 0 || cache.H <= 0 || cache.k_norm == nullptr) return;
     dim3 grid(cache.H, n_seqs, cache.n_layers);
-    kb::nemo_batch_gdp_spec_commit_kernel<<<grid, 256, 0, stream>>>(
-        to_kb(slab), to_kb(cache), d_seq_slot_ids, d_seq_row_offsets, d_seq_n_commit, n_seqs);
+    if (slab.s_fp16 != 0) {
+        kb::nemo_batch_gdp_spec_commit_kernel<true><<<grid, 256, 0, stream>>>(
+            to_kb(slab), to_kb(cache), d_seq_slot_ids, d_seq_row_offsets, d_seq_n_commit, n_seqs);
+    } else {
+        kb::nemo_batch_gdp_spec_commit_kernel<false><<<grid, 256, 0, stream>>>(
+            to_kb(slab), to_kb(cache), d_seq_slot_ids, d_seq_row_offsets, d_seq_n_commit, n_seqs);
+    }
+}
+
+void launch_nemo_batch_convert_solo_gdp_s_to_fp16(
+    const uint8_t* solo_base,
+    size_t         solo_s_stride_bytes,
+    uint8_t*       dst_base,
+    size_t         dst_s_stride_bytes,
+    int            H,
+    int            n_gdp_layers,
+    cudaStream_t   stream
+) {
+    if (solo_base == nullptr || dst_base == nullptr || H <= 0 || n_gdp_layers <= 0) return;
+    const size_t n_vec4 = (static_cast<size_t>(H) * kb::kNemoBatchGdpDv * kb::kNemoBatchGdpDk) / 4ULL;
+    const unsigned blocks = static_cast<unsigned>((n_vec4 + 255ULL) / 256ULL);
+    kb::nemo_batch_convert_solo_gdp_s_to_fp16_kernel<<<dim3(blocks, static_cast<unsigned>(n_gdp_layers)), 256, 0, stream>>>(
+        solo_base, solo_s_stride_bytes, dst_base, dst_s_stride_bytes, n_vec4, n_gdp_layers);
 }
 
 void launch_nemo_batch_spec_scatter_verify_toks(

@@ -11055,12 +11055,12 @@ public:
 
             int32_t max_gdp_supported_blocks = 0;
             std::vector<BatchCowGdpEntry*> gdp_entries(static_cast<size_t>(max_cow_blocks), nullptr);
-            if (n_gdp_layers_ > 0 && solo_gdp_slab_bytes_ > 0ULL) {
+            if (n_gdp_layers_ > 0 && batch_slot_slab_bytes_ > 0ULL) {
                 for (int32_t b = 1; b <= max_cow_blocks; ++b) {
                     BatchCowGdpEntry* ent = lookup_cow_gdp_entry_locked(
                         block_hashes[static_cast<size_t>(b - 1)], b * kKvPageTokens);
                     if (ent != nullptr && ent->slab.buf.ptr != nullptr &&
-                        ent->slab.buf.bytes == solo_gdp_slab_bytes_) {
+                        ent->slab.buf.bytes == batch_slot_slab_bytes_) {
                         gdp_entries[static_cast<size_t>(b - 1)] = ent;
                         max_gdp_supported_blocks = b;
                     }
@@ -11084,7 +11084,7 @@ public:
                 if (acquired_blocks > 0) {
                     int32_t best_b = 0;
                     BatchCowGdpEntry* best_ent = nullptr;
-                    if (n_gdp_layers_ > 0 && solo_gdp_slab_bytes_ > 0ULL) {
+                    if (n_gdp_layers_ > 0 && batch_slot_slab_bytes_ > 0ULL) {
                         for (int32_t b = acquired_blocks; b >= 1; --b) {
                             BatchCowGdpEntry* ent = gdp_entries[static_cast<size_t>(b - 1)];
                             if (ent != nullptr) {
@@ -11154,13 +11154,13 @@ public:
         }
 
         // Restore CoW GDP slab OR zero fresh slot slab cleanly on `st_main_`!
-        if (slot_ptr != nullptr && solo_gdp_slab_bytes_ > 0ULL) {
+        if (slot_ptr != nullptr && batch_slot_slab_bytes_ > 0ULL) {
             if (cow_blocks_hit > 0 && matched_gdp_ent != nullptr) {
                 if (matched_gdp_ent->slab.ev != nullptr) {
                     OPTC_CK(cudaStreamWaitEvent(st_main_, matched_gdp_ent->slab.ev, 0));
                 }
                 const cudaError_t ce = cudaMemcpyAsync(
-                    slot_ptr, matched_gdp_ent->slab.buf.ptr, solo_gdp_slab_bytes_,
+                    slot_ptr, matched_gdp_ent->slab.buf.ptr, batch_slot_slab_bytes_,
                     cudaMemcpyHostToDevice, st_main_);
                 if (ce != cudaSuccess) {
                     if (st_main_) (void)cudaStreamSynchronize(st_main_);
@@ -11178,7 +11178,7 @@ public:
                 }
                 note_cow_gdp_hit_locked(last_hit_hash);
             } else {
-                const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, solo_gdp_slab_bytes_, st_main_);
+                const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, batch_slot_slab_bytes_, st_main_);
                 if (ce != cudaSuccess) {
                     if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
                         qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
@@ -12048,9 +12048,9 @@ public:
 
         init_batch_scratch_locked();
 
-        // Acquire Slot[0] in `state_slab_` (zero-copy aliased to `solo_gdp_slab_base_` -> 0 B copied!).
+        // Acquire Slot[0] in `state_slab_` (zero-copy aliased in FP32 mode; converted Solo FP32 -> Slot[0] FP16 in FP16 mode!).
+        void* slot0_ptr = nullptr;
         if (state_slab_.is_valid()) {
-            void* slot0_ptr = nullptr;
             if (!state_slab_.acquire_slot(0, slot0_ptr, /*zero_on_acquire=*/false)) {
                 solo_promoted_pending_ = false;
                 return false;
@@ -12091,6 +12091,24 @@ public:
         if (state_slab_ptrs_dirty_ && state_slab_.is_valid()) {
             OPTC_CK(state_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
             state_slab_ptrs_dirty_ = false;
+        }
+
+        // Under OPTC_NEMO_BATCH_STATE_FP16=1, Slot[0] is non-aliased FP16 S: convert solo FP32 S -> Slot[0] FP16 S
+        // and copy conv_live tail onto Slot[0] cleanly on st_main_!
+        if (batch_state_fp16_ && state_slab_.is_valid() && slot0_ptr != nullptr &&
+            n_gdp_layers_ > 0 && solo_gdp_slab_base_ != nullptr) {
+            auto* dst_u8 = static_cast<uint8_t*>(slot0_ptr);
+            nemo_batch::launch_nemo_batch_convert_solo_gdp_s_to_fp16(
+                solo_gdp_slab_base_, solo_gdp_s_stride_bytes_,
+                dst_u8, batch_gdp_s_stride_bytes_,
+                gdp_h_, n_gdp_layers_, st_main_);
+            const size_t conv_total_b = static_cast<size_t>(n_gdp_layers_) * solo_gdp_conv_stride_bytes_;
+            if (conv_total_b > 0ULL) {
+                OPTC_CK(cudaMemcpyAsync(
+                    dst_u8 + batch_gdp_off_conv_bytes_,
+                    solo_gdp_slab_base_ + solo_gdp_off_conv_bytes_,
+                    conv_total_b, cudaMemcpyDeviceToDevice, st_main_));
+            }
         }
 
         // Bit-lossless Solo -> Paged QSA KV + DSA migration -> Slot[0], then trim solo VMM KV to 0 B!
@@ -12485,7 +12503,20 @@ private:
     bool can_solo_promote_fit_locked(int32_t committed_pos) const noexcept {
         if (!batch_ready_ || batch_max_slots_configured_ < 2) return false;
         if (batch_slots_[0].active) return false;
-        if (n_qsa_layers_ <= 0) return true;
+        size_t est_extra_tot = 0ULL;
+        if (state_slab_.is_valid()) {
+            const auto st_s = state_slab_.stats();
+            if (!st_s.slot0_aliased) {
+                if (st_s.active_slots >= st_s.max_slots) return false;
+                if (st_s.active_slots >= st_s.committed_slabs && st_s.slot_stride_bytes > 0ULL) {
+                    est_extra_tot += paged_kv_align_up_any(
+                        st_s.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                }
+            }
+        }
+        if (n_qsa_layers_ <= 0) {
+            return (est_extra_tot == 0ULL) || check_unified_vram_headroom_locked(est_extra_tot);
+        }
         if (!qsa_kv_pool_.is_valid()) return false;
         const int32_t n_pages = (committed_pos > 0) ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens) : 0;
         const auto st_p       = qsa_kv_pool_.stats();
@@ -12494,11 +12525,11 @@ private:
         if (n_pages > avail_phys || n_pages > avail_lease) return false;
         const int new_commit_pages = std::max(0, (st_p.active_pages + n_pages) - st_p.committed_pages);
         if (st_p.using_vmm && new_commit_pages > 0) {
-            const size_t est_extra = paged_kv_align_up_any(
+            est_extra_tot += paged_kv_align_up_any(
                 static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
                 VmmLazyKvArena::kDefaultChunkBytes);
-            if (!check_unified_vram_headroom_locked(est_extra)) return false;
         }
+        if (est_extra_tot > 0ULL && !check_unified_vram_headroom_locked(est_extra_tot)) return false;
         return true;
     }
 
@@ -12521,7 +12552,7 @@ private:
         for (auto& kv : batch_cow_gdp_cache_) {
             kv.second.slab.sync_event();
             if (kv.second.slab.buf.ptr != nullptr &&
-                kv.second.slab.buf.bytes == solo_gdp_slab_bytes_) {
+                kv.second.slab.buf.bytes == batch_slot_slab_bytes_) {
                 batch_cow_pinned_pool_.push_back(std::move(kv.second.slab));
             }
         }
@@ -12542,22 +12573,22 @@ private:
     }
 
     bool capture_cow_gdp_entry_locked(int32_t slot_id, uint64_t block_hash, int32_t seq_len) {
-        if (n_gdp_layers_ <= 0 || solo_gdp_slab_bytes_ == 0ULL || max_cow_gdp_bytes_ == 0ULL) return false;
-        if (solo_gdp_slab_bytes_ > max_cow_gdp_bytes_) return false;
+        if (n_gdp_layers_ <= 0 || batch_slot_slab_bytes_ == 0ULL || max_cow_gdp_bytes_ == 0ULL) return false;
+        if (batch_slot_slab_bytes_ > max_cow_gdp_bytes_) return false;
         void* src_ptr = state_slab_.slot_ptr(slot_id);
         if (src_ptr == nullptr) return false;
 
         if (auto existing = batch_cow_gdp_cache_.find(block_hash); existing != batch_cow_gdp_cache_.end()) {
             if (existing->second.seq_len == seq_len &&
                 existing->second.slab.buf.ptr != nullptr &&
-                existing->second.slab.buf.bytes == solo_gdp_slab_bytes_) {
+                existing->second.slab.buf.bytes == batch_slot_slab_bytes_) {
                 existing->second.lru_tick = ++batch_cow_gdp_tick_;
                 return true;
             }
             existing->second.slab.sync_event();
             batch_cow_gdp_bytes_ -= std::min(batch_cow_gdp_bytes_, existing->second.slab.buf.bytes);
             if (existing->second.slab.buf.ptr != nullptr &&
-                existing->second.slab.buf.bytes == solo_gdp_slab_bytes_) {
+                existing->second.slab.buf.bytes == batch_slot_slab_bytes_) {
                 batch_cow_pinned_pool_.push_back(std::move(existing->second.slab));
             }
             batch_cow_gdp_cache_.erase(existing);
@@ -12565,7 +12596,7 @@ private:
 
         // Sync per-entry `cudaEvent_t` BEFORE recycling any evicted pinned host buffer (zero in-flight H2D/D2H UAF!).
         while (!batch_cow_gdp_cache_.empty() &&
-               (batch_cow_gdp_bytes_ + solo_gdp_slab_bytes_) > max_cow_gdp_bytes_) {
+               (batch_cow_gdp_bytes_ + batch_slot_slab_bytes_) > max_cow_gdp_bytes_) {
             auto lru_it = batch_cow_gdp_cache_.begin();
             for (auto it = batch_cow_gdp_cache_.begin(); it != batch_cow_gdp_cache_.end(); ++it) {
                 const bool it_unhit  = (it->second.hit_count == 0u);
@@ -12579,7 +12610,7 @@ private:
             lru_it->second.slab.sync_event();
             batch_cow_gdp_bytes_ -= std::min(batch_cow_gdp_bytes_, lru_it->second.slab.buf.bytes);
             if (lru_it->second.slab.buf.ptr != nullptr &&
-                lru_it->second.slab.buf.bytes == solo_gdp_slab_bytes_) {
+                lru_it->second.slab.buf.bytes == batch_slot_slab_bytes_) {
                 batch_cow_pinned_pool_.push_back(std::move(lru_it->second.slab));
             }
             batch_cow_gdp_cache_.erase(lru_it);
@@ -12592,20 +12623,20 @@ private:
         while (!batch_cow_pinned_pool_.empty()) {
             PinnedCowSlab cand = std::move(batch_cow_pinned_pool_.back());
             batch_cow_pinned_pool_.pop_back();
-            if (cand.buf.ptr != nullptr && cand.buf.bytes == solo_gdp_slab_bytes_ && cand.ev != nullptr) {
+            if (cand.buf.ptr != nullptr && cand.buf.bytes == batch_slot_slab_bytes_ && cand.ev != nullptr) {
                 cand.sync_event();
                 ent.slab = std::move(cand);
                 break;
             }
         }
         if (ent.slab.buf.ptr == nullptr) {
-            if (!ent.slab.init(solo_gdp_slab_bytes_)) {
+            if (!ent.slab.init(batch_slot_slab_bytes_)) {
                 return false;
             }
         }
 
         const cudaError_t ce = cudaMemcpyAsync(
-            ent.slab.buf.ptr, src_ptr, solo_gdp_slab_bytes_, cudaMemcpyDeviceToHost, st_main_);
+            ent.slab.buf.ptr, src_ptr, batch_slot_slab_bytes_, cudaMemcpyDeviceToHost, st_main_);
         if (ce != cudaSuccess) {
             batch_cow_pinned_pool_.push_back(std::move(ent.slab));
             (void)cudaGetLastError();
@@ -15459,12 +15490,25 @@ private:
             return;
         }
 
+        batch_state_fp16_ = optc_env_bool_flag("OPTC_NEMO_BATCH_STATE_FP16", true);
+        batch_gdp_s_stride_bytes_ = batch_state_fp16_
+            ? align256(static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(__half))
+            : solo_gdp_s_stride_bytes_;
+        batch_gdp_off_conv_bytes_ = batch_state_fp16_
+            ? (static_cast<size_t>(n_gdp_layers_) * batch_gdp_s_stride_bytes_)
+            : solo_gdp_off_conv_bytes_;
+        batch_slot_slab_bytes_ = batch_state_fp16_
+            ? align256(batch_gdp_off_conv_bytes_ + static_cast<size_t>(n_gdp_layers_) * solo_gdp_conv_stride_bytes_)
+            : solo_gdp_slab_bytes_;
+
         const size_t slab_stride = (n_gdp_layers_ > 0)
-            ? paged_kv_align_up(solo_gdp_slab_bytes_, kPagedKvAlignBytes)
+            ? paged_kv_align_up(batch_slot_slab_bytes_, kPagedKvAlignBytes)
             : 0ULL;
         auto compute_slab_budget = [&](int slots_n) noexcept -> size_t {
-            if (slots_n <= 1 || slab_stride == 0ULL) return 0ULL;
-            const size_t raw = static_cast<size_t>(slots_n - 1) * slab_stride;
+            if (slots_n <= 0 || slab_stride == 0ULL) return 0ULL;
+            const int vmm_slots = batch_state_fp16_ ? slots_n : std::max(0, slots_n - 1);
+            if (vmm_slots <= 0) return 0ULL;
+            const size_t raw = static_cast<size_t>(vmm_slots) * slab_stride;
             return force_malloc_fallback ? raw : std::max(chunk, paged_kv_align_up_any(raw, chunk));
         };
         auto compute_min_qsa_for_slots = [&](int slots_n, int pages_per_slot) noexcept -> size_t {
@@ -15506,12 +15550,12 @@ private:
         batch_max_slots_hw_         = max_slots_hw;
         batch_max_slots_configured_ = max_slots_cfg;
 
-        // 1. Initialize LazySlotStateSlab (Slot[0] zero-copy aliases `solo_gdp_slab_base_`!)
-        if (n_gdp_layers_ > 0 && solo_gdp_slab_bytes_ > 0ULL) {
+        // 1. Initialize LazySlotStateSlab (Slot[0] zero-copy aliases `solo_gdp_slab_base_` in FP32; uniform FP16 slab under OPTC_NEMO_BATCH_STATE_FP16=1!)
+        if (n_gdp_layers_ > 0 && batch_slot_slab_bytes_ > 0ULL) {
             SlotStateSlabConfig scfg{};
             scfg.max_slots                  = batch_max_slots_configured_;
-            scfg.slot_bytes                 = solo_gdp_slab_bytes_;
-            scfg.solo_slot0_alias           = static_cast<void*>(solo_gdp_slab_base_);
+            scfg.slot_bytes                 = batch_slot_slab_bytes_;
+            scfg.solo_slot0_alias           = batch_state_fp16_ ? nullptr : static_cast<void*>(solo_gdp_slab_base_);
             scfg.vram_budget_bytes          = (slab_budget > 0ULL) ? slab_budget : std::max(chunk, slab_stride);
             scfg.vmm_chunk_bytes            = chunk;
             scfg.device                     = 0;
@@ -15522,11 +15566,12 @@ private:
             }
             slab_desc_.d_slot_ptrs    = state_slab_.d_slot_ptrs();
             slab_desc_.off_gdp_S      = 0ULL;
-            slab_desc_.gdp_s_bytes    = solo_gdp_s_stride_bytes_;
-            slab_desc_.off_gdp_conv   = solo_gdp_off_conv_bytes_;
+            slab_desc_.gdp_s_bytes    = batch_gdp_s_stride_bytes_;
+            slab_desc_.off_gdp_conv   = batch_gdp_off_conv_bytes_;
             slab_desc_.gdp_conv_bytes = solo_gdp_conv_stride_bytes_;
             slab_desc_.n_gdp_layers   = n_gdp_layers_;
             slab_desc_.max_slots      = batch_max_slots_configured_;
+            slab_desc_.s_fp16         = batch_state_fp16_ ? 1 : 0;
             state_slab_ptrs_dirty_    = false;
         }
 
@@ -15656,10 +15701,11 @@ private:
         batch_ready_                               = true;
 
         printf("[OPTC-SERVER] NemoChonk Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "gdp_slab=%.2f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdp_cap=%zu MiB, 0 MiB idle)\n",
+               "gdp_slab=%.2f MiB/slot [gdp_S=%s], qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdp_cap=%zu MiB, 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
+               batch_state_fp16_ ? "fp16" : "fp32",
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                static_cast<int>(batch_kv_mode_), num_sub,
                batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
@@ -16031,6 +16077,10 @@ private:
     size_t   solo_gdp_s_stride_bytes_    = 0;
     size_t   solo_gdp_conv_stride_bytes_ = 0;
     size_t   solo_gdp_off_conv_bytes_    = 0;
+    bool     batch_state_fp16_           = false;
+    size_t   batch_slot_slab_bytes_      = 0;
+    size_t   batch_gdp_s_stride_bytes_   = 0;
+    size_t   batch_gdp_off_conv_bytes_   = 0;
 
     size_t                                                      total_vram_bytes_           = 0;
     size_t                                                      static_vram_base_bytes_     = 0;

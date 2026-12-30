@@ -9277,7 +9277,7 @@ public:
                 const auto* gdn_ent = lookup_cow_gdn_entry_locked(
                     block_hashes[static_cast<size_t>(b - 1)], b * kKvPageTokens);
                 if (gdn_ent != nullptr && gdn_ent->slab_buf.ptr != nullptr &&
-                    gdn_ent->slab_buf.bytes == solo_slab_info_.total_bytes) {
+                    gdn_ent->slab_buf.bytes == batch_slot_slab_bytes_) {
                     gdn_entries[static_cast<size_t>(b - 1)] = gdn_ent;
                     max_gdn_supported_blocks = b;
                 }
@@ -9364,10 +9364,10 @@ public:
 
         // Restore CoW GDN+PLE+idx_k_raw slab OR zero fresh slot slab cleanly on st_main_!
         const int32_t ple_eos = batch_ple_eos_id();
-        if (slot_ptr != nullptr && solo_slab_info_.total_bytes > 0ULL) {
+        if (slot_ptr != nullptr && batch_slot_slab_bytes_ > 0ULL) {
             if (cow_blocks_hit > 0 && matched_gdn_ent != nullptr) {
                 const cudaError_t ce = cudaMemcpyAsync(
-                    slot_ptr, matched_gdn_ent->slab_buf.ptr, solo_slab_info_.total_bytes,
+                    slot_ptr, matched_gdn_ent->slab_buf.ptr, batch_slot_slab_bytes_,
                     cudaMemcpyHostToDevice, st_main_);
                 if (ce != cudaSuccess) {
                     if (st_main_) (void)cudaStreamSynchronize(st_main_);
@@ -9393,7 +9393,7 @@ public:
                 slot_ple_histories_[static_cast<size_t>(sid)] = matched_gdn_ent->ple_history;
                 note_cow_gdn_hit_locked(last_hit_hash);
             } else {
-                const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, solo_slab_info_.total_bytes, st_main_);
+                const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, batch_slot_slab_bytes_, st_main_);
                 if (ce != cudaSuccess) {
                     if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
                         qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
@@ -10191,9 +10191,9 @@ public:
 
         init_batch_engine_scratch();
 
-        // Acquire Slot[0] in `state_slab_` (zero-copy aliased to `solo_recurrent_slab_base_` -> 0 B GDN/PLE copied!)
+        // Acquire Slot[0] in `state_slab_` (zero-copy aliased in FP32 mode; converted Solo FP32 -> Slot[0] FP16 in FP16 mode!)
+        void* slot0_ptr = nullptr;
         if (state_slab_.is_valid()) {
-            void* slot0_ptr = nullptr;
             if (!state_slab_.acquire_slot(0, slot0_ptr, /*zero_on_acquire=*/false)) {
                 solo_promoted_pending_ = false;
                 return false;
@@ -10234,6 +10234,28 @@ public:
         if (state_slab_ptrs_dirty_ && state_slab_.is_valid()) {
             OPTC_CK(state_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
             state_slab_ptrs_dirty_ = false;
+        }
+
+        // Under OPTC_FLASH_NEXT_BATCH_STATE_FP16=1, Slot[0] is non-aliased FP16 S: convert solo FP32 S -> Slot[0] FP16 S
+        // and copy the contiguous [gdn_conv, ple_conv, idx_k_raw] tail cleanly on st_main_!
+        if (batch_state_fp16_ && state_slab_.is_valid() && slot0_ptr != nullptr &&
+            solo_slab_info_.base_ptr != nullptr) {
+            auto* dst_u8 = static_cast<uint8_t*>(slot0_ptr);
+            if (n_gdn_layers_ > 0) {
+                fn_batch::launch_fn_batch_convert_solo_gdn_s_to_fp16(
+                    solo_slab_info_.base_ptr + solo_slab_info_.off_gdn_S,
+                    solo_slab_info_.gdn_s_layer_bytes,
+                    dst_u8 + slab_desc_.off_gdn_S,
+                    slab_desc_.gdn_s_layer_bytes,
+                    gdn_hv_, n_gdn_layers_, st_main_);
+            }
+            if (solo_slab_info_.total_bytes > solo_slab_info_.off_gdn_conv) {
+                const size_t tail_bytes = solo_slab_info_.total_bytes - solo_slab_info_.off_gdn_conv;
+                OPTC_CK(cudaMemcpyAsync(
+                    dst_u8 + slab_desc_.off_gdn_conv,
+                    solo_slab_info_.base_ptr + solo_slab_info_.off_gdn_conv,
+                    tail_bytes, cudaMemcpyDeviceToDevice, st_main_));
+            }
         }
 
         // Migrate solo QSA K4V4 pages + Indexer K + partial `k_raw_cache` remainder -> Slot[0].
@@ -10933,7 +10955,20 @@ private:
     bool can_solo_promote_fit(int32_t committed_pos) const noexcept {
         if (!batch_ready_ || batch_max_slots_configured_ < 2) return false;
         if (batch_slots_[0].active) return false;
-        if (n_qsa_layers_ <= 0) return true;
+        size_t est_extra_tot = 0ULL;
+        if (state_slab_.is_valid()) {
+            const auto st_s = state_slab_.stats();
+            if (!st_s.slot0_aliased) {
+                if (st_s.active_slots >= st_s.max_slots) return false;
+                if (st_s.active_slots >= st_s.committed_slabs && st_s.slot_stride_bytes > 0ULL) {
+                    est_extra_tot += paged_kv_align_up_any(
+                        st_s.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                }
+            }
+        }
+        if (n_qsa_layers_ <= 0) {
+            return (est_extra_tot == 0ULL) || check_unified_vram_headroom_locked(est_extra_tot);
+        }
         if (!qsa_kv_pool_.is_valid()) return false;
         const int32_t n_pages = (committed_pos > 0) ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens) : 0;
         const auto st_p = qsa_kv_pool_.stats();
@@ -10942,11 +10977,11 @@ private:
         if (n_pages > avail_phys || n_pages > avail_lease) return false;
         const int new_commit_pages = (std::max)(0, (st_p.active_pages + n_pages) - st_p.committed_pages);
         if (st_p.using_vmm && new_commit_pages > 0) {
-            const size_t est_extra = paged_kv_align_up_any(
+            est_extra_tot += paged_kv_align_up_any(
                 static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
                 VmmLazyKvArena::kDefaultChunkBytes);
-            if (!check_unified_vram_headroom_locked(est_extra)) return false;
         }
+        if (est_extra_tot > 0ULL && !check_unified_vram_headroom_locked(est_extra_tot)) return false;
         return true;
     }
 
@@ -10968,7 +11003,7 @@ private:
     void recycle_all_cow_gdn_cache_locked() noexcept {
         for (auto& kv : batch_cow_gdn_cache_) {
             if (kv.second.slab_buf.ptr != nullptr &&
-                kv.second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                kv.second.slab_buf.bytes == batch_slot_slab_bytes_) {
                 batch_cow_pinned_pool_.push_back(std::move(kv.second.slab_buf));
             }
         }
@@ -10979,22 +11014,22 @@ private:
     bool capture_cow_gdn_entry_locked(
         int32_t slot_id, uint64_t block_hash, int32_t seq_len, const fn_launch::PleNgramHistoryPod& ple_hist
     ) {
-        if (solo_slab_info_.total_bytes == 0ULL || max_cow_gdn_bytes_ == 0ULL) return false;
-        if (solo_slab_info_.total_bytes > max_cow_gdn_bytes_) return false;
+        if (batch_slot_slab_bytes_ == 0ULL || max_cow_gdn_bytes_ == 0ULL) return false;
+        if (batch_slot_slab_bytes_ > max_cow_gdn_bytes_) return false;
         void* src_ptr = state_slab_.slot_ptr(slot_id);
         if (src_ptr == nullptr) return false;
 
         if (auto existing = batch_cow_gdn_cache_.find(block_hash); existing != batch_cow_gdn_cache_.end()) {
             if (existing->second.seq_len == seq_len &&
                 existing->second.slab_buf.ptr != nullptr &&
-                existing->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                existing->second.slab_buf.bytes == batch_slot_slab_bytes_) {
                 existing->second.lru_tick = ++batch_cow_gdn_tick_;
                 return true;
             }
             if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
             batch_cow_gdn_bytes_ -= (std::min)(batch_cow_gdn_bytes_, existing->second.slab_buf.bytes);
             if (existing->second.slab_buf.ptr != nullptr &&
-                existing->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                existing->second.slab_buf.bytes == batch_slot_slab_bytes_) {
                 batch_cow_pinned_pool_.push_back(std::move(existing->second.slab_buf));
             }
             batch_cow_gdn_cache_.erase(existing);
@@ -11002,10 +11037,10 @@ private:
 
         // Synchronize st_main_ BEFORE recycling any evicted pinned host buffer (zero in-flight H2D UAF!).
         if (!batch_cow_gdn_cache_.empty() &&
-            (batch_cow_gdn_bytes_ + solo_slab_info_.total_bytes) > max_cow_gdn_bytes_) {
+            (batch_cow_gdn_bytes_ + batch_slot_slab_bytes_) > max_cow_gdn_bytes_) {
             if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
             while (!batch_cow_gdn_cache_.empty() &&
-                   (batch_cow_gdn_bytes_ + solo_slab_info_.total_bytes) > max_cow_gdn_bytes_) {
+                   (batch_cow_gdn_bytes_ + batch_slot_slab_bytes_) > max_cow_gdn_bytes_) {
                 auto lru_it = batch_cow_gdn_cache_.begin();
                 for (auto it = batch_cow_gdn_cache_.begin(); it != batch_cow_gdn_cache_.end(); ++it) {
                     const bool it_unhit  = (it->second.hit_count == 0u);
@@ -11018,7 +11053,7 @@ private:
                 }
                 batch_cow_gdn_bytes_ -= (std::min)(batch_cow_gdn_bytes_, lru_it->second.slab_buf.bytes);
                 if (lru_it->second.slab_buf.ptr != nullptr &&
-                    lru_it->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                    lru_it->second.slab_buf.bytes == batch_slot_slab_bytes_) {
                     batch_cow_pinned_pool_.push_back(std::move(lru_it->second.slab_buf));
                 }
                 batch_cow_gdn_cache_.erase(lru_it);
@@ -11033,18 +11068,18 @@ private:
         while (!batch_cow_pinned_pool_.empty()) {
             FnPinnedBuf cand = std::move(batch_cow_pinned_pool_.back());
             batch_cow_pinned_pool_.pop_back();
-            if (cand.ptr != nullptr && cand.bytes == solo_slab_info_.total_bytes) {
+            if (cand.ptr != nullptr && cand.bytes == batch_slot_slab_bytes_) {
                 ent.slab_buf = std::move(cand);
                 break;
             }
         }
         if (ent.slab_buf.ptr == nullptr) {
-            if (!ent.slab_buf.alloc(solo_slab_info_.total_bytes)) {
+            if (!ent.slab_buf.alloc(batch_slot_slab_bytes_)) {
                 return false;
             }
         }
         const cudaError_t ce = cudaMemcpyAsync(
-            ent.slab_buf.ptr, src_ptr, solo_slab_info_.total_bytes, cudaMemcpyDeviceToHost, st_main_);
+            ent.slab_buf.ptr, src_ptr, batch_slot_slab_bytes_, cudaMemcpyDeviceToHost, st_main_);
         if (ce != cudaSuccess) {
             batch_cow_pinned_pool_.push_back(std::move(ent.slab_buf));
             (void)cudaGetLastError();
@@ -13716,8 +13751,10 @@ private:
         const size_t static_used   = static_vram_base_bytes_ + (64ULL << 20);
         const size_t avail_dynamic = (safe_total > static_used) ? (safe_total - static_used) : 0ULL;
 
+        batch_state_fp16_ = optc_env_bool_flag("OPTC_FLASH_NEXT_BATCH_STATE_FP16", true);
         const int max_slots_hw   = (std::max)(1, (std::min)(fn_batch::kFnBatchMaxSlots, max_batch_cap_));
-        const int max_slots_auto = (std::max)(1, (std::min)(default_auto_max_slots("flash_next_exl3", vram_gib), max_slots_hw));
+        const int base_auto_slots = default_auto_max_slots("flash_next_exl3", vram_gib);
+        const int max_slots_auto = (std::max)(1, (std::min)(batch_state_fp16_ ? (base_auto_slots * 2) : base_auto_slots, max_slots_hw));
         int max_slots_cfg = (cfg_.max_slots > 0)
             ? (std::max)(1, (std::min)(cfg_.max_slots, max_slots_hw))
             : max_slots_auto;
@@ -13755,10 +13792,31 @@ private:
             return;
         }
 
-        const size_t slab_stride = paged_kv_align_up(solo_slab_info_.total_bytes, kPagedKvAlignBytes);
+        const size_t batch_gdn_s_layer_b = batch_state_fp16_
+            ? (static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_ * sizeof(__half))
+            : solo_slab_info_.gdn_s_layer_bytes;
+        const size_t batch_off_gdn_conv = batch_state_fp16_
+            ? fn_align256(solo_slab_info_.off_gdn_S + static_cast<size_t>(n_gdn_layers_) * batch_gdn_s_layer_b)
+            : solo_slab_info_.off_gdn_conv;
+        const size_t tail_bytes = (solo_slab_info_.total_bytes > solo_slab_info_.off_gdn_conv)
+            ? (solo_slab_info_.total_bytes - solo_slab_info_.off_gdn_conv)
+            : 0ULL;
+        const size_t batch_off_ple_conv = batch_state_fp16_
+            ? (batch_off_gdn_conv + (solo_slab_info_.off_ple_conv - solo_slab_info_.off_gdn_conv))
+            : solo_slab_info_.off_ple_conv;
+        const size_t batch_off_idx_k_raw = batch_state_fp16_
+            ? (batch_off_gdn_conv + (solo_slab_info_.off_idx_k_raw - solo_slab_info_.off_gdn_conv))
+            : solo_slab_info_.off_idx_k_raw;
+        batch_slot_slab_bytes_ = batch_state_fp16_
+            ? fn_align256(batch_off_gdn_conv + tail_bytes)
+            : solo_slab_info_.total_bytes;
+
+        const size_t slab_stride = paged_kv_align_up(batch_slot_slab_bytes_, kPagedKvAlignBytes);
         auto compute_slab_budget = [&](int slots_n) noexcept -> size_t {
-            if (slots_n <= 1 || slab_stride == 0ULL) return 0ULL;
-            const size_t raw = static_cast<size_t>(slots_n - 1) * slab_stride;
+            if (slots_n <= 0 || slab_stride == 0ULL) return 0ULL;
+            const int vmm_slots = batch_state_fp16_ ? slots_n : (std::max)(0, slots_n - 1);
+            if (vmm_slots <= 0) return 0ULL;
+            const size_t raw = static_cast<size_t>(vmm_slots) * slab_stride;
             return force_malloc_fallback ? raw : (std::max)(chunk, paged_kv_align_up_any(raw, chunk));
         };
         auto compute_min_qsa_for_slots = [&](int slots_n, int pages_per_slot) noexcept -> size_t {
@@ -13799,12 +13857,12 @@ private:
         batch_max_slots_hw_         = max_slots_hw;
         batch_max_slots_configured_ = max_slots_cfg;
 
-        // 1. Initialize LazySlotStateSlab (Slot[0] zero-copy aliases `solo_recurrent_slab_base_`!)
+        // 1. Initialize LazySlotStateSlab (Slot[0] zero-copy aliases `solo_recurrent_slab_base_` in FP32; uniform FP16 slab under OPTC_FLASH_NEXT_BATCH_STATE_FP16=1!)
         {
             SlotStateSlabConfig scfg{};
             scfg.max_slots                  = batch_max_slots_configured_;
-            scfg.slot_bytes                 = solo_slab_info_.total_bytes;
-            scfg.solo_slot0_alias           = static_cast<void*>(solo_slab_info_.base_ptr);
+            scfg.slot_bytes                 = batch_slot_slab_bytes_;
+            scfg.solo_slot0_alias           = batch_state_fp16_ ? nullptr : static_cast<void*>(solo_slab_info_.base_ptr);
             scfg.vram_budget_bytes          = (slab_budget > 0ULL) ? slab_budget : (std::max)(chunk, slab_stride);
             scfg.vmm_chunk_bytes            = chunk;
             scfg.device                     = 0;
@@ -13815,15 +13873,16 @@ private:
             }
             slab_desc_.d_slot_ptrs           = state_slab_.d_slot_ptrs();
             slab_desc_.off_gdn_S             = solo_slab_info_.off_gdn_S;
-            slab_desc_.gdn_s_layer_bytes     = solo_slab_info_.gdn_s_layer_bytes;
-            slab_desc_.off_gdn_conv          = solo_slab_info_.off_gdn_conv;
+            slab_desc_.gdn_s_layer_bytes     = batch_gdn_s_layer_b;
+            slab_desc_.off_gdn_conv          = batch_off_gdn_conv;
             slab_desc_.gdn_conv_layer_bytes  = solo_slab_info_.gdn_conv_layer_bytes;
-            slab_desc_.off_ple_conv          = solo_slab_info_.off_ple_conv;
-            slab_desc_.off_idx_k_raw         = solo_slab_info_.off_idx_k_raw;
+            slab_desc_.off_ple_conv          = batch_off_ple_conv;
+            slab_desc_.off_idx_k_raw         = batch_off_idx_k_raw;
             slab_desc_.idx_k_raw_layer_bytes = solo_slab_info_.idx_k_raw_layer_bytes;
             slab_desc_.n_gdn_layers          = solo_slab_info_.n_gdn_layers;
             slab_desc_.n_qsa_layers          = solo_slab_info_.n_qsa_layers;
             slab_desc_.max_slots             = batch_max_slots_configured_;
+            slab_desc_.s_fp16                = batch_state_fp16_ ? 1 : 0;
             state_slab_ptrs_dirty_           = false;
         }
 
@@ -13909,10 +13968,11 @@ private:
         batch_ready_                               = true;
 
         std::printf("[FLASH-NEXT] Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-                    "slab=%.2f MiB/slot, qsa_page=%.2f MiB, b_tok=%d/%d, cow_gdn_cap=%zu MiB, vram_cap=%.2f GiB, 0 MiB idle)\n",
+                    "slab=%.2f MiB/slot [gdn_S=%s], qsa_page=%.2f MiB, b_tok=%d/%d, cow_gdn_cap=%zu MiB, vram_cap=%.2f GiB, 0 MiB idle)\n",
                     batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                     batch_caps_.context_pool_tokens,
                     static_cast<double>(slab_stride) / (1024.0 * 1024.0),
+                    batch_state_fp16_ ? "fp16" : "fp32",
                     static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                     batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                     max_cow_gdn_bytes_ >> 20,
@@ -14470,6 +14530,8 @@ private:
     uint8_t*                     solo_recurrent_slab_base_ = nullptr;
     float*                       d_solo_idx_k_raw_rem_     = nullptr;
     FnSoloRecurrentSlabInfo      solo_slab_info_{};
+    bool                         batch_state_fp16_         = false;
+    size_t                       batch_slot_slab_bytes_    = 0;
 
     // Zero-byte aliases inside `d_phase_scratch_` (0 B extra VRAM!)
     void*                        d_batch_qsa_split_ws_     = nullptr;
