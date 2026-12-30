@@ -2842,7 +2842,7 @@ public:
             engine->free_batch_spec_scratch();
         }
         if (drafter_dmtp) {
-            drafter_dmtp->sync_ckpt_host();
+            drafter_dmtp->sync_ckpt_host_nothrow();
             drafter_dmtp->free_batch_scratch();
         }
         batch_cow_gdn_cache_.clear();
@@ -3620,6 +3620,10 @@ public:
                             // `sample_from_current_logits()` & TTFT never stall behind DMTP restore!
                             drafter_dmtp->restore_snapshot_inplace_prefix(
                                 entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                        } else if (entry.snap.has_pinned_pending_x(px_bytes)) {
+                            // Snapshot was captured with pinned `pending_x_4H` (runtime toggle OFF): restore from pinned slab on `st_main`!
+                            drafter_dmtp->restore_snapshot_inplace_prefix(
+                                entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/false);
                         } else {
                             // Wave Z5 (VSM #6): O(1) in-place prefix restore (87.5 ms -> ~3-5 ms Warm 64K TTFT!)
                             drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
@@ -3668,17 +3672,13 @@ public:
                             dmtp_kv_len   = entry.dmtp_kv_len;
                             mtp_kv_len    = entry.mtp_kv_len;
                             dmtp_pos_base = entry.dmtp_pos_base;
-                            if (!z8_async_snap) {
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                            }
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
                             st.cache_n = st.prompt_tokens;
                             last_T = engine->last_tap_T;
                             last_pos_off = 0;
                             next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                             drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
-                            if (!z8_async_snap) {
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                            }
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
                             prefill_handled = true;
                         } else {
                             // Engine prefix cache was cleared/evicted -> drop stale DMTP snapshot too
@@ -3783,6 +3783,9 @@ public:
                                     // multi-turn suffix prefill (`engine->prefill_tokens`) — 0 host stall!
                                     drafter_dmtp->restore_snapshot_inplace_prefix(
                                         entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/true);
+                                } else if (entry.snap.has_pinned_pending_x(px_bytes)) {
+                                    drafter_dmtp->restore_snapshot_inplace_prefix(
+                                        entry.snap, engine->st_main, dmtp_io.d_pending_x_4H, px_bytes, /*use_async_ckpt_stream=*/false);
                                 } else {
                                     drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
                                     OPTC_CK(cudaMemcpyAsync(
@@ -3793,7 +3796,7 @@ public:
                                 dmtp_kv_len   = entry.dmtp_kv_len;
                                 mtp_kv_len    = entry.mtp_kv_len;
                                 dmtp_pos_base = entry.dmtp_pos_base;
-                                if (!z8_async_snap) {
+                                if (!use_z8_ext_restore) {
                                     OPTC_CK(cudaStreamSynchronize(engine->st_main));
                                 }
 
@@ -9942,10 +9945,10 @@ public:
             int tail_n;
             bool restore_cfg;
             ~TapGuard() {
-                if (dmtp) dmtp->sync_ckpt_host();
+                if (dmtp) dmtp->sync_ckpt_host_nothrow();
                 if (eng) {
-                    eng->wait_prefix_d2h_host();
-                    cudaStreamSynchronize(eng->st_main);
+                    eng->wait_prefix_d2h_host_nothrow();
+                    (void)cudaStreamSynchronize(eng->st_main);
                     eng->reset_state();
                     eng->tap_capture_all_prefill = all_pf;
                     eng->tap_capture_tail_n = tail_n;

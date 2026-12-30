@@ -8498,13 +8498,21 @@ struct DmtpStateSnapshot {
     // Wave Z6-1b: Event-fenced reusable pinned host slab for zero-bounce async inplace-prefix save/restore!
     // Destructor synchronizes `done_ev` before `cudaFreeHost` so in-flight D2H transfers can NEVER race teardown.
     struct PinnedSlabBox {
-        uint8_t*    ptr     = nullptr;
-        size_t      cap     = 0;
-        cudaEvent_t done_ev = nullptr;
-        bool        pending = false;
+        uint8_t*            ptr          = nullptr;
+        size_t              cap          = 0;
+        cudaEvent_t         done_ev      = nullptr;
+        bool                pending      = false;
+        mutable cudaEvent_t read_ev      = nullptr;
+        mutable bool        read_pending = false;
 
         PinnedSlabBox() = default;
         ~PinnedSlabBox() {
+            if (read_ev != nullptr) {
+                if (read_pending) (void)cudaEventSynchronize(read_ev);
+                (void)cudaEventDestroy(read_ev);
+                read_ev = nullptr;
+                read_pending = false;
+            }
             if (done_ev != nullptr) {
                 if (pending) (void)cudaEventSynchronize(done_ev);
                 (void)cudaEventDestroy(done_ev);
@@ -8523,11 +8531,22 @@ struct DmtpStateSnapshot {
                 (void)cudaEventSynchronize(done_ev);
                 pending = false;
             }
+            if (read_pending && read_ev != nullptr) {
+                (void)cudaEventSynchronize(read_ev);
+                read_pending = false;
+            }
         }
         void wait_stream(cudaStream_t st) const {
             if (pending && done_ev != nullptr) {
                 OPTC_CK(cudaStreamWaitEvent(st, done_ev, 0));
             }
+        }
+        void record_read_on(cudaStream_t st) const {
+            if (read_ev == nullptr) {
+                OPTC_CK(cudaEventCreateWithFlags(&read_ev, cudaEventDisableTiming));
+            }
+            OPTC_CK(cudaEventRecord(read_ev, st));
+            read_pending = true;
         }
     };
     std::shared_ptr<PinnedSlabBox> pinned_slab;
@@ -9803,6 +9822,17 @@ public:
         ckpt_full_in_flight_ = false;
     }
 
+    void sync_ckpt_host_nothrow() const noexcept {
+        if (!ckpt_full_in_flight_ && !ckpt_mtp_in_flight_) return;
+        if (ev_ckpt_done_ != nullptr) {
+            (void)cudaEventSynchronize(ev_ckpt_done_);
+        } else if (st_ckpt_ != nullptr) {
+            (void)cudaStreamSynchronize(st_ckpt_);
+        }
+        ckpt_mtp_in_flight_  = false;
+        ckpt_full_in_flight_ = false;
+    }
+
     // Appends OOV session tokens onto `st_ckpt_` when an async restore is in-flight so `st_main`
     // never stalls before `t_pre1` (TTFT); falls back to `fallback_st` otherwise.
     void observe_session_tokens_async_ckpt(const int32_t* tokens, int count, cudaStream_t fallback_st) {
@@ -9817,14 +9847,22 @@ public:
                         d_supp_ids_, d_supp_count_, prev_sz,
                         oov_filter_.oov_ids.data() + prev_sz, added, n, st_ckpt_);
                 } else if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
+                    if (ckpt_full_in_flight_) sync_ckpt_host();
                     std::memcpy(h_supp_ids_ + prev_sz, oov_filter_.oov_ids.data() + prev_sz, static_cast<size_t>(added) * sizeof(int32_t));
                     *h_supp_count_ = n;
                     OPTC_CK(cudaMemcpyAsync(d_supp_ids_ + prev_sz, h_supp_ids_ + prev_sz, static_cast<size_t>(added) * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, st_ckpt_));
                     OPTC_CK(cudaMemcpyAsync(d_supp_count_, h_supp_count_, sizeof(int32_t), cudaMemcpyHostToDevice, st_ckpt_));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, st_ckpt_));
+                    OPTC_CK(cudaMemcpyAsync(d_supp_count_, &n, sizeof(int32_t), cudaMemcpyHostToDevice, st_ckpt_));
+                    OPTC_CK(cudaStreamSynchronize(st_ckpt_));
                 }
                 OPTC_CK(cudaEventRecord(ev_ckpt_mtp_done_, st_ckpt_));
                 OPTC_CK(cudaEventRecord(ev_ckpt_done_, st_ckpt_));
+                ckpt_mtp_in_flight_  = true;
+                ckpt_full_in_flight_ = true;
                 (void)cudaStreamQuery(st_ckpt_);
             }
             return;
@@ -9872,6 +9910,7 @@ public:
                     d_supp_ids_, d_supp_count_, prev_sz,
                     oov_filter_.oov_ids.data() + prev_sz, added, n, stream);
             } else if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
+                if (ckpt_full_in_flight_) sync_ckpt_host();
                 std::memcpy(h_supp_ids_ + prev_sz, oov_filter_.oov_ids.data() + prev_sz, static_cast<size_t>(added) * sizeof(int32_t));
                 *h_supp_count_ = n;
                 OPTC_CK(cudaMemcpyAsync(d_supp_ids_ + prev_sz, h_supp_ids_ + prev_sz, static_cast<size_t>(added) * sizeof(int32_t),
@@ -10130,8 +10169,8 @@ public:
         const size_t blk_i32s      = static_cast<size_t>(mtp_idx_head_dim / 4);
         cudaStream_t copy_st = can_async_ckpt ? st_ckpt_ : stream;
 
-        if (snap.inplace_prefix_only && snap.pinned_slab != nullptr && snap.pinned_slab->ptr != nullptr) {
-            try {
+        try {
+            if (snap.inplace_prefix_only && snap.pinned_slab != nullptr && snap.pinned_slab->ptr != nullptr) {
                 if (can_async_ckpt) {
                     OPTC_CK(cudaEventRecord(ev_ckpt_fork_, stream));
                     OPTC_CK(cudaStreamWaitEvent(copy_st, ev_ckpt_fork_, 0));
@@ -10176,110 +10215,118 @@ public:
                             snap.pin_bytes_swa_per, cudaMemcpyHostToDevice, copy_st));
                     }
                 }
-            } catch (...) {
-                if (can_async_ckpt && copy_st != nullptr) (void)cudaStreamSynchronize(copy_st);
-                ckpt_mtp_in_flight_  = false;
-                ckpt_full_in_flight_ = false;
-                throw;
-            }
-        } else {
-            if (snap.inplace_prefix_only) {
-            if (snap.boundary_page >= 0 && snap.boundary_page < max_pages &&
-                snap.mtp_kv_k8v8_host.size() == k8_page_bytes &&
-                snap.mtp_kv_sc_host.size() == sc_page_cnt) {
-                OPTC_CK(cudaMemcpyAsync(
-                    d_mtp_kv_k8v8_ + static_cast<size_t>(snap.boundary_page) * k8_page_bytes,
-                    snap.mtp_kv_k8v8_host.data(), k8_page_bytes, cudaMemcpyHostToDevice, stream));
-                OPTC_CK(cudaMemcpyAsync(
-                    d_mtp_kv_sc_ + static_cast<size_t>(snap.boundary_page) * sc_page_cnt,
-                    snap.mtp_kv_sc_host.data(), sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
-            }
-            if (snap.boundary_block >= 0 && snap.boundary_block < max_blocks &&
-                snap.mtp_idx_k_i8_host.size() == blk_i32s &&
-                snap.mtp_idx_k_sc_host.size() == 1) {
-                OPTC_CK(cudaMemcpyAsync(
-                    d_mtp_idx_k_i8_ + static_cast<size_t>(snap.boundary_block) * blk_i32s,
-                    snap.mtp_idx_k_i8_host.data(), blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-                OPTC_CK(cudaMemcpyAsync(
-                    d_mtp_idx_k_sc_ + static_cast<size_t>(snap.boundary_block),
-                    snap.mtp_idx_k_sc_host.data(), sizeof(float), cudaMemcpyHostToDevice, stream));
-            }
-        } else {
-            if (snap.kv_len > 0 && (snap.kv_len % 512) != 0) {
-                const int bp = snap.kv_len / 512;
-                const size_t off_k8 = static_cast<size_t>(bp) * k8_page_bytes;
-                const size_t off_sc = static_cast<size_t>(bp) * sc_page_cnt;
-                if (bp < max_pages &&
-                    off_k8 + k8_page_bytes <= snap.mtp_kv_k8v8_host.size() &&
-                    off_sc + sc_page_cnt <= snap.mtp_kv_sc_host.size()) {
+                if (can_async_ckpt) {
+                    snap.pinned_slab->record_read_on(copy_st);
+                }
+            } else {
+                if (snap.inplace_prefix_only) {
+                    if (snap.boundary_page >= 0 && snap.boundary_page < max_pages &&
+                        snap.mtp_kv_k8v8_host.size() == k8_page_bytes &&
+                        snap.mtp_kv_sc_host.size() == sc_page_cnt) {
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_mtp_kv_k8v8_ + static_cast<size_t>(snap.boundary_page) * k8_page_bytes,
+                            snap.mtp_kv_k8v8_host.data(), k8_page_bytes, cudaMemcpyHostToDevice, stream));
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_mtp_kv_sc_ + static_cast<size_t>(snap.boundary_page) * sc_page_cnt,
+                            snap.mtp_kv_sc_host.data(), sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
+                    }
+                    if (snap.boundary_block >= 0 && snap.boundary_block < max_blocks &&
+                        snap.mtp_idx_k_i8_host.size() == blk_i32s &&
+                        snap.mtp_idx_k_sc_host.size() == 1) {
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_mtp_idx_k_i8_ + static_cast<size_t>(snap.boundary_block) * blk_i32s,
+                            snap.mtp_idx_k_i8_host.data(), blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_mtp_idx_k_sc_ + static_cast<size_t>(snap.boundary_block),
+                            snap.mtp_idx_k_sc_host.data(), sizeof(float), cudaMemcpyHostToDevice, stream));
+                    }
+                } else {
+                    if (snap.kv_len > 0 && (snap.kv_len % 512) != 0) {
+                        const int bp = snap.kv_len / 512;
+                        const size_t off_k8 = static_cast<size_t>(bp) * k8_page_bytes;
+                        const size_t off_sc = static_cast<size_t>(bp) * sc_page_cnt;
+                        if (bp < max_pages &&
+                            off_k8 + k8_page_bytes <= snap.mtp_kv_k8v8_host.size() &&
+                            off_sc + sc_page_cnt <= snap.mtp_kv_sc_host.size()) {
+                            OPTC_CK(cudaMemcpyAsync(
+                                d_mtp_kv_k8v8_ + off_k8, snap.mtp_kv_k8v8_host.data() + off_k8,
+                                k8_page_bytes, cudaMemcpyHostToDevice, stream));
+                            OPTC_CK(cudaMemcpyAsync(
+                                d_mtp_kv_sc_ + off_sc, snap.mtp_kv_sc_host.data() + off_sc,
+                                sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                    if (snap.kv_len > 0 && (snap.kv_len % 4) != 0) {
+                        const int bb = snap.kv_len / 4;
+                        const size_t off_i8 = static_cast<size_t>(bb) * blk_i32s;
+                        if (bb < max_blocks &&
+                            off_i8 + blk_i32s <= snap.mtp_idx_k_i8_host.size() &&
+                            static_cast<size_t>(bb) < snap.mtp_idx_k_sc_host.size()) {
+                            OPTC_CK(cudaMemcpyAsync(
+                                d_mtp_idx_k_i8_ + off_i8, snap.mtp_idx_k_i8_host.data() + off_i8,
+                                blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                            OPTC_CK(cudaMemcpyAsync(
+                                d_mtp_idx_k_sc_ + static_cast<size_t>(bb), snap.mtp_idx_k_sc_host.data() + bb,
+                                sizeof(float), cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                }
+
+                if (!snap.mtp_idx_k_raw_host.empty()) {
                     OPTC_CK(cudaMemcpyAsync(
-                        d_mtp_kv_k8v8_ + off_k8, snap.mtp_kv_k8v8_host.data() + off_k8,
-                        k8_page_bytes, cudaMemcpyHostToDevice, stream));
-                    OPTC_CK(cudaMemcpyAsync(
-                        d_mtp_kv_sc_ + off_sc, snap.mtp_kv_sc_host.data() + off_sc,
-                        sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
+                        d_mtp_idx_k_raw_, snap.mtp_idx_k_raw_host.data(),
+                        snap.mtp_idx_k_raw_host.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+                }
+
+                const size_t want_swa_elems = static_cast<size_t>(std::min(snap.kv_len, dmtp::kDmtpRing)) * dmtp::kDmtpKvDim;
+                for (int l = 0; l < 4; ++l) {
+                    const size_t avail = std::min(
+                        want_swa_elems,
+                        std::min(snap.dmtp_swa_k_host[static_cast<size_t>(l)].size(),
+                                 snap.dmtp_swa_v_host[static_cast<size_t>(l)].size()));
+                    if (avail > 0) {
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_dmtp_k_[l], snap.dmtp_swa_k_host[static_cast<size_t>(l)].data(),
+                            avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_dmtp_v_[l], snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(),
+                            avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+                    }
                 }
             }
-            if (snap.kv_len > 0 && (snap.kv_len % 4) != 0) {
-                const int bb = snap.kv_len / 4;
-                const size_t off_i8 = static_cast<size_t>(bb) * blk_i32s;
-                if (bb < max_blocks &&
-                    off_i8 + blk_i32s <= snap.mtp_idx_k_i8_host.size() &&
-                    static_cast<size_t>(bb) < snap.mtp_idx_k_sc_host.size()) {
-                    OPTC_CK(cudaMemcpyAsync(
-                        d_mtp_idx_k_i8_ + off_i8, snap.mtp_idx_k_i8_host.data() + off_i8,
-                        blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-                    OPTC_CK(cudaMemcpyAsync(
-                        d_mtp_idx_k_sc_ + static_cast<size_t>(bb), snap.mtp_idx_k_sc_host.data() + bb,
-                        sizeof(float), cudaMemcpyHostToDevice, stream));
+
+            oov_filter_.restore(snap.oov_ids_host);
+            const int32_t n = static_cast<int32_t>(oov_filter_.oov_ids.size());
+            if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
+                if (ckpt_full_in_flight_) sync_ckpt_host();
+                if (n > 0) {
+                    std::memcpy(h_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
+                    OPTC_CK(cudaMemcpyAsync(d_supp_ids_, h_supp_ids_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
+                }
+                *h_supp_count_ = n;
+                OPTC_CK(cudaMemcpyAsync(d_supp_count_, h_supp_count_, sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
+            } else {
+                if (n > 0) {
+                    OPTC_CK(cudaMemcpyAsync(d_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
+                }
+                OPTC_CK(cudaMemcpyAsync(d_supp_count_, &n, sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
+                if (can_async_ckpt) {
+                    OPTC_CK(cudaStreamSynchronize(copy_st));
                 }
             }
-        }
-
-        if (!snap.mtp_idx_k_raw_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(
-                d_mtp_idx_k_raw_, snap.mtp_idx_k_raw_host.data(),
-                snap.mtp_idx_k_raw_host.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-        }
-
-        const size_t want_swa_elems = static_cast<size_t>(std::min(snap.kv_len, dmtp::kDmtpRing)) * dmtp::kDmtpKvDim;
-        for (int l = 0; l < 4; ++l) {
-            const size_t avail = std::min(
-                want_swa_elems,
-                std::min(snap.dmtp_swa_k_host[static_cast<size_t>(l)].size(),
-                         snap.dmtp_swa_v_host[static_cast<size_t>(l)].size()));
-            if (avail > 0) {
-                OPTC_CK(cudaMemcpyAsync(
-                    d_dmtp_k_[l], snap.dmtp_swa_k_host[static_cast<size_t>(l)].data(),
-                    avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-                OPTC_CK(cudaMemcpyAsync(
-                    d_dmtp_v_[l], snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(),
-                    avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+            if (can_async_ckpt) {
+                OPTC_CK(cudaEventRecord(ev_ckpt_mtp_done_, copy_st));
+                OPTC_CK(cudaEventRecord(ev_ckpt_done_, copy_st));
+                ckpt_mtp_in_flight_  = true;
+                ckpt_full_in_flight_ = true;
+                (void)cudaStreamQuery(copy_st);
             }
-        }
-        }
-
-        oov_filter_.restore(snap.oov_ids_host);
-        const int32_t n = static_cast<int32_t>(oov_filter_.oov_ids.size());
-        if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
-            if (n > 0) {
-                std::memcpy(h_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
-                OPTC_CK(cudaMemcpyAsync(d_supp_ids_, h_supp_ids_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
-            }
-            *h_supp_count_ = n;
-            OPTC_CK(cudaMemcpyAsync(d_supp_count_, h_supp_count_, sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
-        } else {
-            if (n > 0) {
-                OPTC_CK(cudaMemcpyAsync(d_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
-            }
-            OPTC_CK(cudaMemcpyAsync(d_supp_count_, &n, sizeof(int32_t), cudaMemcpyHostToDevice, copy_st));
-        }
-        if (can_async_ckpt) {
-            OPTC_CK(cudaEventRecord(ev_ckpt_mtp_done_, copy_st));
-            OPTC_CK(cudaEventRecord(ev_ckpt_done_, copy_st));
-            ckpt_mtp_in_flight_  = true;
-            ckpt_full_in_flight_ = true;
-            (void)cudaStreamQuery(copy_st);
+        } catch (...) {
+            if (can_async_ckpt && copy_st != nullptr) (void)cudaStreamSynchronize(copy_st);
+            if (snap.pinned_slab != nullptr) snap.pinned_slab->read_pending = false;
+            ckpt_mtp_in_flight_  = false;
+            ckpt_full_in_flight_ = false;
+            throw;
         }
     }
 
@@ -10315,6 +10362,7 @@ public:
         oov_filter_.restore(snap.oov_ids_host);
         const int32_t n = static_cast<int32_t>(oov_filter_.oov_ids.size());
         if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
+            if (ckpt_full_in_flight_) sync_ckpt_host();
             if (n > 0) {
                 std::memcpy(h_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
                 OPTC_CK(cudaMemcpyAsync(d_supp_ids_, h_supp_ids_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));

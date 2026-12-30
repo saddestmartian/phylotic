@@ -1211,6 +1211,7 @@ void EngineProxy::fill_sample_params_struct(SampleParamsDevice& dst, bool apply_
 }
 void EngineProxy::wait_prefix_archive_done() { raw->wait_prefix_archive_done(); }
 void EngineProxy::wait_prefix_d2h_host() { raw->wait_prefix_d2h_host(); }
+void EngineProxy::wait_prefix_d2h_host_nothrow() noexcept { raw->wait_prefix_d2h_host_nothrow(); }
 void EngineProxy::note_prefill_stream_synced() noexcept { raw->note_prefill_stream_synced(); }
 bool EngineProxy::begin_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row, int tap_T, bool save_l2, bool defer_argmax_and_archive) {
     return raw->begin_prefix_checkpoint_z1(ids, logits_row, tap_T, save_l2, defer_argmax_and_archive);
@@ -1621,6 +1622,7 @@ void DmtpDrafterProxy::fence_ckpt_mtp_on(cudaStream_t st) const { raw->fence_ckp
 void DmtpDrafterProxy::fence_ckpt_full_on(cudaStream_t st) const { raw->fence_ckpt_full_on(st); }
 void DmtpDrafterProxy::fence_ckpt_for_draft_step(cudaStream_t st, bool writes_dmtp_swa) const { raw->fence_ckpt_for_draft_step(st, writes_dmtp_swa); }
 void DmtpDrafterProxy::sync_ckpt_host() const { raw->sync_ckpt_host(); }
+void DmtpDrafterProxy::sync_ckpt_host_nothrow() const noexcept { raw->sync_ckpt_host_nothrow(); }
 void DmtpDrafterProxy::save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot(*snap.ptr, stream); }
 void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream, bool sync, const __nv_bfloat16* d_pending_x, size_t pending_x_bytes, bool use_async_ckpt_stream) const {
     raw->save_snapshot_inplace_prefix(*snap.ptr, stream, sync, d_pending_x, pending_x_bytes, use_async_ckpt_stream);

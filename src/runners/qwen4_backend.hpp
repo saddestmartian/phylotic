@@ -810,6 +810,7 @@ struct EngineProxy {
     void fill_sample_params_struct(SampleParamsDevice& dst, bool apply_batch_pen) const noexcept;
     void wait_prefix_archive_done();
     void wait_prefix_d2h_host();
+    void wait_prefix_d2h_host_nothrow() noexcept;
     void note_prefill_stream_synced() noexcept;
     bool begin_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1, bool save_l2 = false, bool defer_argmax_and_archive = false);
     void finalize_prefix_checkpoint_z1(int logits_row = 0);
@@ -1072,6 +1073,7 @@ struct DmtpDrafterProxy {
     void fence_ckpt_full_on(cudaStream_t st) const;
     void fence_ckpt_for_draft_step(cudaStream_t st, bool writes_dmtp_swa) const;
     void sync_ckpt_host() const;
+    void sync_ckpt_host_nothrow() const noexcept;
     void save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
     void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, bool sync = true, const __nv_bfloat16* d_pending_x = nullptr, size_t pending_x_bytes = 0, bool use_async_ckpt_stream = false) const;
     void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, __nv_bfloat16* d_pending_x_out = nullptr, size_t pending_x_bytes = 0, bool use_async_ckpt_stream = false);
