@@ -358,7 +358,7 @@ __device__ __forceinline__ void l2_swizzle_2d(
 // 1. Online BF16 -> 1-Term MXFP4 (`E2M1` + `UE8M0` g32) Quantizer
 //    4 lanes per block-32 (8 BF16 = 1 uint4 load per lane -> 100% coalesced).
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void quant_bf16_to_mxfp4_1t_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, K] BF16 (K % 32 == 0)
     uint32_t*            __restrict__ X_q4,  // [M, K/8] packed E2M1 nibbles
@@ -402,7 +402,7 @@ void quant_bf16_to_mxfp4_1t_kernel(
 // 2. Online BF16 -> 2-Term Residual MXFP4 (`X ≈ X_hi + X_lo`, `UE8M0` g32)
 //    Native UE8M0 exponent range encodes residual scale directly (ZERO extra res_scale!).
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void quant_bf16_to_mxfp4_2t_kernel(
     const __nv_bfloat16* __restrict__ X,       // [M, K] BF16 (K % 32 == 0)
     uint32_t*            __restrict__ X_q4_hi, // [M, K/8]
@@ -476,7 +476,7 @@ void quant_bf16_to_mxfp4_2t_kernel(
 // ============================================================================
 // 3. Online BF16 -> MXFP8 (`E4M3` + `UE8M0` g32) Quantizer for W4A8 `mxf8f6f4`
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void quant_bf16_to_mxfp8_g32_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, K] BF16 (K % 32 == 0)
     uint32_t*            __restrict__ X_fp8, // [M, K/4] packed E4M3FN bytes
@@ -533,7 +533,7 @@ void quant_bf16_to_mxfp8_g32_kernel(
 //    `BM=128, BN=128, BK=128`, 8 warps (256T), 2-stage `cp.async`, `34.0 KiB` SMEM (2 CTAs/SM!)
 //    Uses `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0`
 // ============================================================================
-__global__ __launch_bounds__(256, 2)
+static __global__ __launch_bounds__(256, 2)
 void mxfp4_dense_prefill_1t_bm128_kernel(
     const uint32_t* __restrict__ X_q4,  // [M, K/8] packed E2M1
     const uint8_t*  __restrict__ X_sc,  // [M, K/32] UE8M0
@@ -750,7 +750,7 @@ void mxfp4_dense_prefill_1t_bm128_kernel(
 //    `BM=64, BN=128, BK=128`, 8 warps (256T), 2-stage, `34.0 KiB` static SMEM (2 CTAs/SM!)
 //    Reads MXFP4 weights ONCE while accumulating both X_hi and X_lo terms (FP8-equivalent accuracy!).
 // ============================================================================
-__global__ __launch_bounds__(256, 2)
+static __global__ __launch_bounds__(256, 2)
 void mxfp4_dense_prefill_2t_bm64_kernel(
     const uint32_t* __restrict__ X_q4_hi, // [M, K/8]
     const uint8_t*  __restrict__ X_sc_hi, // [M, K/32]
@@ -971,7 +971,7 @@ void mxfp4_dense_prefill_2t_bm64_kernel(
 //    FP8 E4M3 g32 activations x MXFP4 E2M1 g32 weights (`UE8M0` g32)
 //    `BM=64, BN=128, BK=64`, 8 warps (256T), 2-stage, `17.25 KiB` static SMEM (4 CTAs/SM!)
 // ============================================================================
-__global__ __launch_bounds__(256, 3)
+static __global__ __launch_bounds__(256, 3)
 void mxf8f6f4_dense_prefill_bm64_bn128_bk64_kernel(
     const uint32_t* __restrict__ X_fp8, // [M, K/4] packed FP8 E4M3FN
     const uint8_t*  __restrict__ X_sc,  // [M, K/32] UE8M0
@@ -1167,7 +1167,7 @@ void mxf8f6f4_dense_prefill_bm64_bn128_bk64_kernel(
 // 7. Exact Fallback MXFP4 Dense GEMM (`K % 32 == 0`, works on ANY CUDA arch!)
 //    1 warp per (m, n) output element -> zero SMEM, 0 spills, exact dequant+FMA.
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void mxfp4_dense_prefill_fallback_kernel(
     const __nv_bfloat16* __restrict__ X,    // [M, K] BF16
     const uint32_t*      __restrict__ W_q4, // [N, K/8] packed E2M1
@@ -1225,7 +1225,7 @@ void mxfp4_dense_prefill_fallback_kernel(
 // ============================================================================
 // 8. Grouped MoE Prefill: Parallel Warp-Scan Tile Builder (`BM=64`, 256T, 1 CTA)
 // ============================================================================
-__global__ __launch_bounds__(256, 1)
+static __global__ __launch_bounds__(256, 1)
 void build_mxfp4_moe_tiles_kernel(
     const int32_t* __restrict__ d_U_active,  // nullable -> U_static
     const int32_t* __restrict__ tok_offsets, // [U+1]
@@ -1295,7 +1295,7 @@ void build_mxfp4_moe_tiles_kernel(
 //      1 = fused Clamped-ReLU^2 (`clamp_scale * tanhf(relu(v)^2 / clamp_scale)` -> BF16 [total_rows, N])
 // ============================================================================
 template <int ACT_MODE = 0>
-__global__ __launch_bounds__(256, 2)
+static __global__ __launch_bounds__(256, 2)
 void mxfp4_moe_grouped_prefill_bm64_bn128_bk128_kernel(
     const uint32_t*     __restrict__ X_q4,        // [M_x, K/8] packed E2M1 (indexed via row_src_idx or sorted row)
     const uint8_t*      __restrict__ X_sc,        // [M_x, K/32] UE8M0
@@ -1565,7 +1565,7 @@ void mxfp4_moe_grouped_prefill_bm64_bn128_bk128_kernel(
 //     ZERO SMEM, ZERO barriers, 0 B spills/stack, 0 [R+UR] traps!
 // ============================================================================
 template <typename OutT = __nv_bfloat16>
-__global__ __launch_bounds__(128, 6)
+static __global__ __launch_bounds__(128, 6)
 void mxfp4_dense_decode_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,    // [T, K] BF16 (K % 32 == 0)
     const uint32_t*      __restrict__ W_q4, // [N, K/8] packed E2M1
@@ -1631,7 +1631,7 @@ void mxfp4_dense_decode_gemv_kernel(
 //     Optional fused Clamped-ReLU^2 (`ACT_MODE == 1`) or weighted FP32 scatter-add (`Y_scatter != nullptr`).
 // ============================================================================
 template <int ACT_MODE = 0>
-__global__ __launch_bounds__(128, 6)
+static __global__ __launch_bounds__(128, 6)
 void mxfp4_moe_decode_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,          // [K] (shared) OR [top_k, K] (per-slot)
     const uint32_t*      __restrict__ W_q4,       // [E, N, K/8] packed E2M1
