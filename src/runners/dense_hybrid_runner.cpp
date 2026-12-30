@@ -3768,15 +3768,28 @@ public:
             invalidate_swa_ckpts_after(cache_n);
             restore_live_swa_ckpt(tier2_best_slot, /*restore_logits=*/(cache_n == prompt_n));
             live_tokens_.resize(static_cast<size_t>(cache_n));
-            // Preserve exact swa_max_written / draft_max_written from capture time (and conservatively mark
-            // headroom stale if restored from a partial valid-window 2D slice so rollback < cache_n never reads stale slots!)
-            const int target_hr = std::max(0, swa_ring_cap_ - shape_.swa_window);
-            live_swa_max_written_ = std::max(cache_n, ck_partial ? std::max(ck_swa_max, cache_n + target_hr) : ck_swa_max);
+            // Preserve exact swa_max_written / draft_max_written from capture time.
+            // For a partial valid-window 2D slice restore, VRAM overhang slots outside `[cache_n-W .. cache_n-1]`
+            // remain untouched from live VRAM: preserve `prev_*_max` while it hasn't wrapped past `cache_n + hr`,
+            // and clamp to `cache_n + hr` once wrapped so exact extensions stay Tier-1 eligible while unsafe rollbacks are blocked.
+            const int target_hr          = std::max(0, swa_ring_cap_ - shape_.swa_window);
+            const int prev_swa_max       = live_swa_max_written_;
+            const int prev_draft_ctx_len = live_draft_ctx_len_;
+            const int prev_draft_max     = live_draft_max_written_;
+            live_swa_max_written_ = ck_partial
+                ? std::max(cache_n, std::min(std::max(ck_swa_max, prev_swa_max), cache_n + target_hr))
+                : std::max(cache_n, ck_swa_max);
             if (has_drafter_) {
-                live_draft_ctx_len_     = ck_had_draft ? cache_n : 0;
-                live_draft_max_written_ = ck_had_draft
-                    ? std::max(cache_n, ck_partial ? std::max(ck_draft_max, cache_n + draft_extra_headroom) : ck_draft_max)
-                    : 0;
+                live_draft_ctx_len_ = ck_had_draft ? cache_n : 0;
+                if (!ck_had_draft) {
+                    live_draft_max_written_ = 0;
+                } else if (ck_partial) {
+                    live_draft_max_written_ = (prev_draft_ctx_len >= cache_n)
+                        ? std::max(cache_n, std::min(std::max(ck_draft_max, prev_draft_max), cache_n + draft_extra_headroom))
+                        : (cache_n + draft_extra_headroom);
+                } else {
+                    live_draft_max_written_ = std::max(cache_n, ck_draft_max);
+                }
             }
             if (cache_n < prompt_n) {
                 prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
@@ -11147,7 +11160,7 @@ private:
             return;
         }
         auto& ck = live_swa_ckpts_[static_cast<size_t>(swa_ckpt_in_flight_slot_)];
-        if (!ck.valid) return;
+        if (!ck.valid || ck.partial_valid_slice) return;
         const int target_hr = std::max(0, swa_ring_cap_ - shape_.swa_window);
         ck.swa_max_written = std::max(ck.swa_max_written, ck.seq_len + target_hr);
         if (has_drafter_ && ck.has_draft_ctx) {
