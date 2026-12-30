@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace optc::kernels::q4_batch {
 
@@ -94,10 +95,17 @@ struct Qwen4BatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;
     int32_t      n_qsa_layers          = 0;
     int32_t      max_slots             = kQwen4BatchMaxSlots;
+    int32_t      gdn_s_fp16            = 0;
 
     __device__ __forceinline__ float* gdn_s_ptr(int32_t slot_id, int32_t gdn_layer_idx) const noexcept {
         uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot_id]);
         return reinterpret_cast<float*>(
+            base + off_gdn_S + static_cast<size_t>(gdn_layer_idx) * gdn_s_layer_bytes);
+    }
+
+    __device__ __forceinline__ __half* gdn_s_fp16_ptr(int32_t slot_id, int32_t gdn_layer_idx) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot_id]);
+        return reinterpret_cast<__half*>(
             base + off_gdn_S + static_cast<size_t>(gdn_layer_idx) * gdn_s_layer_bytes);
     }
 
@@ -1542,8 +1550,73 @@ inline void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
 }
 
 // Kernel 5: Batched GDN Decode Step + RMSNorm + Output Gate (+ optional WHT-64 FP16 output)
+// Wave D1b Lever Q-D1: Shared FP32 (`16x float4`) / FP16 (`8x uint4` of `__half2`) GDN state S load/store.
+// Recurrence ALWAYS stays 100% FP32 in registers (`s_reg[64]`); FP16 halves HBM traffic & VRAM (`60 -> 30 MiB/slot`)!
+template <bool FP16_S>
+__device__ __forceinline__ void qwen4_batch_gdn_load_s64(
+    const Qwen4BatchStateSlabDesc& slab, int32_t slot, int gdn_layer_idx,
+    int hv, int r, int c0, float (&s_reg)[64]
+) {
+    constexpr int D = 128;
+    if constexpr (!FP16_S) {
+        const float4* s_ptr4 = reinterpret_cast<const float4*>(
+            slab.gdn_s_ptr(slot, gdn_layer_idx) + (static_cast<size_t>(hv) * D + r) * D + c0);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            const float4 v4 = s_ptr4[i];
+            s_reg[i * 4 + 0] = v4.x;
+            s_reg[i * 4 + 1] = v4.y;
+            s_reg[i * 4 + 2] = v4.z;
+            s_reg[i * 4 + 3] = v4.w;
+        }
+    } else {
+        const uint4* s_u4 = reinterpret_cast<const uint4*>(
+            slab.gdn_s_fp16_ptr(slot, gdn_layer_idx) + (static_cast<size_t>(hv) * D + r) * D + c0);
+        #pragma unroll
+        for (int i = 0; i < D / 16; ++i) {
+            const uint4 u = s_u4[i];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 f2 = __half22float2(h2[p]);
+                s_reg[i * 8 + p * 2 + 0] = f2.x;
+                s_reg[i * 8 + p * 2 + 1] = f2.y;
+            }
+        }
+    }
+}
+
+template <bool FP16_S>
+__device__ __forceinline__ void qwen4_batch_gdn_store_s64(
+    const Qwen4BatchStateSlabDesc& slab, int32_t slot, int gdn_layer_idx,
+    int hv, int r, int c0, const float (&s_reg)[64]
+) {
+    constexpr int D = 128;
+    if constexpr (!FP16_S) {
+        float4* s_ptr4 = reinterpret_cast<float4*>(
+            slab.gdn_s_ptr(slot, gdn_layer_idx) + (static_cast<size_t>(hv) * D + r) * D + c0);
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        }
+    } else {
+        uint4* s_u4 = reinterpret_cast<uint4*>(
+            slab.gdn_s_fp16_ptr(slot, gdn_layer_idx) + (static_cast<size_t>(hv) * D + r) * D + c0);
+        #pragma unroll
+        for (int i = 0; i < D / 16; ++i) {
+            uint4 u;
+            __half2* h2 = reinterpret_cast<__half2*>(&u);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                h2[p] = __floats2half2_rn(s_reg[i * 8 + p * 2 + 0], s_reg[i * 8 + p * 2 + 1]);
+            }
+            s_u4[i] = u;
+        }
+    }
+}
+
 // Exact 256T paired-row `s_reg[64]` FP32 parity with solo `fused_gdn_step_norm_kernel`, 0 B spill!
-template <bool USE_SIGMOID, bool DO_WHT64>
+template <bool USE_SIGMOID, bool DO_WHT64, bool FP16_S = false>
 static __global__ __launch_bounds__(256, 1)
 void qwen4_batch_gdn_decode_step_kernel(
     Qwen4BatchStateSlabDesc           slab,
@@ -1588,17 +1661,8 @@ void qwen4_batch_gdn_decode_step_kernel(
         sh_k[tid] = __bfloat162float(__ldg(K + (static_cast<size_t>(b) * Hk + hk) * D + tid));
     }
 
-    float* S_base = slab.gdn_s_ptr(slot, gdn_layer_idx);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
     float s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
-    }
+    qwen4_batch_gdn_load_s64<FP16_S>(slab, slot, gdn_layer_idx, hv, r, c0, s_reg);
     __syncthreads();
 
     const float alpha = __expf(__ldg(decay + static_cast<size_t>(b) * Hv + hv));
@@ -1624,11 +1688,8 @@ void qwen4_batch_gdn_decode_step_kernel(
     }
     const float y_r = y_part + __shfl_xor_sync(0xffffffffu, y_part, 1);
 
-    // Write updated S_reg back via 16x float4 stores
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
-    }
+    // Write updated S_reg back (16x float4 or 8x uint4 FP16)
+    qwen4_batch_gdn_store_s64<FP16_S>(slab, slot, gdn_layer_idx, hv, r, c0, s_reg);
 
     // Per-head RMSNorm across r = 0..127 (only hlf == 0 contributes)
     float ss = (hlf == 0) ? (y_r * y_r) : 0.0f;
@@ -1703,20 +1764,40 @@ inline void launch_qwen4_batch_gdn_decode_step(
 ) {
     if (B <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(B));
+    if (slab.gdn_s_fp16 != 0) {
+        if (use_sigmoid) {
+            if (do_wht64) {
+                qwen4_batch_gdn_decode_step_kernel<true, true, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_decode_step_kernel<true, false, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
+            }
+        } else {
+            if (do_wht64) {
+                qwen4_batch_gdn_decode_step_kernel<false, true, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_decode_step_kernel<false, false, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
+            }
+        }
+        return;
+    }
     if (use_sigmoid) {
         if (do_wht64) {
-            qwen4_batch_gdn_decode_step_kernel<true, true><<<grid, 256, 0, stream>>>(
+            qwen4_batch_gdn_decode_step_kernel<true, true, false><<<grid, 256, 0, stream>>>(
                 slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
         } else {
-            qwen4_batch_gdn_decode_step_kernel<true, false><<<grid, 256, 0, stream>>>(
+            qwen4_batch_gdn_decode_step_kernel<true, false, false><<<grid, 256, 0, stream>>>(
                 slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
         }
     } else {
         if (do_wht64) {
-            qwen4_batch_gdn_decode_step_kernel<false, true><<<grid, 256, 0, stream>>>(
+            qwen4_batch_gdn_decode_step_kernel<false, true, false><<<grid, 256, 0, stream>>>(
                 slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
         } else {
-            qwen4_batch_gdn_decode_step_kernel<false, false><<<grid, 256, 0, stream>>>(
+            qwen4_batch_gdn_decode_step_kernel<false, false, false><<<grid, 256, 0, stream>>>(
                 slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_row_to_slot, B, Hk, Hv, eps);
         }
     }
@@ -1724,7 +1805,7 @@ inline void launch_qwen4_batch_gdn_decode_step(
 
 // Kernel 6: Batched GDN Varlen Prefill / Spec Verify Recurrence + RMSNorm + Output Gate (+ optional WHT-64)
 // Loads S ONCE into `s_reg[64]`, loops over all tokens of sequence `q`, writes S ONCE at end (unless SPEC_READ_ONLY!) (0 B spill!)
-template <bool USE_SIGMOID, bool DO_WHT64, bool SPEC_READ_ONLY = false>
+template <bool USE_SIGMOID, bool DO_WHT64, bool SPEC_READ_ONLY = false, bool FP16_S = false>
 static __global__ __launch_bounds__(256, 1)
 void qwen4_batch_gdn_varlen_prefill_kernel(
     Qwen4BatchStateSlabDesc           slab,
@@ -1771,17 +1852,8 @@ void qwen4_batch_gdn_varlen_prefill_kernel(
     __shared__ float sh_norm[8];
     __shared__ float sh_y[D];
 
-    float* S_base = slab.gdn_s_ptr(slot, gdn_layer_idx);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
     float s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
-    }
+    qwen4_batch_gdn_load_s64<FP16_S>(slab, slot, gdn_layer_idx, hv, r, c0, s_reg);
 
     const float g_w = __ldg(gamma + r);
 
@@ -1869,10 +1941,7 @@ void qwen4_batch_gdn_varlen_prefill_kernel(
     }
 
     if constexpr (!SPEC_READ_ONLY) {
-        #pragma unroll
-        for (int i = 0; i < D / 8; ++i) {
-            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
-        }
+        qwen4_batch_gdn_store_s64<FP16_S>(slab, slot, gdn_layer_idx, hv, r, c0, s_reg);
     }
 }
 
@@ -1898,46 +1967,52 @@ inline void launch_qwen4_batch_gdn_varlen_prefill(
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs));
-    if (!spec_read_only) {
-        if (use_sigmoid) {
-            if (do_wht64) {
-                qwen4_batch_gdn_varlen_prefill_kernel<true, true, false><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+    auto dispatch_fp16 = [&](auto fp16_tag) {
+        constexpr bool FP16_S = decltype(fp16_tag)::value;
+        if (!spec_read_only) {
+            if (use_sigmoid) {
+                if (do_wht64) {
+                    qwen4_batch_gdn_varlen_prefill_kernel<true, true, false, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                } else {
+                    qwen4_batch_gdn_varlen_prefill_kernel<true, false, false, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                }
             } else {
-                qwen4_batch_gdn_varlen_prefill_kernel<true, false, false><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                if (do_wht64) {
+                    qwen4_batch_gdn_varlen_prefill_kernel<false, true, false, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                } else {
+                    qwen4_batch_gdn_varlen_prefill_kernel<false, false, false, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                }
             }
         } else {
-            if (do_wht64) {
-                qwen4_batch_gdn_varlen_prefill_kernel<false, true, false><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            if (use_sigmoid) {
+                if (do_wht64) {
+                    qwen4_batch_gdn_varlen_prefill_kernel<true, true, true, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                } else {
+                    qwen4_batch_gdn_varlen_prefill_kernel<true, false, true, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                }
             } else {
-                qwen4_batch_gdn_varlen_prefill_kernel<false, false, false><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                if (do_wht64) {
+                    qwen4_batch_gdn_varlen_prefill_kernel<false, true, true, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                } else {
+                    qwen4_batch_gdn_varlen_prefill_kernel<false, false, true, FP16_S><<<grid, 256, 0, stream>>>(
+                        slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+                }
             }
         }
-    } else {
-        if (use_sigmoid) {
-            if (do_wht64) {
-                qwen4_batch_gdn_varlen_prefill_kernel<true, true, true><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
-            } else {
-                qwen4_batch_gdn_varlen_prefill_kernel<true, false, true><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
-            }
-        } else {
-            if (do_wht64) {
-                qwen4_batch_gdn_varlen_prefill_kernel<false, true, true><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
-            } else {
-                qwen4_batch_gdn_varlen_prefill_kernel<false, false, true><<<grid, 256, 0, stream>>>(
-                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
-            }
-        }
-    }
+    };
+    if (slab.gdn_s_fp16 != 0) dispatch_fp16(std::true_type{});
+    else                      dispatch_fp16(std::false_type{});
 }
 
 // Kernel 6b: Fused GDN Post-Verify Selective Commit (ALL n_gdn_layers x n_seqs x Hv, S + conv, 0 B SMEM, 0 B spills, 0 `[R+UR]`)
+template <bool FP16_S = false>
 static __global__ __launch_bounds__(256, 1)
 void qwen4_batch_gdn_spec_commit_kernel(
     Qwen4BatchStateSlabDesc           slab,
@@ -1980,17 +2055,8 @@ void qwen4_batch_gdn_spec_commit_kernel(
     const float*         dec_layer  = spec_gdn_dec_all  + static_cast<size_t>(gi) * spec_T_stride * Hv;
     const float*         beta_layer = spec_gdn_beta_all + static_cast<size_t>(gi) * spec_T_stride * Hv;
 
-    float* S_base  = slab.gdn_s_ptr(slot, gi);
-    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
     float s_reg[D / 2];
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        const float4 v4 = s_ptr4[i];
-        s_reg[i * 4 + 0] = v4.x;
-        s_reg[i * 4 + 1] = v4.y;
-        s_reg[i * 4 + 2] = v4.z;
-        s_reg[i * 4 + 3] = v4.w;
-    }
+    qwen4_batch_gdn_load_s64<FP16_S>(slab, slot, gi, hv, r, c0, s_reg);
 
     for (int t = t_beg; t < t_end; ++t) {
         const float alpha = __expf(__ldg(dec_layer  + static_cast<size_t>(t) * Hv + hv));
@@ -2032,10 +2098,7 @@ void qwen4_batch_gdn_spec_commit_kernel(
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
-    }
+    qwen4_batch_gdn_store_s64<FP16_S>(slab, slot, gi, hv, r, c0, s_reg);
 
     // 2) Update `slab.conv[slot, gi]` to exact tail at `a - 1` across all `C_qkv` channels (strided by `Hv * 256`)
     if (spec_gdn_conv_in_all != nullptr) {
@@ -2081,9 +2144,15 @@ inline void launch_qwen4_batch_gdn_spec_commit(
 ) {
     if (n_seqs <= 0 || n_gdn_layers <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs), static_cast<unsigned>(n_gdn_layers));
-    qwen4_batch_gdn_spec_commit_kernel<<<grid, 256, 0, stream>>>(
-        slab, spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
-        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv);
+    if (slab.gdn_s_fp16 != 0) {
+        qwen4_batch_gdn_spec_commit_kernel<true><<<grid, 256, 0, stream>>>(
+            slab, spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
+            d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv);
+    } else {
+        qwen4_batch_gdn_spec_commit_kernel<false><<<grid, 256, 0, stream>>>(
+            slab, spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
+            d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv);
+    }
 }
 
 // ============================================================================

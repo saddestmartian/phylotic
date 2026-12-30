@@ -10601,10 +10601,33 @@ private:
             return;
         }
 
+        // Wave D1b Lever Q-D1 (`OPTC_QWEN4_BATCH_STATE_FP16=1`, opt-in default 0):
+        // Batch-isolated FP16 (__half2) GDN recurrent state S (60 -> 30 MiB/slot, -1.88 GiB @ c=64, 0 solo impact!).
+        const bool batch_gdn_fp16 = optc_env_bool("OPTC_QWEN4_BATCH_STATE_FP16", false)
+                                 && (slab_info_.n_gdn_layers > 0)
+                                 && ((slab_info_.gdn_s_layer_bytes % 512ULL) == 0ULL)
+                                 && (slab_info_.off_gdn_conv >= slab_info_.off_gdn_S);
+        if (batch_gdn_fp16) {
+            const size_t old_gdn_span      = slab_info_.off_gdn_conv - slab_info_.off_gdn_S;
+            const size_t new_gdn_s_layer_b = slab_info_.gdn_s_layer_bytes / 2ULL;
+            const size_t new_gdn_span      = paged_kv_align_up(
+                static_cast<size_t>(slab_info_.n_gdn_layers) * new_gdn_s_layer_b, kPagedKvAlignBytes);
+            if (old_gdn_span > new_gdn_span) {
+                const size_t delta             = old_gdn_span - new_gdn_span;
+                slab_info_.gdn_s_layer_bytes   = new_gdn_s_layer_b;
+                slab_info_.off_gdn_conv       -= delta;
+                slab_info_.off_ple_conv       -= delta;
+                slab_info_.off_idx_k_raw      -= delta;
+                slab_info_.total_bytes        -= delta;
+            }
+            slab_info_.base_ptr = nullptr; // Isolate batch FP16 slots from solo FP32 rt.arena!
+        }
+
         const size_t slab_stride = paged_kv_align_up(slab_info_.total_bytes, kPagedKvAlignBytes);
         auto compute_slab_budget = [&](int slots_n) noexcept -> size_t {
-            if (slots_n <= 1 || slab_stride == 0ULL) return 0ULL;
-            const size_t raw = static_cast<size_t>(slots_n - 1) * slab_stride;
+            const int dyn_slots = batch_gdn_fp16 ? slots_n : (slots_n - 1);
+            if (dyn_slots <= 0 || slab_stride == 0ULL) return 0ULL;
+            const size_t raw = static_cast<size_t>(dyn_slots) * slab_stride;
             return force_malloc_fallback ? raw : std::max(chunk, paged_kv_align_up_any(raw, chunk));
         };
         auto compute_min_qsa_for_slots = [&](int slots_n, int pages_per_slot) noexcept -> size_t {
@@ -10650,7 +10673,7 @@ private:
             SlotStateSlabConfig scfg{};
             scfg.max_slots                  = batch_max_slots_configured_;
             scfg.slot_bytes                 = slab_info_.total_bytes;
-            scfg.solo_slot0_alias           = static_cast<void*>(slab_info_.base_ptr);
+            scfg.solo_slot0_alias           = batch_gdn_fp16 ? nullptr : static_cast<void*>(slab_info_.base_ptr);
             scfg.vram_budget_bytes          = (slab_budget > 0ULL) ? slab_budget : std::max(chunk, slab_stride);
             scfg.vmm_chunk_bytes            = chunk;
             scfg.device                     = 0;
@@ -10670,6 +10693,7 @@ private:
             slab_desc_.n_gdn_layers          = slab_info_.n_gdn_layers;
             slab_desc_.n_qsa_layers          = slab_info_.n_qsa_layers;
             slab_desc_.max_slots             = batch_max_slots_configured_;
+            slab_desc_.gdn_s_fp16            = batch_gdn_fp16 ? 1 : 0;
             state_slab_ptrs_dirty_           = false;
         }
 
@@ -10823,15 +10847,16 @@ private:
 
         // 4. Populate BatchCapabilities (all PR #33 Day-0, PR #39 & Track D1b invariants locked!)
         batch_caps_.supports_continuous_batching   = true;
-        batch_caps_.supports_solo_promotion        = !engine->cold_kv_enabled;
+        batch_caps_.supports_solo_promotion        = !engine->cold_kv_enabled && !batch_gdn_fp16;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.supports_batch_logprobs        = true;
         batch_caps_.supports_response_format       = true;
         batch_caps_.batch_spec_default_on          = batch_spec_enabled && q4_spec_graph_on;
-        // Track D1b: 2-segment verify + commit + drafter CUDA Graphs (`c=2..64`, `OPTC_QWEN4_BATCH_SPEC_GRAPH=1|0`!)
-        // Silicon-verified RTX 5090 A/B: auto-default wins at `c<=4` (+2.6% @ c=4, 1,100 t/s) while `c=8/64`
-        // stay on the faster 3,554 t/s plain graphed path unless opted in via `OPTC_BATCH_SPEC_MAX_SLOTS=64`!
-        batch_caps_.batch_spec_auto_max_slots      = std::min<int32_t>(qwen4_batch_spec_max_slots_, 4);
+        // Track D1b: 2-segment verify + commit + drafter CUDA Graphs (`c=2..32`, `OPTC_QWEN4_BATCH_SPEC_GRAPH=1|0`!)
+        // Silicon-verified RTX 5090 A/B (#287): batch-spec beats plain graphed decode through c=8 (+3.3% Steady, +6.1% PerReq)!
+        const int32_t q4_auto_spec_cap = std::max<int32_t>(
+            2, optc_env_int("OPTC_QWEN4_BATCH_SPEC_AUTO_MAX_SLOTS", 8));
+        batch_caps_.batch_spec_auto_max_slots      = std::min<int32_t>(qwen4_batch_spec_max_slots_, q4_auto_spec_cap);
         batch_caps_.batch_spec_max_slots           = qwen4_batch_spec_max_slots_;
         batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(4, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(q4_spec_graph_on ? 3 : 1, drafter_dmtp->dmtp_total_drafts) : 0;
@@ -10858,11 +10883,12 @@ private:
         batch_ready_                               = true;
 
         printf("[OPTC-SERVER] Qwen4 Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdn_cap=%zu MiB, "
+               "slab=%.1f MiB/slot[gdn_s=%s], qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdn_cap=%zu MiB, "
                "batch_spec=%s[auto_c<=%d/wide_c<=%d,K=%d/%d,graph=%s,dmtp_slab=%.1f MiB/slot], 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
+               batch_gdn_fp16 ? "FP16" : "FP32",
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                static_cast<int>(batch_kv_mode_), num_sub,
                batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,

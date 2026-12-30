@@ -586,16 +586,17 @@ inline int32_t optc_batch_spec_max_slots(int32_t cap_default = 8) noexcept {
     int32_t val = (cap_default > 0) ? cap_default : 8;
     const int32_t parsed = detail::batch_spec_parse_nonneg_env_int("OPTC_BATCH_SPEC_MAX_SLOTS");
     if (parsed > 0) val = parsed;
-    return (std::max)(int32_t{2}, (std::min)(val, int32_t{8}));
+    return (std::max)(int32_t{2}, (std::min)(val, int32_t{32}));
 }
 
 inline int32_t optc_batch_spec_effective_max_slots(const BatchCapabilities& caps) noexcept {
     const BatchSpecEnvMode mode = optc_batch_spec_env_mode();
-    int32_t base = (caps.batch_spec_max_slots > 0) ? caps.batch_spec_max_slots : 8;
+    const int32_t hw_cap = (caps.batch_spec_max_slots > 0) ? caps.batch_spec_max_slots : 8;
+    int32_t base = hw_cap;
     if (mode == BatchSpecEnvMode::Auto && caps.batch_spec_auto_max_slots > 0) {
         base = (std::min)(base, caps.batch_spec_auto_max_slots);
     }
-    return optc_batch_spec_max_slots(base);
+    return (std::min)(optc_batch_spec_max_slots(base), hw_cap);
 }
 
 // Returns -1 when OPTC_BATCH_SPEC_K_LOW is unset/invalid, or >= 0 (clamped to [0..7]) when explicitly set.

@@ -74,6 +74,7 @@ struct Qwen4BatchStateSlabDesc {
     int32_t      n_gdn_layers          = 0;       // 30 on 35B, 3 on mini_m8
     int32_t      n_qsa_layers          = 0;       // 10 on 35B, 1 on mini_m8
     int32_t      max_slots             = kQwen4BatchMaxSlots;
+    int32_t      gdn_s_fp16            = 0;       // Wave D1b Q-D1: 1 => FP16 (__half2) GDN S storage (30 MiB/slot, FP32 in-reg)
 };
 
 // Device-resident per-step metadata uploaded once per batch step (fixed address for bucketed CUDA Graphs).

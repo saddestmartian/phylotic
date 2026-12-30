@@ -3647,6 +3647,7 @@ public:
     int32_t                                     batch_graph_bt_stride_         = 0;
     void* const*                                batch_graph_slab_ptrs_         = nullptr;
     q4_batch::Qwen4BatchKvMode                  batch_graph_kv_mode_           = q4_batch::QWEN4_KV_K8V8;
+    int32_t                                     batch_graph_gdn_s_fp16_        = 0;
     // Track D3b A2: Batched Cold-KV DeepSelect-v2 (`c>1`, lazy init, 0 B extra hot VRAM!)
     enum class ColdHotLruOwner : uint8_t { None = 0, Solo = 1, Batch = 2 };
     ColdHotLruOwner                             cold_hot_lru_owner_            = ColdHotLruOwner::None;
@@ -11384,7 +11385,10 @@ public:
 
         // 5) Large-T TC Prefill (Wave 3C Router v2 + 1-Term BM=128 GU+SwiGLU + Coalesced Deterministic Down!)
         if (!canonical_prefix_invariant && use_tc_prefill && rt.scratch.moe_tc_max_T >= T && T >= 64) {
-            rt.prefill_moe_one_term      = (use_1term_moe_prefill && T >= 512 && !canonical_prefix_invariant);
+            // Wave D1b Lever Q-D2 (`OPTC_QWEN4_BATCH_SPEC_T_MOE=1`): eliminate 2-Term MoE cliff at T=65..256 on batch-spec verify!
+            static const bool d1b_spec_1t_moe = optc_env_bool("OPTC_QWEN4_BATCH_SPEC_T_MOE", false);
+            const int one_term_min_T = (spec_read_only && d1b_spec_1t_moe) ? 64 : 512;
+            rt.prefill_moe_one_term      = (use_1term_moe_prefill && T >= one_term_min_T && !canonical_prefix_invariant);
             rt.use_w3c_router_prefill_v2 = (use_w3c_router_prefill_v2 && !canonical_prefix_invariant);
             rt.use_w3c_moe_prefill_bm128 = (use_w3c_moe_prefill_bm128 && !canonical_prefix_invariant);
 
@@ -21563,6 +21567,7 @@ public:
         batch_graph_max_slots_    = 0;
         batch_graph_bt_stride_    = 0;
         batch_graph_slab_ptrs_    = nullptr;
+        batch_graph_gdn_s_fp16_   = 0;
         batch_graph_cold_kv_ptr_  = nullptr;
     }
 
@@ -22505,6 +22510,7 @@ public:
                     : 0;
                 const bool use_batch_gdn_v2 = (!is_decode)
                                            && (!spec_read_only)
+                                           && (slab.gdn_s_fp16 == 0)
                                            && (n_seqs == 1)
                                            && (single_seq_slot_ptr != nullptr)
                                            && !force_serial_gdn
@@ -23500,6 +23506,7 @@ public:
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
             batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
             batch_graph_kv_mode_      != kv_mode ||
+            batch_graph_gdn_s_fp16_   != slab.gdn_s_fp16 ||
             batch_graph_cold_kv_ptr_  != batch_cold_kv_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
@@ -23508,6 +23515,7 @@ public:
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
             batch_graph_kv_mode_      = kv_mode;
+            batch_graph_gdn_s_fp16_   = slab.gdn_s_fp16;
             batch_graph_cold_kv_ptr_  = batch_cold_kv_.get();
         }
         if (batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr) return;
@@ -23639,6 +23647,7 @@ public:
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
             batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
             batch_graph_kv_mode_      != kv_mode ||
+            batch_graph_gdn_s_fp16_   != slab.gdn_s_fp16 ||
             batch_graph_cold_kv_ptr_  != batch_cold_kv_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
@@ -23647,6 +23656,7 @@ public:
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
             batch_graph_kv_mode_      = kv_mode;
+            batch_graph_gdn_s_fp16_   = slab.gdn_s_fp16;
             batch_graph_cold_kv_ptr_  = batch_cold_kv_.get();
         }
     }
@@ -24414,6 +24424,7 @@ public:
                                    && !optc_env_bool("OPTC_QWEN4_BATCH_NO_GRAPH", false)
                                    && optc_env_bool("OPTC_QWEN4_BATCH_SPEC_GRAPH", true)
                                    && (batch_graph_slab_ptrs_ == slab.d_slot_ptrs)
+                                   && (batch_graph_gdn_s_fp16_ == slab.gdn_s_fp16)
                                    && (batch_graph_kv_pool_base_ == kv_desc.pool_base)
                                    && (batch_graph_block_tables_ == kv_desc.d_block_tables)
                                    && (batch_graph_max_slots_ == kv_desc.max_slots)

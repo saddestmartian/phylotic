@@ -87,6 +87,7 @@ static_assert(offsetof(Qwen4BatchStateSlabDesc, idx_k_raw_layer_bytes) == offset
 static_assert(offsetof(Qwen4BatchStateSlabDesc, n_gdn_layers)          == offsetof(kb::Qwen4BatchStateSlabDesc, n_gdn_layers));
 static_assert(offsetof(Qwen4BatchStateSlabDesc, n_qsa_layers)          == offsetof(kb::Qwen4BatchStateSlabDesc, n_qsa_layers));
 static_assert(offsetof(Qwen4BatchStateSlabDesc, max_slots)             == offsetof(kb::Qwen4BatchStateSlabDesc, max_slots));
+static_assert(offsetof(Qwen4BatchStateSlabDesc, gdn_s_fp16)            == offsetof(kb::Qwen4BatchStateSlabDesc, gdn_s_fp16));
 
 static_assert(std::is_standard_layout_v<Qwen4BatchSampleParamsDevice>);
 static_assert(std::is_standard_layout_v<kb::Qwen4BatchSampleParamsDevice>);
