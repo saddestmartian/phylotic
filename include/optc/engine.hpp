@@ -12464,7 +12464,7 @@ public:
                         if (!early_tap4_launched && tp == 3 && use_qwen4_l35_aux_overlap
                             && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
                             && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)
-                            && spec_read_only) {
+                            && (!use_tc_prefill || spec_read_only)) {
                             OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
                             OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);
@@ -14148,7 +14148,7 @@ public:
                         if (!early_tap4_launched && tp == 3 && use_qwen4_l35_aux_overlap
                             && static_cast<bool>(early_tap4_hook) && st_early_tap4 != nullptr
                             && (early_tap4_hook_max_T <= 0 || tap_T <= early_tap4_hook_max_T)
-                            && spec_read_only) {
+                            && (!use_tc_prefill || spec_read_only)) {
                             OPTC_CK(cudaEventRecord(ev_early_tap4_fork, st_main));
                             OPTC_CK(cudaStreamWaitEvent(st_early_tap4, ev_early_tap4_fork, 0));
                             early_tap4_hook(dTapBuf, tap_T, st_early_tap4);

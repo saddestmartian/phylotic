@@ -501,11 +501,11 @@ inline bool& tail_draft_overlap_y2_state() noexcept {
 inline bool tail_draft_overlap_y2_enabled() noexcept { return tail_draft_overlap_y2_state(); }
 inline void set_tail_draft_overlap_y2(bool en) noexcept { tail_draft_overlap_y2_state() = en; }
 
-// Wave Z8-S1 env switch: Async `st_ckpt_` DMTP in-place prefix snapshot save/restore (`OPTC_QWEN4_Z8_ASYNC_SNAP`, default OFF = 0)
+// Wave Z8-S1 env switch: Async `st_ckpt_` DMTP in-place prefix snapshot save/restore (`OPTC_QWEN4_Z8_ASYNC_SNAP`, default ON = 1, opt-out = 0)
 inline bool& z8_async_snap_state() noexcept {
     static bool enabled = [] {
         const char* e = std::getenv("OPTC_QWEN4_Z8_ASYNC_SNAP");
-        if (e == nullptr || e[0] == '\0') return false;
+        if (e == nullptr || e[0] == '\0') return true;
         if (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') return false;
         return true;
     }();
@@ -914,72 +914,6 @@ inline void launch_dmtp_rmsnorm_bf16(
 ) {
     if (T <= 0) return;
     dmtp_rmsnorm_bf16_kernel<InType><<<static_cast<unsigned>(T), 256, 0, stream>>>(x, mult, out, n_cols, eps);
-}
-
-// Wave Z8-D1 (Rank 4a): Fused partial-sum + RMSNorm (`out = rmsnorm(a + b, mult, eps)`)
-// Combines precomputed taps 0..3 projection `a` with post-L39 tap 4 projection `b` in ONE pass!
-__global__ __launch_bounds__(256, 4)
-void dmtp_add_rmsnorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
-    const float*         __restrict__ mult,
-    __nv_bfloat16*       __restrict__ out,
-    int32_t n_cols,
-    float eps
-) {
-    const int t   = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const __nv_bfloat16* ra  = a   + static_cast<int64_t>(t) * n_cols;
-    const __nv_bfloat16* rb  = b   + static_cast<int64_t>(t) * n_cols;
-    __nv_bfloat16*       orw = out + static_cast<int64_t>(t) * n_cols;
-    __shared__ float red[8];
-
-    const int chunks = n_cols >> 3;
-    float sum = 0.0f;
-    for (int c = tid; c < chunks; c += 256) {
-        float va[8], vb[8];
-        dmtp_load8_bf16(ra + c * 8, va);
-        dmtp_load8_bf16(rb + c * 8, vb);
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const float v = va[e] + vb[e];
-            sum = fmaf(v, v, sum);
-        }
-    }
-    sum = dmtp_warp_sum(sum);
-    if ((tid & 31) == 0) red[tid >> 5] = sum;
-    __syncthreads();
-    float total = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) total += red[w];
-    const float r = rsqrtf(total / static_cast<float>(n_cols) + eps);
-
-    for (int c = tid; c < chunks; c += 256) {
-        float va[8], vb[8];
-        dmtp_load8_bf16(ra + c * 8, va);
-        dmtp_load8_bf16(rb + c * 8, vb);
-        const float4 m0 = reinterpret_cast<const float4*>(mult + c * 8)[0];
-        const float4 m1 = reinterpret_cast<const float4*>(mult + c * 8)[1];
-        uint4 ov;
-        auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
-        ob[0] = __float2bfloat16_rn((va[0] + vb[0]) * r * m0.x);
-        ob[1] = __float2bfloat16_rn((va[1] + vb[1]) * r * m0.y);
-        ob[2] = __float2bfloat16_rn((va[2] + vb[2]) * r * m0.z);
-        ob[3] = __float2bfloat16_rn((va[3] + vb[3]) * r * m0.w);
-        ob[4] = __float2bfloat16_rn((va[4] + vb[4]) * r * m1.x);
-        ob[5] = __float2bfloat16_rn((va[5] + vb[5]) * r * m1.y);
-        ob[6] = __float2bfloat16_rn((va[6] + vb[6]) * r * m1.z);
-        ob[7] = __float2bfloat16_rn((va[7] + vb[7]) * r * m1.w);
-        *reinterpret_cast<uint4*>(orw + c * 8) = ov;
-    }
-}
-
-inline void launch_dmtp_add_rmsnorm_bf16(
-    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* mult, __nv_bfloat16* out,
-    int32_t T, int32_t n_cols, float eps, cudaStream_t stream
-) {
-    if (T <= 0) return;
-    dmtp_add_rmsnorm_bf16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(a, b, mult, out, n_cols, eps);
 }
 
 // ============================================================================
@@ -7802,125 +7736,6 @@ inline void launch_dmtp_gather_tree_spec_ctx_and_h(
         win, n_commit, H, copy_all_h ? 1 : 0);
 }
 
-// Wave Z8-D1 (Rank 4a): Fused 6-plane Compute-Engine handoff copying precomputed `early4_out[0..n_commit-1]`,
-// final tap `src_tap4[0..n_commit-1]` (= `dTapBuf[4, 0..n_commit-1]`), AND `src_dX` for MTP-T1 in ONE launch!
-__global__ __launch_bounds__(256, 4)
-void dmtp_copy_early4_tap4_and_x_kernel(
-    const __nv_bfloat16* __restrict__ src_early4, // nullable [src_T, H]
-    __nv_bfloat16*       __restrict__ dst_early4, // nullable [dst_T, H]
-    const __nv_bfloat16* __restrict__ src_tap4,   // nullable [src_T, H]
-    __nv_bfloat16*       __restrict__ dst_tap4,   // nullable [dst_T, H]
-    const __nv_bfloat16* __restrict__ src_dX,     // nullable [src_T, 4, H]
-    __nv_bfloat16*       __restrict__ dst_x_all,  // nullable [dst_T, 4, H]
-    int32_t n_commit, int32_t H, int32_t copy_all_x
-) {
-    const int t     = static_cast<int>(blockIdx.x);
-    const int plane = static_cast<int>(blockIdx.y);
-    if (t >= n_commit) return;
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int chunks = H >> 3;
-    const int early_planes = (src_early4 != nullptr && dst_early4 != nullptr && src_tap4 != nullptr && dst_tap4 != nullptr) ? 2 : 0;
-
-    if (plane < early_planes) {
-        const __nv_bfloat16* sptr = (plane == 0) ? src_early4 : src_tap4;
-        __nv_bfloat16*       dptr = (plane == 0) ? dst_early4 : dst_tap4;
-        const auto* src = reinterpret_cast<const uint4*>(sptr + static_cast<int64_t>(t) * H);
-        auto*       dst = reinterpret_cast<uint4*>(dptr + static_cast<int64_t>(t) * H);
-        for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
-        return;
-    }
-
-    const int s = plane - early_planes;
-    if (s >= 4 || src_dX == nullptr || dst_x_all == nullptr) return;
-    if (!copy_all_x && t > 0) return;
-
-    const int src_row = (t == 0) ? (n_commit - 1) : (t - 1);
-    const auto* src = reinterpret_cast<const uint4*>(
-        src_dX + (static_cast<int64_t>(src_row) * 4 + s) * H);
-    auto* dst = reinterpret_cast<uint4*>(
-        dst_x_all + (static_cast<int64_t>(t) * 4 + s) * H);
-    for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
-}
-
-inline void launch_dmtp_copy_early4_tap4_and_x_for_mtp(
-    const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4,
-    const __nv_bfloat16* src_tap4,   __nv_bfloat16* dst_tap4,
-    const __nv_bfloat16* src_dX,     __nv_bfloat16* dst_x_all,
-    int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream
-) {
-    if (n_commit <= 0) return;
-    const bool do_e4 = (src_early4 != nullptr && dst_early4 != nullptr && src_tap4 != nullptr && dst_tap4 != nullptr);
-    const bool do_x  = (src_dX != nullptr && dst_x_all != nullptr);
-    if (!do_e4 && !do_x) return;
-    const int32_t grid_x = (do_e4 || copy_all_x) ? n_commit : 1;
-    const int32_t grid_y = (do_e4 ? 2 : 0) + (do_x ? 4 : 0);
-    dmtp_copy_early4_tap4_and_x_kernel<<<dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y)), 256, 0, stream>>>(
-        do_e4 ? src_early4 : nullptr, do_e4 ? dst_early4 : nullptr,
-        do_e4 ? src_tap4 : nullptr,   do_e4 ? dst_tap4 : nullptr,
-        do_x ? src_dX : nullptr,      do_x ? dst_x_all : nullptr,
-        n_commit, H, copy_all_x ? 1 : 0);
-}
-
-// Wave Z8-D1 (Rank 4a): Fused 6-plane Tree Winning-Path Gather for `early4_out` + `tap4` + `dX`!
-__global__ __launch_bounds__(256, 4)
-void dmtp_gather_tree_early4_tap4_and_x_kernel(
-    const __nv_bfloat16* __restrict__ src_early4, // nullable [T_tree, H]
-    __nv_bfloat16*       __restrict__ dst_early4, // nullable [dst_T, H]
-    const __nv_bfloat16* __restrict__ src_tap4,   // nullable [T_tree, H]
-    __nv_bfloat16*       __restrict__ dst_tap4,   // nullable [dst_T, H]
-    const __nv_bfloat16* __restrict__ src_dX,     // nullable [T_tree, 4, H]
-    __nv_bfloat16*       __restrict__ dst_x_all,  // nullable [dst_T, 4, H]
-    DmtpWinNodes16 win,
-    int32_t n_commit, int32_t H, int32_t copy_all_x
-) {
-    const int t     = static_cast<int>(blockIdx.x);
-    const int plane = static_cast<int>(blockIdx.y);
-    if (t >= n_commit) return;
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int chunks = H >> 3;
-    const int early_planes = (src_early4 != nullptr && dst_early4 != nullptr && src_tap4 != nullptr && dst_tap4 != nullptr) ? 2 : 0;
-
-    if (plane < early_planes) {
-        const int src_node = win.nodes[t];
-        const __nv_bfloat16* sptr = (plane == 0) ? src_early4 : src_tap4;
-        __nv_bfloat16*       dptr = (plane == 0) ? dst_early4 : dst_tap4;
-        const auto* src = reinterpret_cast<const uint4*>(sptr + static_cast<int64_t>(src_node) * H);
-        auto*       dst = reinterpret_cast<uint4*>(dptr + static_cast<int64_t>(t) * H);
-        for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
-        return;
-    }
-
-    const int s = plane - early_planes;
-    if (s >= 4 || src_dX == nullptr || dst_x_all == nullptr) return;
-    if (!copy_all_x && t > 0) return;
-
-    const int src_node = (t == 0) ? win.nodes[n_commit - 1] : win.nodes[t - 1];
-    const auto* src = reinterpret_cast<const uint4*>(
-        src_dX + (static_cast<int64_t>(src_node) * 4 + s) * H);
-    auto* dst = reinterpret_cast<uint4*>(
-        dst_x_all + (static_cast<int64_t>(t) * 4 + s) * H);
-    for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
-}
-
-inline void launch_dmtp_gather_tree_early4_tap4_and_x(
-    const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4,
-    const __nv_bfloat16* src_tap4,   __nv_bfloat16* dst_tap4,
-    const __nv_bfloat16* src_dX,     __nv_bfloat16* dst_x_all,
-    const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream
-) {
-    if (n_commit <= 0) return;
-    const bool do_e4 = (src_early4 != nullptr && dst_early4 != nullptr && src_tap4 != nullptr && dst_tap4 != nullptr);
-    const bool do_x  = (src_dX != nullptr && dst_x_all != nullptr);
-    if (!do_e4 && !do_x) return;
-    const int32_t grid_x = (do_e4 || copy_all_x) ? n_commit : 1;
-    const int32_t grid_y = (do_e4 ? 2 : 0) + (do_x ? 4 : 0);
-    dmtp_gather_tree_early4_tap4_and_x_kernel<<<dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y)), 256, 0, stream>>>(
-        do_e4 ? src_early4 : nullptr, do_e4 ? dst_early4 : nullptr,
-        do_e4 ? src_tap4 : nullptr,   do_e4 ? dst_tap4 : nullptr,
-        do_x ? src_dX : nullptr,      do_x ? dst_x_all : nullptr,
-        win, n_commit, H, copy_all_x ? 1 : 0);
-}
-
 // Wave Q3: Compute-Engine Small Struct / Mapped-IO Copy Kernels (zero WDDM Compute->DMA switches!)
 __global__ __launch_bounds__(128, 1)
 void dmtp_copy_u32_kernel(
@@ -9662,7 +9477,7 @@ public:
     };
 
     OptcDmtpDrafter() = default;
-    ~OptcDmtpDrafter() { release_early_tap4_(); free_batch_scratch(); release_host_and_streams_(); }
+    ~OptcDmtpDrafter() { free_batch_scratch(); release_host_and_streams_(); }
     OptcDmtpDrafter(const OptcDmtpDrafter&) = delete;
     OptcDmtpDrafter& operator=(const OptcDmtpDrafter&) = delete;
     OptcDmtpDrafter(OptcDmtpDrafter&&) = delete;
@@ -10582,239 +10397,6 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Wave Z8-D1 (Rank 4a): Early 4/5 Tap-FC Pre-Projection on Target `st_early_tap4` (L31..39!)
-    // Splits `dmtp.fc` [N=H, K=5*H] once at boot into `W_early4` [H, 4*H] + `W_tap4` [H, H]
-    // (100% exact zero-requantization split along K!). Computes 80% of `dmtp.fc` during L31..39
-    // with strict pre-LM_HEAD fence (ZERO LM_HEAD co-residency, Dead-End #6 honored!).
-    // ------------------------------------------------------------------------
-    static constexpr int early_tap4_max_T() noexcept {
-        return (kTailSpecMaxT_ < kMaxTapsScratchT_) ? kTailSpecMaxT_ : kMaxTapsScratchT_;
-    }
-    bool has_early_tap4() const noexcept { return early_tap4_ready_; }
-    const __nv_bfloat16* early4_out_device() const noexcept { return d_early4_out_; }
-
-    bool prepare_early_tap4_weights(cudaStream_t stream = nullptr) {
-        if (early_tap4_ready_) return true;
-        if (!loaded() || dmtp_n_taps < 2 || H <= 0 || (H % 64) != 0 || dmtp_fc_.K != dmtp_n_taps * H) {
-            return false;
-        }
-        release_early_tap4_();
-
-        const int N       = dmtp_fc_.N;
-        const int K_full  = dmtp_fc_.K;
-        const int K_early = (dmtp_n_taps - 1) * H;
-        const int K_last  = H;
-        auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
-
-        size_t off_e_a = 0, off_e_b = 0, off_e_c = 0;
-        size_t off_l_a = 0, off_l_b = 0, off_l_c = 0;
-        size_t total_b = 0;
-
-        if (dmtp_fc_.is_nvfp4()) {
-            const size_t e_q4 = static_cast<size_t>(N) * static_cast<size_t>(K_early / 16) * sizeof(uint64_t);
-            const size_t e_s1 = static_cast<size_t>(N) * static_cast<size_t>(K_early / 16) * sizeof(uint8_t);
-            const size_t l_q4 = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 16) * sizeof(uint64_t);
-            const size_t l_s1 = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 16) * sizeof(uint8_t);
-            off_e_a = total_b; total_b = align256(total_b + e_q4);
-            off_e_b = total_b; total_b = align256(total_b + e_s1);
-            off_l_a = total_b; total_b = align256(total_b + l_q4);
-            off_l_b = total_b; total_b = align256(total_b + l_s1);
-        } else if (dmtp_fc_.is_int8()) {
-            const size_t e_q8 = static_cast<size_t>(N) * static_cast<size_t>(K_early);
-            const size_t e_sc = static_cast<size_t>(N) * static_cast<size_t>(K_early / 64) * sizeof(__half);
-            const size_t l_q8 = static_cast<size_t>(N) * static_cast<size_t>(K_last);
-            const size_t l_sc = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 64) * sizeof(__half);
-            off_e_a = total_b; total_b = align256(total_b + e_q8);
-            off_e_b = total_b; total_b = align256(total_b + e_sc);
-            off_l_a = total_b; total_b = align256(total_b + l_q8);
-            off_l_b = total_b; total_b = align256(total_b + l_sc);
-        } else if (dmtp_fc_.h64.qlo != nullptr) {
-            const size_t e_qlo = static_cast<size_t>(N) * static_cast<size_t>(K_early / 8) * sizeof(uint32_t);
-            const size_t e_qhi = static_cast<size_t>(N) * static_cast<size_t>(K_early / 8) * sizeof(uint16_t);
-            const size_t e_sc  = static_cast<size_t>(N) * static_cast<size_t>(K_early / 64) * sizeof(__half);
-            const size_t l_qlo = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 8) * sizeof(uint32_t);
-            const size_t l_qhi = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 8) * sizeof(uint16_t);
-            const size_t l_sc  = static_cast<size_t>(N) * static_cast<size_t>(K_last  / 64) * sizeof(__half);
-            off_e_a = total_b; total_b = align256(total_b + e_qlo);
-            off_e_b = total_b; total_b = align256(total_b + e_qhi);
-            off_e_c = total_b; total_b = align256(total_b + e_sc);
-            off_l_a = total_b; total_b = align256(total_b + l_qlo);
-            off_l_b = total_b; total_b = align256(total_b + l_qhi);
-            off_l_c = total_b; total_b = align256(total_b + l_sc);
-        } else if (dmtp_fc_.is_bf16()) {
-            const size_t e_bf = static_cast<size_t>(N) * static_cast<size_t>(K_early) * sizeof(__nv_bfloat16);
-            const size_t l_bf = static_cast<size_t>(N) * static_cast<size_t>(K_last)  * sizeof(__nv_bfloat16);
-            off_e_a = total_b; total_b = align256(total_b + e_bf);
-            off_l_a = total_b; total_b = align256(total_b + l_bf);
-        } else {
-            return false;
-        }
-
-        const size_t feat_bytes = static_cast<size_t>(early_tap4_max_T()) * static_cast<size_t>(K_early) * sizeof(__nv_bfloat16);
-        const size_t out_bytes  = static_cast<size_t>(early_tap4_max_T()) * static_cast<size_t>(N) * sizeof(__nv_bfloat16);
-        const size_t off_feat   = total_b; total_b = align256(total_b + feat_bytes);
-        const size_t off_out    = total_b; total_b = align256(total_b + out_bytes);
-
-        OPTC_CK(cudaMalloc(&d_early4_w_buf_, total_b));
-        auto* base = static_cast<uint8_t*>(d_early4_w_buf_);
-        d_early4_feat_ = reinterpret_cast<__nv_bfloat16*>(base + off_feat);
-        d_early4_out_  = reinterpret_cast<__nv_bfloat16*>(base + off_out);
-        OPTC_CK(cudaMemsetAsync(d_early4_feat_, 0, feat_bytes, stream));
-        OPTC_CK(cudaMemsetAsync(d_early4_out_,  0, out_bytes,  stream));
-
-        dmtp_fc_early4_ = dmtp::DmtpLinearView{};
-        dmtp_fc_tap4_   = dmtp::DmtpLinearView{};
-        dmtp_fc_early4_.N = N; dmtp_fc_early4_.K = K_early;
-        dmtp_fc_early4_.h64.N = N; dmtp_fc_early4_.h64.K = K_early;
-        dmtp_fc_tap4_.N   = N; dmtp_fc_tap4_.K   = K_last;
-        dmtp_fc_tap4_.h64.N   = N; dmtp_fc_tap4_.h64.K   = K_last;
-
-        auto split_2d = [&](void* dst_e, void* dst_l, const void* src_full,
-                            size_t full_row_b, size_t early_row_b, size_t last_row_b) {
-            const auto* sb = static_cast<const uint8_t*>(src_full);
-            OPTC_CK(cudaMemcpy2DAsync(dst_e, early_row_b, sb, full_row_b,
-                                      early_row_b, static_cast<size_t>(N), cudaMemcpyDeviceToDevice, stream));
-            OPTC_CK(cudaMemcpy2DAsync(dst_l, last_row_b, sb + early_row_b, full_row_b,
-                                      last_row_b, static_cast<size_t>(N), cudaMemcpyDeviceToDevice, stream));
-        };
-
-        if (dmtp_fc_.is_nvfp4()) {
-            dmtp_fc_early4_.h64.q4 = reinterpret_cast<const uint64_t*>(base + off_e_a);
-            dmtp_fc_early4_.h64.s1 = base + off_e_b;
-            dmtp_fc_early4_.h64.s2 = dmtp_fc_.h64.s2;
-            dmtp_fc_tap4_.h64.q4   = reinterpret_cast<const uint64_t*>(base + off_l_a);
-            dmtp_fc_tap4_.h64.s1   = base + off_l_b;
-            dmtp_fc_tap4_.h64.s2   = dmtp_fc_.h64.s2;
-            split_2d(base + off_e_a, base + off_l_a, dmtp_fc_.h64.q4,
-                     static_cast<size_t>(K_full / 16) * sizeof(uint64_t),
-                     static_cast<size_t>(K_early / 16) * sizeof(uint64_t),
-                     static_cast<size_t>(K_last / 16) * sizeof(uint64_t));
-            split_2d(base + off_e_b, base + off_l_b, dmtp_fc_.h64.s1,
-                     static_cast<size_t>(K_full / 16),
-                     static_cast<size_t>(K_early / 16),
-                     static_cast<size_t>(K_last / 16));
-        } else if (dmtp_fc_.is_int8()) {
-            dmtp_fc_early4_.h64.q8 = reinterpret_cast<const int8_t*>(base + off_e_a);
-            dmtp_fc_early4_.h64.sc = reinterpret_cast<const __half*>(base + off_e_b);
-            dmtp_fc_tap4_.h64.q8   = reinterpret_cast<const int8_t*>(base + off_l_a);
-            dmtp_fc_tap4_.h64.sc   = reinterpret_cast<const __half*>(base + off_l_b);
-            split_2d(base + off_e_a, base + off_l_a, dmtp_fc_.h64.q8,
-                     static_cast<size_t>(K_full), static_cast<size_t>(K_early), static_cast<size_t>(K_last));
-            split_2d(base + off_e_b, base + off_l_b, dmtp_fc_.h64.sc,
-                     static_cast<size_t>(K_full / 64) * sizeof(__half),
-                     static_cast<size_t>(K_early / 64) * sizeof(__half),
-                     static_cast<size_t>(K_last / 64) * sizeof(__half));
-        } else if (dmtp_fc_.h64.qlo != nullptr) {
-            dmtp_fc_early4_.h64.qlo = reinterpret_cast<const uint32_t*>(base + off_e_a);
-            dmtp_fc_early4_.h64.qhi = reinterpret_cast<const uint16_t*>(base + off_e_b);
-            dmtp_fc_early4_.h64.sc  = reinterpret_cast<const __half*>(base + off_e_c);
-            dmtp_fc_tap4_.h64.qlo   = reinterpret_cast<const uint32_t*>(base + off_l_a);
-            dmtp_fc_tap4_.h64.qhi   = reinterpret_cast<const uint16_t*>(base + off_l_b);
-            dmtp_fc_tap4_.h64.sc    = reinterpret_cast<const __half*>(base + off_l_c);
-            split_2d(base + off_e_a, base + off_l_a, dmtp_fc_.h64.qlo,
-                     static_cast<size_t>(K_full / 8) * sizeof(uint32_t),
-                     static_cast<size_t>(K_early / 8) * sizeof(uint32_t),
-                     static_cast<size_t>(K_last / 8) * sizeof(uint32_t));
-            split_2d(base + off_e_b, base + off_l_b, dmtp_fc_.h64.qhi,
-                     static_cast<size_t>(K_full / 8) * sizeof(uint16_t),
-                     static_cast<size_t>(K_early / 8) * sizeof(uint16_t),
-                     static_cast<size_t>(K_last / 8) * sizeof(uint16_t));
-            split_2d(base + off_e_c, base + off_l_c, dmtp_fc_.h64.sc,
-                     static_cast<size_t>(K_full / 64) * sizeof(__half),
-                     static_cast<size_t>(K_early / 64) * sizeof(__half),
-                     static_cast<size_t>(K_last / 64) * sizeof(__half));
-        } else {
-            dmtp_fc_early4_.bf16 = reinterpret_cast<const __nv_bfloat16*>(base + off_e_a);
-            dmtp_fc_tap4_.bf16   = reinterpret_cast<const __nv_bfloat16*>(base + off_l_a);
-            split_2d(base + off_e_a, base + off_l_a, dmtp_fc_.bf16,
-                     static_cast<size_t>(K_full) * sizeof(__nv_bfloat16),
-                     static_cast<size_t>(K_early) * sizeof(__nv_bfloat16),
-                     static_cast<size_t>(K_last) * sizeof(__nv_bfloat16));
-        }
-        early_tap4_ready_ = true;
-        return true;
-    }
-
-    // 100% read-only & CUDA-Graph-safe pre-projection of taps 0..3 invoked on target `st_early_tap4`
-    // right after L30/L31 tap capture, overlapping L31..39 and strictly fencing BEFORE LM_HEAD!
-    void early_tap4_precompute(
-        const __nv_bfloat16* d_taps_5xTxH, // [5, T, H] (taps 0..3 already populated!)
-        int32_t T,
-        cudaStream_t stream
-    ) {
-        if (!early_tap4_ready_ || T <= 0 || T > early_tap4_max_T() || d_taps_5xTxH == nullptr) return;
-        const int32_t n_early = dmtp_n_taps - 1;
-        dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(T), static_cast<unsigned>(n_early)), 256, 0, stream>>>(
-            d_taps_5xTxH, d_early4_feat_, T, T, n_early, H);
-        run_linear_(d_early4_feat_, dmtp_fc_early4_, d_early4_out_, T, stream, LinearScratchSlot::Taps);
-    }
-
-    // Fallback materializer for non-verify boundaries (prefill/SAM/T=1) so `draft_graph` never reads stale scratch!
-    void precompute_early4_from_taps(
-        const __nv_bfloat16* d_taps_5xTxH,
-        __nv_bfloat16*       dst_early4_out,
-        __nv_bfloat16*       dst_tap4,
-        int32_t T,
-        int32_t tap_T,
-        cudaStream_t stream
-    ) {
-        if (!early_tap4_ready_ || T <= 0 || d_taps_5xTxH == nullptr || dst_early4_out == nullptr || dst_tap4 == nullptr) return;
-        const int32_t eff_tap_T = (tap_T > 0) ? tap_T : T;
-        const int32_t n_early   = dmtp_n_taps - 1;
-        constexpr int32_t kChunk = 32;
-        for (int32_t off = 0; off < T; off += kChunk) {
-            const int32_t tc = std::min(kChunk, T - off);
-            dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(tc), static_cast<unsigned>(n_early)), 256, 0, stream>>>(
-                d_taps_5xTxH + static_cast<int64_t>(off) * H,
-                d_early4_feat_, tc, eff_tap_T, n_early, H);
-            run_linear_(d_early4_feat_, dmtp_fc_early4_, dst_early4_out + static_cast<size_t>(off) * H,
-                        tc, stream, LinearScratchSlot::Main);
-            OPTC_CK(cudaMemcpyAsync(
-                dst_tap4 + static_cast<size_t>(off) * H,
-                d_taps_5xTxH + (static_cast<int64_t>(n_early) * eff_tap_T + off) * H,
-                static_cast<size_t>(tc) * H * sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, stream));
-        }
-    }
-
-    // Flush precomputed `d_early4_out + d_tap4` directly into 5L DMTP KV caches (e.g., SAM hit boundary).
-    void ingest_early4_and_tap4(
-        const __nv_bfloat16* d_early4_out,
-        const __nv_bfloat16* d_tap4,
-        int32_t T,
-        int32_t pos0_host,
-        cudaStream_t stream,
-        bool skip_swa = false
-    ) {
-        if (!early_tap4_ready_ || T <= 0 || d_early4_out == nullptr || d_tap4 == nullptr) return;
-        fence_ckpt_full_on(stream);
-        constexpr int32_t kMaxChunkT = 256;
-        for (int32_t off = 0; off < T; off += kMaxChunkT) {
-            const int32_t tc = std::min(kMaxChunkT, T - off);
-            run_linear_(d_tap4 + static_cast<size_t>(off) * H, dmtp_fc_tap4_, d_dmtp_ctx_, tc, stream, LinearScratchSlot::Main);
-            dmtp::launch_dmtp_add_rmsnorm_bf16(
-                d_early4_out + static_cast<size_t>(off) * H, d_dmtp_ctx_,
-                dmtp_hidden_norm_, d_dmtp_ctx_n_, tc, H, rms_norm_eps, stream);
-            if (chain2_enabled && d_chain2_last_ctx_n_ != nullptr) {
-                dmtp::dmtp_chain2_copy_last_ctx_row_kernel<<<1, 256, 0, stream>>>(
-                    d_dmtp_ctx_n_, nullptr, tc - 1, d_chain2_last_ctx_n_, H);
-            }
-            for (int l = 0; l < dmtp_num_layers; ++l) {
-                const bool ring = (l + 1 < dmtp_num_layers);
-                if (ring && skip_swa) continue;
-                run_linear_(d_dmtp_ctx_n_, dmtp_layers_[static_cast<size_t>(l)].kv_slice, d_dmtp_ctx_kv_, tc, stream);
-                dmtp::launch_dmtp_ctx_kv_write(
-                    d_dmtp_ctx_kv_, dmtp_layers_[static_cast<size_t>(l)].k_norm,
-                    nullptr, nullptr, tc, 0, pos0_host + off,
-                    ring ? (dmtp::kDmtpRing - 1) : 0x7fffffff,
-                    d_dmtp_k_[l], d_dmtp_v_[l], stream,
-                    ring ? nullptr : (dmtp_full_fp8 ? d_dmtp_full_scales_ : nullptr));
-            }
-        }
-        cur_kv_len = std::max(cur_kv_len, pos0_host + T);
-    }
-
-    // ------------------------------------------------------------------------
     // Wave Y3 (Goal 1a): Target-Tail `aux_stream` Speculative Precompute Hooks
     // ------------------------------------------------------------------------
     static constexpr int tail_spec_max_T() noexcept { return kTailSpecMaxT_; }
@@ -10953,8 +10535,7 @@ public:
         dmtp::DmtpTreeExtras*           d_tree_extras_out = nullptr,    // Wave G4: nullable tree candidate extras
         int32_t                         block_size_override = 0,        // Wave S2: optional M=8 runtime override on B=16 weights!
         bool                            capture_chain2_bridge = false,  // Arch A probe (OPTC_DMTP_CHAIN2=1 only!)
-        bool                            precomputed_tail_spec = false,  // Wave Y3: d_taps_verify is [T_taps, H] ctx_n & d_x is precomputed fc_hidden!
-        const __nv_bfloat16*            d_early4_verify = nullptr       // Wave Z8-D1 (Rank 4a): precomputed taps 0..3 proj [T_taps, H]; d_taps_verify is tap4 [T_taps, H]!
+        bool                            precomputed_tail_spec = false   // Wave Y3: d_taps_verify is [T_taps, H] ctx_n & d_x is precomputed fc_hidden!
     ) {
         const bool use_aux = aux_overlap_enabled && (st_aux_ != nullptr);
 
@@ -10963,8 +10544,6 @@ public:
         //    MTP-T1 + T1 proposal + conditioner + block embed, joining right BEFORE DMTP 5L!
         //    Wave Y3: When `precomputed_tail_spec == true`, `d_taps_verify` already holds `ctx_n[T_taps, H]`
         //    computed on target `st_aux` behind `LM_HEAD + SAMPLE` -> skips repack + 10.5 MB dmtp_fc + hidden_norm!
-        //    Wave Z8-D1 (Rank 4a): When `d_early4_verify != nullptr`, taps 0..3 were pre-projected on target
-        //    `st_early_tap4` during L31..39 -> runs ONLY 20% `dmtp_fc_tap4_` + fused `add_rmsnorm` (0 repack)!
         bool taps_on_aux = false;
         if (d_taps_verify != nullptr && T_taps > 0) {
             taps_on_aux = aux_overlap_enabled && (st_taps_ != nullptr) && (T_taps <= kMaxTapsScratchT_);
@@ -10977,10 +10556,6 @@ public:
             const __nv_bfloat16* ctx_n_src = d_dmtp_ctx_n_;
             if (precomputed_tail_spec) {
                 ctx_n_src = d_taps_verify;
-            } else if (d_early4_verify != nullptr && early_tap4_ready_) {
-                run_linear_(d_taps_verify, dmtp_fc_tap4_, d_dmtp_ctx_, T_taps, taps_st, taps_slot);
-                dmtp::launch_dmtp_add_rmsnorm_bf16(
-                    d_early4_verify, d_dmtp_ctx_, dmtp_hidden_norm_, d_dmtp_ctx_n_, T_taps, H, rms_norm_eps, taps_st);
             } else {
                 dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(T_taps), static_cast<unsigned>(dmtp_n_taps)), 256, 0, taps_st>>>(
                     d_taps_verify, d_dmtp_feat_, T_taps, T_taps, dmtp_n_taps, H);
@@ -11935,26 +11510,6 @@ private:
     cudaEvent_t  ev_ckpt_done_     = nullptr;
     mutable bool ckpt_mtp_in_flight_  = false;
     mutable bool ckpt_full_in_flight_ = false;
-
-    // Wave Z8-D1 (Rank 4a): Optional split `dmtp.fc` views + scratch (allocated ONLY when OPTC_QWEN4_L35_AUX_OVERLAP=1!)
-    dmtp::DmtpLinearView dmtp_fc_early4_{};
-    dmtp::DmtpLinearView dmtp_fc_tap4_{};
-    void*          d_early4_w_buf_ = nullptr;
-    __nv_bfloat16* d_early4_feat_  = nullptr;
-    __nv_bfloat16* d_early4_out_   = nullptr;
-    bool           early_tap4_ready_ = false;
-
-    void release_early_tap4_() noexcept {
-        early_tap4_ready_ = false;
-        dmtp_fc_early4_   = dmtp::DmtpLinearView{};
-        dmtp_fc_tap4_     = dmtp::DmtpLinearView{};
-        d_early4_feat_    = nullptr;
-        d_early4_out_     = nullptr;
-        if (d_early4_w_buf_) {
-            (void)cudaFree(d_early4_w_buf_);
-            d_early4_w_buf_ = nullptr;
-        }
-    }
 
     void release_host_and_streams_() noexcept {
         if (st_ckpt_)          { (void)cudaStreamSynchronize(st_ckpt_); }

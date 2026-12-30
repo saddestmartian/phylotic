@@ -967,7 +967,6 @@ EngineProxy::EngineProxy(OptcEngine* r)
       mxf4_dense_decode_2t(r->mxf4_dense_decode_2t),
       use_prefill_skip_head(r->use_prefill_skip_head),
       use_short_ttft_z1(r->use_short_ttft_z1),
-      use_qwen4_l35_aux_overlap(r->use_qwen4_l35_aux_overlap),
       k8v8_only_kv(r->k8v8_only_kv),
       k4v4_only_kv(r->k4v4_only_kv),
       defect_only_kv(r->defect_only_kv),
@@ -1197,9 +1196,6 @@ LmHeadInt6View EngineProxy::lm_head_int6_view() const noexcept {
 const __nv_bfloat16* EngineProxy::tap_buffer_device() const noexcept { return raw->tap_buffer_device(); }
 void EngineProxy::set_tail_draft_hook(std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)> hook, int max_T, bool recapture_existing) {
     raw->set_tail_draft_hook(std::move(hook), max_T, recapture_existing);
-}
-void EngineProxy::set_early_tap4_hook(std::function<void(const __nv_bfloat16*, int, cudaStream_t)> hook, int max_T) {
-    raw->set_early_tap4_hook(std::move(hook), max_T);
 }
 void EngineProxy::configure_taps(std::array<int, 5> layers_cfg, bool capture_post_next_hc_mix, int max_tap_T) {
     raw->configure_taps(layers_cfg, capture_post_next_hc_mix, max_tap_T);
@@ -1636,13 +1632,6 @@ void DmtpDrafterProxy::restore_snapshot(const DmtpStateSnapshotBox& snap, cudaSt
 void DmtpDrafterProxy::ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa, int32_t tap_T, bool precomputed_fc_hid) {
     raw->ingest_prefill_chunk(d_taps_5xTxH, d_x_pre_mixer_Tx4H, d_next_tokens, d_positions, T, pos0_host, stream, skip_swa, tap_T, precomputed_fc_hid);
 }
-int DmtpDrafterProxy::early_tap4_max_T() noexcept { return OptcDmtpDrafter::early_tap4_max_T(); }
-bool DmtpDrafterProxy::has_early_tap4() const noexcept { return raw->has_early_tap4(); }
-const __nv_bfloat16* DmtpDrafterProxy::early4_out_device() const noexcept { return raw->early4_out_device(); }
-bool DmtpDrafterProxy::prepare_early_tap4_weights(cudaStream_t stream) { return raw->prepare_early_tap4_weights(stream); }
-void DmtpDrafterProxy::early_tap4_precompute(const __nv_bfloat16* d_taps_5xTxH, int32_t T, cudaStream_t stream) { raw->early_tap4_precompute(d_taps_5xTxH, T, stream); }
-void DmtpDrafterProxy::precompute_early4_from_taps(const __nv_bfloat16* d_taps_5xTxH, __nv_bfloat16* dst_early4_out, __nv_bfloat16* dst_tap4, int32_t T, int32_t tap_T, cudaStream_t stream) { raw->precompute_early4_from_taps(d_taps_5xTxH, dst_early4_out, dst_tap4, T, tap_T, stream); }
-void DmtpDrafterProxy::ingest_early4_and_tap4(const __nv_bfloat16* d_early4_out, const __nv_bfloat16* d_tap4, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa) { raw->ingest_early4_and_tap4(d_early4_out, d_tap4, T, pos0_host, stream, skip_swa); }
 int DmtpDrafterProxy::tail_spec_max_T() noexcept { return OptcDmtpDrafter::tail_spec_max_T(); }
 void DmtpDrafterProxy::tail_spec_precompute(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_Tx4H, int32_t T, cudaStream_t stream) {
     raw->tail_spec_precompute(d_taps_5xTxH, d_x_Tx4H, T, stream);
@@ -1660,8 +1649,7 @@ void DmtpDrafterProxy::draft_step(
     const int32_t* d_valid_taps, const __nv_bfloat16* d_pending_x_all_8x4H,
     const int32_t* d_mtp_toks_8, const int32_t* d_mtp_pos_8, const int32_t* d_valid_mtp,
     DmtpTreeExtras* d_tree_extras_out, int32_t block_size_override,
-    bool capture_chain2_bridge, bool precomputed_tail_spec,
-    const __nv_bfloat16* d_early4_verify)
+    bool capture_chain2_bridge, bool precomputed_tail_spec)
 {
     raw->draft_step(
         d_x_pre_mixer_4H, d_anchor_tok, d_pos_mtp, d_pos0_dev, d_add_count_dev, d_seq_dev,
@@ -1670,7 +1658,7 @@ void DmtpDrafterProxy::draft_step(
         stream, d_taps_verify, T_taps, d_valid_taps, d_pending_x_all_8x4H,
         d_mtp_toks_8, d_mtp_pos_8, d_valid_mtp,
         reinterpret_cast<dmtp::DmtpTreeExtras*>(d_tree_extras_out),
-        block_size_override, capture_chain2_bridge, precomputed_tail_spec, d_early4_verify);
+        block_size_override, capture_chain2_bridge, precomputed_tail_spec);
 }
 
 size_t DmtpDrafterProxy::batch_scratch_bytes() const noexcept {
@@ -1841,12 +1829,6 @@ void launch_dmtp_copy_spec_ctx_and_h(const __nv_bfloat16* src_ctx_n, __nv_bfloat
 }
 void launch_dmtp_gather_tree_spec_ctx_and_h(const __nv_bfloat16* src_ctx_n, __nv_bfloat16* dst_ctx_n, const __nv_bfloat16* src_fc_hid, __nv_bfloat16* dst_mtp_h, const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_h, cudaStream_t stream) {
     dmtp::launch_dmtp_gather_tree_spec_ctx_and_h(src_ctx_n, dst_ctx_n, src_fc_hid, dst_mtp_h, *reinterpret_cast<const dmtp::DmtpWinNodes16*>(&win), n_commit, H, copy_all_h, stream);
-}
-void launch_dmtp_copy_early4_tap4_and_x_for_mtp(const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4, const __nv_bfloat16* src_tap4, __nv_bfloat16* dst_tap4, const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream) {
-    dmtp::launch_dmtp_copy_early4_tap4_and_x_for_mtp(src_early4, dst_early4, src_tap4, dst_tap4, src_dX, dst_x_all, n_commit, H, copy_all_x, stream);
-}
-void launch_dmtp_gather_tree_early4_tap4_and_x(const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4, const __nv_bfloat16* src_tap4, __nv_bfloat16* dst_tap4, const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream) {
-    dmtp::launch_dmtp_gather_tree_early4_tap4_and_x(src_early4, dst_early4, src_tap4, dst_tap4, src_dX, dst_x_all, *reinterpret_cast<const dmtp::DmtpWinNodes16*>(&win), n_commit, H, copy_all_x, stream);
 }
 void launch_dmtp_gather_tree_taps(const __nv_bfloat16* src_taps, __nv_bfloat16* dst_taps, const DmtpWinNodes16& win, int32_t n_copy, int32_t src_T, int32_t dst_T, int32_t n_taps, int32_t H, cudaStream_t stream) {
     dmtp::launch_dmtp_gather_tree_taps(src_taps, dst_taps, *reinterpret_cast<const dmtp::DmtpWinNodes16*>(&win), n_copy, src_T, dst_T, n_taps, H, stream);

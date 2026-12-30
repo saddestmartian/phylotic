@@ -710,7 +710,6 @@ struct EngineProxy {
     bool& mxf4_dense_decode_2t;
     bool& use_prefill_skip_head;
     bool& use_short_ttft_z1;
-    bool& use_qwen4_l35_aux_overlap;
     bool& k8v8_only_kv;
     bool& k4v4_only_kv;
     bool& defect_only_kv;
@@ -801,7 +800,6 @@ struct EngineProxy {
     LmHeadInt6View lm_head_int6_view() const noexcept;
     const __nv_bfloat16* tap_buffer_device() const noexcept;
     void set_tail_draft_hook(std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)> hook, int max_T = 0, bool recapture_existing = false);
-    void set_early_tap4_hook(std::function<void(const __nv_bfloat16*, int, cudaStream_t)> hook, int max_T = 0);
     void configure_taps(std::array<int, 5> layers_cfg, bool capture_post_next_hc_mix, int max_tap_T = 0);
     void enable_drafter_taps(int max_tap_T = 0);
     void set_tap_config(std::array<int, 5> layers_cfg, bool attn_gr);
@@ -1079,13 +1077,6 @@ struct DmtpDrafterProxy {
     void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, __nv_bfloat16* d_pending_x_out = nullptr, size_t pending_x_bytes = 0, bool use_async_ckpt_stream = false);
     void restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream = nullptr, bool skip_swa = false, int32_t tap_T = -1, bool precomputed_fc_hid = false);
-    static int early_tap4_max_T() noexcept;
-    bool has_early_tap4() const noexcept;
-    const __nv_bfloat16* early4_out_device() const noexcept;
-    bool prepare_early_tap4_weights(cudaStream_t stream = nullptr);
-    void early_tap4_precompute(const __nv_bfloat16* d_taps_5xTxH, int32_t T, cudaStream_t stream);
-    void precompute_early4_from_taps(const __nv_bfloat16* d_taps_5xTxH, __nv_bfloat16* dst_early4_out, __nv_bfloat16* dst_tap4, int32_t T, int32_t tap_T, cudaStream_t stream);
-    void ingest_early4_and_tap4(const __nv_bfloat16* d_early4_out, const __nv_bfloat16* d_tap4, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa = false);
     static int tail_spec_max_T() noexcept;
     void tail_spec_precompute(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_Tx4H, int32_t T, cudaStream_t stream);
     const __nv_bfloat16* spec_dmtp_ctx_n_device() const noexcept;
@@ -1101,8 +1092,7 @@ struct DmtpDrafterProxy {
         const int32_t* d_valid_taps = nullptr, const __nv_bfloat16* d_pending_x_all_8x4H = nullptr,
         const int32_t* d_mtp_toks_8 = nullptr, const int32_t* d_mtp_pos_8 = nullptr, const int32_t* d_valid_mtp = nullptr,
         DmtpTreeExtras* d_tree_extras_out = nullptr, int32_t block_size_override = 0,
-        bool capture_chain2_bridge = false, bool precomputed_tail_spec = false,
-        const __nv_bfloat16* d_early4_verify = nullptr);
+        bool capture_chain2_bridge = false, bool precomputed_tail_spec = false);
 
     // PR #39 Batched Speculation (`c=2..8`) lazy scratch, ingest & draft
     size_t batch_scratch_bytes() const noexcept;
@@ -1205,8 +1195,6 @@ void launch_dmtp_iota_i32(int32_t* dst, int32_t base, int32_t count, cudaStream_
 void launch_dmtp_copy_taps_and_x_for_mtp(const __nv_bfloat16* src_taps, __nv_bfloat16* dst_taps, const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, int32_t n_commit, int32_t src_T, int32_t dst_T, int32_t n_taps, int32_t H, bool copy_all_x, cudaStream_t stream);
 void launch_dmtp_copy_spec_ctx_and_h(const __nv_bfloat16* src_ctx_n, __nv_bfloat16* dst_ctx_n, const __nv_bfloat16* src_fc_hid, __nv_bfloat16* dst_mtp_h, int32_t n_commit, int32_t H, bool copy_all_h, cudaStream_t stream);
 void launch_dmtp_gather_tree_spec_ctx_and_h(const __nv_bfloat16* src_ctx_n, __nv_bfloat16* dst_ctx_n, const __nv_bfloat16* src_fc_hid, __nv_bfloat16* dst_mtp_h, const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_h, cudaStream_t stream);
-void launch_dmtp_copy_early4_tap4_and_x_for_mtp(const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4, const __nv_bfloat16* src_tap4, __nv_bfloat16* dst_tap4, const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream);
-void launch_dmtp_gather_tree_early4_tap4_and_x(const __nv_bfloat16* src_early4, __nv_bfloat16* dst_early4, const __nv_bfloat16* src_tap4, __nv_bfloat16* dst_tap4, const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_x, cudaStream_t stream);
 void launch_dmtp_gather_tree_taps(const __nv_bfloat16* src_taps, __nv_bfloat16* dst_taps, const DmtpWinNodes16& win, int32_t n_copy, int32_t src_T, int32_t dst_T, int32_t n_taps, int32_t H, cudaStream_t stream);
 void launch_dmtp_gather_tree_x_for_mtp(const __nv_bfloat16* src_dX, __nv_bfloat16* dst_x_all, const DmtpWinNodes16& win, int32_t n_commit, int32_t H4, cudaStream_t stream);
 
