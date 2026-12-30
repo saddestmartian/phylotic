@@ -158,7 +158,8 @@ __device__ __forceinline__ uint2 nemo_ld64_evict_u2(const void* ptr) {
 
 __device__ __forceinline__ void nemo_cp_async_cg_16_256b(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    // Strip cluster rank bits [25:24] so `cp.async.cg.shared.global` always receives a pure `shared::cta` offset!
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst)) & 0x00FFFFFFu;
     asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
                  :: "r"(saddr), "l"(gmem_src) : "memory");
 #else
@@ -6672,10 +6673,7 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
     const int chunk = static_cast<int>(blockIdx.x);
     const int h     = static_cast<int>(blockIdx.y);
     const int t0    = chunk * CT;
-    if (t0 >= T || h >= H) {
-        nemo_pdl_trigger();
-        return;
-    }
+    if (t0 >= T || h >= H) return;
 
     const int L_tok = min(CT, T - t0);
     const int L     = L_tok * P;
@@ -6686,7 +6684,6 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
     const int tr    = lane & 3;                      // 0..3
     const size_t ch_idx = static_cast<size_t>(chunk) * H + h;
 
-    // Preload read-only per-head weights BEFORE `nemo_pdl_wait()`!
     const float neg_exp_a = -expf(__ldg(A_log + h));
     const float dt_b      = __ldg(dt_bias + h);
 
@@ -6705,34 +6702,35 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
         } q;
         __half T[CL][CL_PAD];
     };
-    __shared__ KMem32    sh_K;
-    __shared__ AuxSmem32 sh_aux;
+    __shared__ __align__(16) KMem32    sh_K;
+    __shared__ __align__(16) AuxSmem32 sh_aux;
     __shared__ float sh_G[CL];
     __shared__ float sh_beta[CL];
     __shared__ float sh_eg[CL];
     __shared__ float sh_ks_sc[CL];
 
-    nemo_pdl_wait();
-
-    // 1) Warp-parallel prefix log-decay G[0..L-1] (32 lanes in parallel vs serial tid==0!) + beta[0..L-1]
+    // 1) Parallel 32-lane `a_raw`/softplus + 0-ULP bit-exact sequential prefix sum (matches legacy `acc_g += gv`!)
+    //    + parallel 32-lane `expf` & warp 1 `sh_beta`!
     if (warp == 0) {
-        float gv = 0.0f;
+        float gv_self = 0.0f;
         if (lane < L_tok) {
-            gv = neg_exp_a * softplus_f32(to_f32(a_raw[static_cast<size_t>(t0 + lane) * H + h]) + dt_b);
-            if (has_decay_lower_bound) gv = fmaxf(gv, decay_lower_bound);
+            gv_self = neg_exp_a * softplus_f32(to_f32(a_raw[static_cast<size_t>(t0 + lane) * H + h]) + dt_b);
+            if (has_decay_lower_bound) gv_self = fmaxf(gv_self, decay_lower_bound);
         }
-        // Inclusive Hillis-Steele warp prefix sum across 32 lanes (exact for sequential additions)
+        float acc_g = 0.0f;
+        float my_G  = 0.0f;
         #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const float prev = __shfl_up_sync(0xffffffffu, gv, off);
-            if (lane >= off) gv += prev;
+        for (int r = 0; r < 32; ++r) {
+            const float g_r = __shfl_sync(0xffffffffu, gv_self, r);
+            if (r < L_tok) acc_g += g_r;
+            if (lane == r) my_G = acc_g;
         }
-        const float eg = expf(gv);
-        sh_G[lane * P + 0] = gv; sh_eg[lane * P + 0] = eg;
-        sh_G[lane * P + 1] = gv; sh_eg[lane * P + 1] = eg;
-        sh_G[lane * P + 2] = gv; sh_eg[lane * P + 2] = eg;
+        const float eg = expf(my_G);
+        sh_G[lane * P + 0] = my_G; sh_eg[lane * P + 0] = eg;
+        sh_G[lane * P + 1] = my_G; sh_eg[lane * P + 1] = eg;
+        sh_G[lane * P + 2] = my_G; sh_eg[lane * P + 2] = eg;
         if (lane == L_tok - 1) {
-            ws_G_last[ch_idx] = gv;
+            ws_G_last[ch_idx] = my_G;
         }
     } else if (warp == 1) {
         for (int idx = lane; idx < CL; idx += 32) {
@@ -7202,7 +7200,6 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
                 pack_i16x2_u32(f32_to_i16_sat(acc[lt][2] * inv1), f32_to_i16_sat(acc[lt][3] * inv1));
         }
     }
-    nemo_pdl_trigger();
 }
 
 // Wave N8-P4c: GDP WY CT=32 Stage 2 Cluster-4 Fast Kernel (`156.5 ms` = `17.6%` of Nano prefill!)
@@ -7244,10 +7241,7 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
 
     const int v_slice = static_cast<int>(blockIdx.x); // 0..3
     const int h       = static_cast<int>(blockIdx.y); // 0..H-1
-    if (h >= H) {
-        nemo_pdl_trigger();
-        return;
-    }
+    if (h >= H) return;
     const int v_base  = v_slice * DV_SLICE;
 
     const int tid    = static_cast<int>(threadIdx.x); // 0..255
@@ -7301,8 +7295,8 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
         struct { __nv_bfloat16 hi[DV_SLICE][CL_PAD]; __nv_bfloat16 lo[DV_SLICE][CL_PAD]; } bf;
         struct { __half        hi[DV_SLICE][CL_PAD]; __half        lo[DV_SLICE][CL_PAD]; } f16;
     };
-    __shared__ WorkSmem32  sh_work;
-    __shared__ DeltaSmem32 sh_delta;
+    __shared__ __align__(16) WorkSmem32  sh_work;
+    __shared__ __align__(16) DeltaSmem32 sh_delta;
     __shared__ float       sh_u[CT][DV_SLICE];
     __shared__ float       sh_ssq[2][CT];
     __shared__ float       sh_ks_sc[CL];
@@ -7326,8 +7320,6 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
         }
         nemo_cp_async_commit_grp();
     };
-
-    nemo_pdl_wait();
 
     cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
 
@@ -7684,7 +7676,6 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
         }
     }
     cluster.sync();
-    nemo_pdl_trigger();
 #endif
 }
 
@@ -7723,24 +7714,18 @@ inline void gdp_prefill_chunked(
             if (!v || !*v) return false;
             return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
         }();
-        nemo_launch_pdl(
-            g1, dim3(256), 0, stream,
-            gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT>,
+        gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT><<<g1, 256, 0, stream>>>(
             q_tilde, k_tilde, v_tilde, b_raw, a_raw, A_log, dt_bias,
             ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
             T, H, has_decay_lower_bound, decay_lower_bound);
         dim3 g2(4, H);
         if (fast_fp16) {
-            nemo_launch_pdl(
-                g2, dim3(256), 0, stream,
-                gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true>,
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true><<<g2, 256, 0, stream>>>(
                 ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
                 z_gate, o_norm_w, S_in, S_out, out,
                 T, H, num_chunks, rms_norm_eps);
         } else {
-            nemo_launch_pdl(
-                g2, dim3(256), 0, stream,
-                gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false>,
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false><<<g2, 256, 0, stream>>>(
                 ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
                 z_gate, o_norm_w, S_in, S_out, out,
                 T, H, num_chunks, rms_norm_eps);

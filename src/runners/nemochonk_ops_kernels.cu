@@ -4888,9 +4888,6 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
         sh_l[tid] = 0.0f;
     }
 
-    // Wait for upstream kv_scatter / dsa_topk_select before touching KV pages or sparse_idx!
-    kernels::nemochonk::nemo_pdl_wait();
-
     const uint32_t sQ_base = n7_smem_u32(&sh_Q[0][0]);
     const uint32_t sP_base = n7_smem_u32(&sh_P[0][0]);
     const uint32_t sK_base = n7_smem_u32(&sh_K[0][0][0]);
@@ -5075,11 +5072,10 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
         }
         __syncthreads();
 
-        // 2) All-256-thread parallel Online Softmax (8 warps x 2 rows = 16 heads) + fold `vsc * 64.0f` into `sh_P`!
+        // 2) All-256-thread parallel Online Softmax (8 warps x 2 rows = 16 heads; exact FP16 sh_P parity w/ nemo_n7!)
         {
             const bool  v_lane = (sh_val[cur][lane] != 0u);
             const float ksc    = sh_ksc[cur][lane];
-            const float vsc64  = sh_vsc[cur][lane] * 64.0f;
             #pragma unroll
             for (int rp = 0; rp < 2; ++rp) {
                 const int r = warp + rp * 8;
@@ -5098,7 +5094,7 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
                 for (int o_sh = 16; o_sh > 0; o_sh >>= 1) {
                     l_tile += __shfl_xor_sync(0xffffffffu, l_tile, o_sh);
                 }
-                sh_P[r][lane] = __float2half_rn(p * vsc64);
+                sh_P[r][lane] = __float2half_rn(p);
                 if (lane == 0) {
                     sh_m[r]     = m_new;
                     sh_l[r]     = sh_l[r] * alpha + l_tile;
@@ -5108,7 +5104,7 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
         }
         __syncthreads();
 
-        // 3) Rescale O[4][4] & compute (P*vsc*64)[16, 32] @ V_i8[cur][32, 256] (0 `I2F`/`FMUL`/`F2FP`!)
+        // 3) Rescale O[4][4] & compute P[16, 32] @ (V_i8 * vsc)[cur][32, 256] (0-ULP parity w/ nemo_n7!)
         {
             const float ag0 = sh_alpha[g];
             const float ag1 = sh_alpha[g + 8];
@@ -5127,6 +5123,10 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
                 const int r1 = r0 + 1;
                 const int r2 = r0 + 8;
                 const int r3 = r2 + 1;
+                const float vs0 = sh_vsc[cur][r0];
+                const float vs1 = sh_vsc[cur][r1];
+                const float vs2 = sh_vsc[cur][r2];
+                const float vs3 = sh_vsc[cur][r3];
                 const int sw0 = r0 & 7;
                 const int sw1 = r1 & 7;
                 const int sw2 = r2 & 7;
@@ -5137,12 +5137,12 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
                     const int d_col = w_d0 + nt * 8 + g;
                     const int dc    = d_col >> 4;
                     const int ds    = d_col & 15;
-                    const uint32_t vb0 = n8_two_i8_to_f16x2_u32(
-                        sh_V[cur][r0][(dc ^ sw0) * 16 + ds],
-                        sh_V[cur][r1][(dc ^ sw1) * 16 + ds]);
-                    const uint32_t vb1 = n8_two_i8_to_f16x2_u32(
-                        sh_V[cur][r2][(dc ^ sw2) * 16 + ds],
-                        sh_V[cur][r3][(dc ^ sw3) * 16 + ds]);
+                    const float v0 = static_cast<float>(sh_V[cur][r0][(dc ^ sw0) * 16 + ds]) * vs0;
+                    const float v1 = static_cast<float>(sh_V[cur][r1][(dc ^ sw1) * 16 + ds]) * vs1;
+                    const float v2 = static_cast<float>(sh_V[cur][r2][(dc ^ sw2) * 16 + ds]) * vs2;
+                    const float v3 = static_cast<float>(sh_V[cur][r3][(dc ^ sw3) * 16 + ds]) * vs3;
+                    const uint32_t vb0 = n7_f32x2_to_f16x2_u32(v0, v1);
+                    const uint32_t vb1 = n7_f32x2_to_f16x2_u32(v2, v3);
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -5158,10 +5158,9 @@ void nemo_n8_nope_mqa_prefill_k8v8_fast_kernel(
         }
     }
 
-    // 4) Trigger downstream o_proj prologue, divide by 64 * l, and store Out[t, Hq, 256]
-    kernels::nemochonk::nemo_pdl_trigger();
-    const float inv_l0 = (sh_l[g] > 0.0f)     ? ((1.0f / 64.0f) / sh_l[g])     : 0.0f;
-    const float inv_l1 = (sh_l[g + 8] > 0.0f) ? ((1.0f / 64.0f) / sh_l[g + 8]) : 0.0f;
+    // 4) Final normalize by 1/l and store Out[t, Hq, 256]
+    const float inv_l0 = (sh_l[g] > 0.0f)     ? (1.0f / sh_l[g])     : 0.0f;
+    const float inv_l1 = (sh_l[g + 8] > 0.0f) ? (1.0f / sh_l[g + 8]) : 0.0f;
     __half* o_tok = out + static_cast<size_t>(t) * Hq * D;
     const int w_d0 = warp * 32;
     #pragma unroll
@@ -6192,9 +6191,7 @@ void launch_n7_nope_mqa_prefill_k8v8(
             return true;
         }();
         (void)maxshared_ok;
-        kernels::nemochonk::nemo_launch_pdl(
-            dim3(T), dim3(256), 0, stream,
-            nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<false>,
+        nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<false><<<T, 256, 0, stream>>>(
             Q, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table,
             nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
             pos_ids, sparse_idx, topk, out, T, Hq, scale);
@@ -6232,17 +6229,13 @@ void launch_n7_cold_kv_v2_prefill_k8v8(
         (void)maxshared_ok;
         if (linear_group_blks > 0) {
             const int max_blks = (linear_group_blks < handle->max_blocks) ? linear_group_blks : handle->max_blocks;
-            kernels::nemochonk::nemo_launch_pdl(
-                dim3(T), dim3(256), 0, stream,
-                nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true>,
+            nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true><<<T, 256, 0, stream>>>(
                 Q, nullptr, nullptr, nullptr, nullptr, nullptr,
                 ls.d_hot_kv, ls.d_hot_sc, /*d_blk_to_slot=*/nullptr, max_blks,
                 /*d_host_kv_uva=*/nullptr, /*d_host_sc_uva=*/nullptr, /*d_blk_to_ram_slot=*/nullptr,
                 pos_ids, sparse_idx, topk, out, T, Hq, scale);
         } else {
-            kernels::nemochonk::nemo_launch_pdl(
-                dim3(T), dim3(256), 0, stream,
-                nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true>,
+            nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true><<<T, 256, 0, stream>>>(
                 Q, nullptr, nullptr, nullptr, nullptr, nullptr,
                 ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
                 ls.d_host_kv_uva, ls.d_host_sc_uva, ls.d_blk_to_ram_slot,
