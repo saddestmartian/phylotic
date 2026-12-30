@@ -178,6 +178,7 @@ inline kb::Qwen4BatchStateSlabDesc to_kb(const Qwen4BatchStateSlabDesc& s) noexc
     out.n_gdn_layers          = s.n_gdn_layers;
     out.n_qsa_layers          = s.n_qsa_layers;
     out.max_slots             = s.max_slots;
+    out.gdn_s_fp16            = s.gdn_s_fp16;
     return out;
 }
 

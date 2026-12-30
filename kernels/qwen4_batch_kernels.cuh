@@ -1608,7 +1608,9 @@ __device__ __forceinline__ void qwen4_batch_gdn_store_s64(
             __half2* h2 = reinterpret_cast<__half2*>(&u);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                h2[p] = __floats2half2_rn(s_reg[i * 8 + p * 2 + 0], s_reg[i * 8 + p * 2 + 1]);
+                const float v0 = fminf(fmaxf(s_reg[i * 8 + p * 2 + 0], -65504.0f), 65504.0f);
+                const float v1 = fminf(fmaxf(s_reg[i * 8 + p * 2 + 1], -65504.0f), 65504.0f);
+                h2[p] = __floats2half2_rn(v0, v1);
             }
             s_u4[i] = u;
         }
