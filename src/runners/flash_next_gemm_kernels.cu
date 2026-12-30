@@ -334,7 +334,7 @@ struct FnBatchedMxfp4XPtrs {
     const uint8_t*  xsc[4];
 };
 
-// Zero-FP64 Blackwell UE8M0 scale helpers (shared by F5-P1 dense MXFP4 + F5-P3 MoE MXFP4!):
+// Zero-FP64 Blackwell UE8M0 scale helpers (F5-P1 dense MXFP4):
 //   - `fn_ue8m0_from_amax_e2m1_fast`: 1-cycle HW `cvt.rp.satfinite.ue8m0x2.f32` (replaces 1/64-rate FP64 div!)
 //   - `fn_ue8m0_from_iamax_i8`:       3-cycle bit-exact INT32 UE8M0 for `int8` EXL3 weights (`iamax in [0..128]`)
 static __device__ __forceinline__ uint8_t fn_ue8m0_from_amax_e2m1_fast(float amax) {
@@ -1080,7 +1080,7 @@ static inline cudaError_t run_fn_exl3_mxfp4_dense_single(
     void* ws, size_t ws_bytes, cudaStream_t stream, int mode, bool skip_x_quant = false
 ) {
     using namespace kernels::mxfp4;
-    if ((K & 127) != 0 || (N & 127) != 0 || bits_x2 > 10 ||
+    if (M <= 0 || K <= 0 || N <= 0 || (K & 127) != 0 || (N & 127) != 0 || bits_x2 > 10 ||
         !kernels::exl3::is_supported_bits_x2(bits_x2) || ws == nullptr) {
         return cudaErrorInvalidValue;
     }
@@ -1810,9 +1810,9 @@ cudaError_t exl3_gemm_batched_f16_f16(
 ) {
     if (n_items <= 0 || n_items > 8) return cudaErrorInvalidValue;
 
-    // Wave F5-P1: Horizontally-Batched EXL3 -> MXFP4 (`823 TF`) Dense Prefill (`M > 64`, default OFF!)
+    // Wave F5-P1: Horizontally-Batched EXL3 -> MXFP4 (`823 TF`) Dense Prefill (`M > 64`, default ON on `sm_120+` when `OPTC_FN_F5_ALL=1`; `=0` rollback)
     const int mxf4_pf = fn_exl3_mxfp4_prefill_mode();
-    if (M > 64 && mxf4_pf > 0 && (K & 127) == 0 && ws != nullptr) {
+    if (M > 64 && mxf4_pf > 0 && K > 0 && (K & 127) == 0 && ws != nullptr) {
         bool all_ok      = true;
         bool uniform_bx2 = true;
         const int bx2_0  = items[0].bits_x2;
@@ -1837,16 +1837,21 @@ cudaError_t exl3_gemm_batched_f16_f16(
             pdesc.N[i]         = items[i].N;
             total_N           += items[i].N;
             pdesc.chunk_off[i + 1] = total_N >> 7;
-            int found = -1;
-            for (int u = 0; u < qdesc.n_uniq; ++u) {
-                if (qdesc.suh[u] == items[i].suh) { found = u; break; }
+            if (batch_q_ok) {
+                int found = -1;
+                for (int u = 0; u < qdesc.n_uniq; ++u) {
+                    if (qdesc.suh[u] == items[i].suh) { found = u; break; }
+                }
+                if (found < 0) {
+                    if (qdesc.n_uniq >= 4) {
+                        batch_q_ok = false;
+                    } else {
+                        found = qdesc.n_uniq;
+                        qdesc.suh[qdesc.n_uniq++] = items[i].suh;
+                    }
+                }
+                if (batch_q_ok) pdesc.proj_a_idx[i] = found;
             }
-            if (found < 0) {
-                if (qdesc.n_uniq >= 4) { batch_q_ok = false; break; }
-                found = qdesc.n_uniq;
-                qdesc.suh[qdesc.n_uniq++] = items[i].suh;
-            }
-            pdesc.proj_a_idx[i] = found;
         }
 
         if (all_ok && mxf4_pf == 1 && batch_q_ok) {
