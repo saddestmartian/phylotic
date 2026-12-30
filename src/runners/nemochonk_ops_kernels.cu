@@ -4435,15 +4435,6 @@ __device__ __forceinline__ uint32_t n8_u16_i8x2_to_f16x2_u32(uint16_t raw2) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__device__ __forceinline__ uint32_t n8_two_i8_to_f16x2_u32(int8_t a, int8_t b) {
-    const uint32_t u0 = static_cast<uint32_t>(static_cast<uint8_t>(a));
-    const uint32_t u1 = static_cast<uint32_t>(static_cast<uint8_t>(b));
-    const uint32_t pk = ((u1 << 16) | u0) ^ 0x64806480u;
-    const uint32_t kBias = 0x64806480u;
-    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&pk), *reinterpret_cast<const __half2*>(&kBias));
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-
 __device__ __forceinline__ uint16_t n7_half_to_sortable_u16(__half h) {
     float f = __half2float(h);
     if (!isfinite(f)) {
@@ -6183,7 +6174,7 @@ void launch_n7_nope_mqa_prefill_k8v8(
     int T, int Hq, float scale, cudaStream_t stream
 ) {
     if (T <= 0 || Hq <= 0 || Hq > 16) return;
-    if (kernels::nemochonk::optc_nano_n8_prefill_ops_fast() && ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u)) {
+    if (kernels::nemochonk::optc_nano_n8_nope_mqa_fast() && ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u)) {
         static const bool maxshared_ok = []() -> bool {
             (void)cudaFuncSetAttribute(nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<false>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -6219,7 +6210,7 @@ void launch_n7_cold_kv_v2_prefill_k8v8(
         return;
     }
     const auto& ls = handle->layers[static_cast<size_t>(qi)];
-    if (kernels::nemochonk::optc_nano_n8_prefill_ops_fast() && ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u)) {
+    if (kernels::nemochonk::optc_nano_n8_nope_mqa_fast() && ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u)) {
         static const bool maxshared_ok = []() -> bool {
             (void)cudaFuncSetAttribute(nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -6507,5 +6498,57 @@ optc::fast_boot::FastBootStats overlapped_boot_wait_streaming(
     return handle->impl.wait_streaming();
 }
 #endif
+
+// Wave N8 L1 parity test helpers (direct A/B of nemo_n7 vs nemo_n8 without env-var caching)
+void launch_n8_nope_mqa_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, bool use_fast, cudaStream_t stream
+) {
+    if (use_fast) {
+        (void)cudaFuncSetAttribute(nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<false><<<T, 256, 0, stream>>>(
+            Q, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale);
+    } else {
+        (void)cudaFuncSetAttribute(nemo_n7_nope_mqa_prefill_k8v8_kernel<false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        nemo_n7_nope_mqa_prefill_k8v8_kernel<false><<<T, 128, 0, stream>>>(
+            Q, K_pages_i8, V_pages_i8, K_scales, V_scales, page_table,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale);
+    }
+}
+
+void launch_n8_cold_kv_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const uint8_t* d_hot_kv, const float* d_hot_sc,
+    const int32_t* d_blk_to_slot, int max_blocks,
+    const int32_t* pos_ids, const int32_t* sparse_idx, int topk,
+    __half* out, int T, int Hq, float scale, bool use_fast, cudaStream_t stream
+) {
+    if (use_fast) {
+        (void)cudaFuncSetAttribute(nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        nemo_n8_nope_mqa_prefill_k8v8_fast_kernel<true><<<T, 256, 0, stream>>>(
+            Q, nullptr, nullptr, nullptr, nullptr, nullptr,
+            d_hot_kv, d_hot_sc, d_blk_to_slot, max_blocks,
+            nullptr, nullptr, nullptr,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale);
+    } else {
+        (void)cudaFuncSetAttribute(nemo_n7_nope_mqa_prefill_k8v8_kernel<true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        nemo_n7_nope_mqa_prefill_k8v8_kernel<true><<<T, 128, 0, stream>>>(
+            Q, nullptr, nullptr, nullptr, nullptr, nullptr,
+            d_hot_kv, d_hot_sc, d_blk_to_slot, max_blocks,
+            nullptr, nullptr, nullptr,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale);
+    }
+}
 
 } // namespace optc::nemo_launch

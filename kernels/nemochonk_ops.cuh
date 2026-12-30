@@ -111,17 +111,36 @@ inline bool optc_nano_n8_gdp_prefill_fast() noexcept {
     return enabled;
 }
 
+inline bool optc_nano_n8_gdp_conv1d_fast() noexcept {
+    static const bool enabled =
+        optc_nano_ops_env_flag("OPTC_NANO_N8_GDP_CONV1D_FAST", false) || optc_nano_n8_gdp_prefill_fast();
+    return enabled;
+}
+
+inline bool optc_nano_n8_gdp_wy_fast() noexcept {
+    static const bool enabled =
+        optc_nano_ops_env_flag("OPTC_NANO_N8_GDP_WY_FAST", false) || optc_nano_n8_gdp_prefill_fast();
+    return enabled;
+}
+
 // Wave N8-P5 (`OPTC_NANO_N8_PREFILL_OPS_FAST`, default 0 for A/B):
 // Attacks the next two big #104 nsys prefill blocks (`138.67 ms` = `15.7%` of Nano prefill):
-//  1) `nemo_n8_nope_mqa_prefill_k8v8_fast_kernel` (`84.96 ms` = `9.6%`): 256-thread (8-warp, 2x occupancy)
-//     BK=32 2-stage cp.async K8V8 Flash-MQA with MaxShared 2-CTA/SM (`<= 46 KiB`), PDL overlap, `ldmatrix.x4`
-//     on XOR-swizzled `sh_Q` & bank-free `sh_P[16][40]`, `vsc*64` folded into `sh_P`, exact IEEE-754
-//     `PRMT+XOR+HSUB2` `int8->half2` dequant, half-warp broadcast page lookup, and `o[4][4]`.
-//  2) `wide_residual_write_then_read_rmsnorm_prefill256_kernel` (`53.71 ms` = `6.1%`): 192-thread (6-warp)
-//     Blackwell 256-bit `LDG.256.EF` (`s0..2_in`) + `STG.256.CS` (`s0..2_out`) + `LDG.128.CS` (`update`/`update_add`)
-//     + L2-hot `STG.128` (`out_a`/`out_b`) + late-loaded `rmsnorm_w` (eliminates 75-151 MB L2 thrash!).
+//  1) `nemo_n8_nope_mqa_prefill_k8v8_fast_kernel` (`84.96 ms` = `9.6%`, `OPTC_NANO_N8_NOPE_MQA_FAST=1`)
+//  2) `wide_residual_write_then_read_rmsnorm_prefill256_kernel` (`53.71 ms` = `6.1%`, `OPTC_NANO_N8_WIDE_RES_PREFILL=1`)
 inline bool optc_nano_n8_prefill_ops_fast() noexcept {
     static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_PREFILL_OPS_FAST", false);
+    return enabled;
+}
+
+inline bool optc_nano_n8_wide_res_prefill() noexcept {
+    static const bool enabled =
+        optc_nano_ops_env_flag("OPTC_NANO_N8_WIDE_RES_PREFILL", false) || optc_nano_n8_prefill_ops_fast();
+    return enabled;
+}
+
+inline bool optc_nano_n8_nope_mqa_fast() noexcept {
+    static const bool enabled =
+        optc_nano_ops_env_flag("OPTC_NANO_N8_NOPE_MQA_FAST", false) || optc_nano_n8_prefill_ops_fast();
     return enabled;
 }
 
@@ -158,8 +177,7 @@ __device__ __forceinline__ uint2 nemo_ld64_evict_u2(const void* ptr) {
 
 __device__ __forceinline__ void nemo_cp_async_cg_16_256b(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // Strip cluster rank bits [25:24] so `cp.async.cg.shared.global` always receives a pure `shared::cta` offset!
-    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst)) & 0x00FFFFFFu;
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
                  :: "r"(saddr), "l"(gmem_src) : "memory");
 #else
@@ -2262,7 +2280,7 @@ inline void wide_residual_write_then_read_rmsnorm(
         }
         return;
     }
-    if (!fuse_had && !has_act && T >= 256 && H == 3072 && optc_nano_n8_prefill_ops_fast()) {
+    if (!fuse_had && !has_act && T >= 256 && H == 3072 && optc_nano_n8_wide_res_prefill()) {
         const bool aligned256 =
             ((reinterpret_cast<uintptr_t>(streams_in) | reinterpret_cast<uintptr_t>(streams_out)) & 31u) == 0u &&
             ((reinterpret_cast<uintptr_t>(update) | reinterpret_cast<uintptr_t>(out) |
@@ -2396,7 +2414,7 @@ inline void wide_residual_write_then_dual_read_rmsnorm(
         }
         return;
     }
-    if (!has_act && T >= 256 && H == 3072 && optc_nano_n8_prefill_ops_fast()) {
+    if (!has_act && T >= 256 && H == 3072 && optc_nano_n8_wide_res_prefill()) {
         const bool aligned256 =
             ((reinterpret_cast<uintptr_t>(streams_in) | reinterpret_cast<uintptr_t>(streams_out)) & 31u) == 0u &&
             ((reinterpret_cast<uintptr_t>(update) | reinterpret_cast<uintptr_t>(out_a) |
@@ -2968,7 +2986,7 @@ inline void gdp_causal_conv1d_silu(
     if (T >= 128 && vec4_ok) {
         constexpr int kTile = 64;
         dim3 grid(((d_tot >> 2) + 127) / 128, (T + kTile - 1) / kTile);
-        if (optc_nano_n8_gdp_prefill_fast()) {
+        if (optc_nano_n8_gdp_conv1d_fast()) {
             if (conv_bias != nullptr) {
                 nemo_launch_pdl(
                     grid, dim3(128), 0, stream,
@@ -7697,7 +7715,7 @@ inline void gdp_prefill_chunked(
     const int num_chunks = (T + kGdpPrefillChunkT32 - 1) / kGdpPrefillChunkT32;
     const GdpPrefillWorkspaceF16 ws = gdp_bind_prefill_workspace_ct32_f16(workspace, T, H, 128, 64, 3);
     dim3 g1(num_chunks, H);
-    if (optc_nano_n8_gdp_prefill_fast() && nemo_pdl_supported()) {
+    if (optc_nano_n8_gdp_wy_fast() && nemo_pdl_supported()) {
         static const bool maxshared_ok = []() -> bool {
             (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
