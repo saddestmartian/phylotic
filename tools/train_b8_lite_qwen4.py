@@ -200,26 +200,73 @@ def forward_kl_loss(student_logits: "torch.Tensor", teacher_logits: "torch.Tenso
     return kl, float(top1)
 
 
+def normalize_b8lite_key(name: str) -> str:
+    """Normalize HF Qwen4 multimodal / causal parameter names to canonical `.jane` keys (`layers.{l}.mlp.*`)."""
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("model.", "language_model."):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                changed = True
+                break
+    # Collapse wrapper router nn.Linear child (e.g. `Qwen4MoeTopKRouter.gate.weight` -> `.mlp.gate.weight`)
+    if name.endswith(".mlp.gate.gate.weight"):
+        name = name[: -len(".gate.weight")] + ".weight"
+    return name
+
+
+_NON_TEXT_PREFIX_PARTS = frozenset({"visual", "vision_tower", "vision_model", "mtp"})
+
+
+def _is_non_text_path(name: str) -> bool:
+    return any(part in _NON_TEXT_PREFIX_PARTS for part in name.split("."))
+
+
+def _extract_router_logits(out: Any, num_experts: int) -> "torch.Tensor":
+    """Extract raw floating-point `[..., E]` router logits from a bare Tensor or any tuple ordering."""
+    if isinstance(out, torch.Tensor):
+        if out.ndim >= 2 and int(out.shape[-1]) == num_experts and out.is_floating_point():
+            return out
+        raise RuntimeError(f"Router output tensor has shape {tuple(out.shape)} dtype={out.dtype}, expected last dim E={num_experts}")
+    if isinstance(out, (tuple, list)):
+        for item in out:
+            if isinstance(item, torch.Tensor) and item.ndim >= 2 and int(item.shape[-1]) == num_experts and item.is_floating_point():
+                return item
+        shapes = [tuple(x.shape) if isinstance(x, torch.Tensor) else type(x).__name__ for x in out]
+        raise RuntimeError(f"Could not find floating-point router_logits (last dim E={num_experts}) in tuple {shapes}")
+    raise RuntimeError(f"Unexpected router hook output type: {type(out).__name__}")
+
+
 def select_b8lite_parameters(
     model: "nn.Module",
     *,
     train_shared_expert: bool = True,
-) -> Tuple[List[Tuple[str, "nn.Parameter"]], List[Tuple[str, "nn.Module"]]]:
-    """Freeze all weights except MoE routers (and optionally shared experts). Returns `(trainable_params, router_modules)`."""
+) -> Tuple[List[Tuple[str, "nn.Parameter"]], List[Tuple[str, "nn.Module", int]]]:
+    """Freeze all weights except MoE routers (and optionally shared experts).
+    Returns `(trainable_params, router_modules)` where each router entry is `(name, module_to_hook, num_experts)`."""
     for p in model.parameters():
         p.requires_grad_(False)
 
     trainable: List[Tuple[str, nn.Parameter]] = []
-    router_modules: List[Tuple[str, nn.Module]] = []
+    router_modules: List[Tuple[str, nn.Module, int]] = []
 
     for mod_name, mod in model.named_modules():
+        if _is_non_text_path(mod_name):
+            continue
         if mod_name.endswith(".mlp.gate") or mod_name.endswith(".block_sparse_moe.gate") or mod_name.endswith(".ffn.gate"):
-            if hasattr(mod, "weight") and isinstance(mod.weight, nn.Parameter):
-                router_modules.append((mod_name, mod))
+            inner_gate = getattr(mod, "gate", None)
+            if isinstance(inner_gate, nn.Module) and hasattr(inner_gate, "weight") and isinstance(inner_gate.weight, nn.Parameter):
+                router_modules.append((f"{mod_name}.gate", inner_gate, int(inner_gate.weight.shape[0])))
+            elif hasattr(mod, "weight") and isinstance(mod.weight, nn.Parameter):
+                router_modules.append((mod_name, mod, int(mod.weight.shape[0])))
 
     for name, p in model.named_parameters():
+        if _is_non_text_path(name):
+            continue
         is_router = (
             name.endswith(".mlp.gate.weight")
+            or name.endswith(".mlp.gate.gate.weight")
             or name.endswith(".block_sparse_moe.gate.weight")
             or name.endswith(".ffn.gate.weight")
             or name.endswith(".ffn.router_biases")
@@ -236,6 +283,8 @@ def select_b8lite_parameters(
 
     if not trainable:
         raise RuntimeError("No B8-Lite router/shared-expert parameters matched in model!")
+    if not router_modules:
+        raise RuntimeError("No MoE router modules matched for B8-Lite forward hooks!")
     return trainable, router_modules
 
 
@@ -269,7 +318,7 @@ class TeacherSwapContext:
 
 
 def load_token_sequences(traces_path: Path, tokenizer: Any, seq_len: int, max_seqs: int = 4096) -> List[List[int]]:
-    """Load token sequences from JSONL (`token_ids` or `text`/`prompt`+`response`) or plain text."""
+    """Load token sequences from JSONL (`token_ids`, `steps` token logs, or `text`/`prompt`+`response`) or plain text."""
     seqs: List[List[int]] = []
     files = [traces_path] if traces_path.is_file() else sorted(traces_path.rglob("*.jsonl"))
     for fp in files:
@@ -285,7 +334,23 @@ def load_token_sequences(traces_path: Path, tokenizer: Any, seq_len: int, max_se
                         if "token_ids" in obj and isinstance(obj["token_ids"], list):
                             toks = [int(x) for x in obj["token_ids"]]
                         else:
-                            txt = (obj.get("prompt") or "") + (obj.get("completion") or obj.get("response") or obj.get("text") or "")
+                            steps_txt = ""
+                            if isinstance(obj.get("steps"), list) and obj["steps"]:
+                                steps_txt = "".join(
+                                    s["token"] for s in obj["steps"]
+                                    if isinstance(s, dict) and isinstance(s.get("token"), str)
+                                )
+                            body = ""
+                            for field in ("completion", "response", "text"):
+                                val = obj.get(field)
+                                if isinstance(val, str) and val:
+                                    body = val
+                                    break
+                            if len(steps_txt) > len(body):
+                                body = steps_txt
+                            raw_prompt = obj.get("prompt")
+                            prompt = raw_prompt if isinstance(raw_prompt, str) else ""
+                            txt = (prompt + body) if (prompt and not body.startswith(prompt[:64])) else (body or prompt)
                             if txt and tokenizer is not None:
                                 toks = tokenizer.encode(txt, add_special_tokens=False)
                 except json.JSONDecodeError:
@@ -301,7 +366,7 @@ def load_token_sequences(traces_path: Path, tokenizer: Any, seq_len: int, max_se
 def export_b8lite_delta(trainable: List[Tuple[str, "nn.Parameter"]], out_path: Path, meta: Dict[str, Any]) -> None:
     tensors: Dict[str, np.ndarray] = {}
     for name, p in trainable:
-        nk = name[6:] if name.startswith("model.") else name
+        nk = normalize_b8lite_key(name)
         arr = p.detach().float().cpu().numpy()
         # Canonical Qwen4 .jane packs nn.Linear(H, 1) shared_expert_gate.weight as 1D (H,)
         if nk.endswith(".shared_expert_gate.weight") and arr.ndim == 2 and arr.shape[0] == 1:
@@ -401,7 +466,15 @@ def _run_numpy_self_test() -> None:
     assert u_sticky < u_base, f"|U_16| failed to drop: {u_base:.2f} -> {u_sticky:.2f}"
     assert j_sticky > j_base, f"Jaccard failed to rise: {j_base:.3f} -> {j_sticky:.3f}"
 
-    # Verify safetensors export + patch_jane_b8lite load round-trip
+    # Verify multimodal key normalization (including nested language_model.model.*) + steps trace loading
+    assert normalize_b8lite_key("model.language_model.layers.0.mlp.gate.weight") == "layers.0.mlp.gate.weight"
+    assert normalize_b8lite_key("model.language_model.model.layers.2.mlp.gate.weight") == "layers.2.mlp.gate.weight"
+    assert normalize_b8lite_key("language_model.model.layers.3.mlp.gate.gate.weight") == "layers.3.mlp.gate.weight"
+    assert normalize_b8lite_key("language_model.layers.1.mlp.shared_expert.down_proj.weight") == "layers.1.mlp.shared_expert.down_proj.weight"
+    assert _is_non_text_path("model.visual.blocks.0.mlp.gate") and _is_non_text_path("mtp.layers.0.mlp.gate")
+    assert not _is_non_text_path("model.language_model.layers.0.mlp.gate")
+
+    # Verify safetensors export + patch_jane_b8lite load round-trip + steps JSONL loader
     delta = {
         "layers.0.mlp.gate.weight": rng.standard_normal((E, 64)).astype(np.float32),
         "layers.0.mlp.shared_gate_up.weight": rng.standard_normal((64, 64)).astype(np.float32),
@@ -409,7 +482,8 @@ def _run_numpy_self_test() -> None:
         "layers.0.mlp.shared_expert_gate.weight": rng.standard_normal((64,)).astype(np.float32),
     }
     with tempfile.TemporaryDirectory() as td:
-        dp = Path(td) / "b8_lite_delta.safetensors"
+        td_p = Path(td)
+        dp = td_p / "b8_lite_delta.safetensors"
         save_safetensors_numpy(delta, dp, {"val_kld": "0.0020", "mean_U16": f"{u_sticky:.2f}"})
         assert dp.is_file() and dp.stat().st_size > 1024
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -418,11 +492,16 @@ def _run_numpy_self_test() -> None:
         for k, arr in delta.items():
             assert k in loaded and loaded[k].shape == arr.shape
             assert np.allclose(loaded[k], arr, atol=1e-6)
+        tr_p = td_p / "steps.jsonl"
+        tr_p.write_text(json.dumps({"steps": [{"token": f"t{i} "} for i in range(40)]}) + "\n", encoding="utf-8")
+        dummy_tok = type("DummyTok", (), {"encode": lambda _self, s, add_special_tokens=False: list(range(len(s.split())))})()
+        seqs_st = load_token_sequences(tr_p, dummy_tok, seq_len=16, max_seqs=4)
+        assert len(seqs_st) == 2 and len(seqs_st[0]) == 16
 
     print(
         f"[PASS] train_b8_lite_qwen4 --self-test (numpy fallback, torch not installed) OK: "
         f"|U_16| {u_base:.2f} -> {u_sticky:.2f}, jaccard {j_base:.3f} -> {j_sticky:.3f}, "
-        f"safetensors+patcher round-trip ({len(delta)} tensors) OK"
+        f"safetensors+patcher+steps+multimodal-keys ({len(delta)} tensors) OK"
     )
 
 
@@ -430,26 +509,45 @@ def run_self_test() -> None:
     if not _HAS_TORCH:
         _run_numpy_self_test()
         return
+    assert normalize_b8lite_key("model.language_model.layers.0.mlp.gate.weight") == "layers.0.mlp.gate.weight"
+    assert normalize_b8lite_key("model.language_model.model.layers.2.mlp.gate.weight") == "layers.2.mlp.gate.weight"
+    assert normalize_b8lite_key("model.language_model.layers.3.mlp.gate.gate.weight") == "layers.3.mlp.gate.weight"
+    assert _is_non_text_path("model.visual.blocks.0.mlp.gate") and _is_non_text_path("mtp.layers.0.mlp.gate")
+    # Verify tuple-returning router extraction picks the [..., E] float tensor regardless of tuple position
+    dummy_tup = (torch.zeros(8, 4), torch.zeros(8, 4, dtype=torch.long), torch.randn(8, 16))
+    got_rl = _extract_router_logits(dummy_tup, 16)
+    assert got_rl.shape == (8, 16)
+    # Verify steps-based JSONL trace reconstruction in PyTorch self-test too
+    with tempfile.TemporaryDirectory() as td_tr:
+        tr_p = Path(td_tr) / "steps.jsonl"
+        tr_p.write_text(json.dumps({"steps": [{"token": f"t{i} "} for i in range(40)]}) + "\n", encoding="utf-8")
+        dummy_tok = type("DummyTok", (), {"encode": lambda _self, s, add_special_tokens=False: list(range(len(s.split())))})()
+        seqs_st = load_token_sequences(tr_p, dummy_tok, seq_len=16, max_seqs=4)
+        assert len(seqs_st) == 2 and len(seqs_st[0]) == 16
+
     torch.manual_seed(20261229)
     model = _MiniQwen4Model(V=128, H=64, E=16, I=32, top_k=4, n_layers=2)
     trainable, router_mods = select_b8lite_parameters(model, train_shared_expert=True)
     teacher_swap = TeacherSwapContext(trainable)
 
     captured: List[torch.Tensor] = []
-    hooks = [m.register_forward_hook(lambda _m, _inp, out: captured.append(out)) for _, m in router_mods]
+    hooks = [
+        m.register_forward_hook(lambda _m, _inp, out, _e=e: captured.append(_extract_router_logits(out, _e)))
+        for _, m, e in router_mods
+    ]
     opt = torch.optim.AdamW([p for _, p in trainable], lr=3e-2, weight_decay=0.01)
 
     batch = torch.randint(0, 128, (4, 32))
     # Baseline teacher metrics
     captured.clear()
     with torch.no_grad(), teacher_swap:
-        t_logits = model(batch).logits.detach()
+        t_logits = model(input_ids=batch).logits.detach()
     _, _, base_m = compute_b8_router_losses(captured, top_k=4, block_T=16)
 
     for step in range(40):
         opt.zero_grad(set_to_none=True)
         captured.clear()
-        s_logits = model(batch).logits
+        s_logits = model(input_ids=batch).logits
         kl, top1 = forward_kl_loss(s_logits, t_logits)
         l_st, l_lb, m = compute_b8_router_losses(captured, top_k=4, block_T=16, union_weight=0.25, lb_gamma=0.005)
         loss = kl + 0.35 * l_st + l_lb
@@ -458,7 +556,7 @@ def run_self_test() -> None:
 
     captured.clear()
     with torch.no_grad():
-        s_logits = model(batch).logits
+        s_logits = model(input_ids=batch).logits
         final_kl, final_top1 = forward_kl_loss(s_logits, t_logits)
         _, _, final_m = compute_b8_router_losses(captured, top_k=4, block_T=16)
     for h in hooks:
@@ -487,10 +585,54 @@ def run_self_test() -> None:
     )
 
 
+def load_hf_model_and_tokenizer(model_dir: str, device: "torch.device") -> Tuple["nn.Module", Any]:
+    """Load either multimodal Qwen4 (`Qwen4MoeForConditionalGeneration`) or standard CausalLM in BF16."""
+    import transformers
+    from transformers import AutoConfig, AutoTokenizer
+
+    cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+    archs = list(getattr(cfg, "architectures", None) or [])
+    is_mm = hasattr(cfg, "text_config") or any(
+        ("ConditionalGeneration" in a or "Multimodal" in a or "VL" in a) for a in archs
+    )
+    cls_names = (
+        ["AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForCausalLM"]
+        if is_mm
+        else ["AutoModelForCausalLM", "AutoModelForMultimodalLM", "AutoModelForImageTextToText"]
+    )
+    last_err: Optional[Exception] = None
+    model = None
+    for cname in cls_names:
+        auto_cls = getattr(transformers, cname, None)
+        if auto_cls is None:
+            continue
+        try:
+            print(f"[B8-Lite] Trying {cname}.from_pretrained({model_dir}) (archs={archs})...", flush=True)
+            model = auto_cls.from_pretrained(
+                model_dir,
+                torch_dtype=torch.bfloat16,
+                low_cpu_mem_usage=True,
+                trust_remote_code=True,
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"[B8-Lite] {cname} skipped: {exc}", flush=True)
+    if model is None:
+        raise RuntimeError(f"Failed to load {model_dir} via {cls_names}: {last_err}")
+    model = model.to(device)
+
+    try:
+        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    except Exception:
+        from transformers import AutoProcessor
+        tok = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True).tokenizer
+    return model, tok
+
+
 def run_b300_training(args: argparse.Namespace) -> int:
     if not _HAS_TORCH:
         raise RuntimeError("PyTorch is required for B8-Lite training")
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     disable_b300_cudnn_sdp()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -499,13 +641,10 @@ def run_b300_training(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     print(f"[B8-Lite] Loading {args.model_dir} (BF16) on {device}...", flush=True)
-    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir,
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
-    ).to(device)
+    model, tok = load_hf_model_and_tokenizer(args.model_dir, device)
     model.config.use_cache = False
+    if hasattr(model.config, "text_config") and model.config.text_config is not None:
+        model.config.text_config.use_cache = False
     # 1x B300 (288 GB HBM3e) fits 35B BF16 (~70 GB) + activations without checkpointing.
     # Default OFF because reentrant checkpointing breaks autograd on frozen embed_tokens and detaches router hooks!
     if args.grad_checkpoint and hasattr(model, "gradient_checkpointing_enable"):
@@ -517,8 +656,8 @@ def run_b300_training(args: argparse.Namespace) -> int:
     n_train = sum(p.numel() for _, p in trainable)
     n_tot = sum(p.numel() for p in model.parameters())
     print(
-        f"[B8-Lite] Ready in {time.perf_counter()-t0:.1f}s | routers={len(router_mods)} | "
-        f"trainable={n_train/1e6:.2f}M / {n_tot/1e9:.2f}B ({100.0*n_train/n_tot:.3f}%)",
+        f"[B8-Lite] Ready in {time.perf_counter()-t0:.1f}s | routers={len(router_mods)} "
+        f"(E={router_mods[0][2]}) | trainable={n_train/1e6:.2f}M / {n_tot/1e9:.2f}B ({100.0*n_train/n_tot:.3f}%)",
         flush=True,
     )
 
@@ -535,11 +674,13 @@ def run_b300_training(args: argparse.Namespace) -> int:
     captured: List[torch.Tensor] = []
     capture_active = [False]
 
-    def _router_hook(_m: Any, _inp: Any, out: Any) -> None:
-        if capture_active[0]:
-            captured.append(out[0] if isinstance(out, tuple) else out)
+    def _make_router_hook(num_experts: int):
+        def _router_hook(_m: Any, _inp: Any, out: Any) -> None:
+            if capture_active[0]:
+                captured.append(_extract_router_logits(out, num_experts))
+        return _router_hook
 
-    hooks = [m.register_forward_hook(_router_hook) for _, m in router_mods]
+    hooks = [m.register_forward_hook(_make_router_hook(e)) for _, m, e in router_mods]
 
     opt = torch.optim.AdamW([p for _, p in trainable], lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
     out_dir = Path(args.out_dir)
@@ -555,11 +696,13 @@ def run_b300_training(args: argparse.Namespace) -> int:
                 captured.clear()
                 capture_active[0] = False
                 with teacher_swap:
-                    t_log = model(ids).logits.detach()
+                    t_log = model(input_ids=ids).logits.detach()
                 captured.clear()
                 capture_active[0] = True
-                s_log = model(ids).logits
+                s_log = model(input_ids=ids).logits
                 capture_active[0] = False
+                if len(captured) != len(router_mods):
+                    raise RuntimeError(f"Router hook capture mismatch: got {len(captured)}, expected {len(router_mods)}")
                 kl, t1 = forward_kl_loss(s_log, t_log)
                 _, _, m = compute_b8_router_losses(
                     captured, top_k=args.top_k, block_T=args.block_T, batch_shape=b_shape
@@ -606,12 +749,22 @@ def run_b300_training(args: argparse.Namespace) -> int:
             with torch.no_grad(), teacher_swap:
                 captured.clear()
                 capture_active[0] = False
-                t_logits = model(ids).logits.detach()
+                t_logits = model(input_ids=ids).logits.detach()
 
             captured.clear()
             capture_active[0] = True
-            s_logits = model(ids).logits
+            s_logits = model(input_ids=ids).logits
             capture_active[0] = False  # Prevent recomputation hooks during backward()!
+            if step == 1 and (
+                len(captured) != len(router_mods)
+                or not all(t.requires_grad for t in captured)
+                or not s_logits.requires_grad
+            ):
+                raise RuntimeError(
+                    f"Step-1 router autograd check FAILED: captured={len(captured)}/{len(router_mods)}, "
+                    f"routers_grad={all(t.requires_grad for t in captured) if captured else False}, "
+                    f"logits_grad={s_logits.requires_grad}"
+                )
             kl, _ = forward_kl_loss(s_logits, t_logits)
             l_st, l_lb, m = compute_b8_router_losses(
                 captured, top_k=args.top_k, block_T=args.block_T,

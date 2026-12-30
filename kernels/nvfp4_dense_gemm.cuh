@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
+#include <type_traits>
 #include "ptx_cache_hints.cuh"
 #include "nvfp4_codec.cuh"
 #include "mxf4_dense_decode_j3.cuh"
@@ -2362,45 +2363,55 @@ inline void launch_swiglu_packed_bf16(
         swiglu_packed_bf16_kernel, gate_up, out, T, I);
 }
 
-// BF16 Dense Linear fallback (`Y[T, N] = X[T, K] @ W[N, K]^T`)
+// BF16 Dense Linear fallback (`Y[T, N] = X[T, K] @ W[N, K]^T`, BF16 or direct 24-bit FP32 output)
+template <typename OutT = __nv_bfloat16>
 static __global__ __launch_bounds__(128, 4)
 void bf16_dense_linear_kernel(
     const __nv_bfloat16* __restrict__ X, // [T, K]
     const __nv_bfloat16* __restrict__ W, // [N, K]
-    __nv_bfloat16*       __restrict__ Y, // [T, N]
+    OutT*                __restrict__ Y, // [T, N]
     int T, int N, int K
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = static_cast<int>(blockIdx.x) * 4 + warp;
-    const int t    = static_cast<int>(blockIdx.y);
-    if (row >= N || t >= T) return;
-    const __nv_bfloat16* xr = X + static_cast<size_t>(t) * K;
+    if (row >= N) return;
     const __nv_bfloat16* wr = W + static_cast<size_t>(row) * K;
-    float acc = 0.0f;
-    for (int k = lane * 8; k < K; k += 256) {
-        const uint4 xraw = __ldg(reinterpret_cast<const uint4*>(xr + k));
-        const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(wr + k));
-        const auto* xv = reinterpret_cast<const __nv_bfloat162*>(&xraw);
-        const auto* wv = reinterpret_cast<const __nv_bfloat162*>(&wraw);
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const float2 xf = __bfloat1622float2(xv[p]);
-            const float2 wf = __bfloat1622float2(wv[p]);
-            acc = fmaf(xf.x, wf.x, acc);
-            acc = fmaf(xf.y, wf.y, acc);
+    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+        const __nv_bfloat16* xr = X + static_cast<size_t>(t) * K;
+        float acc = 0.0f;
+        for (int k = lane * 8; k < K; k += 256) {
+            const uint4 xraw = __ldg(reinterpret_cast<const uint4*>(xr + k));
+            const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(wr + k));
+            const auto* xv = reinterpret_cast<const __nv_bfloat162*>(&xraw);
+            const auto* wv = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 xf = __bfloat1622float2(xv[p]);
+                const float2 wf = __bfloat1622float2(wv[p]);
+                acc = fmaf(xf.x, wf.x, acc);
+                acc = fmaf(xf.y, wf.y, acc);
+            }
+        }
+        acc = nvfp4_dense_detail::warp_reduce_sum_f32(acc);
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                Y[static_cast<size_t>(t) * N + row] = acc;
+            } else {
+                Y[static_cast<size_t>(t) * N + row] = __float2bfloat16(acc);
+            }
         }
     }
-    acc = nvfp4_dense_detail::warp_reduce_sum_f32(acc);
-    if (lane == 0) Y[static_cast<size_t>(t) * N + row] = __float2bfloat16(acc);
 }
 
+template <typename OutT = __nv_bfloat16>
 inline void launch_bf16_dense_linear(
-    const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
+    const __nv_bfloat16* X, const __nv_bfloat16* W, OutT* Y,
     int T, int N, int K, cudaStream_t stream = nullptr
 ) {
     if (T <= 0 || N <= 0 || K <= 0) return;
-    bf16_dense_linear_kernel<<<dim3((N + 3) / 4, T), 128, 0, stream>>>(X, W, Y, T, N, K);
+    const unsigned grid_y = static_cast<unsigned>(T < 65535 ? T : 65535);
+    bf16_dense_linear_kernel<OutT><<<dim3(static_cast<unsigned>((N + 3) / 4), grid_y), 128, 0, stream>>>(X, W, Y, T, N, K);
 }
 
 } // namespace optc::kernels

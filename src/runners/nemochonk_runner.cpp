@@ -3283,24 +3283,31 @@ private:
         if (!prefill_chunk_explicit_ && prefill_chunk_ > 256) {
             size_t free_b = 0, tot_b = 0;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
-                // Account for lazy VMM KV reservations that commit later during long-context prefill (e.g. 1M K4V4 = 3.14 GiB!)
+                // Account for lazy VMM KV reservations that commit later during long-context prefill (e.g. 1M K4V4 = 3.14 GiB!).
+                // Round each VMM sub-arena UP to the exact 2 MiB VMM chunk granularity + compact 96 MiB WDDM/graph floor so
+                // non-power-of-two contexts never under-count VMM commits while 1M preserves pf_chunk=1024 (~30.9 GiB <= 31.84 GiB)!
                 size_t vmm_future_kv_bytes = 0ULL;
                 if (use_vmm_kv_ && n_qsa_layers_ > 0) {
+                    constexpr size_t kVmmGran = VmmLazyKvArena::kDefaultChunkBytes;
+                    auto align_vmm = [](size_t b) -> size_t {
+                        return (b == 0ULL) ? 0ULL : ((b + kVmmGran - 1ULL) & ~(kVmmGran - 1ULL));
+                    };
                     const size_t kv_k_b  = kv_slots * kv_k_bytes_per_tok();
                     const size_t kv_v_b  = kv_slots * kv_v_bytes_per_tok();
                     const size_t kv_sc_b = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
                     const size_t ix_b    = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
                                                         : (kv_slots * idx_d_ * sizeof(__half));
                     const size_t ix_sc_b = use_fp8_dsa_ ? (kv_slots * sizeof(uint8_t)) : 0ULL;
-                    size_t pl_b = ix_b;
+                    size_t pl_b = align_vmm(ix_b);
                     if (!cold_kv_enabled_) {
-                        pl_b += kv_k_b + kv_v_b;
-                        if (kv_sc_b >= VmmLazyKvArena::kDefaultChunkBytes) pl_b += 2ULL * kv_sc_b;
+                        pl_b += align_vmm(kv_k_b) + align_vmm(kv_v_b);
+                        if (kv_sc_b >= kVmmGran) pl_b += 2ULL * align_vmm(kv_sc_b);
                     }
-                    if (use_fp8_dsa_ && ix_sc_b >= VmmLazyKvArena::kDefaultChunkBytes) pl_b += ix_sc_b;
-                    vmm_future_kv_bytes = static_cast<size_t>(n_qsa_layers_) * pl_b;
+                    if (use_fp8_dsa_ && ix_sc_b >= kVmmGran) pl_b += align_vmm(ix_sc_b);
+                    const size_t vmm_headroom = (tot_b >= (20ULL << 30)) ? (96ULL << 20) : (64ULL << 20);
+                    vmm_future_kv_bytes = static_cast<size_t>(n_qsa_layers_) * pl_b + vmm_headroom;
                 }
-                // Keep >= 1.15 GiB reserve on >=24 GiB GPUs (or full VMM KV reserve when VMM is active so 1M keeps pf_chunk>=1024!)
+                // Keep >= 1.15 GiB reserve on >=24 GiB GPUs (or exact granularity-rounded VMM KV + 96 MiB WDDM/graph floor!)
                 const size_t vram_reserve = (tot_b >= (20ULL << 30)) ? (1180ULL << 20) : (256ULL << 20);
                 const size_t eff_reserve  = std::max(vram_reserve, vmm_future_kv_bytes);
                 while (prefill_chunk_ > 256 && (need + eff_reserve > free_b)) {
