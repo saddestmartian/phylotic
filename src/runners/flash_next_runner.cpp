@@ -29,6 +29,19 @@
 #include "flash_next_launchers.hpp"
 #include "flash_next_batch_launchers.hpp"
 
+namespace optc::fn_launch {
+extern void ple_req_publish_active(
+    const int32_t* d_toks, const int32_t* d_parent_idx,
+    PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T,
+    const int32_t* d_active_T, cudaStream_t stream);
+extern void ple_wait_copy_active(
+    const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq,
+    const int32_t* d_active_T, cudaStream_t stream, bool fast_mode);
+extern fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool defer_cleanup_async);
+extern void fast_boot_join_async_cleanup(FastBootHandle* h) noexcept;
+} // namespace optc::fn_launch
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -325,6 +338,29 @@ static inline int fn_gdn_commit_max_ctas() noexcept {
 
 static inline bool fn_prewarm_graphs_enabled() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_PREWARM_GRAPHS", true);
+}
+
+static inline bool fn_boot_overlap_enabled() noexcept {
+    // Wave F5-B1: Overlap pointer-only boot init + 15+ CUDA graph captures behind 4.47s NVMe weight streaming!
+    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_OVERLAP", false);
+    return enabled;
+}
+
+static inline bool fn_boot_prewarm_spec_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FN_BOOT_PREWARM_SPEC", true);
+    return enabled;
+}
+
+static inline bool fn_ple_dedc_trim_enabled() noexcept {
+    // Wave F5-D1: Trim PLE publish/copy to `d_tree_plan_->size` when DEDC or tree geometry can short-circuit.
+    static const bool enabled = fn_env_bool("OPTC_FN_PLE_DEDC_TRIM", true);
+    return enabled;
+}
+
+static inline bool fn_dedc_greedy_enabled() noexcept {
+    // Wave F5-D1 Step 5b Salvage: Flash-Next greedy uses tau=0.18 (5.56x sharpened) + flat ~0.16 ms/node slope.
+    // Default OFF on greedy graphs -> 0% greedy regression & 100% greedy_eq=TRUE while retaining sampled DEDC wins!
+    return fn_env_bool("OPTC_DFLASH_TREE_DEDC_GREEDY", false);
 }
 
 static inline bool fn_vmm_kv_enabled() noexcept {
@@ -1031,7 +1067,12 @@ public:
             OPTC_CK(cudaMemset(d_sticky_accum_, 0, sizeof(fn_launch::Exl3StickyRouterAccumPod)));
         }
 
+        auto ms_since = [](auto a, auto b) -> double {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
+        auto t_open0 = std::chrono::steady_clock::now();
         OptcReader target_rd(cfg_.model_path);
         std::unique_ptr<OptcReader> draft_rd;
         if (!cfg_.drafter_path.empty()) {
@@ -1065,12 +1106,16 @@ public:
 #else
         const bool use_fast_boot = false;
 #endif
+        auto t_open1 = std::chrono::steady_clock::now();
 
         // 3) Auto-discover & open ng3 PLE Direct-NVMe CLOCK store (strictly <= 2.0 GiB default!)
         //    Runs while NVMe IOCP pre-read is already in flight!
+        auto t_ple0 = std::chrono::steady_clock::now();
         open_ple_store_from_config(target_rd.metadata_json());
+        auto t_ple1 = std::chrono::steady_clock::now();
 
         // 4) Initialize CUDA context, streams & events
+        auto t_cu0 = std::chrono::steady_clock::now();
         cudaDeviceProp prop{};
         OPTC_CK(cudaGetDeviceProperties(&prop, 0));
         gpu_name_ = prop.name;
@@ -1090,10 +1135,17 @@ public:
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_p1_,     cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_all_,    cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_hydra_h0_,    cudaEventDisableTiming));
+        auto t_cu1 = std::chrono::steady_clock::now();
 
         // 5) Allocate weight arenas + bind pointers + stream weights overlapped with runtime arena!
+        double vram_alloc_ms = 0.0;
+        double rt_init_ms    = 0.0;
+        double prewarm_ms    = 0.0;
+        double io_wait_ms    = 0.0;
+        fast_boot::FastBootStats fb_stats{};
 #if defined(_WIN32)
         if (use_fast_boot) {
+            auto t_va0 = std::chrono::steady_clock::now();
             weight_arena_ = std::make_unique<StaticVramArena>(static_cast<size_t>(tgt_payload) + 4096ULL);
             uint8_t* d_tgt_base = weight_arena_->alloc_typed<uint8_t>(static_cast<size_t>(tgt_payload));
             load_target_weights(target_rd, d_tgt_base, tgt_fstart);
@@ -1106,22 +1158,34 @@ public:
                 load_drafter_weights(*draft_rd, d_drf_base, drf_fstart, static_cast<size_t>(drf_payload));
                 d_dsts.push_back(d_drf_base);
             }
+            auto t_va1 = std::chrono::steady_clock::now();
+            vram_alloc_ms = ms_since(t_va0, t_va1);
             fn_launch::fast_boot_start_streaming_async(fast_loader.get(), d_dsts.data(), d_dsts.size());
 
+            auto t_rt0 = std::chrono::steady_clock::now();
             allocate_runtime_arena();
             allocate_mapped_io();
+            auto t_rt1 = std::chrono::steady_clock::now();
+            rt_init_ms = ms_since(t_rt0, t_rt1);
         } else
 #endif
         {
+            auto t_va0 = std::chrono::steady_clock::now();
             load_target_weights(target_rd, nullptr, 0ULL);
             if (draft_rd) {
                 load_drafter_weights(*draft_rd, nullptr, 0ULL);
             }
+            auto t_va1 = std::chrono::steady_clock::now();
+            vram_alloc_ms = ms_since(t_va0, t_va1);
+            auto t_rt0 = std::chrono::steady_clock::now();
             allocate_runtime_arena();
             allocate_mapped_io();
+            auto t_rt1 = std::chrono::steady_clock::now();
+            rt_init_ms = ms_since(t_rt0, t_rt1);
         }
 
         // 6) Finish tokenizer load (overlapped!)
+        auto t_tok0 = std::chrono::steady_clock::now();
         if (finish_tok_load) finish_tok_load();
         if (!tok_) throw std::runtime_error("FlashNextRunner requires a valid ITokenizer");
         if (!chat_tmpl_) {
@@ -1153,42 +1217,85 @@ public:
             think_wrap_str_     = tags.answer_room_wrap_phrase;
             think_wrap_raw_ids_ = tok_->encode(think_wrap_str_);
         }
+        auto t_tok1 = std::chrono::steady_clock::now();
+
+        const bool overlap_boot_prewarm = use_fast_boot && fn_boot_overlap_enabled();
+        auto run_post_arena_init_and_prewarm = [&]() {
+            auto t_pw0 = std::chrono::steady_clock::now();
+            reset_live_state_locked();
+            allocate_vram_checkpoint();
+            preallocate_snapshot_pool();
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+            init_batch_resources();
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+            // Wave F2 + SS-2: Pre-warm bucketed greedy SAM / Hydra / Warm-Suffix graphs (`T={4,8,16,24,32,48,64}`)
+            // & VRAM-ckpt restore graph on real models (`V >= 4096`) so first hit pays 0 ms `cudaGraphInstantiate` stall!
+            if (fn_prewarm_graphs_enabled() && V_ >= 4096 && use_fast_ops_) {
+                if (vram_ckpt_.allocated) {
+                    ensure_vckpt_restore_graph();
+                }
+                if (fn_sam_graphs_enabled()) {
+                    for (int b = 0; b < kSamBuckets; ++b) {
+                        (void)ensure_sam_graph(b, /*greedy=*/true);
+                        if (fn_sam_sampled_enabled()) {
+                            (void)ensure_sam_graph(b, /*greedy=*/false);
+                        }
+                    }
+                }
+                // Wave F5-B1: When overlapping behind 4.47s NVMe streaming, also pre-warm DFlash-2 SPEC_WHILE graphs
+                // for free so the first request pays 0 ms graph capture stall!
+                if (overlap_boot_prewarm && fn_boot_prewarm_spec_enabled() && drafter_enabled_) {
+                    ensure_spec_graph_impl(/*greedy=*/true,  /*is_while=*/true);
+                    ensure_spec_graph_impl(/*greedy=*/false, /*is_while=*/true);
+                }
+            }
+#endif
+            auto t_pw1 = std::chrono::steady_clock::now();
+            prewarm_ms = ms_since(t_pw0, t_pw1);
+        };
+
+        if (overlap_boot_prewarm) {
+            run_post_arena_init_and_prewarm();
+        }
 
 #if defined(_WIN32)
         if (use_fast_boot) {
-            fn_launch::fast_boot_wait_streaming(fast_loader.get());
+            auto t_io0 = std::chrono::steady_clock::now();
+            fb_stats = fn_launch::fast_boot_wait_streaming_stats(fast_loader.get(), /*defer_cleanup_async=*/false);
+            auto t_io1 = std::chrono::steady_clock::now();
+            io_wait_ms = ms_since(t_io0, t_io1);
         }
 #endif
 
-        reset_live_state_locked();
-        allocate_vram_checkpoint();
-        preallocate_snapshot_pool();
-        OPTC_CK(cudaStreamSynchronize(st_main_));
-        init_batch_resources();
-
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        // Wave F2 + SS-2: Pre-warm bucketed greedy SAM / Hydra / Warm-Suffix graphs (`T={4,8,16,24,32,48,64}`)
-        // & VRAM-ckpt restore graph on real models (`V >= 4096`) so first hit pays 0 ms `cudaGraphInstantiate` stall!
-        if (fn_prewarm_graphs_enabled() && V_ >= 4096 && use_fast_ops_) {
-            if (vram_ckpt_.allocated) {
-                ensure_vckpt_restore_graph();
-            }
-            if (fn_sam_graphs_enabled()) {
-                for (int b = 0; b < kSamBuckets; ++b) {
-                    (void)ensure_sam_graph(b, /*greedy=*/true);
-                    if (fn_sam_sampled_enabled()) {
-                        (void)ensure_sam_graph(b, /*greedy=*/false);
-                    }
-                }
-            }
+        if (!overlap_boot_prewarm) {
+            run_post_arena_init_and_prewarm();
         }
-#endif
 
         // 6b) Start lightweight non-blocking PLE vocab unigram pre-warm (strictly <= ple_cache_bytes_!)
         start_ple_background_warm();
 
         auto t_boot1 = std::chrono::steady_clock::now();
         boot_ms_ = std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
+
+        if (fast_boot::boot_profile_enabled()) {
+            const double tot_gb = static_cast<double>(tgt_payload + drf_payload) / 1e9;
+            const double eff_gbps = (boot_ms_ > 0.0) ? (tot_gb / (boot_ms_ * 1e-3)) : 0.0;
+            std::fprintf(stderr,
+                "[flash-next-boot] fast=%d overlap=%d mode=%s chunk=%zuMiB qd=%zu slots=%zu | "
+                "open=%.1fms ple=%.1fms cuda=%.1fms vram=%.1fms rt=%.1fms tok=%.1fms prewarm=%.1fms io_wait=%.1fms | "
+                "iocp=%.1fms preread=%.1fMiB pin_alloc=%.1fms h2d_tail=%.1fms cleanup=%.1fms dma=%zu | "
+                "total=%.1fms (%.2f GB/s)\n",
+                use_fast_boot ? 1 : 0,
+                overlap_boot_prewarm ? 1 : 0,
+                use_fast_boot ? fast_boot::boot_io_mode_name(fb_stats.chosen_mode) : "LEGACY",
+                fb_stats.chunk_bytes >> 20, fb_stats.qd, fb_stats.n_slots,
+                ms_since(t_open0, t_open1), ms_since(t_ple0, t_ple1), ms_since(t_cu0, t_cu1),
+                vram_alloc_ms, rt_init_ms, ms_since(t_tok0, t_tok1), prewarm_ms, io_wait_ms,
+                fb_stats.iocp_ms, static_cast<double>(fb_stats.preread_bytes) / 1048576.0,
+                fb_stats.pin_alloc_ms, fb_stats.h2d_tail_ms, fb_stats.cleanup_ms, fb_stats.dma_copies,
+                boot_ms_, eff_gbps);
+        }
 
         // 7) Initialize Online Bayesian Speculation Controller & Persistent NVMe Disk KV Cache
         init_bayesian_spec_controller();
@@ -3545,7 +3652,8 @@ private:
         bool is_tree_verify,
         bool wait_mapped_ple,
         bool wait_direct_ple,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const int32_t* ple_active_T = nullptr
     ) {
         if (!ple_loaded_) return;
         if (wait_mapped_ple || wait_direct_ple) {
@@ -3553,10 +3661,16 @@ private:
             // as well as `T in [2..16]` (keep legacy path for SAM `T > 16`!).
             const bool use_ple_fast_wait = fn_ple_fast_enabled() &&
                 ((T >= 2 && T <= 16) || (T == 1 && fn_ple_fast_t1_enabled()));
-            fn_launch::ple_wait_copy(
-                d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
-                wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream,
-                use_ple_fast_wait);
+            if (ple_active_T != nullptr && !wait_direct_ple) {
+                fn_launch::ple_wait_copy_active(
+                    d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
+                    nullptr, ple_active_T, stream, use_ple_fast_wait);
+            } else {
+                fn_launch::ple_wait_copy(
+                    d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
+                    wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream,
+                    use_ple_fast_wait);
+            }
         }
 
         const int32_t* parent_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
@@ -3666,7 +3780,8 @@ private:
         int layer_end = -1,
         bool bypass_cold_kv = false,
         bool skip_embed = false,
-        bool skip_ple_publish = false
+        bool skip_ple_publish = false,
+        bool is_greedy_graph = false
     ) {
         const int32_t* tok_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->token_ids : d_tok_in_;
         const int32_t* pos_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->abs_pos   : d_pos_ids_;
@@ -3676,11 +3791,22 @@ private:
         const int eff_l_end = (layer_end < 0 || layer_end > n_layers_) ? n_layers_ : layer_end;
         const bool use_cold_kv = cold_kv_enabled_ && cold_kv_v2_ && !bypass_cold_kv;
 
+        const bool tree_dedc_active_fwd = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+            build_dflash_tree_dedc_params(T, is_greedy_graph).active_for(T);
+        const bool tree_tau_can_prune_fwd = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
+            tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
+        const int32_t* ple_active_T_fwd = (fn_ple_dedc_trim_enabled() && (tree_dedc_active_fwd || tree_tau_can_prune_fwd))
+                                              ? &d_tree_plan_->size : nullptr;
+
         // If running inside WHILE / SPEC_WHILE CUDA Graph, publish PLE request IMMEDIATELY so host services it during Layer 0!
         // (Skipped when Wave F3-0 early publish already issued `req_seq` in `while_epilogue` / `if_draft_body`!)
         if (wait_mapped_ple && !wait_direct_ple && !skip_ple_publish && ple_loaded_) {
             const int32_t* par_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
-            fn_launch::ple_req_publish(tok_ptr, par_ptr, d_ple_hist_, d_ple_io_, T, stream);
+            if (ple_active_T_fwd != nullptr) {
+                fn_launch::ple_req_publish_active(tok_ptr, par_ptr, d_ple_hist_, d_ple_io_, T, ple_active_T_fwd, stream);
+            } else {
+                fn_launch::ple_req_publish(tok_ptr, par_ptr, d_ple_hist_, d_ple_io_, T, stream);
+            }
         }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -3711,7 +3837,7 @@ private:
 
             // Layer 1 PLE Injection (`ple_layer_idx == 1`) — MUST run before Layer 1 Attn HC Read!
             if (l == ple_layer_idx_) {
-                run_ple_layer1(T, is_spec_verify, is_tree_verify, wait_mapped_ple, wait_direct_ple, stream);
+                run_ple_layer1(T, is_spec_verify, is_tree_verify, wait_mapped_ple, wait_direct_ple, stream, ple_active_T_fwd);
             }
 
             // A) Attention / GDN Sublayer HC Read (only when not fused into previous layer's MLP HC write!)
@@ -4433,11 +4559,7 @@ private:
                 OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
             }
 
-            const bool tree_dedc_active = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
-                build_dflash_tree_dedc_params(T).active_for(T);
-            const bool tree_tau_can_prune = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
-                tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
-            const int32_t* moe_active_T = (tree_dedc_active || tree_tau_can_prune)
+            const int32_t* moe_active_T = (tree_dedc_active_fwd || tree_tau_can_prune_fwd)
                                               ? &d_tree_plan_->size : nullptr;
             run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T);
 
@@ -4695,7 +4817,8 @@ private:
     void dflash2_run_draft_block(
         int B, float temperature, uint64_t seed,
         const float* d_temp_override, const uint64_t* d_seed_override,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool is_greedy = false
     ) {
         const int H_d    = dflash_cfg_.H;
         const int I_d    = dflash_cfg_.I;
@@ -4776,7 +4899,7 @@ private:
 
         if (use_tree_dflash_) {
             const int S_head = fn_launch::dflash2_tree_effective_steps(S, dflash_tree_verify_size_, dflash_tree_max_depth_);
-            const auto dedc_params = build_dflash_tree_dedc_params(dflash_tree_verify_size_);
+            const auto dedc_params = build_dflash_tree_dedc_params(dflash_tree_verify_size_, is_greedy);
             fn_launch::dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
             if (use_dh) {
@@ -5043,15 +5166,29 @@ private:
             (fn_ple_fast_enabled() || use_early_ple_order);
         const bool use_early_nonrot_ple = (!use_phase_rot) && ple_loaded_ && use_early_ple_order &&
             (B_verify >= 2 && B_verify <= 16);
+        const bool tree_dedc_active_g = use_tree_dflash_ &&
+            build_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify);
+        const bool tree_geom_short_g = use_tree_dflash_ &&
+            tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_);
+        const int32_t* ple_active_T_g = (fn_ple_dedc_trim_enabled() && (tree_dedc_active_g || tree_geom_short_g))
+                                            ? &d_tree_plan_->size : nullptr;
+        auto publish_tree_ple = [&](cudaStream_t pst) {
+            if (ple_active_T_g != nullptr) {
+                fn_launch::ple_req_publish_active(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
+                                                  d_ple_hist_, d_ple_io_, B_verify, ple_active_T_g, pst);
+            } else {
+                fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
+                                           d_ple_hist_, d_ple_io_, B_verify, pst);
+            }
+        };
         cudaGraphNode_t pre_draft_node = nullptr;
         if (use_phase_rot) {
             // Wave F1 Lever 4: Phase-Rotated Tree SPEC_WHILE — Draft round-0 tree once BEFORE WHILE!
             LocalGraphGuard pre_draft_guard;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
             if (use_early_tree_ple) {
-                fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
-                                           d_ple_hist_, d_ple_io_, B_verify, cap_stream);
+                publish_tree_ple(cap_stream);
             }
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_guard.g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr_guard.g, nullptr, 0, pre_draft_guard.g));
@@ -5079,11 +5216,10 @@ private:
 
         if (!use_phase_rot) {
             // 1) DFlash-2 Draft [anchor, mask x (B_draft-1)] -> d_tree_plan_ or d_draft_out_tok_
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
             if (use_early_nonrot_ple) {
                 if (use_tree_dflash_) {
-                    fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
-                                               d_ple_hist_, d_ple_io_, B_verify, cap_stream);
+                    publish_tree_ple(cap_stream);
                 } else {
                     fn_launch::ple_req_publish(d_draft_out_tok_, nullptr,
                                                d_ple_hist_, d_ple_io_, B_draft, cap_stream);
@@ -5099,7 +5235,8 @@ private:
                            (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
                            /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
                            /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
-                           /*skip_ple_publish=*/(use_early_tree_ple || use_early_nonrot_ple));
+                           /*skip_ple_publish=*/(use_early_tree_ple || use_early_nonrot_ple),
+                           /*is_greedy_graph=*/greedy);
 
             // 3) Sample per-node target logits keyed by `abs_pos`
             fn_launch::sample_logits(
@@ -5224,10 +5361,9 @@ private:
             cudaGraph_t id_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_, greedy);
             if (use_early_tree_ple) {
-                fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
-                                           d_ple_hist_, d_ple_io_, B_verify, st_if_cap_);
+                publish_tree_ple(st_if_cap_);
             }
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &id_out));
         }
@@ -14376,9 +14512,12 @@ private:
         return cap < B_eff;
     }
 
-    static fn_launch::DFlash2TreeDedcParamsPod build_dflash_tree_dedc_params(int B_verify) noexcept {
+    static fn_launch::DFlash2TreeDedcParamsPod build_dflash_tree_dedc_params(
+        int B_verify, bool is_greedy = false
+    ) noexcept {
         fn_launch::DFlash2TreeDedcParamsPod p{};
         if (!fn_env_bool("OPTC_DFLASH_TREE_DEDC", false) || B_verify <= 2) return p;
+        if (is_greedy && !fn_dedc_greedy_enabled()) return p;
         int32_t min_nodes = 3;
         {
             int32_t parsed = 0;
@@ -14388,14 +14527,15 @@ private:
         }
         if (min_nodes < 2) min_nodes = 2;
         if (min_nodes > B_verify) min_nodes = B_verify;
-        float c0_ms = 3.2f;
+        // Wave F5-D1: Flash-Next 125B calibrated defaults (c0=6.0 ms fixed floor, slope=0.25 ms/node sampled)
+        float c0_ms = 6.0f;
         {
             float parsed = 0.0f;
             if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_C0_MS", parsed) && parsed > 0.0f) {
                 c0_ms = parsed;
             }
         }
-        float slope_ms = 0.35f;
+        float slope_ms = 0.25f;
         {
             float parsed = 0.0f;
             if (optc::tier_c::detail::parse_env_float_strict("OPTC_DFLASH_TREE_DEDC_SLOPE_MS", parsed) && parsed > 0.0f) {

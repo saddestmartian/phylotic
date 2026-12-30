@@ -132,6 +132,11 @@ static inline bool fn_ops_ple_hot_cache_enabled() noexcept {
     return enabled;
 }
 
+static inline bool fn_ops_ple_split_overlap_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_SPLIT_OVERLAP", false);
+    return enabled;
+}
+
 static inline int fn_ops_ple_hot_cache_mb() noexcept {
     static const int mb = (std::max)(0, (std::min)(1024, fn_ops_env_int("OPTC_FN_PLE_HOT_CACHE_MB", 256)));
     return mb;
@@ -1786,10 +1791,19 @@ void fn_ple_req_publish_kernel(
     const int32_t*      __restrict__ d_parent_idx,
     PleHistDevice*      __restrict__ d_ple_hist,
     PleServiceMappedIO* __restrict__ d_ple_io,
-    int T
+    int T,
+    const int32_t*      d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        int32_t raw_t = T;
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+        eff_T = raw_t;
+    }
+    if (eff_T < 1) eff_T = 1;
+    if (eff_T > T) eff_T = T;
+    for (int i = tid; i < eff_T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
         d_ple_io->tok_ids[i] = d_toks[i];
         if (i < kPleTreeMaxT) {
             d_ple_io->parent_idx[i] = (d_parent_idx != nullptr) ? d_parent_idx[i] : -1;
@@ -1799,7 +1813,7 @@ void fn_ple_req_publish_kernel(
     if (tid == 0) {
         const uint32_t next_seq = d_ple_hist->req_seq + 1u;
         d_ple_hist->req_seq   = next_seq;
-        d_ple_io->req_T       = T;
+        d_ple_io->req_T       = eff_T;
         d_ple_io->req_is_tree = (d_parent_idx != nullptr) ? 1 : 0;
         d_ple_io->hist_prev1  = d_ple_hist->prev1;
         d_ple_io->hist_prev2  = d_ple_hist->prev2;
@@ -1814,7 +1828,8 @@ void fn_ple_wait_copy_kernel(
     const PleServiceMappedIO* __restrict__ d_ple_io,
     uint16_t*                 __restrict__ d_ple_raw_u16,
     int T,
-    const uint32_t*           __restrict__ d_direct_seq = nullptr
+    const uint32_t*           __restrict__ d_direct_seq = nullptr,
+    const int32_t*            d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -1828,7 +1843,15 @@ void fn_ple_wait_copy_kernel(
         } while (cur < want);
     }
     __syncthreads();
-    const int n_u16 = T * 16 * 31;
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        int32_t raw_t = T;
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+        eff_T = raw_t;
+    }
+    if (eff_T < 1) eff_T = 1;
+    if (eff_T > T) eff_T = T;
+    const int n_u16 = eff_T * 16 * 31;
     const uint16_t* src = const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16));
     for (int i = tid; i < n_u16; i += 256) {
         d_ple_raw_u16[i] = src[i];
@@ -1847,7 +1870,8 @@ void fn_ple_wait_copy_fast_kernel(
     const PleServiceMappedIO* d_ple_io,
     uint16_t*                 __restrict__ d_ple_raw_u16,
     int T,
-    const uint32_t*           d_direct_seq = nullptr
+    const uint32_t*           d_direct_seq = nullptr,
+    const int32_t*            d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -1865,8 +1889,16 @@ void fn_ple_wait_copy_fast_kernel(
         }
     }
     __syncthreads();
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        int32_t raw_t = T;
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+        eff_T = raw_t;
+    }
+    if (eff_T < 1) eff_T = 1;
+    if (eff_T > T) eff_T = T;
     // 16 heads * 31 uint16 = 496 uint16 = 992 bytes = 62 exact uint4 per token!
-    const int n_u4 = T * 62;
+    const int n_u4 = eff_T * 62;
     const uint4* src4 = reinterpret_cast<const uint4*>(
         const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16)));
     uint4* dst4 = reinterpret_cast<uint4*>(d_ple_raw_u16);
@@ -2386,7 +2418,15 @@ void ple_req_publish(
     const int32_t* d_toks, const int32_t* d_parent_idx,
     PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T, cudaStream_t stream
 ) {
-    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T);
+    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
+}
+
+void ple_req_publish_active(
+    const int32_t* d_toks, const int32_t* d_parent_idx,
+    PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T,
+    const int32_t* d_active_T, cudaStream_t stream
+) {
+    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, d_active_T);
 }
 
 void ple_wait_copy(
@@ -2395,10 +2435,22 @@ void ple_wait_copy(
     bool fast_mode
 ) {
     if (fast_mode) {
-        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
+        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
         return;
     }
-    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
+    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
+}
+
+void ple_wait_copy_active(
+    const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq,
+    const int32_t* d_active_T, cudaStream_t stream, bool fast_mode
+) {
+    if (fast_mode) {
+        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+        return;
+    }
+    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
 }
 
 // ============================================================================
@@ -3554,6 +3606,26 @@ void fast_boot_wait_streaming(FastBootHandle* h) {
 #endif
 }
 
+fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool defer_cleanup_async) {
+    fast_boot::FastBootStats st{};
+#if defined(_WIN32)
+    if (!h) return st;
+    return h->loader.wait_streaming(defer_cleanup_async);
+#else
+    (void)h; (void)defer_cleanup_async;
+    return st;
+#endif
+}
+
+void fast_boot_join_async_cleanup(FastBootHandle* h) noexcept {
+#if defined(_WIN32)
+    if (!h) return;
+    h->loader.join_async_cleanup();
+#else
+    (void)h;
+#endif
+}
+
 // PR #64 FN-2: Lightweight lock-free/seqlock 256 MB 6-way CLOCK/LRU RAM hot-cache for `ng3` PLE rows (62 B/row).
 //   - Wait-free optimistic seqlock reads (zero mutex contention -> <5 us for 128 rows B=8 / <1 us for 16 rows T=1!).
 //   - Strictly honors Dead-End #33 (zero changes to 6-thread NVMe io_spin_us=2000 / prefetcher spin_us=2000).
@@ -3976,12 +4048,18 @@ void ple_store_fetch_ng3_tree_tokens_inline(
     const PleNgramHistory ph{hist.prev1, hist.prev2};
     if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr &&
         T > 0 && T <= kMaxSpecCap && start_idx >= 0 && start_idx < T) {
-        ple_hot_drain_and_warm_pending(h);
+        const bool overlap_root = (start_idx > 0) && fn_ops_ple_split_overlap_enabled();
+        if (!overlap_root) {
+            ple_hot_drain_and_warm_pending(h);
+        }
         uint64_t row_ids[kMaxSpecCap * 16];
         const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
         uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
             static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
         ple_hot_fetch_rows(h, row_ids, out_r, dst_off);
+        if (overlap_root) {
+            ple_hot_drain_and_warm_pending(h);
+        }
         if (ack_ptr != nullptr) {
             std::atomic_thread_fence(std::memory_order_release);
             *ack_ptr = seq;
