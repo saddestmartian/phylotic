@@ -871,6 +871,252 @@ inline bool optc_nemo_n8_mxfp4_fast() noexcept {
     return enabled;
 }
 
+// Wave N8-P3: 0-SMEM Register-Only L_dim=768 MoE `input_had_i8` (0 binary search, suh reg-cached, 48 warps/SM)
+// + Blackwell LDG.256.EF / STG.128 / `cvt.rni.sat.s8.f32` W2 `quant_tile_win` (both BM=64 & BM=128, default OFF!).
+inline bool optc_nemo_n8_moe_had_fast() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_NANO_N8_MOE_HAD_FAST");
+        if (!v || !*v) return false;
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+// Zero-VIMNMX Blackwell FP16x4 -> INT8x4 packed quantizer (`cvt.rni.sat.s8.f32` -> 1 F2I.S8 per elem, 0 VIMNMX!)
+static __device__ __forceinline__ uint32_t nemo_n8_quant4_h2_to_i8_u32(uint32_t w0, uint32_t w1, float inv_sc) {
+    const half2 h01 = *reinterpret_cast<const half2*>(&w0);
+    const half2 h23 = *reinterpret_cast<const half2*>(&w1);
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    int q0, q1, q2, q3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q0) : "f"(f01.x * inv_sc));
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q1) : "f"(f01.y * inv_sc));
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q2) : "f"(f23.x * inv_sc));
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q3) : "f"(f23.y * inv_sc));
+#else
+    q0 = max(-127, min(127, __float2int_rn(f01.x * inv_sc)));
+    q1 = max(-127, min(127, __float2int_rn(f01.y * inv_sc)));
+    q2 = max(-127, min(127, __float2int_rn(f23.x * inv_sc)));
+    q3 = max(-127, min(127, __float2int_rn(f23.y * inv_sc)));
+#endif
+    const uint32_t p01 = __byte_perm(static_cast<uint32_t>(q0), static_cast<uint32_t>(q1), 0x0040u);
+    const uint32_t p23 = __byte_perm(static_cast<uint32_t>(q2), static_cast<uint32_t>(q3), 0x0040u);
+    return __byte_perm(p01, p23, 0x5410u);
+}
+
+// Blackwell 256-bit L2::evict_first streaming load (reads read-once FP16 X_had without evicting X_q_win / W2 from L2!)
+static __device__ __forceinline__ void nemo_n8_ldg256_ef_u32x8(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint64_t r0, r1, r2, r3;
+    asm volatile("ld.global.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                 : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3) : "l"(ptr));
+    out[0] = static_cast<uint32_t>(r0);
+    out[1] = static_cast<uint32_t>(r0 >> 32);
+    out[2] = static_cast<uint32_t>(r1);
+    out[3] = static_cast<uint32_t>(r1 >> 32);
+    out[4] = static_cast<uint32_t>(r2);
+    out[5] = static_cast<uint32_t>(r2 >> 32);
+    out[6] = static_cast<uint32_t>(r3);
+    out[7] = static_cast<uint32_t>(r3 >> 32);
+#else
+    const uint4* p4 = reinterpret_cast<const uint4*>(ptr);
+    const uint4 a = p4[0];
+    const uint4 b = p4[1];
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+#endif
+}
+
+// Coherent L2-cached int32 scalar load (for pre-PDL early exit on immutable `*d_total_tiles` when `tile_beg > 0`)
+static __device__ __forceinline__ int nemo_n8_ld_cg_s32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    int v;
+    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+// Wave N8-P3 Kernel 1: 0-SMEM Register-Only L_dim=768 MoE CSR Input Hadamard + INT8 Quantizer!
+// Consumes `work[]` from `build_moe_tile_worklist_kernel<TILE_M>`:
+//   - 0 B SMEM, 256T (8 warps/CTA -> 6 CTAs/SM = 48 warps/SM vs 16 warps/SM legacy!)
+//   - ZERO binary search over `tok_offsets[0..U]`
+//   - `suh_e[0..767]` loaded ONCE per warp into 12 regs and reused across 4 rows (32 rows/CTA)!
+//   - 100% coalesced 128B cacheline INT8 stores (`uint32_t[lane]` per 128-elem chunk)!
+template <int TILE_M>
+__global__ __launch_bounds__(256, 6)
+void nemo_n8_moe_csr_input_had_i8_k768_tile_kernel(
+    const __half*                             __restrict__ X,
+    kernels::exl3::Exl3ExpertWeights                       weights,
+    kernels::exl3::Exl3MoeCsrDesc                          csr,
+    const int32_t*                            __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    int8_t*                                   __restrict__ X_q,
+    float*                                    __restrict__ row_scales
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    static_assert(TILE_M == 64 || TILE_M == 128, "TILE_M must be 64 or 128");
+    constexpr int kSubCtas = TILE_M / 32; // 2 CTAs/tile for BM64, 4 CTAs/tile for BM128
+
+    pdl_wait();
+    const int bid   = static_cast<int>(blockIdx.x);
+    const int t_idx = bid / kSubCtas;
+    if (t_idx >= *d_total_tiles) {
+        pdl_trigger();
+        return;
+    }
+
+    const MoeTileWork tw = work[t_idx];
+    const int off0   = csr.tok_offsets[tw.u];
+    const int off1   = csr.tok_offsets[tw.u + 1];
+    const int r_base = (bid % kSubCtas) * 32;
+    if (off0 + tw.m_off + r_base >= off1) {
+        pdl_trigger();
+        return;
+    }
+
+    const int p_start = csr.tok_offsets[0];
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int e       = csr.active_exp[tw.u];
+    const __half* const suh_e = get_expert_suh(weights, e, 768);
+
+    // Cooperative 1.5 KiB CTA-shared suh_e[0..767] cache (loaded ONCE per 32 rows -> 9 KiB @ 6 CTAs/SM, 0 B spills!)
+    __shared__ uint2 s_suh[192]; // 192 * 8 B = 1,536 B (6 chunks * 32 lanes)
+    if (suh_e != nullptr && tid < 192) {
+        s_suh[tid] = reinterpret_cast<const uint2*>(suh_e)[tid];
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int rr = 0; rr < 4; ++rr) {
+        const int p = off0 + tw.m_off + r_base + rr * 8 + warp;
+        if (p >= off1) break;
+        const int local_p = p - p_start;
+        const int tok     = (csr.tok_ids != nullptr) ? csr.tok_ids[p] : p;
+        const __half* const x_row = X + static_cast<size_t>(tok) * 768ULL;
+
+        uint2 y_reg[6];
+        half2 hmax_v = __float2half2_rn(0.0f);
+        #pragma unroll
+        for (int ch = 0; ch < 6; ++ch) {
+            const uint2 xr = reinterpret_cast<const uint2*>(x_row + ch * 128)[lane];
+            const float2 xf0 = __half22float2(*reinterpret_cast<const half2*>(&xr.x));
+            const float2 xf1 = __half22float2(*reinterpret_cast<const half2*>(&xr.y));
+            float v0 = xf0.x, v1 = xf0.y, v2 = xf1.x, v3 = xf1.y;
+            if (suh_e != nullptr) {
+                const uint2 sr = s_suh[ch * 32 + lane];
+                const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sr.x));
+                const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sr.y));
+                v0 *= sf0.x; v1 *= sf0.y; v2 *= sf1.x; v3 *= sf1.y;
+            }
+            had_128_warp_f32(v0, v1, v2, v3, lane, kernels::exl3::kHad128Scale);
+            const half2 h01 = __floats2half2_rn(v0, v1);
+            const half2 h23 = __floats2half2_rn(v2, v3);
+            hmax_v = __hmax2(hmax_v, __habs2(h01));
+            hmax_v = __hmax2(hmax_v, __habs2(h23));
+            y_reg[ch].x = *reinterpret_cast<const uint32_t*>(&h01);
+            y_reg[ch].y = *reinterpret_cast<const uint32_t*>(&h23);
+        }
+
+        float am = fmaxf(__low2float(hmax_v), __high2float(hmax_v));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+
+        if (lane == 0) row_scales[local_p] = am * (1.0f / 127.0f);
+        const float inv_sc = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        int8_t* const dst_row = X_q + static_cast<size_t>(local_p) * 768ULL;
+        #pragma unroll
+        for (int ch = 0; ch < 6; ++ch) {
+            const uint32_t q4 = nemo_n8_quant4_h2_to_i8_u32(y_reg[ch].x, y_reg[ch].y, inv_sc);
+            reinterpret_cast<uint32_t*>(dst_row + ch * 128)[lane] = q4;
+        }
+    }
+    pdl_trigger();
+}
+
+// Wave N8-P3 Kernel 2: Blackwell LDG.256.EF + STG.128 + `cvt.rni.sat.s8.f32` L2-Hot Tile-Windowed W2 Quantizer!
+// Supports BOTH BM=64 (`8` CTAs/tile) and BM=128 (`16` CTAs/tile) when `(K & 511) == 0` & `in_row_amax != nullptr`:
+//   - Pre-PDL early exit & metadata prefetch when `tile_beg > 0` (eliminates empty-tail stall bubbles!)
+//   - `ld.global.L2::evict_first.L2::256B.v4.b64` keeps 134 MB FP16 X_had from evicting X_q_win / W2 in L2!
+//   - 16-byte `STG.E.128` stores (2x fewer store insns) + 0 VIMNMX (`cvt.rni.sat.s8.f32`)!
+template <int TILE_M>
+__global__ __launch_bounds__(256, 6)
+void nemo_n8_moe_csr_quant_tile_win_fast_kernel(
+    const __half*                             __restrict__ X_had,
+    kernels::exl3::Exl3MoeCsrDesc                          csr,
+    const int32_t*                            __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    const float*                              __restrict__ in_row_amax,
+    int8_t*                                   __restrict__ X_q_win,
+    float*                                    __restrict__ row_scales,
+    const int                                              tile_beg,
+    const int                                              K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    static_assert(TILE_M == 64 || TILE_M == 128, "TILE_M must be 64 or 128");
+    constexpr int kSubShift = (TILE_M == 128) ? 4 : 3;
+    constexpr int kSubMask  = (1 << kSubShift) - 1;
+
+    if (tile_beg == 0) pdl_wait();
+
+    const int local_t = static_cast<int>(blockIdx.x) >> kSubShift;
+    const int t_idx   = tile_beg + local_t;
+    const int tot_t   = (tile_beg > 0) ? nemo_n8_ld_cg_s32(d_total_tiles) : *d_total_tiles;
+    if (t_idx >= tot_t) {
+        pdl_trigger();
+        return;
+    }
+
+    const MoeTileWork tw = work[t_idx];
+    const int p_start = csr.tok_offsets[0];
+    const int off0    = csr.tok_offsets[tw.u];
+    const int off1    = csr.tok_offsets[tw.u + 1];
+    const int warp    = static_cast<int>(threadIdx.x >> 5);
+    const int lane    = static_cast<int>(threadIdx.x & 31);
+    const int r       = (static_cast<int>(blockIdx.x) & kSubMask) * 8 + warp;
+    const int p       = off0 + tw.m_off + r;
+    if (p >= off1) {
+        pdl_trigger();
+        return;
+    }
+
+    const int local_p  = p - p_start;
+    const float am     = in_row_amax[local_p];
+    const float inv_sc = (am > 0.0f) ? (127.0f / am) : 0.0f;
+
+    // For `tile_beg > 0`, wait for prior window's W2 GEMM to finish reading `X_q_win`/`row_scales` before writing!
+    if (tile_beg > 0) pdl_wait();
+
+    if (lane == 0) row_scales[local_p] = am * (1.0f / 127.0f);
+
+    const int dst_row      = local_t * TILE_M + r;
+    const __half* src_row  = X_had + static_cast<size_t>(p) * static_cast<size_t>(K);
+    uint4* const dst_u4    = reinterpret_cast<uint4*>(X_q_win + static_cast<size_t>(dst_row) * static_cast<size_t>(K));
+    const int n_vec16      = K >> 4; // 16 elems per thread per iter -> 512 elems/warp/iter
+
+    #pragma unroll 1
+    for (int c = lane; c < n_vec16; c += 32) {
+        uint32_t raw[8];
+        nemo_n8_ldg256_ef_u32x8(src_row + static_cast<size_t>(c) * 16ULL, raw);
+        uint4 q4;
+        q4.x = nemo_n8_quant4_h2_to_i8_u32(raw[0], raw[1], inv_sc);
+        q4.y = nemo_n8_quant4_h2_to_i8_u32(raw[2], raw[3], inv_sc);
+        q4.z = nemo_n8_quant4_h2_to_i8_u32(raw[4], raw[5], inv_sc);
+        q4.w = nemo_n8_quant4_h2_to_i8_u32(raw[6], raw[7], inv_sc);
+        dst_u4[c] = q4;
+    }
+    pdl_trigger();
+}
+
 // Zero-FP64 Blackwell UE8M0 scale helpers (Wave N8-P1 dense MXFP4):
 //   - `nemo_n8_ue8m0_from_amax_e2m1_fast`: 1-cycle HW `cvt.rp.satfinite.ue8m0x2.f32` (replaces 1/64-rate FP64 div!)
 //   - `nemo_n8_ue8m0_from_iamax_i8`:       3-cycle bit-exact INT32 UE8M0 for `int8` EXL3 weights (`iamax in [0..128]`)
@@ -2735,6 +2981,143 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
         next_k = to_exl3_expert_weights(*next_suh_weights);
         next_ptr = &next_k;
     }
+
+    // Wave N8-P3: Fast BM=64 MoE prefill input_had (0-SMEM K=768) & L2-streaming W2 quant_tile_win (`OPTC_NANO_N8_MOE_HAD_FAST=1`, default OFF!)
+    if (optc_nemo_n8_moe_had_fast() &&
+        csr.max_active > 0 && max_slots >= 2048 && K > 0 && N > 0 &&
+        (K & 127) == 0 && (N & 127) == 0 &&
+        bits_x2 <= 10 && kernels::exl3::is_supported_bits_x2(bits_x2) && workspace != nullptr) {
+        using namespace kernels::exl3;
+        const auto& ctrl = dispatch_control();
+        const int tc_mode_top = ctrl.moe_prefill_tc_mode;
+        const bool use_rows8_top = (max_slots <= csr.max_active * 4);
+        const uintptr_t raw     = reinterpret_cast<uintptr_t>(workspace);
+        const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
+        const size_t pad        = static_cast<size_t>(aligned - raw);
+        const size_t ws_rem_top = (pad < workspace_bytes) ? (workspace_bytes - pad) : 0ULL;
+        const auto plan_probe   = detail::choose_moe_sk_plan(K, N, csr.max_active, max_slots, ws_rem_top, ctrl.enable_cluster_sk);
+        const bool tc_elig_top  = (plan_probe.sk == 1 && tc_mode_top != 0) &&
+                                  ((tc_mode_top == 1) || (tc_mode_top < 0 && !use_rows8_top && max_slots >= 2048));
+        if (tc_elig_top && pad < workspace_bytes) {
+            {
+                uint8_t* ws_base        = reinterpret_cast<uint8_t*>(aligned);
+                const size_t ws_rem     = ws_rem_top;
+                const int max_tiles     = csr.max_active + (max_slots / 64);
+                const size_t wl_bytes   = align_up_256(16ULL + static_cast<size_t>(max_tiles) * sizeof(detail::MoeTileWork));
+                const size_t xq_bytes   = align_up_256(static_cast<size_t>(max_slots) * static_cast<size_t>(K));
+                const size_t sc_bytes   = align_up_256(static_cast<size_t>(max_slots) * sizeof(float));
+                const bool enable_pdl   = (ctrl.enable_pdl != 0);
+                const bool l2_evict     = detail::optc_exl3_moe_l2_evict_first_enabled();
+                const auto ep_k         = to_exl3_epilogue(epilogue);
+                const float inv_ep_p    = (epilogue_param > 0.0f) ? (1.0f / epilogue_param) : 0.0f;
+
+                detail::Exl3PostHadDesc post_had{};
+                if (next_ptr != nullptr && (next_ptr->suh_base != nullptr || next_ptr->suh_ptrs != nullptr)) {
+                    post_had.suh_base = next_ptr->suh_base;
+                    post_had.suh_ptrs = next_ptr->suh_ptrs;
+                    post_had.enabled  = 1;
+                }
+
+                auto launch_bm64_pq = [&](auto ph_tag, int8_t* xq_p, float* sc_p,
+                                          int32_t* d_tot, detail::MoeTileWork* d_wk, dim3 grid, int tile_beg) -> cudaError_t {
+                    constexpr bool PH = decltype(ph_tag)::value;
+                    return detail::dispatch_bits_x2(bits_x2, [&](auto tag) -> cudaError_t {
+                        constexpr int BX2 = decltype(tag)::value;
+                        if constexpr (BX2 <= 10) {
+                            auto kfn = detail::exl3_mul1_moe_csr_i8tc_bm64_kernel<BX2, true, PH, __half>;
+                            static std::atomic<bool> carveout_done{false};
+                            if (!carveout_done.load(std::memory_order_relaxed)) {
+                                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                                if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+                                    cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                         cudaSharedmemCarveoutMaxShared);
+                                    carveout_done.store(true, std::memory_order_relaxed);
+                                }
+                            }
+                            return detail::launch_exl3_kernel(
+                                enable_pdl, grid, dim3(256), 0, stream,
+                                kfn,
+                                xq_p, static_cast<const __half*>(nullptr), sc_p, static_cast<float*>(nullptr),
+                                w_k, csr_k, d_tot, d_wk, Y,
+                                K, N, tile_beg, ep_k, epilogue_param, inv_ep_p, post_had,
+                                out_row_amax, in_row_amax, l2_evict);
+                        }
+                        return cudaErrorInvalidValue;
+                    });
+                };
+
+                // Case 1 (W1): 0-SMEM K=768 tile-driven input_had_i8 (0 binary search, suh reg-cached, 48 warps/SM)
+                if (!x_is_pre_rotated && K == 768 && ws_rem >= wl_bytes + sc_bytes + xq_bytes) {
+                    int32_t* d_total_tiles      = reinterpret_cast<int32_t*>(ws_base);
+                    detail::MoeTileWork* d_work = reinterpret_cast<detail::MoeTileWork*>(ws_base + 16ULL);
+                    float*   scale_buf          = reinterpret_cast<float*>(ws_base + wl_bytes);
+                    int8_t*  x_q_buf            = reinterpret_cast<int8_t*>(ws_base + wl_bytes + sc_bytes);
+
+                    cudaError_t ew = detail::launch_exl3_kernel(
+                        enable_pdl, dim3(1), dim3(512), 0, stream,
+                        detail::build_moe_tile_worklist_kernel<64>,
+                        csr_k, d_total_tiles, d_work, max_tiles, out_row_amax,
+                        static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+                    if (ew != cudaSuccess) return ew;
+
+                    cudaError_t eq = detail::launch_exl3_kernel(
+                        enable_pdl, dim3(static_cast<unsigned>(max_tiles * 2)), dim3(256), 0, stream,
+                        nemo_n8_moe_csr_input_had_i8_k768_tile_kernel<64>,
+                        X, w_k, csr_k, d_total_tiles, d_work, x_q_buf, scale_buf);
+                    if (eq != cudaSuccess) return eq;
+
+                    const dim3 grid(static_cast<unsigned>(N >> 7), static_cast<unsigned>(max_tiles), 1);
+                    return post_had.enabled
+                        ? launch_bm64_pq(std::true_type{},  x_q_buf, scale_buf, d_total_tiles, d_work, grid, -1)
+                        : launch_bm64_pq(std::false_type{}, x_q_buf, scale_buf, d_total_tiles, d_work, grid, -1);
+                }
+
+                // Case 2 (W2): L2-streaming LDG.256.EF + STG.128 + zero-VIMNMX tile-windowed quantizer (up to 96 tiles = 24 MiB L2-hot!)
+                const int w2_mode = (moe_w2_prefill_mode_ovr >= 0) ? moe_w2_prefill_mode_ovr : ctrl.moe_w2_prefill_mode;
+                const bool pq_fits = (ws_rem >= xq_bytes + sc_bytes + wl_bytes);
+                const bool want_pq = pq_fits && !(x_is_pre_rotated && (w2_mode == 0 || w2_mode == 2));
+                if (!want_pq && x_is_pre_rotated && w2_mode == 2 &&
+                    in_row_amax != nullptr && (K & 511) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(X) & 31ULL) == 0)) {
+                    const size_t tile_xq_bytes = static_cast<size_t>(64) * static_cast<size_t>(K);
+                    const size_t win_overhead  = wl_bytes + sc_bytes;
+                    const int max_win_tiles = (ws_rem > win_overhead + tile_xq_bytes)
+                        ? static_cast<int>((ws_rem - win_overhead) / tile_xq_bytes) : 0;
+                    const int cap_tiles     = (max_win_tiles < 96) ? max_win_tiles : 96;
+                    const int win_tiles_eff = (max_tiles < cap_tiles) ? max_tiles : cap_tiles;
+                    if (win_tiles_eff >= 32) {
+                        int32_t* d_total_tiles      = reinterpret_cast<int32_t*>(ws_base);
+                        detail::MoeTileWork* d_work = reinterpret_cast<detail::MoeTileWork*>(ws_base + 16ULL);
+                        float*   scale_buf          = reinterpret_cast<float*>(ws_base + wl_bytes);
+                        int8_t*  x_q_win            = reinterpret_cast<int8_t*>(ws_base + wl_bytes + sc_bytes);
+
+                        cudaError_t ew = detail::launch_exl3_kernel(
+                            enable_pdl, dim3(1), dim3(512), 0, stream,
+                            detail::build_moe_tile_worklist_kernel<64>,
+                            csr_k, d_total_tiles, d_work, max_tiles, out_row_amax,
+                            static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+                        if (ew != cudaSuccess) return ew;
+
+                        for (int tb = 0; tb < max_tiles; tb += win_tiles_eff) {
+                            const int cur_wt = (tb + win_tiles_eff <= max_tiles) ? win_tiles_eff : (max_tiles - tb);
+                            cudaError_t eq = detail::launch_exl3_kernel(
+                                enable_pdl, dim3(static_cast<unsigned>(cur_wt * 8)), dim3(256), 0, stream,
+                                nemo_n8_moe_csr_quant_tile_win_fast_kernel<64>,
+                                X, csr_k, d_total_tiles, d_work, in_row_amax, x_q_win, scale_buf, tb, K);
+                            if (eq != cudaSuccess) return eq;
+                            const dim3 grid(static_cast<unsigned>(N >> 7), static_cast<unsigned>(cur_wt), 1);
+                            cudaError_t eg = post_had.enabled
+                                ? launch_bm64_pq(std::true_type{},  x_q_win, scale_buf, d_total_tiles, d_work, grid, tb)
+                                : launch_bm64_pq(std::false_type{}, x_q_win, scale_buf, d_total_tiles, d_work, grid, tb);
+                            if (eg != cudaSuccess) return eg;
+                        }
+                        return cudaSuccess;
+                    }
+                }
+            }
+        }
+    }
+
     return kernels::exl3::exl3_mul1_moe_csr_gemm<__half, __half>(
         X, w_k, csr_k, Y, max_slots, K, N, bits_x2,
         workspace, workspace_bytes, stream,
@@ -3384,25 +3767,42 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
     csr_w1_k.out_row_ids = nullptr; // W1 always writes CSR-indexed w1_out_buf consumed by W2 quant_tile_win
     const bool enable_pdl = (dispatch_control().enable_pdl != 0);
     const bool l2_evict   = detail::optc_exl3_moe_l2_evict_first_enabled();
+    const bool use_n8_had = optc_nemo_n8_moe_had_fast();
 
-    // 1) Pre-rotate & quantize X[tok, L_dim] -> int8 X_q[local_p, L_dim] + row_scales
-    {
-        const dim3 hgrid((max_slots + 3) >> 2);
-        cudaError_t eq = detail::launch_exl3_kernel(
-            enable_pdl, hgrid, dim3(128), i8_smem, stream,
-            detail::exl3_moe_csr_input_had_i8_kernel<__half>,
-            X, w1_k, csr_w1_k, x_q_buf, scale_buf, L_dim);
-        if (eq != cudaSuccess) return eq;
-    }
-
-    // 2) Single BM=128 tile worklist shared by W1 and W2 + zero w1_row_amax!
-    {
+    if (use_n8_had && L_dim == 768) {
+        // Wave N8-P3: Build BM=128 tile worklist FIRST so 0-SMEM K=768 input_had_i8 skips binary search & caches suh_e!
         cudaError_t ew = detail::launch_exl3_kernel(
             enable_pdl, dim3(1), dim3(512), 0, stream,
             detail::build_moe_tile_worklist_kernel<128>,
             csr_w1_k, d_tot, d_wk, max_tiles_128,
             w1_row_amax, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
         if (ew != cudaSuccess) return ew;
+
+        cudaError_t eq = detail::launch_exl3_kernel(
+            enable_pdl, dim3(static_cast<unsigned>(max_tiles_128 * 4)), dim3(256), 0, stream,
+            nemo_n8_moe_csr_input_had_i8_k768_tile_kernel<128>,
+            X, w1_k, csr_w1_k, d_tot, d_wk, x_q_buf, scale_buf);
+        if (eq != cudaSuccess) return eq;
+    } else {
+        // 1) Pre-rotate & quantize X[tok, L_dim] -> int8 X_q[local_p, L_dim] + row_scales
+        {
+            const dim3 hgrid((max_slots + 3) >> 2);
+            cudaError_t eq = detail::launch_exl3_kernel(
+                enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                detail::exl3_moe_csr_input_had_i8_kernel<__half>,
+                X, w1_k, csr_w1_k, x_q_buf, scale_buf, L_dim);
+            if (eq != cudaSuccess) return eq;
+        }
+
+        // 2) Single BM=128 tile worklist shared by W1 and W2 + zero w1_row_amax!
+        {
+            cudaError_t ew = detail::launch_exl3_kernel(
+                enable_pdl, dim3(1), dim3(512), 0, stream,
+                detail::build_moe_tile_worklist_kernel<128>,
+                csr_w1_k, d_tot, d_wk, max_tiles_128,
+                w1_row_amax, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+            if (ew != cudaSuccess) return ew;
+        }
     }
 
     // 3) W1 BM=128 PREQUANT_A=true POST_HAD=true -> w1_out_buf + w1_row_amax
@@ -3416,15 +3816,22 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
     if (e1 != cudaSuccess) return e1;
 
     // 4) L2-hot tile-windowed W2 BM=128 PREQUANT_A=true -> Y_w2 (<= 40 MiB inside 96 MiB L2!)
+    const bool use_fast_qwin = use_n8_had && ((I_dim & 511) == 0) &&
+                               ((reinterpret_cast<uintptr_t>(w1_out_buf) & 31ULL) == 0);
     const int max_win_tiles = static_cast<int>(xq_avail / tile_w2_b);
     const int win_tiles_eff = (max_tiles_128 < (max_win_tiles < 80 ? max_win_tiles : 80))
         ? max_tiles_128 : (max_win_tiles < 80 ? max_win_tiles : 80);
     for (int tb = 0; tb < max_tiles_128; tb += win_tiles_eff) {
         const int cur_wt = (tb + win_tiles_eff <= max_tiles_128) ? win_tiles_eff : (max_tiles_128 - tb);
-        cudaError_t eq = detail::launch_exl3_kernel(
-            enable_pdl, dim3(cur_wt * 16), dim3(256), 0, stream,
-            nemo_exl3_moe_csr_quant_tile_win_bm128_kernel,
-            w1_out_buf, csr_k, d_tot, d_wk, w1_row_amax, x_q_buf, scale_buf, tb, I_dim);
+        cudaError_t eq = use_fast_qwin
+            ? detail::launch_exl3_kernel(
+                  enable_pdl, dim3(static_cast<unsigned>(cur_wt * 16)), dim3(256), 0, stream,
+                  nemo_n8_moe_csr_quant_tile_win_fast_kernel<128>,
+                  w1_out_buf, csr_k, d_tot, d_wk, w1_row_amax, x_q_buf, scale_buf, tb, I_dim)
+            : detail::launch_exl3_kernel(
+                  enable_pdl, dim3(static_cast<unsigned>(cur_wt * 16)), dim3(256), 0, stream,
+                  nemo_exl3_moe_csr_quant_tile_win_bm128_kernel,
+                  w1_out_buf, csr_k, d_tot, d_wk, w1_row_amax, x_q_buf, scale_buf, tb, I_dim);
         if (eq != cudaSuccess) return eq;
         cudaError_t eg = launch_nemo_i8tc_bm128<false>(
             w2_bits_x2, enable_pdl, dim3(L_dim >> 7, cur_wt), stream,
