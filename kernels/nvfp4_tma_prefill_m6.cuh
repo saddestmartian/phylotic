@@ -348,6 +348,40 @@ __device__ __forceinline__ float rcp_approx_ftz_m6(float x) {
 #endif
 }
 
+__device__ __forceinline__ float ex2_approx_ftz_m6(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
+// Blackwell 256-bit L2::evict_first streaming load for read-once BF16 activations (16 BF16 = 32B!)
+__device__ __forceinline__ void ld_global_256_ef_m6(const void* ptr, uint4& out0, uint4& out1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    if ((reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u) {
+        uint64_t r0, r1, r2, r3;
+        asm volatile("ld.global.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                     : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3) : "l"(ptr));
+        out0.x = static_cast<uint32_t>(r0); out0.y = static_cast<uint32_t>(r0 >> 32);
+        out0.z = static_cast<uint32_t>(r1); out0.w = static_cast<uint32_t>(r1 >> 32);
+        out1.x = static_cast<uint32_t>(r2); out1.y = static_cast<uint32_t>(r2 >> 32);
+        out1.z = static_cast<uint32_t>(r3); out1.w = static_cast<uint32_t>(r3 >> 32);
+        return;
+    }
+#endif
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    out0 = __ldg(p);
+    out1 = __ldg(p + 1);
+}
+
+__device__ __forceinline__ float fast_silu_m6(float x) {
+    constexpr float kNegLog2e = -1.4426950408889634f;
+    return x * rcp_approx_ftz_m6(1.0f + ex2_approx_ftz_m6(x * kNegLog2e));
+}
+
 // ============================================================================
 // Low-Level PTX Helpers (Blackwell sm_120a, 0 [R+UR] SASS, 0 L2::cache_hint)
 // ============================================================================
@@ -752,8 +786,13 @@ void nvfp4_prequant_1term_x_m6_regcache_kernel(
     float g_amax = 0.0f;
     if (active) {
         const size_t col = static_cast<size_t>(t) * K + static_cast<size_t>(tid) * 16ULL;
-        const uint4 r0 = ld_global_nc_u4_m6(X_bf16 + col);
-        const uint4 r1 = ld_global_nc_u4_m6(X_bf16 + col + 8);
+        uint4 r0, r1;
+        if constexpr (FAST_M9) {
+            ld_global_256_ef_m6(X_bf16 + col, r0, r1);
+        } else {
+            r0 = ld_global_nc_u4_m6(X_bf16 + col);
+            r1 = ld_global_nc_u4_m6(X_bf16 + col + 8);
+        }
         const auto* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
         const auto* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
         #pragma unroll
@@ -1366,10 +1405,16 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
 
     for (int g = tid; g < n_g16; g += 512) {
         const int col = g * 16;
-        const uint4 g0 = ld_global_nc_u4_m6(gate_up + row_base + col);
-        const uint4 g1 = ld_global_nc_u4_m6(gate_up + row_base + col + 8);
-        const uint4 u0 = ld_global_nc_u4_m6(gate_up + row_base + I + col);
-        const uint4 u1 = ld_global_nc_u4_m6(gate_up + row_base + I + col + 8);
+        uint4 g0, g1, u0, u1;
+        if constexpr (FAST_M9) {
+            ld_global_256_ef_m6(gate_up + row_base + col, g0, g1);
+            ld_global_256_ef_m6(gate_up + row_base + I + col, u0, u1);
+        } else {
+            g0 = ld_global_nc_u4_m6(gate_up + row_base + col);
+            g1 = ld_global_nc_u4_m6(gate_up + row_base + col + 8);
+            u0 = ld_global_nc_u4_m6(gate_up + row_base + I + col);
+            u1 = ld_global_nc_u4_m6(gate_up + row_base + I + col + 8);
+        }
 
         const auto* gv0 = reinterpret_cast<const __nv_bfloat162*>(&g0);
         const auto* gv1 = reinterpret_cast<const __nv_bfloat162*>(&g1);
@@ -1384,9 +1429,11 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
         for (int p = 0; p < 4; ++p) {
             const float2 gf = __bfloat1622float2(gv0[p]);
             const float2 uf = __bfloat1622float2(uv0[p]);
-            const __nv_bfloat162 ob = __floats2bfloat162_rn(
-                (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
-                (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
+            const __nv_bfloat162 ob = FAST_M9
+                ? __floats2bfloat162_rn(fast_silu_m6(gf.x) * uf.x, fast_silu_m6(gf.y) * uf.y)
+                : __floats2bfloat162_rn(
+                    (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
+                    (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
             ov0[p] = ob;
             const float2 qf = __bfloat1622float2(ob);
             local_max = fmaxf(local_max, fmaxf(fabsf(qf.x), fabsf(qf.y)));
@@ -1395,9 +1442,11 @@ void swiglu_packed_prequant_1t_m6_smem_kernel(
         for (int p = 0; p < 4; ++p) {
             const float2 gf = __bfloat1622float2(gv1[p]);
             const float2 uf = __bfloat1622float2(uv1[p]);
-            const __nv_bfloat162 ob = __floats2bfloat162_rn(
-                (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
-                (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
+            const __nv_bfloat162 ob = FAST_M9
+                ? __floats2bfloat162_rn(fast_silu_m6(gf.x) * uf.x, fast_silu_m6(gf.y) * uf.y)
+                : __floats2bfloat162_rn(
+                    (gf.x / (1.0f + __expf(-gf.x))) * uf.x,
+                    (gf.y / (1.0f + __expf(-gf.y))) * uf.y);
             ov1[p] = ob;
             const float2 qf = __bfloat1622float2(ob);
             local_max = fmaxf(local_max, fmaxf(fabsf(qf.x), fabsf(qf.y)));
