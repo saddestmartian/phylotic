@@ -313,6 +313,7 @@ __device__ __forceinline__ void samp_find_hist_cutoff(
     __syncthreads();
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 4)
 void nemo_argmax_stage1_kernel(
     const float* __restrict__ logits,     // [T, V]
@@ -321,9 +322,14 @@ void nemo_argmax_stage1_kernel(
     const int32_t* __restrict__ d_use_pen,
     float* __restrict__ blk_val,          // [T, 256]
     int32_t* __restrict__ blk_idx,        // [T, 256]
-    int V
+    int V,
+    int T_cap = 0,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.y);
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr && t >= kernels::nemochonk::nemo_load_active_T(d_active_T, T_cap)) return;
+    }
     const int b = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wp = tid >> 5;
@@ -394,14 +400,20 @@ void nemo_argmax_stage1_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 4)
 void nemo_argmax_stage2_kernel(
     const float* __restrict__ blk_val,
     const int32_t* __restrict__ blk_idx,
     int32_t* __restrict__ out_tok,
-    int32_t* __restrict__ out_tok_mapped
+    int32_t* __restrict__ out_tok_mapped,
+    int T_cap = 0,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.x);
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr && t >= kernels::nemochonk::nemo_load_active_T(d_active_T, T_cap)) return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int wp = tid >> 5;
     const int ln = tid & 31;
@@ -440,6 +452,7 @@ void nemo_argmax_stage2_kernel(
 
 // Wave N5 Vectorized `float4` + 11-bit SMEM Radix + 256-Elem Warp-Bitonic Top-K Sampler (0B spills, 0B stack!)
 // Replaces 128-barrier K=64 scalar loop (~121 us @ B=8) with ~12-16 us exact 1-pass float4 scan!
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void nemo_sample_topk_stage1_kernel(
     const float* __restrict__ logits,
@@ -448,9 +461,14 @@ void nemo_sample_topk_stage1_kernel(
     const int32_t* __restrict__ d_use_pen,
     float* __restrict__ blk_val,          // [T, kTopkStage1Blocks, kMaxTopK]
     int32_t* __restrict__ blk_idx,        // [T, kTopkStage1Blocks, kMaxTopK]
-    int V
+    int V,
+    int T_cap = 0,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.y);
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr && t >= kernels::nemochonk::nemo_load_active_T(d_active_T, T_cap)) return;
+    }
     const int b = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wp = tid >> 5;
@@ -766,6 +784,7 @@ void nemo_sample_topk_stage1_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256, 2)
 void nemo_sample_topk_stage2_kernel(
     const float* __restrict__ blk_val,
@@ -773,9 +792,14 @@ void nemo_sample_topk_stage2_kernel(
     const SampleParamsDevice* __restrict__ d_sp,
     const int32_t* __restrict__ pos_ids,
     int32_t* __restrict__ out_tok,
-    int32_t* __restrict__ out_tok_mapped
+    int32_t* __restrict__ out_tok_mapped,
+    int T_cap = 0,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.x);
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr && t >= kernels::nemochonk::nemo_load_active_T(d_active_T, T_cap)) return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int wp = tid >> 5;
     const int ln = tid & 31;
@@ -1831,10 +1855,11 @@ void exl3_sticky_router_accum(
 void latent_moe_reduce_rmsnorm(
     const __half* expert_out, const float* raw_w, const int32_t* tok_slot_map,
     const float* norm_weight, __half* y_out,
-    int T, int K, int D, float eps, cudaStream_t stream
+    int T, int K, int D, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::latent_moe_reduce_rmsnorm<__half, __half>(
-        expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, D, eps, stream);
+        expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, D, eps, stream, d_active_T);
 }
 
 void wide_residual_read_rmsnorm(
@@ -1862,12 +1887,13 @@ void wide_residual_write_then_read_rmsnorm(
     const float* read_logit, const float* rmsnorm_weight, __half* out,
     int T, int H, float max_forget, float eps, const __half* update_add,
     cudaStream_t stream,
-    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps
+    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
         streams_in, streams_out, update, write_logit, retention_logit,
         read_logit, rmsnorm_weight, out, T, H, max_forget, eps, update_add,
-        stream, tap_out, tap_read_logit, tap_slot, tap_n_taps);
+        stream, tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, d_active_T);
 }
 
 // PR #64 Lever N-4: Optional fused H128 (`suh` + warp H128) epilogue mode (`OPTC_NANO_FUSE_WR_HAD=1`)
@@ -1893,13 +1919,14 @@ void wide_residual_write_then_dual_read_rmsnorm(
     const float* read_logit_b, const float* rmsnorm_w_b, __half* out_b,
     int T, int H, float max_forget, float eps, const __half* update_add,
     cudaStream_t stream,
-    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps
+    __nv_bfloat16* tap_out, const float* tap_read_logit, int tap_slot, int tap_n_taps,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
         streams_in, streams_out, update, write_logit, retention_logit,
         read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b,
         T, H, max_forget, eps, update_add,
-        stream, tap_out, tap_read_logit, tap_slot, tap_n_taps);
+        stream, tap_out, tap_read_logit, tap_slot, tap_n_taps, d_active_T);
 }
 
 void wide_residual_write(
@@ -1919,10 +1946,11 @@ void small_fp16_proj_dual(
     const __half* X,
     const __half* W0, __half* Y0, int N0,
     const __half* W1, __half* Y1, int N1,
-    int T, int H, cudaStream_t stream
+    int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::small_fp16_proj_dual<__half, __half, __half>(
-        X, W0, Y0, N0, W1, Y1, N1, T, H, stream);
+        X, W0, Y0, N0, W1, Y1, N1, T, H, stream, d_active_T);
 }
 
 void small_fp16_proj_triple(
@@ -1930,10 +1958,11 @@ void small_fp16_proj_triple(
     const __half* W0, __half* Y0, int N0,
     const __half* W1, __half* Y1, int N1,
     const __half* W2, __half* Y2, int N2,
-    int T, int H, cudaStream_t stream
+    int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
     kernels::nemochonk::small_fp16_proj_triple<__half, __half, __half>(
-        X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, H, stream);
+        X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, H, stream, d_active_T);
 }
 
 void gdp_causal_conv1d_silu_tree_plan(
@@ -2477,18 +2506,34 @@ void launch_sample_logits(
     const int32_t* pos_ids,
     float* blk_val, int32_t* blk_idx,
     int32_t* out_tok, int32_t* out_tok_mapped,
-    int T, int V, bool greedy_only, cudaStream_t stream
+    int T, int V, bool greedy_only, cudaStream_t stream,
+    const int32_t* d_active_T
 ) {
+    const bool has_act = (d_active_T != nullptr) && (T > 1);
     if (greedy_only) {
-        nemo_argmax_stage1_kernel<<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
-            logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V);
-        nemo_argmax_stage2_kernel<<<T, 256, 0, stream>>>(
-            blk_val, blk_idx, out_tok, out_tok_mapped);
+        if (has_act) {
+            nemo_argmax_stage1_kernel<true><<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
+                logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V, T, d_active_T);
+            nemo_argmax_stage2_kernel<true><<<T, 256, 0, stream>>>(
+                blk_val, blk_idx, out_tok, out_tok_mapped, T, d_active_T);
+        } else {
+            nemo_argmax_stage1_kernel<false><<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
+                logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V, T, nullptr);
+            nemo_argmax_stage2_kernel<false><<<T, 256, 0, stream>>>(
+                blk_val, blk_idx, out_tok, out_tok_mapped, T, nullptr);
+        }
     } else {
-        nemo_sample_topk_stage1_kernel<<<dim3(kTopkStage1Blocks, T), 256, 0, stream>>>(
-            logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V);
-        nemo_sample_topk_stage2_kernel<<<T, 256, 0, stream>>>(
-            blk_val, blk_idx, d_sp, pos_ids, out_tok, out_tok_mapped);
+        if (has_act) {
+            nemo_sample_topk_stage1_kernel<true><<<dim3(kTopkStage1Blocks, T), 256, 0, stream>>>(
+                logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V, T, d_active_T);
+            nemo_sample_topk_stage2_kernel<true><<<T, 256, 0, stream>>>(
+                blk_val, blk_idx, d_sp, pos_ids, out_tok, out_tok_mapped, T, d_active_T);
+        } else {
+            nemo_sample_topk_stage1_kernel<false><<<dim3(kTopkStage1Blocks, T), 256, 0, stream>>>(
+                logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V, T, nullptr);
+            nemo_sample_topk_stage2_kernel<false><<<T, 256, 0, stream>>>(
+                blk_val, blk_idx, d_sp, pos_ids, out_tok, out_tok_mapped, T, nullptr);
+        }
     }
 }
 
@@ -5718,6 +5763,12 @@ void launch_n7_warmup_prefill_maxshared() {
     (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage1_fast_kernel<float, __half>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<__half, __half, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(kernels::nemochonk::gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<__half, __half, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     (void)cudaGetLastError();
 }

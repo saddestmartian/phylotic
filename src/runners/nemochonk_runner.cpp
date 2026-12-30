@@ -516,6 +516,21 @@ inline bool optc_nemo_snap_phase2_defer() noexcept {
     return enabled;
 }
 
+// Wave N8-P2: Disjoint main-stream phase scratch union (`GDP_2048 | QSA+DSA | dense_inter | dflash_ctx`)
+// + intra-GDP `raw | ws` union (saves ~698 MiB @ T_max=4096 with ZERO `st_moe_` aliasing -> keeps `pf_chunk=4096`
+// + `N7-BM128` alive on 512K K8V8!). Default ON (`1`), `=0` opt-out.
+inline bool optc_nemo_n8_phase_scratch_union() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_PHASE_SCRATCH_UNION", true);
+    return enabled;
+}
+
+// Wave N8-D4: Propagate coherent `d_active_T` (`d_tree_plan_->size`) into dense EXL3 decode + LM-head (`T in [2..16]`)
+// to skip dead `t >= eff_T` rows in cooperative `had_128`, `A` loads, Cluster/FSK reductions & logit writes! Default ON (`1`), `=0` opt-out.
+inline bool optc_nemo_n8_exl3_active_t() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_EXL3_ACTIVE_T", true);
+    return enabled;
+}
+
 inline size_t optc_nemo_moe_ws_bytes(int H) noexcept {
     static const int mb_ovr = []() -> int {
         const char* v = std::getenv("OPTC_NANO_MOE_WS_MB");
@@ -705,9 +720,25 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
     return val;
 }
 
-inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(int B_verify) noexcept {
+// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default ON, `=0` opt-out):
+// Propagates dynamic `d_tree_plan_->size` via zero-tax templated `HAS_ACTIVE_T` into Nano's hottest decode stages.
+inline bool optc_nemo_n8_dedc_propagate() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", true);
+    return enabled;
+}
+
+// Optional greedy-graph DEDC guard (`OPTC_DFLASH_TREE_DEDC_GREEDY`, default 1 preserving existing Nano baseline!).
+inline bool optc_nemo_dflash_tree_dedc_greedy() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC_GREEDY", true);
+    return enabled;
+}
+
+inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(
+    int B_verify, bool is_greedy = false
+) noexcept {
     nemo_launch::DFlash2TreeDedcParamsPod p{};
     if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", true) || B_verify <= 2) return p;
+    if (is_greedy && !optc_nemo_dflash_tree_dedc_greedy()) return p;
     int32_t min_nodes = 3;
     {
         int32_t parsed = 0;
@@ -2997,11 +3028,17 @@ private:
 
         // Compute exact runtime VRAM budget for a given `pf_chunk`, auto-shrinking `prefill_chunk_`
         // (`2048 -> 1024 -> 512 -> 256`) at high context (`256K-1M`) to keep peak VRAM <= 30.8 GiB!
+        const bool use_phase_union   = optc_nemo_n8_phase_scratch_union();
+        const bool union_dsa_scratch = use_phase_union && !cold_kv_prefetch_;
+        size_t phase_union_bytes = 0ULL;
+        int    gdp_sub_cap       = 0;
+
         auto compute_arena_need = [&](int pf_chunk, int& out_T_max, int& out_dsa_batch,
                                       size_t& out_dsa_floats, size_t& out_gdp_ws,
                                       size_t& out_qsa_dec, size_t& out_rtr_ws,
                                       int& out_w2_xhad_slots, size_t& out_exl3_ws,
-                                      size_t& out_exl3_ws_moe, int& out_logits_rows) -> size_t {
+                                      size_t& out_exl3_ws_moe, int& out_logits_rows,
+                                      size_t& out_phase_union_bytes, int& out_gdp_sub_cap) -> size_t {
             const int T_max = std::max(pf_chunk, std::max(std::max(B_spec, sam_cap), want_batch_logits_rows));
             out_T_max = T_max;
             size_t need = 0;
@@ -3086,29 +3123,40 @@ private:
             add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));
             add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));
 
-            // GDP scratch
-            add_sz(static_cast<size_t>(T_max) * gdp_dq_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_dk_tot_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_dv_tot_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_dq_ * sizeof(float));
-            add_sz(static_cast<size_t>(T_max) * gdp_dk_tot_ * sizeof(float));
-            add_sz(static_cast<size_t>(T_max) * gdp_dv_tot_ * sizeof(float));
-            add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_p_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_h_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_ * sizeof(__half));
-            out_gdp_ws = nemo_launch::gdp_prefill_workspace_bytes(T_max, gdp_h_, gdp_dk_, gdp_dv_, gdp_p_);
-            add_sz(out_gdp_ws);
+            // GDP scratch (Wave N8-P2: sub-chunk GDP <= 2048 + intra-GDP `raw | ws` union + main-stream phase union!)
+            const int gdp_T = use_phase_union ? std::min(T_max, 2048) : T_max;
+            out_gdp_sub_cap = gdp_T;
+            out_gdp_ws = nemo_launch::gdp_prefill_workspace_bytes(gdp_T, gdp_h_, gdp_dk_, gdp_dv_, gdp_p_);
+            size_t phase_gdp_b = 0ULL;
+            if (use_phase_union) {
+                const size_t gdp_conv_ctrl_b =
+                    align256(static_cast<size_t>(gdp_T) * gdp_dq_ * sizeof(float)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_dk_tot_ * sizeof(float)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_dv_tot_ * sizeof(float)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_h_ * gdp_dv_ * sizeof(__half)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_h_ * gdp_p_ * sizeof(__half)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_h_ * sizeof(__half)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_h_ * gdp_dv_ * sizeof(__half));
+                const size_t gdp_raw_b =
+                    align256(static_cast<size_t>(gdp_T) * gdp_dq_ * sizeof(__half)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_dk_tot_ * sizeof(__half)) +
+                    align256(static_cast<size_t>(gdp_T) * gdp_dv_tot_ * sizeof(__half));
+                phase_gdp_b = gdp_conv_ctrl_b + std::max(gdp_raw_b, align256(out_gdp_ws));
+            } else {
+                add_sz(static_cast<size_t>(T_max) * gdp_dq_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_dk_tot_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_dv_tot_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_dq_ * sizeof(float));
+                add_sz(static_cast<size_t>(T_max) * gdp_dk_tot_ * sizeof(float));
+                add_sz(static_cast<size_t>(T_max) * gdp_dv_tot_ * sizeof(float));
+                add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_p_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_h_ * sizeof(__half));
+                add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_ * sizeof(__half));
+                add_sz(out_gdp_ws);
+            }
 
             // Sparse MQA & DSA scratch
-            add_sz(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * qsa_d_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * qsa_d_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_ * sizeof(__half));
-            if (qsa_hq_ != 16) {
-                add_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
-                add_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
-            }
             {
                 const int eff_splits_hi = std::min(64, nemo_launch::kNopeMqaDecodeSplits);
                 out_qsa_dec = std::max(
@@ -3127,11 +3175,6 @@ private:
                     }
                 }
             }
-            add_sz(out_qsa_dec);
-            add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * idx_h_ * idx_d_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * idx_d_ * sizeof(__half));
-            add_sz(static_cast<size_t>(T_max) * idx_h_ * sizeof(__half));
             {
                 const size_t max_score_bytes = (max_ctx_ > 131072) ? (32ULL << 20) : (64ULL << 20);
                 const size_t row_bytes = static_cast<size_t>(max_ctx_) * sizeof(float);
@@ -3141,8 +3184,30 @@ private:
                 out_dsa_batch = std::max(min_batch, std::min(T_max, std::max(1, batch_fit)));
                 out_dsa_floats = static_cast<size_t>(out_dsa_batch) * static_cast<size_t>(max_ctx_);
             }
-            add_sz(out_dsa_floats * sizeof(float));
-            add_sz(static_cast<size_t>(T_max) * idx_budget_ * sizeof(int32_t));
+            size_t phase_qsa_b = 0ULL;
+            auto add_qsa_sz = [&](size_t b) {
+                if (use_phase_union) phase_qsa_b += align256(b);
+                else add_sz(b);
+            };
+            auto add_dsa_sz = [&](size_t b) {
+                if (union_dsa_scratch) phase_qsa_b += align256(b);
+                else add_sz(b);
+            };
+            add_qsa_sz(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_ * sizeof(__half));
+            add_qsa_sz(static_cast<size_t>(T_max) * qsa_d_ * sizeof(__half));
+            add_qsa_sz(static_cast<size_t>(T_max) * qsa_d_ * sizeof(__half));
+            add_qsa_sz(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_ * sizeof(__half));
+            if (qsa_hq_ != 16) {
+                add_qsa_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
+                add_qsa_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
+            }
+            add_qsa_sz(out_qsa_dec);
+            add_dsa_sz(static_cast<size_t>(T_max) * idx_d_ * sizeof(__half));
+            add_dsa_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));
+            add_dsa_sz(static_cast<size_t>(T_max) * idx_h_ * idx_d_ * sizeof(__half));
+            add_dsa_sz(static_cast<size_t>(T_max) * idx_h_ * sizeof(__half));
+            add_dsa_sz(out_dsa_floats * sizeof(float));
+            add_dsa_sz(static_cast<size_t>(T_max) * idx_budget_ * sizeof(int32_t));
             add_sz(static_cast<size_t>(idx_budget_) * sizeof(int32_t)); // Wave N6-6b d_dflash_l4_topk_ (8 KiB)
             if (kv_retrieve_stride_ > 1 && n_qsa_layers_ > 0) {
                 const int s_cap = std::min(T_max, std::max(std::max(16, B_spec), want_batch_logits_rows));
@@ -3156,9 +3221,14 @@ private:
                 add_sz(static_cast<size_t>(n_qsa_layers_) * sizeof(uint8_t));
             }
 
-            // Dense / MoE scratch
+            // Dense / MoE scratch (d_dense_inter_ runs strictly sequentially on `stream`, never on `st_moe_`!)
             const int max_slots = T_max * top_k_;
-            add_sz(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_) * sizeof(__half));
+            size_t phase_dense_b = 0ULL;
+            if (use_phase_union) {
+                phase_dense_b = align256(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_) * sizeof(__half));
+            } else {
+                add_sz(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_) * sizeof(__half));
+            }
             out_rtr_ws = nemo_launch::nemochonk_router_workspace_bytes(T_max, E_);
             add_sz(out_rtr_ws);
             add_sz(static_cast<size_t>(max_slots) * sizeof(int32_t));
@@ -3220,6 +3290,7 @@ private:
             add_sz(sizeof(uint64_t));
             add_sz(sizeof(float));
 
+            size_t phase_dflash_ctx_b = 0ULL;
             if (drafter_enabled_) {
                 const int n_taps = static_cast<int>(dflash_cfg_.target_layer_ids.size());
                 const int B = dflash_cfg_.block_size;
@@ -3236,11 +3307,17 @@ private:
                     add_sz(ring_elems * sizeof(__nv_bfloat16));
                 }
                 add_sz(static_cast<size_t>(T_max) * n_taps * H_ * sizeof(__nv_bfloat16));
-                add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__nv_bfloat16));
                 const size_t ctx_kv_rows = std::max(
                     static_cast<size_t>(T_max),
                     static_cast<size_t>(dflash_cfg_.n_layers) * static_cast<size_t>(B_spec));
-                add_sz(ctx_kv_rows * c_kv * sizeof(__nv_bfloat16));
+                if (use_phase_union) {
+                    phase_dflash_ctx_b =
+                        align256(static_cast<size_t>(T_max) * H_ * sizeof(__nv_bfloat16)) +
+                        align256(ctx_kv_rows * c_kv * sizeof(__nv_bfloat16));
+                } else {
+                    add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__nv_bfloat16));
+                    add_sz(ctx_kv_rows * c_kv * sizeof(__nv_bfloat16));
+                }
                 add_sz(static_cast<size_t>(B) * sizeof(int32_t));
                 add_sz(static_cast<size_t>(B) * sizeof(int32_t));
                 add_sz(static_cast<size_t>(B_spec) * sizeof(int32_t));
@@ -3269,6 +3346,12 @@ private:
                     add_sz(static_cast<size_t>(dflash_tree_ingest_cap_) * n_taps * H_ * sizeof(__nv_bfloat16));
                 }
             }
+            out_phase_union_bytes = use_phase_union
+                ? std::max(std::max(phase_gdp_b, phase_qsa_b), std::max(phase_dense_b, phase_dflash_ctx_b))
+                : 0ULL;
+            if (use_phase_union && out_phase_union_bytes > 0ULL) {
+                add_sz(out_phase_union_bytes);
+            }
             need += (8ULL << 20);
             return need;
         };
@@ -3278,7 +3361,8 @@ private:
         size_t need = compute_arena_need(
             prefill_chunk_, T_max, dsa_score_batch_, dsa_score_buf_floats_,
             gdp_ws_bytes_, qsa_dec_scratch_bytes_, router_ws_bytes_,
-            moe_w2_xhad_slots_, exl3_ws_bytes_, exl3_ws_moe_bytes_, logits_rows);
+            moe_w2_xhad_slots_, exl3_ws_bytes_, exl3_ws_moe_bytes_, logits_rows,
+            phase_union_bytes, gdp_sub_cap);
 
         if (!prefill_chunk_explicit_ && prefill_chunk_ > 256) {
             size_t free_b = 0, tot_b = 0;
@@ -3315,12 +3399,14 @@ private:
                     need = compute_arena_need(
                         prefill_chunk_, T_max, dsa_score_batch_, dsa_score_buf_floats_,
                         gdp_ws_bytes_, qsa_dec_scratch_bytes_, router_ws_bytes_,
-                        moe_w2_xhad_slots_, exl3_ws_bytes_, exl3_ws_moe_bytes_, logits_rows);
+                        moe_w2_xhad_slots_, exl3_ws_bytes_, exl3_ws_moe_bytes_, logits_rows,
+                        phase_union_bytes, gdp_sub_cap);
                 }
             }
         }
         const int max_slots = T_max * top_k_;
         T_max_       = T_max;
+        gdp_sub_cap_ = gdp_sub_cap;
         logits_rows_ = logits_rows;
         runtime_arena_ = std::make_unique<StaticVramArena>(need);
 
@@ -3612,33 +3698,91 @@ private:
         d_ffn_out_    = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
         d_shared_out_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
 
-        d_gdp_q_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dq_);
-        d_gdp_k_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dk_tot_);
-        d_gdp_v_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dv_tot_);
-        d_gdp_q_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dq_);
-        d_gdp_k_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dk_tot_);
-        d_gdp_v_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dv_tot_);
-        d_gdp_z_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_);
-        d_gdp_b_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_p_);
-        d_gdp_a_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_);
-        d_gdp_o_in_   = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_);
-        d_gdp_ws_     = runtime_arena_->alloc(gdp_ws_bytes_);
+        uint8_t* const phase_union_base = (use_phase_union && phase_union_bytes > 0ULL)
+            ? runtime_arena_->alloc_typed<uint8_t>(phase_union_bytes)
+            : nullptr;
+        auto union_bump = [&]<typename ElemT>(size_t& off, size_t count) -> ElemT* {
+            const size_t bytes = align256(count * sizeof(ElemT));
+            if (off + bytes > phase_union_bytes) {
+                throw std::runtime_error("NemoChonkRunner: phase_union_base overflow");
+            }
+            ElemT* ptr = reinterpret_cast<ElemT*>(phase_union_base + off);
+            off += bytes;
+            return ptr;
+        };
 
-        d_qsa_q_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
-        d_qsa_k_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_d_);
-        d_qsa_v_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_d_);
-        d_qsa_o_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
-        if (qsa_hq_ != 16) {
-            d_qsa_q_pad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * 16 * qsa_d_);
-            d_qsa_o_pad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * 16 * qsa_d_);
+        if (use_phase_union) {
+            // Phase A: GDP (`gdp_sub_cap_ <= 2048` + intra-GDP `raw | ws` union!)
+            size_t uoff = 0ULL;
+            d_gdp_q_conv_ = union_bump.template operator()<float>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dq_);
+            d_gdp_k_conv_ = union_bump.template operator()<float>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dk_tot_);
+            d_gdp_v_conv_ = union_bump.template operator()<float>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dv_tot_);
+            d_gdp_z_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_h_ * gdp_dv_);
+            d_gdp_b_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_h_ * gdp_p_);
+            d_gdp_a_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_h_);
+            d_gdp_o_in_   = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_h_ * gdp_dv_);
+            const size_t uoff_raw_ws = uoff;
+            d_gdp_q_raw_  = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dq_);
+            d_gdp_k_raw_  = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dk_tot_);
+            d_gdp_v_raw_  = union_bump.template operator()<__half>(uoff, static_cast<size_t>(gdp_sub_cap_) * gdp_dv_tot_);
+            size_t uoff_ws = uoff_raw_ws;
+            d_gdp_ws_     = static_cast<void*>(union_bump.template operator()<uint8_t>(uoff_ws, gdp_ws_bytes_));
+
+            // Phase B: QSA (+ DSA when `!cold_kv_prefetch_`)
+            uoff = 0ULL;
+            d_qsa_q_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
+            d_qsa_k_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * qsa_d_);
+            d_qsa_v_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * qsa_d_);
+            d_qsa_o_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
+            if (qsa_hq_ != 16) {
+                d_qsa_q_pad_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * 16 * qsa_d_);
+                d_qsa_o_pad_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * 16 * qsa_d_);
+            }
+            d_qsa_dec_scratch_ = static_cast<void*>(union_bump.template operator()<uint8_t>(uoff, qsa_dec_scratch_bytes_));
+            if (union_dsa_scratch) {
+                d_idx_k_raw_  = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_d_);
+                d_idx_x_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * H_);
+                d_idx_q_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_h_ * idx_d_);
+                d_idx_w_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_h_);
+                d_dsa_scores_ = union_bump.template operator()<float>(uoff, static_cast<size_t>(dsa_score_batch_) * max_ctx_);
+                d_dsa_topk_   = union_bump.template operator()<int32_t>(uoff, static_cast<size_t>(T_max) * idx_budget_);
+            } else {
+                d_idx_k_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_d_);
+                d_idx_x_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
+                d_idx_q_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_ * idx_d_);
+                d_idx_w_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_);
+                d_dsa_scores_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(dsa_score_batch_) * max_ctx_);
+                d_dsa_topk_   = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(T_max) * idx_budget_);
+            }
+        } else {
+            d_gdp_q_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dq_);
+            d_gdp_k_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dk_tot_);
+            d_gdp_v_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_dv_tot_);
+            d_gdp_q_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dq_);
+            d_gdp_k_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dk_tot_);
+            d_gdp_v_conv_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(T_max) * gdp_dv_tot_);
+            d_gdp_z_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_);
+            d_gdp_b_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_p_);
+            d_gdp_a_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_);
+            d_gdp_o_in_   = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_);
+            d_gdp_ws_     = runtime_arena_->alloc(gdp_ws_bytes_);
+
+            d_qsa_q_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
+            d_qsa_k_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_d_);
+            d_qsa_v_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_d_);
+            d_qsa_o_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * qsa_hq_ * qsa_d_);
+            if (qsa_hq_ != 16) {
+                d_qsa_q_pad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * 16 * qsa_d_);
+                d_qsa_o_pad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * 16 * qsa_d_);
+            }
+            d_qsa_dec_scratch_ = runtime_arena_->alloc(qsa_dec_scratch_bytes_);
+            d_idx_x_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
+            d_idx_q_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_ * idx_d_);
+            d_idx_k_raw_       = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_d_);
+            d_idx_w_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_);
+            d_dsa_scores_      = runtime_arena_->alloc_typed<float>(static_cast<size_t>(dsa_score_batch_) * max_ctx_);
+            d_dsa_topk_        = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(T_max) * idx_budget_);
         }
-        d_qsa_dec_scratch_ = runtime_arena_->alloc(qsa_dec_scratch_bytes_);
-        d_idx_x_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
-        d_idx_q_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_ * idx_d_);
-        d_idx_k_raw_       = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_d_);
-        d_idx_w_           = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_);
-        d_dsa_scores_      = runtime_arena_->alloc_typed<float>(static_cast<size_t>(dsa_score_batch_) * max_ctx_);
-        d_dsa_topk_        = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(T_max) * idx_budget_);
         d_dflash_l4_topk_  = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(idx_budget_));
         OPTC_CK(cudaMemsetAsync(d_dflash_l4_topk_, 0xFF, static_cast<size_t>(idx_budget_) * sizeof(int32_t), st_main_));
         if (kv_retrieve_stride_ > 1 && n_qsa_layers_ > 0) {
@@ -3664,7 +3808,13 @@ private:
             OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, static_cast<size_t>(n_qsa_layers_) * sizeof(uint8_t), st_main_));
         }
 
-        d_dense_inter_     = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_));
+        if (use_phase_union) {
+            // Phase C: Dense/Shared FFN intermediate (runs strictly on `stream` after Mixer!)
+            size_t uoff = 0ULL;
+            d_dense_inter_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_));
+        } else {
+            d_dense_inter_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_));
+        }
         d_router_ws_       = runtime_arena_->alloc(router_ws_bytes_);
         d_moe_raw_exp_     = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(max_slots));
         d_moe_raw_w_       = runtime_arena_->alloc_typed<float>(static_cast<size_t>(max_slots));
@@ -3727,11 +3877,18 @@ private:
                 dflash_v_rings_[static_cast<size_t>(l)] = runtime_arena_->alloc_typed<__nv_bfloat16>(ring_elems);
             }
             d_tap_buf_       = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * n_taps * H_);
-            d_ctx_proj_      = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * H_);
             const size_t ctx_kv_rows = std::max(
                 static_cast<size_t>(T_max),
                 static_cast<size_t>(dflash_cfg_.n_layers) * static_cast<size_t>(B_spec));
-            d_ctx_kv_        = runtime_arena_->alloc_typed<__nv_bfloat16>(ctx_kv_rows * c_kv);
+            if (use_phase_union) {
+                // Phase D: DFlash-2 context ingest scratch (runs strictly after forward_trunk / post-commit!)
+                size_t uoff = 0ULL;
+                d_ctx_proj_ = union_bump.template operator()<__nv_bfloat16>(uoff, static_cast<size_t>(T_max) * H_);
+                d_ctx_kv_   = union_bump.template operator()<__nv_bfloat16>(uoff, ctx_kv_rows * c_kv);
+            } else {
+                d_ctx_proj_ = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * H_);
+                d_ctx_kv_   = runtime_arena_->alloc_typed<__nv_bfloat16>(ctx_kv_rows * c_kv);
+            }
             d_draft_in_tok_  = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B));
             d_draft_pos_ids_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B));
             d_draft_out_tok_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B_spec));
@@ -4099,7 +4256,8 @@ private:
         void* ws, size_t ws_bytes, cudaStream_t stream,
         nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
-        bool force_decode_t64 = false
+        bool force_decode_t64 = false,
+        const int32_t* d_active_T = nullptr
     ) {
         if (W.is_mxfp4()) {
             OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f16(
@@ -4117,11 +4275,12 @@ private:
         const bool narrow_bm64 = !force_decode_t64 && (T > 64) && (W.N <= 1536) && optc_nemo_n7_exl3_narrow_bm64();
         cudaError_t err = nemo_launch::exl3_mul1_gemm_f16_f16(
             X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
-            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64);
+            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64, fsk_done, narrow_bm64, d_active_T);
         OPTC_CK(err);
     }
 
-    void run_lm_head_f16_f32(const __half* X, float* Y, int T, cudaStream_t stream) {
+    void run_lm_head_f16_f32(const __half* X, float* Y, int T, cudaStream_t stream,
+                             const int32_t* d_active_T = nullptr) {
         if (lm_head_.is_mxfp4()) {
             OPTC_CK(nemo_launch::mxfp4_dense_gemm_f16_f32(
                 X, lm_head_.mxfp4_q4, lm_head_.mxfp4_scales, Y, T, H_, V_, d_exl3_ws_, exl3_ws_bytes_, stream));
@@ -4131,7 +4290,7 @@ private:
         } else {
             OPTC_CK(nemo_launch::exl3_mul1_gemm_decode_f16_f32(
                 X, lm_head_.trellis, lm_head_.suh, lm_head_.svh, Y, T, H_, V_,
-                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+                lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, d_active_T));
         }
     }
 
@@ -4153,9 +4312,10 @@ private:
         const __half* X, const Exl3LinearW& W, __half* Y, int T, cudaStream_t stream,
         nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
-        bool force_decode_t64 = false
+        bool force_decode_t64 = false,
+        const int32_t* d_active_T = nullptr
     ) {
-        run_exl3_linear_ws(X, W, Y, T, d_exl3_ws_, exl3_ws_bytes_, stream, epilogue, epilogue_param, force_decode_t64);
+        run_exl3_linear_ws(X, W, Y, T, d_exl3_ws_, exl3_ws_bytes_, stream, epilogue, epilogue_param, force_decode_t64, d_active_T);
     }
 
     enum class DsaIfKind : uint8_t {
@@ -4219,8 +4379,10 @@ private:
             }
             OPTC_CK(cudaEventRecord(ev_rtr_join_, st_rtr_));
 
+            const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
             run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
-                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                               d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                               Exl3Epilogue::NONE, 16.0f, false, exl3_at);
             OPTC_CK(cudaStreamWaitEvent(moe_stream, ev_rtr_join_, 0));
         } else {
             if (use_n7_router_pf) {
@@ -4245,8 +4407,10 @@ private:
             }
 
             if (!skip_latent_down) {
+                const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
                 run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
-                                   d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                                   d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                                   Exl3Epilogue::NONE, 16.0f, false, exl3_at);
             }
         }
 
@@ -4288,7 +4452,8 @@ private:
             latent_moe_reduce_rmsnorm(
                 d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
                 L.routed_expert_norm_w, d_moe_lat_out_,
-                T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
+                T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
+                optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
             run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
             return;
@@ -4402,10 +4567,13 @@ private:
         latent_moe_reduce_rmsnorm(
             d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
             L.routed_expert_norm_w, d_moe_lat_out_,
-            T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
+            T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
+            optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
 
+        const int32_t* exl3_at_up = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
         run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
-                           d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                           d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                           Exl3Epilogue::NONE, 16.0f, false, exl3_at_up);
     }
 
     void run_dflash2_linear(const __nv_bfloat16* X, const DFlash2LinearW& W, __nv_bfloat16* Y, int T, cudaStream_t stream) {
@@ -4478,7 +4646,8 @@ private:
         int layer_beg = 0,
         int layer_end = -1,
         int cold_linear_pool_blks = 0,
-        bool skip_embed = false
+        bool skip_embed = false,
+        bool is_greedy_tree = false
     ) {
         using namespace nemo_launch;
 
@@ -4560,11 +4729,15 @@ private:
         // 1) Hybrid Trunk `[l_beg .. l_end)` (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
         // Strict 0-overhead gating: pass `moe_active_T` ONLY when DEDC or tree geometry can emit `sz < T`!
         const bool tree_dedc_active = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
-            optc_nemo_dflash_tree_dedc_params(T).active_for(T);
+            optc_nemo_dflash_tree_dedc_params(T, is_greedy_tree).active_for(T);
         const bool tree_tau_can_prune = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
             optc_nemo_tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
         const int32_t* moe_active_T = (tree_dedc_active || tree_tau_can_prune)
                                           ? &d_tree_plan_->size : nullptr;
+        const int32_t* ops_active_T = (moe_active_T != nullptr && optc_nemo_n8_dedc_propagate())
+                                          ? moe_active_T : nullptr;
+        const int32_t* exl3_active_T = (ops_active_T != nullptr && optc_nemo_n8_exl3_active_t())
+                                          ? ops_active_T : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -4581,103 +4754,170 @@ private:
             if (L.mixer == MixerKind::GDP) {
                 GdpLayerState& gs = gdp_state_[static_cast<size_t>(L.gdp_idx)];
 
-                if (use_batched_proj) {
-                    Exl3BatchedProjItemHalf items[4] = {
-                        {L.q_proj.trellis,      L.q_proj.suh,      L.q_proj.svh,      nullptr, d_gdp_q_raw_, L.q_proj.N,      L.q_proj.bits_x2},
-                        {L.k_proj.trellis,      L.k_proj.suh,      L.k_proj.svh,      nullptr, d_gdp_k_raw_, L.k_proj.N,      L.k_proj.bits_x2},
-                        {L.v_proj.trellis,      L.v_proj.suh,      L.v_proj.svh,      nullptr, d_gdp_v_raw_, L.v_proj.N,      L.v_proj.bits_x2},
-                        {L.o_gate_proj.trellis, L.o_gate_proj.suh, L.o_gate_proj.svh, nullptr, d_gdp_z_,     L.o_gate_proj.N, L.o_gate_proj.bits_x2},
-                    };
-                    cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
-                        d_x_norm_, items, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
-                    OPTC_CK(err);
+                if (!is_tree_verify && !is_sam_verify && !is_spec_verify &&
+                    gdp_sub_cap_ > 0 && T > gdp_sub_cap_) {
+                    // Wave N8-P2: Sub-chunk GDP prefill at `<= gdp_sub_cap_` (2048) to keep GDP scratch ~277 MiB!
+                    // `gs.conv_live` & `gs.S_live` carry recurrent state seamlessly across sub-chunks.
+                    for (int t0 = 0; t0 < T; t0 += gdp_sub_cap_) {
+                        const int nt = std::min(gdp_sub_cap_, T - t0);
+                        const __half* x_sub = d_x_norm_ + static_cast<size_t>(t0) * static_cast<size_t>(H_);
+                        __half*       o_sub = d_attn_out_ + static_cast<size_t>(t0) * static_cast<size_t>(H_);
+
+                        if (use_batched_proj) {
+                            Exl3BatchedProjItemHalf items[4] = {
+                                {L.q_proj.trellis,      L.q_proj.suh,      L.q_proj.svh,      nullptr, d_gdp_q_raw_, L.q_proj.N,      L.q_proj.bits_x2},
+                                {L.k_proj.trellis,      L.k_proj.suh,      L.k_proj.svh,      nullptr, d_gdp_k_raw_, L.k_proj.N,      L.k_proj.bits_x2},
+                                {L.v_proj.trellis,      L.v_proj.suh,      L.v_proj.svh,      nullptr, d_gdp_v_raw_, L.v_proj.N,      L.v_proj.bits_x2},
+                                {L.o_gate_proj.trellis, L.o_gate_proj.suh, L.o_gate_proj.svh, nullptr, d_gdp_z_,     L.o_gate_proj.N, L.o_gate_proj.bits_x2},
+                            };
+                            cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
+                                x_sub, items, 4, nt, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
+                            OPTC_CK(err);
+                        } else {
+                            run_exl3_linear(x_sub, L.q_proj,      d_gdp_q_raw_, nt, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                            run_exl3_linear(x_sub, L.k_proj,      d_gdp_k_raw_, nt, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                            run_exl3_linear(x_sub, L.v_proj,      d_gdp_v_raw_, nt, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                            run_exl3_linear(x_sub, L.o_gate_proj, d_gdp_z_,     nt, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                        }
+
+                        if (nt > 16 && optc_nemo_n7_small_proj_pf()) {
+                            launch_n7_small_fp16_proj_dual_pf(
+                                x_sub,
+                                L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                                L.decay_proj, d_gdp_a_, gdp_h_,
+                                nt, H_, stream);
+                        } else {
+                            small_fp16_proj_dual(
+                                x_sub,
+                                L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                                L.decay_proj, d_gdp_a_, gdp_h_,
+                                nt, H_, stream);
+                        }
+
+                        gdp_causal_conv1d_silu(
+                            d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
+                            L.conv1d_w, nullptr,
+                            gs.conv_live, gs.conv_live, nullptr,
+                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                            nt, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
+
+                        if (nt <= 16) {
+                            gdp_decode_fused(
+                                d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                                d_gdp_z_, d_gdp_b_, d_gdp_a_,
+                                L.A_log, L.dt_bias, L.o_norm_w,
+                                gs.S_live, gs.S_live, nullptr,
+                                d_gdp_o_in_, nt, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
+                        } else {
+                            gdp_prefill_chunked(
+                                d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                                d_gdp_z_, d_gdp_b_, d_gdp_a_,
+                                L.A_log, L.dt_bias, L.o_norm_w,
+                                gs.S_live, gs.S_live,
+                                d_gdp_o_in_, d_gdp_ws_, nt, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
+                        }
+
+                        run_exl3_linear(d_gdp_o_in_, L.o_proj, o_sub, nt, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                    }
                 } else {
-                    run_exl3_linear(d_x_norm_, L.q_proj,      d_gdp_q_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.k_proj,      d_gdp_k_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.v_proj,      d_gdp_v_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.o_gate_proj, d_gdp_z_,     T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                }
+                    if (use_batched_proj) {
+                        Exl3BatchedProjItemHalf items[4] = {
+                            {L.q_proj.trellis,      L.q_proj.suh,      L.q_proj.svh,      nullptr, d_gdp_q_raw_, L.q_proj.N,      L.q_proj.bits_x2},
+                            {L.k_proj.trellis,      L.k_proj.suh,      L.k_proj.svh,      nullptr, d_gdp_k_raw_, L.k_proj.N,      L.k_proj.bits_x2},
+                            {L.v_proj.trellis,      L.v_proj.suh,      L.v_proj.svh,      nullptr, d_gdp_v_raw_, L.v_proj.N,      L.v_proj.bits_x2},
+                            {L.o_gate_proj.trellis, L.o_gate_proj.suh, L.o_gate_proj.svh, nullptr, d_gdp_z_,     L.o_gate_proj.N, L.o_gate_proj.bits_x2},
+                        };
+                        cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
+                            d_x_norm_, items, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T);
+                        OPTC_CK(err);
+                    } else {
+                        run_exl3_linear(d_x_norm_, L.q_proj,      d_gdp_q_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.k_proj,      d_gdp_k_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.v_proj,      d_gdp_v_raw_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                        run_exl3_linear(d_x_norm_, L.o_gate_proj, d_gdp_z_,     T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                    }
 
-                // Lever #5 / Wave N7-4b: Fused dual small_proj (`beta + decay` in 1 launch!)
-                if (T > 16 && optc_nemo_n7_small_proj_pf()) {
-                    launch_n7_small_fp16_proj_dual_pf(
-                        d_x_norm_,
-                        L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
-                        L.decay_proj, d_gdp_a_, gdp_h_,
-                        T, H_, stream);
-                } else {
-                    small_fp16_proj_dual(
-                        d_x_norm_,
-                        L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
-                        L.decay_proj, d_gdp_a_, gdp_h_,
-                        T, H_, stream);
-                }
+                    // Lever #5 / Wave N7-4b: Fused dual small_proj (`beta + decay` in 1 launch!)
+                    if (T > 16 && optc_nemo_n7_small_proj_pf()) {
+                        launch_n7_small_fp16_proj_dual_pf(
+                            d_x_norm_,
+                            L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                            L.decay_proj, d_gdp_a_, gdp_h_,
+                            T, H_, stream);
+                    } else {
+                        small_fp16_proj_dual(
+                            d_x_norm_,
+                            L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
+                            L.decay_proj, d_gdp_a_, gdp_h_,
+                            T, H_, stream, ops_active_T);
+                    }
 
-                if (is_tree_verify) {
-                    gdp_causal_conv1d_silu_tree_plan(
-                        d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
-                        L.conv1d_w, nullptr,
-                        gs.conv_live, gdp_commit_cache_.conv_layer(L.gdp_idx),
-                        d_tree_plan_,
-                        d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                        T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
+                    if (is_tree_verify) {
+                        gdp_causal_conv1d_silu_tree_plan(
+                            d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
+                            L.conv1d_w, nullptr,
+                            gs.conv_live, gdp_commit_cache_.conv_layer(L.gdp_idx),
+                            d_tree_plan_,
+                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                            T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
 
-                    gdp_decode_fused_tree_plan(
-                        d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                        d_gdp_z_, d_gdp_b_, d_gdp_a_,
-                        L.A_log, L.dt_bias, L.o_norm_w,
-                        gs.S_live, d_gdp_fork_stack_,
-                        gdp_commit_cache_.k_layer(L.gdp_idx),
-                        gdp_commit_cache_.v_layer(L.gdp_idx),
-                        gdp_commit_cache_.bd_layer(L.gdp_idx),
-                        d_tree_plan_,
-                        d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream, /*use_cluster=*/false);
-                } else if (is_sam_verify) {
-                    gdp_causal_conv1d_silu_sam_ro(
-                        d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
-                        L.conv1d_w, nullptr,
-                        gs.conv_live, gdp_sam_commit_cache_.conv_layer(L.gdp_idx),
-                        d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                        T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
-
-                    gdp_decode_fused_sam_ro(
-                        d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                        d_gdp_z_, d_gdp_b_, d_gdp_a_,
-                        L.A_log, L.dt_bias, L.o_norm_w,
-                        gs.S_live,
-                        gdp_sam_commit_cache_.k_layer(L.gdp_idx),
-                        gdp_sam_commit_cache_.v_layer(L.gdp_idx),
-                        gdp_sam_commit_cache_.bd_layer(L.gdp_idx),
-                        d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
-                } else {
-                    __nv_bfloat16* conv_snap = is_spec_verify ? gs.conv_snap : nullptr;
-                    float*         S_snap    = is_spec_verify ? gs.S_snap    : nullptr;
-
-                    gdp_causal_conv1d_silu(
-                        d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
-                        L.conv1d_w, nullptr,
-                        gs.conv_live, gs.conv_live, conv_snap,
-                        d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                        T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
-
-                    if (T <= 16) {
-                        gdp_decode_fused(
+                        gdp_decode_fused_tree_plan(
                             d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                             d_gdp_z_, d_gdp_b_, d_gdp_a_,
                             L.A_log, L.dt_bias, L.o_norm_w,
-                            gs.S_live, gs.S_live, S_snap,
+                            gs.S_live, d_gdp_fork_stack_,
+                            gdp_commit_cache_.k_layer(L.gdp_idx),
+                            gdp_commit_cache_.v_layer(L.gdp_idx),
+                            gdp_commit_cache_.bd_layer(L.gdp_idx),
+                            d_tree_plan_,
+                            d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream, /*use_cluster=*/false);
+                    } else if (is_sam_verify) {
+                        gdp_causal_conv1d_silu_sam_ro(
+                            d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
+                            L.conv1d_w, nullptr,
+                            gs.conv_live, gdp_sam_commit_cache_.conv_layer(L.gdp_idx),
+                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                            T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
+
+                        gdp_decode_fused_sam_ro(
+                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                            d_gdp_z_, d_gdp_b_, d_gdp_a_,
+                            L.A_log, L.dt_bias, L.o_norm_w,
+                            gs.S_live,
+                            gdp_sam_commit_cache_.k_layer(L.gdp_idx),
+                            gdp_sam_commit_cache_.v_layer(L.gdp_idx),
+                            gdp_sam_commit_cache_.bd_layer(L.gdp_idx),
                             d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
                     } else {
-                        gdp_prefill_chunked(
-                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
-                            d_gdp_z_, d_gdp_b_, d_gdp_a_,
-                            L.A_log, L.dt_bias, L.o_norm_w,
-                            gs.S_live, gs.S_live,
-                            d_gdp_o_in_, d_gdp_ws_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
-                    }
-                }
+                        __nv_bfloat16* conv_snap = is_spec_verify ? gs.conv_snap : nullptr;
+                        float*         S_snap    = is_spec_verify ? gs.S_snap    : nullptr;
 
-                run_exl3_linear(d_gdp_o_in_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                        gdp_causal_conv1d_silu(
+                            d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
+                            L.conv1d_w, nullptr,
+                            gs.conv_live, gs.conv_live, conv_snap,
+                            d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                            T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
+
+                        if (T <= 16) {
+                            gdp_decode_fused(
+                                d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                                d_gdp_z_, d_gdp_b_, d_gdp_a_,
+                                L.A_log, L.dt_bias, L.o_norm_w,
+                                gs.S_live, gs.S_live, S_snap,
+                                d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
+                        } else {
+                            gdp_prefill_chunked(
+                                d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
+                                d_gdp_z_, d_gdp_b_, d_gdp_a_,
+                                L.A_log, L.dt_bias, L.o_norm_w,
+                                gs.S_live, gs.S_live,
+                                d_gdp_o_in_, d_gdp_ws_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
+                        }
+                    }
+
+                    run_exl3_linear(d_gdp_o_in_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                }
             } else {
                 QsaKvLayerState& kv = qsa_kv_[static_cast<size_t>(L.qsa_idx)];
                 int32_t* d_topk_dst = use_stride_kv
@@ -4727,7 +4967,7 @@ private:
                         L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
                         L.idx_wk,        d_idx_k_raw_, idx_d_,
                         L.idx_weights_w, d_idx_w_,     idx_h_,
-                        T, H_, dsa_st);
+                        T, H_, dsa_st, ops_active_T);
                 }
                 if (use_cold_prefetch && d_idx_q_prev_ != nullptr && T <= cold_early_cap_) {
                     __half* q_prev_l = d_idx_q_prev_ +
@@ -4964,12 +5204,12 @@ private:
                         {L.v_proj.trellis, L.v_proj.suh, L.v_proj.svh, nullptr, d_qsa_v_, L.v_proj.N, L.v_proj.bits_x2},
                     };
                     cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
-                        d_x_norm_, items, 3, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
+                        d_x_norm_, items, 3, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T);
                     OPTC_CK(err);
                 } else {
-                    run_exl3_linear(d_x_norm_, L.q_proj, d_qsa_q_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.k_proj, d_qsa_k_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
-                    run_exl3_linear(d_x_norm_, L.v_proj, d_qsa_v_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                    run_exl3_linear(d_x_norm_, L.q_proj, d_qsa_q_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                    run_exl3_linear(d_x_norm_, L.k_proj, d_qsa_k_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
+                    run_exl3_linear(d_x_norm_, L.v_proj, d_qsa_v_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                 }
 
                 if (use_cold_kv) {
@@ -5275,7 +5515,7 @@ private:
                     }
                 }
 
-                run_exl3_linear(d_qsa_o_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                run_exl3_linear(d_qsa_o_, L.o_proj, d_attn_out_, T, stream, Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
             }
 
             // 1c) Post-Mixer WideResidual Write + FFN (`NONE`, `DENSE`, or `Shortcut Latent-MoE`)
@@ -5286,7 +5526,8 @@ private:
                     d_streams_, d_streams_, d_attn_out_,
                     L.attn_write_logit, L.attn_retention_logit,
                     L.ffn_read_logit, L.ffn_norm_w, d_x_norm_,
-                    T, H_, wide_max_forget_, rms_norm_eps_, nullptr, stream);
+                    T, H_, wide_max_forget_, rms_norm_eps_, nullptr, stream,
+                    nullptr, nullptr, 0, 0, ops_active_T);
 
                 // Track D3b (`A7-v2`): L-3/L-4 WideResidual Tap -> Early st_dsa_ + st_io_ Async Cold-KV Prefetch!
                 // CRITICAL (#12 Gotcha #4): Reads `d_streams_` into dedicated `d_idx_x_early_` (NEVER `d_x_norm_`!),
@@ -5416,9 +5657,9 @@ private:
 
                 if (L.ffn == FfnKind::DENSE) {
                     run_exl3_linear(d_x_norm_, L.ffn_w1, d_dense_inter_, T, stream,
-                                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
+                                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16, exl3_active_T);
                     run_exl3_linear(d_dense_inter_, L.ffn_w2, d_ffn_out_, T, stream,
-                                    Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                    Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                 } else {
                     // PR #64 Lever N-1: When non-shortcut MoE shares post-ffn_norm `d_x_norm_` with `latent_down`,
                     // batch `{latent_down, shared_w1}` in ONE EXL3 batched_proj launch (strict TVD=0!).
@@ -5435,16 +5676,16 @@ private:
                              d_dense_inter_, L.shared_w1.N, L.shared_w1.bits_x2, Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_},
                         };
                         OPTC_CK(exl3_mul1_gemm_batched_proj_f16(
-                            d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode));
+                            d_x_norm_, ffn_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode, exl3_active_T));
                         run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
-                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
                         run_routed_moe_branch(L, T, stream, /*skip_latent_down=*/true, moe_active_T);
                     } else {
                         // Shared expert reads POST-ATTENTION streams via `d_x_norm_`
                         run_exl3_linear(d_x_norm_, L.shared_w1, d_dense_inter_, T, stream,
-                                        Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16);
+                                        Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, sam_exact_fp16, exl3_active_T);
                         run_exl3_linear(d_dense_inter_, L.shared_w2, d_shared_out_, T, stream,
-                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16);
+                                        Exl3Epilogue::NONE, 16.0f, sam_exact_fp16, exl3_active_T);
 
                         // Join Shortcut Routed-MoE branch (`d_ffn_out_`) before fused FFN write
                         if (use_moe_2stream) {
@@ -5492,20 +5733,20 @@ private:
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         NL.shortcut_moe_read_logit, NL.shortcut_moe_pre_norm_w, d_alt_resid_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 } else {
                     wide_residual_write_then_read_rmsnorm(
                         d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 }
             } else if (l + 1 == n_layers_ && compute_logits && compute_all_logits) {
                 wide_residual_write_then_read_rmsnorm(
                     d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                     d_readout_logit_, d_final_norm_w_, d_x_norm_,
                     T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                    tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                    tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 final_norm_done = true;
             } else {
                 wide_residual_write(
@@ -5534,7 +5775,7 @@ private:
                     streams_lm, d_readout_logit_, d_final_norm_w_, d_x_norm_, T_lm, H_, rms_norm_eps_, stream);
             }
 
-            run_lm_head_f16_f32(d_x_norm_, d_logits_, T_lm, stream);
+            run_lm_head_f16_f32(d_x_norm_, d_logits_, T_lm, stream, compute_all_logits ? exl3_active_T : nullptr);
         }
     }
 
@@ -5634,7 +5875,8 @@ private:
     void dflash2_run_draft_block(
         int B, float temperature, uint64_t seed,
         const float* d_temp_override, const uint64_t* d_seed_override,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool is_greedy = false
     ) {
         const int H_d    = dflash_cfg_.H;
         const int I_d    = dflash_cfg_.I;
@@ -5743,7 +5985,7 @@ private:
         if (use_tree_dflash_) {
             const int S_head = nemo_launch::dflash2_tree_effective_steps(
                 S, dflash_tree_verify_size_, dflash_tree_max_depth_);
-            const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_);
+            const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_, is_greedy);
             nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
 
@@ -6160,7 +6402,7 @@ private:
             // Wave N5 Async #1 Phase Rotation: Draft round-0 tree once BEFORE WHILE starts!
             cudaGraph_t pre_draft_g = nullptr;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr, nullptr, 0, pre_draft_g));
             OPTC_CK(cudaGraphDestroy(pre_draft_g));
@@ -6186,7 +6428,7 @@ private:
 
         if (!use_async_commit) {
             // 1) DFlash-2 Draft [anchor, mask x (B_draft-1)] -> d_tree_plan_ (tree) or d_draft_out_tok_ (linear)
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
         }
 
         if (use_tree_dflash_) {
@@ -6194,13 +6436,19 @@ private:
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, cap_stream, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true,
-                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
+                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs,
+                           /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
 
             // 3) Lossless per-node target sampling keyed by exact `abs_pos[u] = anchor_pos + depth[u]`!
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
-                B_verify, V_, greedy, cap_stream);
+                B_verify, V_, greedy, cap_stream,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
 
             // 4) Wave N5 1-Launch Fused CSR Tree Verify + EOS/Emit/Ctx Clamp + Mapped Publish (PDL!)
             if (use_async_commit) {
@@ -6323,7 +6571,7 @@ private:
             cudaGraph_t cap_if_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_, greedy);
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &cap_if_out));
         }
 
@@ -6348,7 +6596,7 @@ private:
         std::vector<PendingDsaIfCapture> pending_dsa_ifs;
         cudaGraph_t cap_out = nullptr;
         OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_);
+        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_, greedy);
         if (use_tree_dflash_) {
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_tree_plan_->token_ids,
                                     static_cast<size_t>(B_verify) * sizeof(int32_t),
@@ -6356,11 +6604,17 @@ private:
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true,
-                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
+                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs,
+                           /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
-                B_verify, V_, greedy, st_main_);
+                B_verify, V_, greedy, st_main_,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
             nemo_launch::launch_tree_spec_while_verify_clamp_publish(
                 /*use_while_handle=*/false, /*use_if_draft_handle=*/false,
                 d_out_tok_, d_tree_plan_, d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
@@ -6408,18 +6662,24 @@ private:
         OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
 #else
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
-        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_);
+        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_, greedy);
         if (use_tree_dflash_) {
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_tree_plan_->token_ids,
                                     static_cast<size_t>(B_verify) * sizeof(int32_t),
                                     cudaMemcpyDeviceToDevice, st_main_));
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
-                           /*compute_logits=*/true, /*is_tree_verify=*/true);
+                           /*compute_logits=*/true, /*is_tree_verify=*/true,
+                           nullptr, nullptr, /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
-                B_verify, V_, greedy, st_main_);
+                B_verify, V_, greedy, st_main_,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
             nemo_launch::nemochonk_tree_verify_commit_and_clamp_plan(
                 d_out_tok_, d_tree_plan_,
                 d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
@@ -12930,6 +13190,11 @@ private:
         }
 
         // 1) 40-Layer Hybrid Trunk (identical EXL3/WideResidual/2-stream MoE math as solo!)
+        if (n_gdp_layers_ > 0 && gdp_sub_cap_ > 0 && R_total > gdp_sub_cap_) {
+            throw std::runtime_error(
+                "NemoChonkRunner::forward_target_batch: R_total (" + std::to_string(R_total) +
+                ") exceeds GDP phase scratch capacity gdp_sub_cap_ (" + std::to_string(gdp_sub_cap_) + ")");
+        }
         for (int l = 0; l < n_layers_; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -15551,6 +15816,7 @@ private:
     __half* d_gdp_o_in_ = nullptr;
     void*   d_gdp_ws_ = nullptr;
     size_t  gdp_ws_bytes_ = 0;
+    int     gdp_sub_cap_  = 0;
 
     __half*  d_qsa_q_ = nullptr;
     __half*  d_qsa_k_ = nullptr;
