@@ -705,9 +705,25 @@ inline float optc_nemo_dflash_tree_tau_stoch_override() noexcept {
     return val;
 }
 
-inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(int B_verify) noexcept {
+// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default 0 for A/B):
+// Propagates dynamic `d_tree_plan_->size` via zero-tax templated `HAS_ACTIVE_T` into Nano's hottest decode stages.
+inline bool optc_nemo_n8_dedc_propagate() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", false);
+    return enabled;
+}
+
+// Optional greedy-graph DEDC guard (`OPTC_DFLASH_TREE_DEDC_GREEDY`, default 1 preserving existing Nano baseline!).
+inline bool optc_nemo_dflash_tree_dedc_greedy() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC_GREEDY", true);
+    return enabled;
+}
+
+inline nemo_launch::DFlash2TreeDedcParamsPod optc_nemo_dflash_tree_dedc_params(
+    int B_verify, bool is_greedy = false
+) noexcept {
     nemo_launch::DFlash2TreeDedcParamsPod p{};
     if (!optc_nemo_env_flag("OPTC_DFLASH_TREE_DEDC", true) || B_verify <= 2) return p;
+    if (is_greedy && !optc_nemo_dflash_tree_dedc_greedy()) return p;
     int32_t min_nodes = 3;
     {
         int32_t parsed = 0;
@@ -4288,7 +4304,8 @@ private:
             latent_moe_reduce_rmsnorm(
                 d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
                 L.routed_expert_norm_w, d_moe_lat_out_,
-                T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
+                T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
+                optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
             run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
             return;
@@ -4402,7 +4419,8 @@ private:
         latent_moe_reduce_rmsnorm(
             d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
             L.routed_expert_norm_w, d_moe_lat_out_,
-            T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
+            T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
+            optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
 
         run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
                            d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
@@ -4478,7 +4496,8 @@ private:
         int layer_beg = 0,
         int layer_end = -1,
         int cold_linear_pool_blks = 0,
-        bool skip_embed = false
+        bool skip_embed = false,
+        bool is_greedy_tree = false
     ) {
         using namespace nemo_launch;
 
@@ -4560,11 +4579,13 @@ private:
         // 1) Hybrid Trunk `[l_beg .. l_end)` (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
         // Strict 0-overhead gating: pass `moe_active_T` ONLY when DEDC or tree geometry can emit `sz < T`!
         const bool tree_dedc_active = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
-            optc_nemo_dflash_tree_dedc_params(T).active_for(T);
+            optc_nemo_dflash_tree_dedc_params(T, is_greedy_tree).active_for(T);
         const bool tree_tau_can_prune = is_tree_verify && drafter_enabled_ && (d_tree_plan_ != nullptr) &&
             optc_nemo_tree_geom_can_short(dflash_cfg_.block_size - 1, T, dflash_tree_max_depth_, dflash_tree_max_width_);
         const int32_t* moe_active_T = (tree_dedc_active || tree_tau_can_prune)
                                           ? &d_tree_plan_->size : nullptr;
+        const int32_t* ops_active_T = (moe_active_T != nullptr && optc_nemo_n8_dedc_propagate())
+                                          ? moe_active_T : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -4610,7 +4631,7 @@ private:
                         d_x_norm_,
                         L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
                         L.decay_proj, d_gdp_a_, gdp_h_,
-                        T, H_, stream);
+                        T, H_, stream, ops_active_T);
                 }
 
                 if (is_tree_verify) {
@@ -4727,7 +4748,7 @@ private:
                         L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
                         L.idx_wk,        d_idx_k_raw_, idx_d_,
                         L.idx_weights_w, d_idx_w_,     idx_h_,
-                        T, H_, dsa_st);
+                        T, H_, dsa_st, ops_active_T);
                 }
                 if (use_cold_prefetch && d_idx_q_prev_ != nullptr && T <= cold_early_cap_) {
                     __half* q_prev_l = d_idx_q_prev_ +
@@ -5286,7 +5307,8 @@ private:
                     d_streams_, d_streams_, d_attn_out_,
                     L.attn_write_logit, L.attn_retention_logit,
                     L.ffn_read_logit, L.ffn_norm_w, d_x_norm_,
-                    T, H_, wide_max_forget_, rms_norm_eps_, nullptr, stream);
+                    T, H_, wide_max_forget_, rms_norm_eps_, nullptr, stream,
+                    nullptr, nullptr, 0, 0, ops_active_T);
 
                 // Track D3b (`A7-v2`): L-3/L-4 WideResidual Tap -> Early st_dsa_ + st_io_ Async Cold-KV Prefetch!
                 // CRITICAL (#12 Gotcha #4): Reads `d_streams_` into dedicated `d_idx_x_early_` (NEVER `d_x_norm_`!),
@@ -5492,20 +5514,20 @@ private:
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         NL.shortcut_moe_read_logit, NL.shortcut_moe_pre_norm_w, d_alt_resid_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 } else {
                     wide_residual_write_then_read_rmsnorm(
                         d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                        tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 }
             } else if (l + 1 == n_layers_ && compute_logits && compute_all_logits) {
                 wide_residual_write_then_read_rmsnorm(
                     d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                     d_readout_logit_, d_final_norm_w_, d_x_norm_,
                     T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
-                    tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
+                    tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w, ops_active_T);
                 final_norm_done = true;
             } else {
                 wide_residual_write(
@@ -5634,7 +5656,8 @@ private:
     void dflash2_run_draft_block(
         int B, float temperature, uint64_t seed,
         const float* d_temp_override, const uint64_t* d_seed_override,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool is_greedy = false
     ) {
         const int H_d    = dflash_cfg_.H;
         const int I_d    = dflash_cfg_.I;
@@ -5743,7 +5766,7 @@ private:
         if (use_tree_dflash_) {
             const int S_head = nemo_launch::dflash2_tree_effective_steps(
                 S, dflash_tree_verify_size_, dflash_tree_max_depth_);
-            const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_);
+            const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_, is_greedy);
             nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
 
@@ -6160,7 +6183,7 @@ private:
             // Wave N5 Async #1 Phase Rotation: Draft round-0 tree once BEFORE WHILE starts!
             cudaGraph_t pre_draft_g = nullptr;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr, nullptr, 0, pre_draft_g));
             OPTC_CK(cudaGraphDestroy(pre_draft_g));
@@ -6186,7 +6209,7 @@ private:
 
         if (!use_async_commit) {
             // 1) DFlash-2 Draft [anchor, mask x (B_draft-1)] -> d_tree_plan_ (tree) or d_draft_out_tok_ (linear)
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream, greedy);
         }
 
         if (use_tree_dflash_) {
@@ -6194,13 +6217,19 @@ private:
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, cap_stream, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true,
-                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
+                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs,
+                           /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
 
             // 3) Lossless per-node target sampling keyed by exact `abs_pos[u] = anchor_pos + depth[u]`!
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
-                B_verify, V_, greedy, cap_stream);
+                B_verify, V_, greedy, cap_stream,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
 
             // 4) Wave N5 1-Launch Fused CSR Tree Verify + EOS/Emit/Ctx Clamp + Mapped Publish (PDL!)
             if (use_async_commit) {
@@ -6323,7 +6352,7 @@ private:
             cudaGraph_t cap_if_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_);
+            dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_, greedy);
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &cap_if_out));
         }
 
@@ -6348,7 +6377,7 @@ private:
         std::vector<PendingDsaIfCapture> pending_dsa_ifs;
         cudaGraph_t cap_out = nullptr;
         OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_);
+        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_, greedy);
         if (use_tree_dflash_) {
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_tree_plan_->token_ids,
                                     static_cast<size_t>(B_verify) * sizeof(int32_t),
@@ -6356,11 +6385,17 @@ private:
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true,
-                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
+                           (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs,
+                           /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
-                B_verify, V_, greedy, st_main_);
+                B_verify, V_, greedy, st_main_,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
             nemo_launch::launch_tree_spec_while_verify_clamp_publish(
                 /*use_while_handle=*/false, /*use_if_draft_handle=*/false,
                 d_out_tok_, d_tree_plan_, d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
@@ -6408,18 +6443,24 @@ private:
         OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
 #else
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
-        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_);
+        dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_main_, greedy);
         if (use_tree_dflash_) {
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_tree_plan_->token_ids,
                                     static_cast<size_t>(B_verify) * sizeof(int32_t),
                                     cudaMemcpyDeviceToDevice, st_main_));
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
-                           /*compute_logits=*/true, /*is_tree_verify=*/true);
+                           /*compute_logits=*/true, /*is_tree_verify=*/true,
+                           nullptr, nullptr, /*is_sam_verify=*/false, /*layer_beg=*/0, /*layer_end=*/-1,
+                           /*cold_linear_pool_blks=*/0, /*skip_embed=*/false, /*is_greedy_tree=*/greedy);
+            const bool samp_can_prune = optc_nemo_n8_dedc_propagate() && (d_tree_plan_ != nullptr) &&
+                (optc_nemo_dflash_tree_dedc_params(B_verify, greedy).active_for(B_verify) ||
+                 optc_nemo_tree_geom_can_short(B_draft - 1, B_verify, dflash_tree_max_depth_, dflash_tree_max_width_));
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
-                B_verify, V_, greedy, st_main_);
+                B_verify, V_, greedy, st_main_,
+                samp_can_prune ? &d_tree_plan_->size : nullptr);
             nemo_launch::nemochonk_tree_verify_commit_and_clamp_plan(
                 d_out_tok_, d_tree_plan_,
                 d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,

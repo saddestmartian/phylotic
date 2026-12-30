@@ -564,7 +564,8 @@ extern void exl3_sticky_router_accum(
 extern void latent_moe_reduce_rmsnorm(
     const __half* expert_out, const float* raw_w, const int32_t* tok_slot_map,
     const float* norm_weight, __half* y_out,
-    int T, int K, int D, float eps, cudaStream_t stream);
+    int T, int K, int D, float eps, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void wide_residual_read_rmsnorm(
     const float* streams, const float* read_logit, const float* rmsnorm_weight,
@@ -583,7 +584,8 @@ extern void wide_residual_write_then_read_rmsnorm(
     int T, int H, float max_forget, float eps, const __half* update_add,
     cudaStream_t stream,
     __nv_bfloat16* tap_out = nullptr, const float* tap_read_logit = nullptr,
-    int tap_slot = 0, int tap_n_taps = 0);
+    int tap_slot = 0, int tap_n_taps = 0,
+    const int32_t* d_active_T = nullptr);
 
 extern void wide_residual_write_then_dual_read_rmsnorm(
     const float* streams_in, float* streams_out, const __half* update,
@@ -593,7 +595,8 @@ extern void wide_residual_write_then_dual_read_rmsnorm(
     int T, int H, float max_forget, float eps, const __half* update_add,
     cudaStream_t stream,
     __nv_bfloat16* tap_out = nullptr, const float* tap_read_logit = nullptr,
-    int tap_slot = 0, int tap_n_taps = 0);
+    int tap_slot = 0, int tap_n_taps = 0,
+    const int32_t* d_active_T = nullptr);
 
 extern void wide_residual_write(
     const float* streams_in, float* streams_out, const __half* update,
@@ -607,14 +610,16 @@ extern void small_fp16_proj_dual(
     const __half* X,
     const __half* W0, __half* Y0, int N0,
     const __half* W1, __half* Y1, int N1,
-    int T, int H, cudaStream_t stream);
+    int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void small_fp16_proj_triple(
     const __half* X,
     const __half* W0, __half* Y0, int N0,
     const __half* W1, __half* Y1, int N1,
     const __half* W2, __half* Y2, int N2,
-    int T, int H, cudaStream_t stream);
+    int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void gdp_causal_conv1d_silu_tree_plan(
     const __half* q_raw, const __half* k_raw, const __half* v_raw,
@@ -915,7 +920,8 @@ extern void launch_sample_logits(
     const int32_t* pos_ids,
     float* blk_val, int32_t* blk_idx,
     int32_t* out_tok, int32_t* out_tok_mapped,
-    int T, int V, bool greedy_only, cudaStream_t stream);
+    int T, int V, bool greedy_only, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr);
 
 extern void launch_nemo_gpu_top_logprobs(
     const float* d_logits,

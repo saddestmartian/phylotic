@@ -76,6 +76,80 @@ inline bool optc_nano_fuse_wr_had() noexcept {
     return enabled;
 }
 
+// Wave N8-D1 (`OPTC_NANO_N8_DEDC_PROPAGATE`, default 0 for A/B):
+// Propagate dynamic `d_tree_plan_->size` via zero-tax templated `HAS_ACTIVE_T` + coherent `ld.global.cg.s32`
+// into `nano_small_proj_ldg256_h3072`, `wide_residual_write_then_read_rmsnorm_cluster`, `latent_moe_reduce_rmsnorm_cluster4`,
+// and `launch_sample_logits` so pruned DEDC tree rounds skip dead tokens with 0 overhead on `T=1`/non-DEDC!
+inline bool optc_nano_n8_dedc_propagate() noexcept {
+    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_DEDC_PROPAGATE", false);
+    return enabled;
+}
+
+// Wave N8-D2 (`OPTC_NANO_N8_GDP_COMMIT_FAST`, default 0 for A/B):
+// Streaming 256-bit `LDG.256.EF` / `STG.256.EF` + 1-barrier preload (`nc <= 4`) 0-ULP FP32 `gdp_commit_tree_path_all_layers_fast_kernel`
+// (strictly keeps `N_SLICES=4` honoring Dead-Ends #11/#37/#41; prevents 50.3 MB `S_live` sweep from thrashing L2 during overlapped DFlash-2!).
+inline bool optc_nano_n8_gdp_commit_fast() noexcept {
+    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N8_GDP_COMMIT_FAST", false);
+    return enabled;
+}
+
+// Coherent L2 load for dynamic device-side active token count inside `SPEC_WHILE` CUDA graphs.
+__device__ __forceinline__ int nemo_load_active_T(const int32_t* d_active_T, int T_cap) {
+    int raw_t = T_cap;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T) : "memory");
+#else
+    raw_t = *d_active_T;
+#endif
+    if (raw_t < 1) raw_t = 1;
+    if (raw_t > T_cap) raw_t = T_cap;
+    return raw_t;
+}
+
+__device__ __forceinline__ int nemo_load_cg_s32(const int32_t* ptr) {
+    int v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+#else
+    v = *ptr;
+#endif
+    return v;
+}
+
+// Coherent Blackwell 256-bit streaming FP32x8 load/store (`L2::evict_first` / `cs`) for bulk `S_live` commit sweeps.
+__device__ __forceinline__ void nemo_ld256_evict_f32x8(const float* ptr, float4& a, float4& b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint64_t r0, r1, r2, r3;
+    asm volatile("ld.global.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                 : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3) : "l"(ptr) : "memory");
+    a.x = __uint_as_float(static_cast<uint32_t>(r0));
+    a.y = __uint_as_float(static_cast<uint32_t>(r0 >> 32));
+    a.z = __uint_as_float(static_cast<uint32_t>(r1));
+    a.w = __uint_as_float(static_cast<uint32_t>(r1 >> 32));
+    b.x = __uint_as_float(static_cast<uint32_t>(r2));
+    b.y = __uint_as_float(static_cast<uint32_t>(r2 >> 32));
+    b.z = __uint_as_float(static_cast<uint32_t>(r3));
+    b.w = __uint_as_float(static_cast<uint32_t>(r3 >> 32));
+#else
+    a = *reinterpret_cast<const float4*>(ptr);
+    b = *reinterpret_cast<const float4*>(ptr + 4);
+#endif
+}
+
+__device__ __forceinline__ void nemo_stg256_cs_f32x8(float* ptr, const float4& a, const float4& b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    const uint64_t r0 = static_cast<uint64_t>(__float_as_uint(a.x)) | (static_cast<uint64_t>(__float_as_uint(a.y)) << 32);
+    const uint64_t r1 = static_cast<uint64_t>(__float_as_uint(a.z)) | (static_cast<uint64_t>(__float_as_uint(a.w)) << 32);
+    const uint64_t r2 = static_cast<uint64_t>(__float_as_uint(b.x)) | (static_cast<uint64_t>(__float_as_uint(b.y)) << 32);
+    const uint64_t r3 = static_cast<uint64_t>(__float_as_uint(b.z)) | (static_cast<uint64_t>(__float_as_uint(b.w)) << 32);
+    asm volatile("st.global.cs.v4.b64 [%4], {%0,%1,%2,%3};\n"
+                 :: "l"(r0), "l"(r1), "l"(r2), "l"(r3), "l"(ptr) : "memory");
+#else
+    *reinterpret_cast<float4*>(ptr)     = a;
+    *reinterpret_cast<float4*>(ptr + 4) = b;
+#endif
+}
+
 // Blackwell 256-bit streaming weight loads (inline L2::evict_first, ZERO L2::cache_hint -> 0 [R+UR] SASS traps!)
 __device__ __forceinline__ void nemo_ldg256_evict_i32x8(const void* ptr, int32_t (&out)[8]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -957,7 +1031,7 @@ inline void wide_residual_dual_read_rmsnorm(
 // `FUSE_TAP` (eliminating separate `nemo_tap_collapse_kernel` + 360 MiB/chunk HBM reads!), and `STREAM_S_OUT`
 // (for `T >= 256` prefill: late-loads L1-hot `rmsnorm_w` to trim 24 live regs & uses L2-bypassing `st.global.cs`).
 template <typename UpdT, typename AddT, typename OutT, bool DUAL_READ, int S_FIXED = 3,
-          bool FUSE_TAP = false, bool STREAM_S_OUT = false, bool FUSE_HAD_A = false>
+          bool FUSE_TAP = false, bool STREAM_S_OUT = false, bool FUSE_HAD_A = false, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256)
 void wide_residual_write_then_read_rmsnorm_kernel(
     const float* __restrict__ streams_in,       // [T, S, H] FP32
@@ -977,10 +1051,19 @@ void wide_residual_write_then_read_rmsnorm_kernel(
     const float* __restrict__ tap_read_logit = nullptr,
     int tap_slot = 0, int tap_n_taps = 0,
     const __half* __restrict__ had_suh_a = nullptr,
-    OutT* __restrict__ out_a_had = nullptr
+    OutT* __restrict__ out_a_had = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.x);
-    if (t >= T) return;
+    if constexpr (HAS_ACTIVE_T) {
+        const int eff_T = (d_active_T != nullptr) ? nemo_load_active_T(d_active_T, T) : T;
+        if (t >= eff_T) {
+            nemo_pdl_trigger();
+            return;
+        }
+    } else {
+        if (t >= T) return;
+    }
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1461,7 +1544,7 @@ void wide_residual_write_then_read_rmsnorm_t1_768_kernel(
 // stores with `cluster.barrier_arrive/wait`, performs deterministic ascending-rank `r=0..3` DSMEM `sum_sq` reduction
 // (`TVD=0`, `diff_bits=0`), and supports optional in-register `FUSE_HAD_A` (`suh` + exact warp `H128`, 0 SMEM!).
 template <typename UpdT, typename AddT, typename OutT, bool DUAL_READ, int CLUSTER_N, int BLOCK_SZ,
-          bool FUSE_TAP = false, bool FUSE_HAD_A = false>
+          bool FUSE_TAP = false, bool FUSE_HAD_A = false, bool HAS_ACTIVE_T = false>
 __global__ __cluster_dims__(CLUSTER_N, 1, 1) __launch_bounds__(BLOCK_SZ, 2)
 void wide_residual_write_then_read_rmsnorm_cluster_kernel(
     const float* __restrict__ streams_in,       // [T, 3, 3072] FP32
@@ -1481,7 +1564,8 @@ void wide_residual_write_then_read_rmsnorm_cluster_kernel(
     const float* __restrict__ tap_read_logit = nullptr,
     int tap_slot = 0, int tap_n_taps = 0,
     const __half* __restrict__ had_suh_a = nullptr,
-    OutT* __restrict__ out_a_had = nullptr
+    OutT* __restrict__ out_a_had = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(CLUSTER_N * BLOCK_SZ * 4 == 3072, "Cluster WideResidual specialized for H=3072 (1 float4/thread)");
@@ -1489,7 +1573,16 @@ void wide_residual_write_then_read_rmsnorm_cluster_kernel(
     constexpr int N_WARPS = BLOCK_SZ / 32;
     const int c_rank = static_cast<int>(blockIdx.x); // 0..3
     const int t      = static_cast<int>(blockIdx.y); // 0..T-1
-    if (t >= T) return;
+    if constexpr (HAS_ACTIVE_T) {
+        // Uniform across all 4 CTAs in cluster `t`: exit cleanly BEFORE any cluster.barrier_arrive/sync!
+        const int eff_T = (d_active_T != nullptr) ? nemo_load_active_T(d_active_T, T) : T;
+        if (t >= eff_T) {
+            nemo_pdl_trigger();
+            return;
+        }
+    } else {
+        if (t >= T) return;
+    }
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1713,11 +1806,13 @@ inline void wide_residual_write_then_read_rmsnorm(
     int tap_slot = 0,
     int tap_n_taps = 0,
     const __half* had_suh_a = nullptr,
-    OutT* out_a_had = nullptr
+    OutT* out_a_had = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
     const bool fuse_tap = (tap_out != nullptr);
     const bool fuse_had = (out_a_had != nullptr) && (H == 3072) && optc_nano_fuse_wr_had();
+    const bool has_act  = (d_active_T != nullptr) && (T > 1);
     const bool use_cl4  = optc_nano_n2_cluster4()
         ? (T <= 16 && H == 3072 && nemo_pdl_supported())
         : (!fuse_tap && !fuse_had && T <= 4 && H == 3072 && nemo_pdl_supported());
@@ -1726,32 +1821,48 @@ inline void wide_residual_write_then_read_rmsnorm(
             if (fuse_tap) {
                 nemo_launch_pdl(
                     dim3(4, T), dim3(192), 0, stream,
-                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, true, true>,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, true, true, false>,
                     streams_in, streams_out, update, update_add, write_logit, retention_logit,
                     read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
-                    tap_out, tap_read_logit, tap_slot, tap_n_taps, had_suh_a, out_a_had);
+                    tap_out, tap_read_logit, tap_slot, tap_n_taps, had_suh_a, out_a_had, nullptr);
             } else {
                 nemo_launch_pdl(
                     dim3(4, T), dim3(192), 0, stream,
-                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, false, true>,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, false, true, false>,
                     streams_in, streams_out, update, update_add, write_logit, retention_logit,
                     read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
-                    nullptr, nullptr, 0, 0, had_suh_a, out_a_had);
+                    nullptr, nullptr, 0, 0, had_suh_a, out_a_had, nullptr);
+            }
+        } else if (has_act) {
+            if (fuse_tap) {
+                nemo_launch_pdl(
+                    dim3(4, T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, true, false, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
+                    tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, d_active_T);
+            } else {
+                nemo_launch_pdl(
+                    dim3(4, T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, false, false, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
+                    nullptr, nullptr, 0, 0, nullptr, nullptr, d_active_T);
             }
         } else if (fuse_tap) {
             nemo_launch_pdl(
                 dim3(4, T), dim3(192), 0, stream,
-                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, true, false>,
+                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, true, false, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
-                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr);
+                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, nullptr);
         } else {
             nemo_launch_pdl(
                 dim3(4, T), dim3(192), 0, stream,
-                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, false, false>,
+                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192, false, false, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps,
-                nullptr, nullptr, 0, 0, nullptr, nullptr);
+                nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr);
         }
         return;
     }
@@ -1759,32 +1870,48 @@ inline void wide_residual_write_then_read_rmsnorm(
         if (fuse_tap) {
             nemo_launch_pdl(
                 dim3(T), dim3(256), 0, stream,
-                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, true, false, true>,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, true, false, true, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
-                tap_out, tap_read_logit, tap_slot, tap_n_taps, had_suh_a, out_a_had);
+                tap_out, tap_read_logit, tap_slot, tap_n_taps, had_suh_a, out_a_had, nullptr);
         } else {
             nemo_launch_pdl(
                 dim3(T), dim3(256), 0, stream,
-                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, false, false, true>,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, false, false, true, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
-                nullptr, nullptr, 0, 0, had_suh_a, out_a_had);
+                nullptr, nullptr, 0, 0, had_suh_a, out_a_had, nullptr);
+        }
+    } else if (has_act) {
+        if (fuse_tap) {
+            nemo_launch_pdl(
+                dim3(T), dim3(256), 0, stream,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, true, false, false, true>,
+                streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
+                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, d_active_T);
+        } else {
+            nemo_launch_pdl(
+                dim3(T), dim3(256), 0, stream,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, false, false, false, true>,
+                streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
+                nullptr, nullptr, 0, 0, nullptr, nullptr, d_active_T);
         }
     } else if (fuse_tap) {
         nemo_launch_pdl(
             dim3(T), dim3(256), 0, stream,
-            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, true, false, false>,
+            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, true, false, false, false>,
             streams_in, streams_out, update, update_add, write_logit, retention_logit,
             read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
-            tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr);
+            tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, nullptr);
     } else {
         nemo_launch_pdl(
             dim3(T), dim3(256), 0, stream,
-            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, false, false, false>,
+            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, false, 3, false, false, false, false>,
             streams_in, streams_out, update, update_add, write_logit, retention_logit,
             read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, H, max_forget, eps,
-            nullptr, nullptr, 0, 0, nullptr, nullptr);
+            nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr);
     }
 }
 
@@ -1805,45 +1932,81 @@ inline void wide_residual_write_then_dual_read_rmsnorm(
     __nv_bfloat16* tap_out = nullptr,
     const float* tap_read_logit = nullptr,
     int tap_slot = 0,
-    int tap_n_taps = 0
+    int tap_n_taps = 0,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
     const bool fuse_tap = (tap_out != nullptr);
+    const bool has_act  = (d_active_T != nullptr) && (T > 1);
     const bool use_cl4  = optc_nano_n2_cluster4()
         ? (T <= 16 && H == 3072 && nemo_pdl_supported())
         : (!fuse_tap && T <= 4 && H == 3072 && nemo_pdl_supported());
     if (use_cl4) {
-        if (fuse_tap) {
+        if (has_act) {
+            if (fuse_tap) {
+                nemo_launch_pdl(
+                    dim3(4, T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, true, false, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
+                    tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, d_active_T);
+            } else {
+                nemo_launch_pdl(
+                    dim3(4, T), dim3(192), 0, stream,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, false, false, true>,
+                    streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                    read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
+                    nullptr, nullptr, 0, 0, nullptr, nullptr, d_active_T);
+            }
+        } else if (fuse_tap) {
             nemo_launch_pdl(
                 dim3(4, T), dim3(192), 0, stream,
-                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, true, false>,
+                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, true, false, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
-                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr);
+                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, nullptr);
         } else {
             nemo_launch_pdl(
                 dim3(4, T), dim3(192), 0, stream,
-                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, false, false>,
+                wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192, false, false, false>,
                 streams_in, streams_out, update, update_add, write_logit, retention_logit,
                 read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps,
-                nullptr, nullptr, 0, 0, nullptr, nullptr);
+                nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr);
+        }
+        return;
+    }
+    if (has_act) {
+        if (fuse_tap) {
+            nemo_launch_pdl(
+                dim3(T), dim3(256), 0, stream,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, true, false, false, true>,
+                streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, H, max_forget, eps,
+                tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, d_active_T);
+        } else {
+            nemo_launch_pdl(
+                dim3(T), dim3(256), 0, stream,
+                wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, false, false, false, true>,
+                streams_in, streams_out, update, update_add, write_logit, retention_logit,
+                read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, H, max_forget, eps,
+                nullptr, nullptr, 0, 0, nullptr, nullptr, d_active_T);
         }
         return;
     }
     if (fuse_tap) {
         nemo_launch_pdl(
             dim3(T), dim3(256), 0, stream,
-            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, true, false, false>,
+            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, true, false, false, false>,
             streams_in, streams_out, update, update_add, write_logit, retention_logit,
             read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, H, max_forget, eps,
-            tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr);
+            tap_out, tap_read_logit, tap_slot, tap_n_taps, nullptr, nullptr, nullptr);
     } else {
         nemo_launch_pdl(
             dim3(T), dim3(256), 0, stream,
-            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, false, false, false>,
+            wide_residual_write_then_read_rmsnorm_kernel<UpdT, AddT, OutT, true, 3, false, false, false, false>,
             streams_in, streams_out, update, update_add, write_logit, retention_logit,
             read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, H, max_forget, eps,
-            nullptr, nullptr, 0, 0, nullptr, nullptr);
+            nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr);
     }
 }
 
@@ -6066,7 +6229,7 @@ inline void routed_expert_norm(
 }
 
 // Fused CSR weighted expert reduction + `routed_expert_norm` in latent space (`D_lat = 768`)
-template <typename ExpOutT, typename OutT>
+template <typename ExpOutT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(256)
 void latent_moe_reduce_rmsnorm_kernel(
     const ExpOutT* __restrict__ expert_out,    // [T * K, D] (in CSR order if tok_slot_map != nullptr)
@@ -6074,10 +6237,16 @@ void latent_moe_reduce_rmsnorm_kernel(
     const int32_t* __restrict__ tok_slot_map,  // optional [T * K] (t*K+k -> CSR dst)
     const float* __restrict__ norm_weight,     // [D] FP32
     OutT* __restrict__ y_out,                  // [T, D]
-    int T, int K, int D, float eps
+    int T, int K, int D, float eps,
+    const int32_t* d_active_T = nullptr
 ) {
     const int t = static_cast<int>(blockIdx.x);
-    if (t >= T) return;
+    if constexpr (HAS_ACTIVE_T) {
+        const int eff_T = (d_active_T != nullptr) ? nemo_load_active_T(d_active_T, T) : T;
+        if (t >= eff_T) return;
+    } else {
+        if (t >= T) return;
+    }
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -6160,7 +6329,7 @@ void latent_moe_reduce_rmsnorm_kernel(
 // PR #64 Lever N-2: Cluster-4 D-split `latent_moe_reduce_rmsnorm` (`D == 768`, `T <= 16`, `K <= 16`)!
 // Strictly Cluster-4 (`__cluster_dims__(4, 1, 1)`, `dim3(4, T)`, 96 threads/CTA = 3 warps x 2 elems = 192 cols/CTA).
 // Deterministic ascending-rank `r=0..3` DSMEM `sum_sq` reduction (`TVD=0`, 0 B spills, <256 B SMEM, PDL!).
-template <typename ExpOutT, typename OutT>
+template <typename ExpOutT, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(96, 4)
 void latent_moe_reduce_rmsnorm_cluster4_kernel(
     const ExpOutT* __restrict__ expert_out,    // [T * K, 768]
@@ -6168,12 +6337,21 @@ void latent_moe_reduce_rmsnorm_cluster4_kernel(
     const int32_t* __restrict__ tok_slot_map,  // optional [T * K]
     const float* __restrict__ norm_weight,     // [768] FP32
     OutT* __restrict__ y_out,                  // [T, 768]
-    int T, int K, float eps
+    int T, int K, float eps,
+    const int32_t* d_active_T = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const int c_rank = static_cast<int>(blockIdx.x); // 0..3
     const int t      = static_cast<int>(blockIdx.y); // 0..T-1
-    if (t >= T) return;
+    if constexpr (HAS_ACTIVE_T) {
+        const int eff_T = (d_active_T != nullptr) ? nemo_load_active_T(d_active_T, T) : T;
+        if (t >= eff_T) {
+            nemo_pdl_trigger();
+            return;
+        }
+    } else {
+        if (t >= T) return;
+    }
 
     const int tid  = static_cast<int>(threadIdx.x); // 0..95 (3 warps)
     const int warp = tid >> 5;                      // 0..2
@@ -6258,18 +6436,32 @@ inline void latent_moe_reduce_rmsnorm(
     const ExpOutT* expert_out, const float* raw_w, const int32_t* tok_slot_map,
     const float* norm_weight, OutT* y_out,
     int T, int K = 10, int D = 768, float eps = 1e-5f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
+    const bool has_act = (d_active_T != nullptr) && (T > 1);
     if (optc_nano_n2_cluster4() && T <= 16 && D == 768 && K <= 16 && nemo_pdl_supported()) {
-        nemo_launch_pdl(
-            dim3(4, T), dim3(96), 0, stream,
-            latent_moe_reduce_rmsnorm_cluster4_kernel<ExpOutT, OutT>,
-            expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, eps);
+        if (has_act) {
+            nemo_launch_pdl(
+                dim3(4, T), dim3(96), 0, stream,
+                latent_moe_reduce_rmsnorm_cluster4_kernel<ExpOutT, OutT, true>,
+                expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, eps, d_active_T);
+        } else {
+            nemo_launch_pdl(
+                dim3(4, T), dim3(96), 0, stream,
+                latent_moe_reduce_rmsnorm_cluster4_kernel<ExpOutT, OutT, false>,
+                expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, eps, nullptr);
+        }
         return;
     }
-    latent_moe_reduce_rmsnorm_kernel<ExpOutT, OutT><<<T, 256, 0, stream>>>(
-        expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, D, eps);
+    if (has_act) {
+        latent_moe_reduce_rmsnorm_kernel<ExpOutT, OutT, true><<<T, 256, 0, stream>>>(
+            expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, D, eps, d_active_T);
+    } else {
+        latent_moe_reduce_rmsnorm_kernel<ExpOutT, OutT, false><<<T, 256, 0, stream>>>(
+            expert_out, raw_w, tok_slot_map, norm_weight, y_out, T, K, D, eps, nullptr);
+    }
 }
 
 // ============================================================================
@@ -7345,14 +7537,15 @@ inline void launch_small_proj_tc_m16_n8_splitk(
 // - Replaces `small_proj_tc_m16_n8_sk_cluster` (`g(96x1)` Cluster-8 `469 us/r`):
 //   - `N_tot >= 160` (`router` 512, `idx_qkw` 644): `dim3(N_tot, 1)` (`512..644` CTAs, `EVICT_W=true` L2::evict_first)
 //   - `N_tot <  160` (`beta+decay` 96) & `T >= 4`: `dim3(N_tot, 2)` (`192 >= 160` CTAs, `EVICT_W=false` L2-hot, 0 sync!)
-template <int P_OUT, int NT, bool EVICT_W, typename OutT>
+template <int P_OUT, int NT, bool EVICT_W, typename OutT, bool HAS_ACTIVE_T = false>
 __global__ __launch_bounds__(192, 4)
 void nano_small_proj_ldg256_h3072_kernel(
     const __half* __restrict__ X,
     const __half* __restrict__ W0, OutT* __restrict__ Y0, int N0,
     const __half* __restrict__ W1, OutT* __restrict__ Y1, int N1,
     const __half* __restrict__ W2, OutT* __restrict__ Y2, int N2,
-    int T
+    int T,
+    const int32_t* d_active_T = nullptr
 ) {
     static_assert(P_OUT >= 1 && P_OUT <= 3, "P_OUT must be 1, 2, or 3");
     static_assert(NT == 1 || NT == 2 || NT == 4 || NT == 8 || NT == 16, "NT must be 1, 2, 4, 8, or 16");
@@ -7364,9 +7557,16 @@ void nano_small_proj_ldg256_h3072_kernel(
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
 
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) eff_T = nemo_load_active_T(d_active_T, T);
+    }
+
     const int N_tot = (P_OUT == 1) ? N0 : ((P_OUT == 2) ? (N0 + N1) : (N0 + N1 + N2));
-    if (g_row >= N_tot || t0 >= T) {
-        nemo_pdl_wait();
+    if (g_row >= N_tot || t0 >= eff_T) {
+        if constexpr (!HAS_ACTIVE_T) {
+            nemo_pdl_wait();
+        }
         nemo_pdl_trigger();
         return;
     }
@@ -7401,7 +7601,7 @@ void nano_small_proj_ldg256_h3072_kernel(
     nemo_pdl_wait();
 
     const __half2* w_h2 = reinterpret_cast<const __half2*>(w_raw);
-    const int t_cnt = min(NT, T - t0);
+    const int t_cnt = min(NT, eff_T - t0);
 
     float acc[NT];
     #pragma unroll
@@ -7426,6 +7626,9 @@ void nano_small_proj_ldg256_h3072_kernel(
 
     #pragma unroll
     for (int ti = 0; ti < NT; ++ti) {
+        if constexpr (HAS_ACTIVE_T) {
+            if (ti >= t_cnt) continue;
+        }
         float v = acc[ti];
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
@@ -7448,62 +7651,102 @@ inline void launch_nano_small_proj_ldg256_h3072(
     const __half* W0, OutT* Y0, int N0,
     const __half* W1, OutT* Y1, int N1,
     const __half* W2, OutT* Y2, int N2,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const int32_t* d_active_T = nullptr
 ) {
     const int N_tot = (P_OUT == 1) ? N0 : ((P_OUT == 2) ? (N0 + N1) : (N0 + N1 + N2));
+    const bool has_act = (d_active_T != nullptr) && (T > 1);
     if (N_tot < 160 && T >= 3) {
         // Split T into 2 blocks along grid.y -> e.g. beta+decay (96 x 2 = 192 >= 160 CTAs!), L2-hot W!
+        // Under HAS_ACTIVE_T with eff_T <= NT (e.g. eff_T <= 4 at B=8), blockIdx.y==1 exits immediately!
+        if (has_act) {
+            if (T <= 4) {
+                nemo_launch_pdl(
+                    dim3(N_tot, 2), dim3(192), 0, stream,
+                    nano_small_proj_ldg256_h3072_kernel<P_OUT, 2, false, OutT, true>,
+                    X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+            } else if (T <= 8) {
+                nemo_launch_pdl(
+                    dim3(N_tot, 2), dim3(192), 0, stream,
+                    nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, false, OutT, true>,
+                    X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+            } else {
+                nemo_launch_pdl(
+                    dim3(N_tot, 2), dim3(192), 0, stream,
+                    nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, false, OutT, true>,
+                    X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+            }
+            return;
+        }
         if (T <= 4) {
             nemo_launch_pdl(
                 dim3(N_tot, 2), dim3(192), 0, stream,
-                nano_small_proj_ldg256_h3072_kernel<P_OUT, 2, false, OutT>,
-                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 2, false, OutT, false>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
         } else if (T <= 8) {
             nemo_launch_pdl(
                 dim3(N_tot, 2), dim3(192), 0, stream,
-                nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, false, OutT>,
-                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, false, OutT, false>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
         } else {
             nemo_launch_pdl(
                 dim3(N_tot, 2), dim3(192), 0, stream,
-                nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, false, OutT>,
-                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, false, OutT, false>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
         }
         return;
     }
     if (T == 1) {
         nemo_launch_pdl(
             dim3(N_tot, 1), dim3(192), 0, stream,
-            nano_small_proj_ldg256_h3072_kernel<P_OUT, 1, true, OutT>,
-            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+            nano_small_proj_ldg256_h3072_kernel<P_OUT, 1, true, OutT, false>,
+            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
+    } else if (has_act) {
+        if (T <= 4) {
+            nemo_launch_pdl(
+                dim3(N_tot, 1), dim3(192), 0, stream,
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, true, OutT, true>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+        } else if (T <= 8) {
+            nemo_launch_pdl(
+                dim3(N_tot, 1), dim3(192), 0, stream,
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, true, OutT, true>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+        } else {
+            nemo_launch_pdl(
+                dim3(N_tot, 1), dim3(192), 0, stream,
+                nano_small_proj_ldg256_h3072_kernel<P_OUT, 16, true, OutT, true>,
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, d_active_T);
+        }
     } else if (T <= 4) {
         nemo_launch_pdl(
             dim3(N_tot, 1), dim3(192), 0, stream,
-            nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, true, OutT>,
-            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+            nano_small_proj_ldg256_h3072_kernel<P_OUT, 4, true, OutT, false>,
+            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
     } else if (T <= 8) {
         nemo_launch_pdl(
             dim3(N_tot, 1), dim3(192), 0, stream,
-            nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, true, OutT>,
-            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+            nano_small_proj_ldg256_h3072_kernel<P_OUT, 8, true, OutT, false>,
+            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
     } else {
         nemo_launch_pdl(
             dim3(N_tot, 1), dim3(192), 0, stream,
-            nano_small_proj_ldg256_h3072_kernel<P_OUT, 16, true, OutT>,
-            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T);
+            nano_small_proj_ldg256_h3072_kernel<P_OUT, 16, true, OutT, false>,
+            X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, nullptr);
     }
 }
 
 template <typename ActT = __half, typename WeightT = __half, typename OutT = float>
 inline void small_fp16_proj_gemm(
     const ActT* X, const WeightT* W, OutT* Y,
-    int T, int N, int H, cudaStream_t stream = nullptr
+    int T, int N, int H, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0 || N <= 0) return;
     if constexpr (std::is_same_v<ActT, __half> && std::is_same_v<WeightT, __half>) {
         if (optc_nano_n3_small_proj() && T <= 16 && H == 3072) {
             launch_nano_small_proj_ldg256_h3072<1, OutT>(
-                X, W, Y, N, nullptr, nullptr, 0, nullptr, nullptr, 0, T, stream);
+                X, W, Y, N, nullptr, nullptr, 0, nullptr, nullptr, 0, T, stream, d_active_T);
             return;
         }
     }
@@ -7535,15 +7778,16 @@ inline void small_fp16_proj_dual(
     const ActT* X,
     const WeightT* W0, OutT* Y0, int N0,
     const WeightT* W1, OutT* Y1, int N1,
-    int T, int H, cudaStream_t stream = nullptr
+    int T, int H, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0 || (N0 <= 0 && N1 <= 0)) return;
-    if (N1 <= 0) { small_fp16_proj_gemm<ActT, WeightT, OutT>(X, W0, Y0, T, N0, H, stream); return; }
-    if (N0 <= 0) { small_fp16_proj_gemm<ActT, WeightT, OutT>(X, W1, Y1, T, N1, H, stream); return; }
+    if (N1 <= 0) { small_fp16_proj_gemm<ActT, WeightT, OutT>(X, W0, Y0, T, N0, H, stream, d_active_T); return; }
+    if (N0 <= 0) { small_fp16_proj_gemm<ActT, WeightT, OutT>(X, W1, Y1, T, N1, H, stream, d_active_T); return; }
     if constexpr (std::is_same_v<ActT, __half> && std::is_same_v<WeightT, __half>) {
         if (optc_nano_n3_small_proj() && T <= 16 && H == 3072) {
             launch_nano_small_proj_ldg256_h3072<2, OutT>(
-                X, W0, Y0, N0, W1, Y1, N1, nullptr, nullptr, 0, T, stream);
+                X, W0, Y0, N0, W1, Y1, N1, nullptr, nullptr, 0, T, stream, d_active_T);
             return;
         }
     }
@@ -7582,14 +7826,15 @@ inline void small_fp16_proj_triple(
     const WeightT* W0, OutT* Y0, int N0,
     const WeightT* W1, OutT* Y1, int N1,
     const WeightT* W2, OutT* Y2, int N2,
-    int T, int H, cudaStream_t stream = nullptr
+    int T, int H, cudaStream_t stream = nullptr,
+    const int32_t* d_active_T = nullptr
 ) {
     if (T <= 0) return;
-    if (N2 <= 0) { small_fp16_proj_dual<ActT, WeightT, OutT>(X, W0, Y0, N0, W1, Y1, N1, T, H, stream); return; }
+    if (N2 <= 0) { small_fp16_proj_dual<ActT, WeightT, OutT>(X, W0, Y0, N0, W1, Y1, N1, T, H, stream, d_active_T); return; }
     if constexpr (std::is_same_v<ActT, __half> && std::is_same_v<WeightT, __half>) {
         if (optc_nano_n3_small_proj() && T <= 16 && H == 3072) {
             launch_nano_small_proj_ldg256_h3072<3, OutT>(
-                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, stream);
+                X, W0, Y0, N0, W1, Y1, N1, W2, Y2, N2, T, stream, d_active_T);
             return;
         }
     }
@@ -9420,7 +9665,8 @@ inline void nemochonk_router_topk_csr(
     int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E);
     int32_t* cursor = counts + E;
 
-    small_fp16_proj_gemm<ActT, WeightT, float>(X, W_gate, logits, T, E, H, stream);
+    const int32_t* proj_active_T = optc_nano_n8_dedc_propagate() ? d_active_T : nullptr;
+    small_fp16_proj_gemm<ActT, WeightT, float>(X, W_gate, logits, T, E, H, stream, proj_active_T);
 
     const bool prune_on = prune.active_for(T, K);
 
@@ -17706,6 +17952,213 @@ void gdp_commit_tree_path_all_layers_kernel(
     nemo_pdl_trigger();
 }
 
+// Wave N8-D2: Streaming 256-bit `LDG.256.EF` / `STG.256.EF` + 1-Barrier Preload (`nc <= 4`) 0-ULP FP32 Commit!
+// - Grid: `dim3(4, H, n_gdp_layers)` = `3,072` CTAs (strictly keeps `N_SLICES=4`, honoring Dead-Ends #11/#37/#41!)
+// - Block: `128` threads (`16` rows x `8` threads/row = `16` contiguous-pair floats/thread -> 2 x `LDG.256.EF` + 2 x `STG.256.EF`!)
+// - Exact `0-ULP` FP32 match with `gdp_commit_tree_path_all_layers_kernel` & `gdp_decode_fused_tree`:
+//   `pred_a` (even k_grp=2*seg) and `pred_b` (odd k_grp=2*seg+1) reduce via XOR `4,2,1` then `pred_a + pred_b` (identical to 16-thr XOR `8,4,2,1`!).
+// - Streaming `S_live` (`50.3 MB` R+W) with `L2::evict_first`/`cs` avoids thrashing 96 MiB L2 during overlapped DFlash-2!
+// - Static SMEM: `7.1 KiB` (<< 48 KiB), `0 B` spills, coherent `ld.global.cg.s32` for `d_n_commit`/`d_win_path`, PDL!
+template <typename CommitKvT = float, typename StateT = __nv_bfloat16, int DK = 128, int DV = 64, int P_HH = 3>
+static __global__ __launch_bounds__(128, 4)
+void gdp_commit_tree_path_all_layers_fast_kernel(
+    float* const* __restrict__ S_live_ptrs,           // [n_gdp_layers] -> each [H, DV, DK] FP32
+    StateT* const* __restrict__ conv_live_ptrs,       // optional [n_gdp_layers] -> each [3, d_tot]
+    const CommitKvT* __restrict__ k_norm_all,         // [n_gdp_layers, T_cap, H, P_HH, DK]
+    const CommitKvT* __restrict__ v_tilde_all,        // [n_gdp_layers, T_cap, H, P_HH, DV]
+    const float* __restrict__ beta_decay_all,         // [n_gdp_layers, T_cap, H, 4]
+    const StateT* __restrict__ conv_in_all,           // optional [n_gdp_layers, T_cap, d_tot]
+    const int32_t* __restrict__ d_win_path,           // [nc] winning topological node indices
+    const int32_t* d_n_commit,                        // optional [1] device commit count (coherent ld.global.cg.s32!)
+    int n_gdp_layers, int T_cap, int H, int d_tot, int host_n_commit
+) {
+    static_assert(DK == 128 && DV == 64 && P_HH == 3, "gdp_commit_tree_path_all_layers_fast_kernel requires Dk=128, Dv=64, P=3");
+    constexpr int DV_SLICE   = 16;
+    constexpr int PRELOAD_NC = 4;
+
+    const int v_slice = static_cast<int>(blockIdx.x); // 0..3
+    const int h       = static_cast<int>(blockIdx.y); // 0..H-1
+    const int g       = static_cast<int>(blockIdx.z); // 0..n_gdp_layers-1
+    if (h >= H || g >= n_gdp_layers) return;
+
+    const int tid     = static_cast<int>(threadIdx.x); // 0..127 (4 warps)
+    const int v_local = tid >> 3;                      // 0..15
+    const int seg     = tid & 7;                       // 0..7 (each thread owns 8 contiguous floats in [0..63] + [64..127])
+    const int v_base  = v_slice * DV_SLICE;
+    const int v_row   = v_base + v_local;
+
+    nemo_pdl_wait();
+
+    int nc = (d_n_commit != nullptr) ? nemo_load_cg_s32(d_n_commit) : host_n_commit;
+    if (nc > kTreeDFlashMaxNodes) nc = kTreeDFlashMaxNodes;
+    if (nc <= 0) {
+        nemo_pdl_trigger();
+        return;
+    }
+
+    // Issue 2 x 256-bit L2::evict_first loads of `S_live` IMMEDIATELY to overlap with `sh_k`/`sh_v`/`sh_bd` preload!
+    float* S_live = S_live_ptrs[g];
+    const size_t row_s_off = (static_cast<size_t>(h) * DV + v_row) * DK + seg * 8;
+    float4 s0, s1, s2, s3;
+    nemo_ld256_evict_f32x8(S_live + row_s_off + 0,  s0, s1);
+    nemo_ld256_evict_f32x8(S_live + row_s_off + 64, s2, s3);
+
+    __shared__ alignas(16) float   sh_k[PRELOAD_NC][P_HH][DK];      // 6,144 B
+    __shared__ alignas(16) float   sh_v[PRELOAD_NC][P_HH][DV_SLICE];//   768 B
+    __shared__ alignas(16) float   sh_bd[PRELOAD_NC][4];            //    64 B
+    __shared__ alignas(16) int32_t sh_win[kTreeDFlashMaxNodes];     //   128 B
+
+    if (tid < nc) {
+        sh_win[tid] = nemo_load_cg_s32(d_win_path + tid);
+    }
+
+    const size_t k_layer_stride  = static_cast<size_t>(T_cap) * H * P_HH * DK;
+    const size_t v_layer_stride  = static_cast<size_t>(T_cap) * H * P_HH * DV;
+    const size_t bd_layer_stride = static_cast<size_t>(T_cap) * H * 4;
+
+    const CommitKvT* k_g  = k_norm_all + static_cast<size_t>(g) * k_layer_stride;
+    const CommitKvT* v_g  = v_tilde_all + static_cast<size_t>(g) * v_layer_stride;
+    const float*     bd_g = beta_decay_all + static_cast<size_t>(g) * bd_layer_stride;
+
+    auto apply_step = [&](int slot) {
+        const float decay = sh_bd[slot][3];
+        s0.x *= decay; s0.y *= decay; s0.z *= decay; s0.w *= decay;
+        s1.x *= decay; s1.y *= decay; s1.z *= decay; s1.w *= decay;
+        s2.x *= decay; s2.y *= decay; s2.z *= decay; s2.w *= decay;
+        s3.x *= decay; s3.y *= decay; s3.z *= decay; s3.w *= decay;
+
+        #pragma unroll
+        for (int p = 0; p < P_HH; ++p) {
+            const float* kp = sh_k[slot][p] + seg * 8;
+            const float4 k0 = *reinterpret_cast<const float4*>(kp + 0);
+            const float4 k1 = *reinterpret_cast<const float4*>(kp + 4);
+            const float4 k2 = *reinterpret_cast<const float4*>(kp + 64);
+            const float4 k3 = *reinterpret_cast<const float4*>(kp + 68);
+
+            // Exact 0-ULP FP32 reduction order matching 16-thread `k_grp = 2*seg` (pred_a) & `2*seg+1` (pred_b)!
+            float pred_a = 0.0f;
+            pred_a = fmaf(s0.x, k0.x, pred_a); pred_a = fmaf(s0.y, k0.y, pred_a);
+            pred_a = fmaf(s0.z, k0.z, pred_a); pred_a = fmaf(s0.w, k0.w, pred_a);
+            pred_a = fmaf(s2.x, k2.x, pred_a); pred_a = fmaf(s2.y, k2.y, pred_a);
+            pred_a = fmaf(s2.z, k2.z, pred_a); pred_a = fmaf(s2.w, k2.w, pred_a);
+
+            float pred_b = 0.0f;
+            pred_b = fmaf(s1.x, k1.x, pred_b); pred_b = fmaf(s1.y, k1.y, pred_b);
+            pred_b = fmaf(s1.z, k1.z, pred_b); pred_b = fmaf(s1.w, k1.w, pred_b);
+            pred_b = fmaf(s3.x, k3.x, pred_b); pred_b = fmaf(s3.y, k3.y, pred_b);
+            pred_b = fmaf(s3.z, k3.z, pred_b); pred_b = fmaf(s3.w, k3.w, pred_b);
+
+            pred_a += __shfl_xor_sync(0xffffffffu, pred_a, 4);
+            pred_a += __shfl_xor_sync(0xffffffffu, pred_a, 2);
+            pred_a += __shfl_xor_sync(0xffffffffu, pred_a, 1);
+
+            pred_b += __shfl_xor_sync(0xffffffffu, pred_b, 4);
+            pred_b += __shfl_xor_sync(0xffffffffu, pred_b, 2);
+            pred_b += __shfl_xor_sync(0xffffffffu, pred_b, 1);
+
+            const float pred  = pred_a + pred_b;
+            const float delta = (sh_v[slot][p][v_local] - pred) * sh_bd[slot][p];
+
+            s0.x = fmaf(delta, k0.x, s0.x); s0.y = fmaf(delta, k0.y, s0.y);
+            s0.z = fmaf(delta, k0.z, s0.z); s0.w = fmaf(delta, k0.w, s0.w);
+            s1.x = fmaf(delta, k1.x, s1.x); s1.y = fmaf(delta, k1.y, s1.y);
+            s1.z = fmaf(delta, k1.z, s1.z); s1.w = fmaf(delta, k1.w, s1.w);
+            s2.x = fmaf(delta, k2.x, s2.x); s2.y = fmaf(delta, k2.y, s2.y);
+            s2.z = fmaf(delta, k2.z, s2.z); s2.w = fmaf(delta, k2.w, s2.w);
+            s3.x = fmaf(delta, k3.x, s3.x); s3.y = fmaf(delta, k3.y, s3.y);
+            s3.z = fmaf(delta, k3.z, s3.z); s3.w = fmaf(delta, k3.w, s3.w);
+        }
+    };
+
+    auto load_step_into = [&](int slot, int node) {
+        const CommitKvT* kn_base = k_g + (static_cast<size_t>(node) * H + h) * P_HH * DK;
+        if (tid < (P_HH * DK) / 4) {
+            const int p  = tid >> 5;
+            const int c0 = (tid & 31) * 4;
+            if constexpr (std::is_same_v<CommitKvT, float>) {
+                *reinterpret_cast<float4*>(&sh_k[slot][p][c0]) = __ldg(reinterpret_cast<const float4*>(kn_base + tid * 4));
+            } else if constexpr (std::is_same_v<CommitKvT, __half>) {
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(kn_base + tid * 4));
+                const auto* h2  = reinterpret_cast<const __half2*>(&raw);
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                *reinterpret_cast<float4*>(&sh_k[slot][p][c0]) = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(kn_base + tid * 4));
+                const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                const float2 f0 = __bfloat1622float2(b2[0]);
+                const float2 f1 = __bfloat1622float2(b2[1]);
+                *reinterpret_cast<float4*>(&sh_k[slot][p][c0]) = make_float4(f0.x, f0.y, f1.x, f1.y);
+            }
+        }
+        if (tid < P_HH * DV_SLICE) {
+            const int p  = tid >> 4;
+            const int vl = tid & 15;
+            sh_v[slot][p][vl] = to_f32(__ldg(v_g + ((static_cast<size_t>(node) * H + h) * P_HH + p) * DV + v_base + vl));
+        }
+        if (tid < 4) {
+            sh_bd[slot][tid] = __ldg(bd_g + (static_cast<size_t>(node) * H + h) * 4 + tid);
+        }
+    };
+
+    __syncthreads();
+
+    if (nc <= PRELOAD_NC) {
+        // Fast path (~95% of rounds): preload ALL `nc <= 4` steps in ONE barrier (0 loop barriers!).
+        for (int step = 0; step < nc; ++step) {
+            load_step_into(step, sh_win[step]);
+        }
+        __syncthreads();
+        for (int step = 0; step < nc; ++step) {
+            apply_step(step);
+        }
+    } else {
+        for (int step = 0; step < nc; ++step) {
+            load_step_into(0, sh_win[step]);
+            __syncthreads();
+            apply_step(0);
+            if (step + 1 < nc) __syncthreads();
+        }
+    }
+
+    // Streaming 256-bit stores bypass L2 so `50.3 MB` `S_live` never evicts overlapped DFlash-2 weights!
+    nemo_stg256_cs_f32x8(S_live + row_s_off + 0,  s0, s1);
+    nemo_stg256_cs_f32x8(S_live + row_s_off + 64, s2, s3);
+
+    if (conv_live_ptrs != nullptr && conv_in_all != nullptr && d_tot > 0) {
+        StateT* conv_live = conv_live_ptrs[g];
+        if (conv_live != nullptr) {
+            const StateT* conv_in_g = conv_in_all + static_cast<size_t>(g) * T_cap * d_tot;
+            const int layer_tid    = (h * 4 + v_slice) * 128 + tid;
+            const int layer_stride = H * 4 * 128;
+            const int w_last1 = sh_win[nc - 1];
+            const int w_last2 = (nc >= 2) ? sh_win[nc - 2] : 0;
+            const int w_last3 = (nc >= 3) ? sh_win[nc - 3] : 0;
+            for (int c = layer_tid; c < d_tot; c += layer_stride) {
+                StateT ns0, ns1, ns2;
+                if (nc >= 3) {
+                    ns0 = __ldg(conv_in_g + static_cast<size_t>(w_last3) * d_tot + c);
+                    ns1 = __ldg(conv_in_g + static_cast<size_t>(w_last2) * d_tot + c);
+                    ns2 = __ldg(conv_in_g + static_cast<size_t>(w_last1) * d_tot + c);
+                } else if (nc == 2) {
+                    ns0 = conv_live[static_cast<size_t>(2) * d_tot + c];
+                    ns1 = __ldg(conv_in_g + static_cast<size_t>(w_last2) * d_tot + c);
+                    ns2 = __ldg(conv_in_g + static_cast<size_t>(w_last1) * d_tot + c);
+                } else {
+                    ns0 = conv_live[static_cast<size_t>(1) * d_tot + c];
+                    ns1 = conv_live[static_cast<size_t>(2) * d_tot + c];
+                    ns2 = __ldg(conv_in_g + static_cast<size_t>(w_last1) * d_tot + c);
+                }
+                conv_live[static_cast<size_t>(0) * d_tot + c] = ns0;
+                conv_live[static_cast<size_t>(1) * d_tot + c] = ns1;
+                conv_live[static_cast<size_t>(2) * d_tot + c] = ns2;
+            }
+        }
+    }
+
+    nemo_pdl_trigger();
+}
+
 template <typename CommitKvT = float, typename StateT = __nv_bfloat16>
 inline void gdp_commit_tree_path_all_layers(
     float* const* S_live_ptrs,
@@ -17722,6 +18175,16 @@ inline void gdp_commit_tree_path_all_layers(
 ) {
     if (n_gdp_layers <= 0 || H <= 0 || T_cap <= 0) return;
     dim3 grid(4, H, n_gdp_layers);
+    if (optc_nano_n8_gdp_commit_fast()) {
+        nemo_launch_pdl(
+            grid, dim3(128), 0, stream,
+            gdp_commit_tree_path_all_layers_fast_kernel<CommitKvT, StateT, 128, 64, 3>,
+            S_live_ptrs, conv_live_ptrs,
+            k_norm_all, v_tilde_all, beta_decay_all, conv_in_all,
+            d_win_path, d_n_commit,
+            n_gdp_layers, T_cap, H, d_tot, host_n_commit);
+        return;
+    }
     nemo_launch_pdl(
         grid, dim3(256), 0, stream,
         gdp_commit_tree_path_all_layers_kernel<CommitKvT, StateT, 128, 64, 3>,
