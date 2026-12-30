@@ -113,7 +113,7 @@ static inline size_t fn_align256(size_t n) noexcept {
 static inline bool fn_ops_env_bool(const char* name, bool def) noexcept {
     const char* v = std::getenv(name);
     if (!v || !v[0]) return def;
-    return !(v[0] == '0' && v[1] == '\0');
+    return std::atoi(v) != 0;
 }
 
 static inline int fn_ops_env_int(const char* name, int def) noexcept {
@@ -129,6 +129,16 @@ static inline bool fn_ops_fast_router_enabled() noexcept {
 
 static inline bool fn_ops_ple_hot_cache_enabled() noexcept {
     static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_HOT_CACHE", true);
+    return enabled;
+}
+
+static inline bool fn_ops_ple_split_overlap_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_PLE_SPLIT_OVERLAP", true);
+    return enabled;
+}
+
+static inline bool fn_ops_dedc_propagate_ops_enabled() noexcept {
+    static const bool enabled = fn_ops_env_bool("OPTC_FN_DEDC_PROPAGATE_OPS", true);
     return enabled;
 }
 
@@ -1153,18 +1163,30 @@ void fn_swiglu_half_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_moe_csr_reduce_kernel(
     const __half*  __restrict__ Y_down,
     const int32_t* __restrict__ tok_slot_map,
     const float*   __restrict__ raw_w,
     __half*        __restrict__ Y_moe,
-    int T, int H, int K
+    int T, int H, int K,
+    const int32_t*              d_active_T = nullptr
 ) {
     const int d2 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 2;
     if (d2 >= H) return;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
+    }
 
-    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+    for (int t = static_cast<int>(blockIdx.y); t < eff_T; t += static_cast<int>(gridDim.y)) {
         float a0 = 0.0f, a1 = 0.0f;
         const int32_t* sm = tok_slot_map + static_cast<size_t>(t) * K;
         const float*   rw = raw_w        + static_cast<size_t>(t) * K;
@@ -1181,21 +1203,33 @@ void fn_moe_csr_reduce_kernel(
 }
 
 // Wave F4: 128-bit `uint4` (8 halves/thread) + SMEM-cached `slot[k]/w[k]` MoE CSR Reduce (0-bit exact!)
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_moe_csr_reduce_vec8_kernel(
     const __half*  __restrict__ Y_down,
     const int32_t* __restrict__ tok_slot_map,
     const float*   __restrict__ raw_w,
     __half*        __restrict__ Y_moe,
-    int T, int H, int K
+    int T, int H, int K,
+    const int32_t*              d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     const int d8  = (static_cast<int>(blockIdx.x) * 256 + tid) * 8;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
+    }
 
     __shared__ int32_t sh_slot[16];
     __shared__ float   sh_w[16];
 
-    for (int t = static_cast<int>(blockIdx.y); t < T; t += static_cast<int>(gridDim.y)) {
+    for (int t = static_cast<int>(blockIdx.y); t < eff_T; t += static_cast<int>(gridDim.y)) {
         if (tid < K) {
             sh_slot[tid] = __ldg(tok_slot_map + static_cast<size_t>(t) * K + tid);
             sh_w[tid]    = __ldg(raw_w        + static_cast<size_t>(t) * K + tid);
@@ -1780,16 +1814,28 @@ static __device__ __forceinline__ void fn_st_release_sys_u32(volatile uint32_t* 
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(raw), "r"(val) : "memory");
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(32)
 void fn_ple_req_publish_kernel(
     const int32_t*      __restrict__ d_toks,
     const int32_t*      __restrict__ d_parent_idx,
     PleHistDevice*      __restrict__ d_ple_hist,
     PleServiceMappedIO* __restrict__ d_ple_io,
-    int T
+    int T,
+    const int32_t*      d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
+    }
+    for (int i = tid; i < eff_T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
         d_ple_io->tok_ids[i] = d_toks[i];
         if (i < kPleTreeMaxT) {
             d_ple_io->parent_idx[i] = (d_parent_idx != nullptr) ? d_parent_idx[i] : -1;
@@ -1799,7 +1845,7 @@ void fn_ple_req_publish_kernel(
     if (tid == 0) {
         const uint32_t next_seq = d_ple_hist->req_seq + 1u;
         d_ple_hist->req_seq   = next_seq;
-        d_ple_io->req_T       = T;
+        d_ple_io->req_T       = eff_T;
         d_ple_io->req_is_tree = (d_parent_idx != nullptr) ? 1 : 0;
         d_ple_io->hist_prev1  = d_ple_hist->prev1;
         d_ple_io->hist_prev2  = d_ple_hist->prev2;
@@ -1808,13 +1854,15 @@ void fn_ple_req_publish_kernel(
     }
 }
 
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_ple_wait_copy_kernel(
     const PleHistDevice*      __restrict__ d_ple_hist,
     const PleServiceMappedIO* __restrict__ d_ple_io,
     uint16_t*                 __restrict__ d_ple_raw_u16,
     int T,
-    const uint32_t*           __restrict__ d_direct_seq = nullptr
+    const uint32_t*           __restrict__ d_direct_seq = nullptr,
+    const int32_t*            d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -1828,7 +1876,17 @@ void fn_ple_wait_copy_kernel(
         } while (cur < want);
     }
     __syncthreads();
-    const int n_u16 = T * 16 * 31;
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
+    }
+    const int n_u16 = eff_T * 16 * 31;
     const uint16_t* src = const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16));
     for (int i = tid; i < n_u16; i += 256) {
         d_ple_raw_u16[i] = src[i];
@@ -1841,13 +1899,15 @@ void fn_ple_wait_copy_kernel(
 //   - Polls isolated `ack_seq` cache line with `ld.acquire.sys.global.u32` + 128 ns `__nanosleep` backoff.
 //   - Copies `T * 992 B = T * 62` exact `uint4`s via `ld.relaxed.sys.global.v4.u32` (`LDG.E.128.STRONG.SYS`),
 //     architecturally bypassing L1/L2 so multi-lane host NVMe writes to mapped PCIe memory are 100% coherent!
+template <bool HAS_ACTIVE_T = false>
 static __global__ __launch_bounds__(256)
 void fn_ple_wait_copy_fast_kernel(
     const PleHistDevice*      d_ple_hist,
     const PleServiceMappedIO* d_ple_io,
     uint16_t*                 __restrict__ d_ple_raw_u16,
     int T,
-    const uint32_t*           d_direct_seq = nullptr
+    const uint32_t*           d_direct_seq = nullptr,
+    const int32_t*            d_active_T = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -1865,8 +1925,18 @@ void fn_ple_wait_copy_fast_kernel(
         }
     }
     __syncthreads();
+    int eff_T = T;
+    if constexpr (HAS_ACTIVE_T) {
+        if (d_active_T != nullptr) {
+            int32_t raw_t = T;
+            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(raw_t) : "l"(d_active_T));
+            eff_T = raw_t;
+            if (eff_T < 1) eff_T = 1;
+            if (eff_T > T) eff_T = T;
+        }
+    }
     // 16 heads * 31 uint16 = 496 uint16 = 992 bytes = 62 exact uint4 per token!
-    const int n_u4 = T * 62;
+    const int n_u4 = eff_T * 62;
     const uint4* src4 = reinterpret_cast<const uint4*>(
         const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16)));
     uint4* dst4 = reinterpret_cast<uint4*>(d_ple_raw_u16);
@@ -2208,6 +2278,17 @@ cudaError_t hc_read_fast(
         h_out, post_out, ws, T, eps, stream);
 }
 
+cudaError_t hc_read_fast_active(
+    const __nv_bfloat16* X_hc4, const float* gamma,
+    HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
+    __half* h_out, float* post_out, void* ws, int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_read<__nv_bfloat16, __half, float, false>(
+        X_hc4, gamma, to_hc_view(w_down), to_hc_view(w_up), to_hc_view(w_inj),
+        h_out, post_out, ws, T, eps, stream, -1, d_active_T);
+}
+
 void hc_read_generic(
     const __nv_bfloat16* X_hc4, const float* gamma,
     HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
@@ -2236,6 +2317,16 @@ cudaError_t hc_write_fast(
         y_add_gate_x, y_add_gate_w);
 }
 
+cudaError_t hc_write_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_write<__nv_bfloat16, __half, __half>(
+        X_hc4, y_out, post_w, T, y_add, tap_out, tap_slot, tap_n_taps, stream,
+        y_add_gate_x, y_add_gate_w, d_active_T);
+}
+
 void hc_write_generic(
     __nv_bfloat16* X_hc4, const __half* y_out, const __half* y_add, const float* post_w,
     __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, int T, int H, cudaStream_t stream
@@ -2259,12 +2350,36 @@ cudaError_t hc_write_and_read_fast(
         -1, y_add_gate_x, y_add_gate_w);
 }
 
+cudaError_t hc_write_and_read_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w,
+    const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
+    __half* next_h_out, float* next_post_out, void* ws, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+        X_hc4, y_out, post_w, next_gamma,
+        to_hc_view(next_w_down), to_hc_view(next_w_up), to_hc_view(next_w_inj),
+        next_h_out, next_post_out, ws, T, y_add, tap_out, tap_slot, tap_n_taps, eps, stream,
+        -1, y_add_gate_x, y_add_gate_w, d_active_T);
+}
+
 cudaError_t hc_final_collapse_fast(
     const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
     __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream
 ) {
     return kernels::flash_next::flash_next_hc_final_collapse<__nv_bfloat16, __half, float, false>(
         x_src, gamma, to_hc_view(w_down), to_hc_view(w_up), lm_in_out, ws, T_lm, eps, stream);
+}
+
+cudaError_t hc_final_collapse_fast_active(
+    const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
+    __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_hc_final_collapse<__nv_bfloat16, __half, float, false>(
+        x_src, gamma, to_hc_view(w_down), to_hc_view(w_up), lm_in_out, ws, T_lm, eps, stream, -1, d_active_T);
 }
 
 void hc_final_collapse_generic(
@@ -2386,7 +2501,19 @@ void ple_req_publish(
     const int32_t* d_toks, const int32_t* d_parent_idx,
     PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T, cudaStream_t stream
 ) {
-    fn_ple_req_publish_kernel<<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T);
+    fn_ple_req_publish_kernel<false><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
+}
+
+void ple_req_publish_active(
+    const int32_t* d_toks, const int32_t* d_parent_idx,
+    PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T,
+    const int32_t* d_active_T, cudaStream_t stream
+) {
+    if (d_active_T != nullptr) {
+        fn_ple_req_publish_kernel<true><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, d_active_T);
+    } else {
+        fn_ple_req_publish_kernel<false><<<1, 32, 0, stream>>>(d_toks, d_parent_idx, d_ple_hist, d_ple_io, T, nullptr);
+    }
 }
 
 void ple_wait_copy(
@@ -2395,10 +2522,26 @@ void ple_wait_copy(
     bool fast_mode
 ) {
     if (fast_mode) {
-        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
+        fn_ple_wait_copy_fast_kernel<false><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
         return;
     }
-    fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
+    fn_ple_wait_copy_kernel<false><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, nullptr);
+}
+
+void ple_wait_copy_active(
+    const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq,
+    const int32_t* d_active_T, cudaStream_t stream, bool fast_mode
+) {
+    if (d_active_T != nullptr) {
+        if (fast_mode) {
+            fn_ple_wait_copy_fast_kernel<true><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+            return;
+        }
+        fn_ple_wait_copy_kernel<true><<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, d_active_T);
+        return;
+    }
+    ple_wait_copy(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq, stream, fast_mode);
 }
 
 // ============================================================================
@@ -2418,7 +2561,8 @@ cudaError_t router_topk_csr(
     int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E);
     int32_t* cursor = counts + E;
 
-    cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
+    const int32_t* proj_active_T = fn_ops_dedc_propagate_ops_enabled() ? d_active_T : nullptr;
+    cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream, proj_active_T);
     if (err != cudaSuccess) return err;
 
     const kernels::flash_next::MoeRouterPrunePod fn_p{prune.topp, prune.min_rel_w, prune.min_k, prune.min_t};
@@ -2578,6 +2722,15 @@ cudaError_t gdn_ab_proj(
 ) {
     return kernels::flash_next::flash_next_gdn_ab_proj<__half, __half, __half>(
         h_in, w_a, a_raw, hv_a, w_b, b_raw, hv_b, T, H, stream);
+}
+
+cudaError_t gdn_ab_proj_active(
+    const __half* h_in, const __half* w_a, __half* a_raw, int hv_a,
+    const __half* w_b, __half* b_raw, int hv_b, int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T
+) {
+    return kernels::flash_next::flash_next_gdn_ab_proj<__half, __half, __half>(
+        h_in, w_a, a_raw, hv_a, w_b, b_raw, hv_b, T, H, stream, d_active_T);
 }
 
 cudaError_t gdn_conv1d_silu_tree_plan(
@@ -3337,12 +3490,33 @@ void moe_csr_reduce(
     if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
         ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
-        fn_moe_csr_reduce_vec8_kernel<<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
-            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
+        fn_moe_csr_reduce_vec8_kernel<false><<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
         return;
     }
-    fn_moe_csr_reduce_kernel<<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
-        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K);
+    fn_moe_csr_reduce_kernel<false><<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
+        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, nullptr);
+}
+
+void moe_csr_reduce_active(
+    const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
+    __half* Y_moe, int T, int H, int K, const int32_t* d_active_T, cudaStream_t stream
+) {
+    if (d_active_T == nullptr) {
+        moe_csr_reduce(Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, stream);
+        return;
+    }
+    if (T <= 0 || H <= 0 || K <= 0) return;
+    const int grid_y = (T < 65535) ? T : 65535;
+    if (fn_ops_moe_reduce_vec8_enabled() && (H & 7) == 0 && K <= 16 &&
+        ((reinterpret_cast<uintptr_t>(Y_down) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(Y_moe) & 15u) == 0u)) {
+        fn_moe_csr_reduce_vec8_kernel<true><<<dim3((H / 8 + 255) / 256, grid_y), 256, 0, stream>>>(
+            Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
+        return;
+    }
+    fn_moe_csr_reduce_kernel<true><<<dim3((H / 2 + 255) / 256, grid_y), 256, 0, stream>>>(
+        Y_down, tok_slot_map, raw_w, Y_moe, T, H, K, d_active_T);
 }
 
 // ============================================================================
@@ -3551,6 +3725,17 @@ void fast_boot_wait_streaming(FastBootHandle* h) {
     (void)h->loader.wait_streaming();
 #else
     (void)h;
+#endif
+}
+
+fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool defer_cleanup_async) {
+    fast_boot::FastBootStats st{};
+#if defined(_WIN32)
+    if (!h) return st;
+    return h->loader.wait_streaming(defer_cleanup_async);
+#else
+    (void)h; (void)defer_cleanup_async;
+    return st;
 #endif
 }
 
@@ -3976,12 +4161,30 @@ void ple_store_fetch_ng3_tree_tokens_inline(
     const PleNgramHistory ph{hist.prev1, hist.prev2};
     if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr &&
         T > 0 && T <= kMaxSpecCap && start_idx >= 0 && start_idx < T) {
-        ple_hot_drain_and_warm_pending(h);
+        const bool overlap_root = (start_idx > 0) && fn_ops_ple_split_overlap_enabled();
+        if (!overlap_root) {
+            ple_hot_drain_and_warm_pending(h);
+        }
+        struct PendingRootDrainGuard {
+            PleStoreHandle* handle = nullptr;
+            bool active = false;
+            ~PendingRootDrainGuard() noexcept {
+                if (active && handle != nullptr) {
+                    try {
+                        ple_hot_drain_and_warm_pending(handle);
+                    } catch (...) {}
+                }
+            }
+        } drain_guard{h, overlap_root};
         uint64_t row_ids[kMaxSpecCap * 16];
         const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
         uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
             static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
         ple_hot_fetch_rows(h, row_ids, out_r, dst_off);
+        if (overlap_root) {
+            drain_guard.active = false;
+            ple_hot_drain_and_warm_pending(h);
+        }
         if (ack_ptr != nullptr) {
             std::atomic_thread_fence(std::memory_order_release);
             *ack_ptr = seq;

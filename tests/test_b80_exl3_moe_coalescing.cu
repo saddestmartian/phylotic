@@ -1205,6 +1205,68 @@ void test_edge_cases_active_t_and_k_bounds() {
     std::printf("[PASS] Test 8: d_active_T==1/<=0/>T clamping, T=24 prefill d_active_T, K=1 & min_k==K\n");
 }
 
+// ============================================================================
+// Test 9: Wave F5-D2 `moe_csr_reduce_active` (`d_active_T = eff_T < T`) Exact Active-Row Parity
+// ============================================================================
+void test_wave_f5_moe_csr_reduce_active_parity() {
+    constexpr int T     = 8;
+    constexpr int eff_T = 4;
+    constexpr int H     = 2560;
+    constexpr int K     = 10;
+    uint32_t rng = 0xF5D2B801u;
+
+    std::vector<__half>  h_down(static_cast<size_t>(T * K) * H);
+    std::vector<int32_t> h_smap(T * K);
+    std::vector<float>   h_rw(T * K);
+    for (auto& v : h_down) {
+        const float f = (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+        v = __float2half_rn(f);
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) {
+            h_smap[t * K + k] = (t < eff_T) ? (t * K + k) : -1;
+            h_rw[t * K + k]   = (t < eff_T) ? (0.05f + 0.02f * static_cast<float>(k)) : 0.0f;
+        }
+    }
+
+    __half*  d_down = nullptr;
+    int32_t* d_smap = nullptr;
+    float*   d_rw   = nullptr;
+    __half*  d_y0   = nullptr;
+    __half*  d_y1   = nullptr;
+    int32_t* d_eff  = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_down, h_down.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_smap, h_smap.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_rw,   h_rw.size()   * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y0,   static_cast<size_t>(T) * H * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_y1,   static_cast<size_t>(T) * H * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_eff,  sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_down, h_down.data(), h_down.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_smap, h_smap.data(), h_smap.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_rw,   h_rw.data(),   h_rw.size()   * sizeof(float),   cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_eff,  &eff_T,        sizeof(int32_t),                 cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_y0,   0,             static_cast<size_t>(T) * H * sizeof(__half)));
+    CUDA_CHECK(cudaMemset(d_y1,   0x5A,          static_cast<size_t>(T) * H * sizeof(__half)));
+
+    fl::moe_csr_reduce(d_down, d_smap, d_rw, d_y0, T, H, K, nullptr);
+    fl::moe_csr_reduce_active(d_down, d_smap, d_rw, d_y1, T, H, K, d_eff, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__half> y0(static_cast<size_t>(T) * H), y1(static_cast<size_t>(T) * H);
+    CUDA_CHECK(cudaMemcpy(y0.data(), d_y0, y0.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(y1.data(), d_y1, y1.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    size_t diffs = 0;
+    for (size_t i = 0; i < static_cast<size_t>(eff_T) * H; ++i) {
+        if (__half_as_ushort(y0[i]) != __half_as_ushort(y1[i])) ++diffs;
+    }
+    CHECK(diffs == 0, "moe_csr_reduce_active active-row mismatch (%zu diffs)!", diffs);
+
+    cudaFree(d_down); cudaFree(d_smap); cudaFree(d_rw);
+    cudaFree(d_y0);   cudaFree(d_y1);   cudaFree(d_eff);
+    std::printf("[PASS] Test 9: Wave F5-D2 moe_csr_reduce_active (eff_T=%d/%d) 0-bit active-row parity\n", eff_T, T);
+}
+
 } // namespace
 
 int main() {
@@ -1217,6 +1279,7 @@ int main() {
     test_dflash2_tree_dedc();
     test_nano_tree_kv_slot_scatter_protection();
     test_edge_cases_active_t_and_k_bounds();
+    test_wave_f5_moe_csr_reduce_active_parity();
     std::printf("[ALL PASS] test_b80_exl3_moe_coalescing\n");
     return 0;
 }
