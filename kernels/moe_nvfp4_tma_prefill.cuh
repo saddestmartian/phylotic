@@ -202,13 +202,13 @@ struct TmaMapCacheEntry {
     CUtensorMap    map{};
 };
 
-// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default OFF=0, CUDA-Graph safe):
+// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default ON=1, kill-switch =0, CUDA-Graph safe):
 // Per-device thread-local 2-way 512-set (1,024-entry) LRU `CUtensorMap` cache (eliminates open-addressing
 // probe chains on 240+ 3D expert weight descriptors & dynamic 2D M_total shapes; bit-exact 0-ULP!).
 inline bool& optc_qwen4_z8_tma_cache_state() noexcept {
     static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_QWEN4_Z8_TMA_CACHE");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();

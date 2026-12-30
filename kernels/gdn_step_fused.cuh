@@ -6747,16 +6747,16 @@ inline bool optc_gdn_conv_h3() noexcept {
     return enabled;
 }
 
-// Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default OFF=0, CUDA-Graph safe):
+// Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default ON=1, kill-switch =0, CUDA-Graph safe):
 //   - `gdn_ab_tc_prefill_z8_kernel`: BM_T=64 (2x W_a/W_b weight reuse) + coalesced float4 epilogue
 //   - `gdn_ck64_stage1_wy_z8_kernel`: 0-way XOR-swizzled SMEM + reg-cached Step-1 inv + 2x2 reg-blocked Step-3
 //   - `gdn_ck64_stage2_ws_a5_kernel<true>`: coalesced 64B-line uint4 Y_raw epilogue via dead sh_Q
 //   - `gdn_wy_norm_gate_mxf4_1t_z8_kernel`: 8T/head LDG.256.EF (1 exact g16/thread, 0 g16 shuffles, 3 RMS shuffles)
-//   All 4 sub-levers are 0-ULP bit-exact (`TF-KLD = 0.000000`), 0B spills, <= 48 KiB static SMEM!
+//   All 4 sub-levers are 0B spills, <= 48 KiB static SMEM, 0 [R+UR], 0 FP64!
 inline bool& optc_qwen4_z8_gdn_prefill_fast_state() noexcept {
     static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_QWEN4_Z8_GDN_PREFILL_FAST");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();

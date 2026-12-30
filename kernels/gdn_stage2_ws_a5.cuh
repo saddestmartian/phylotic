@@ -834,12 +834,12 @@ constexpr size_t stage2_ws_a5_smem_bytes() noexcept {
     return 16384 + 16384 + 8192 + 5120 + 4096 + 4096 + 640; // 54,912 B (53.625 KiB)
 }
 
-// Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default OFF=0, CUDA-Graph safe):
+// Wave Z8-P2 Runtime Feature Switch (`OPTC_QWEN4_Z8_GDN_PREFILL_FAST`, default ON=1, kill-switch =0, CUDA-Graph safe):
 // Coalesced 128-bit `uint4` `Y_raw_bf16` epilogue via dead `sh_Q` in Stage 2 WS A5 (0 extra SMEM, 0 extra barriers, 0-ULP!).
 static inline bool optc_qwen4_z8_gdn_prefill_fast_a5() noexcept {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_QWEN4_Z8_GDN_PREFILL_FAST");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();

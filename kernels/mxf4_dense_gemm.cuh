@@ -133,13 +133,13 @@ inline int optc_mxf4_prefill_j1_mode() noexcept {
     return mode;
 }
 
-// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default OFF=0, CUDA-Graph safe):
+// Wave Z8-P1 Runtime Feature Switch (`OPTC_QWEN4_Z8_TMA_CACHE`, default ON=1, kill-switch =0, CUDA-Graph safe):
 // 0-bit exact Blackwell `LDG.256.EF` (`ld.global.L2::evict_first.L2::256B.v4.b64`) streaming prequant &
 // shared-expert SwiGLU prequant (zero warp shuffles, zero integer division, 0-ULP identical vs baseline!).
 inline bool& optc_mxf4_z8_stream_prequant_state() noexcept {
     static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_QWEN4_Z8_TMA_CACHE");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();
