@@ -3202,7 +3202,7 @@ private:
                 add_qsa_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
             }
             add_qsa_sz(out_qsa_dec);
-            add_qsa_sz(static_cast<size_t>(T_max) * idx_d_ * sizeof(__half));
+            add_dsa_sz(static_cast<size_t>(T_max) * idx_d_ * sizeof(__half));
             add_dsa_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));
             add_dsa_sz(static_cast<size_t>(T_max) * idx_h_ * idx_d_ * sizeof(__half));
             add_dsa_sz(static_cast<size_t>(T_max) * idx_h_ * sizeof(__half));
@@ -3739,14 +3739,15 @@ private:
                 d_qsa_o_pad_ = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * 16 * qsa_d_);
             }
             d_qsa_dec_scratch_ = static_cast<void*>(union_bump.template operator()<uint8_t>(uoff, qsa_dec_scratch_bytes_));
-            d_idx_k_raw_       = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_d_);
             if (union_dsa_scratch) {
+                d_idx_k_raw_  = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_d_);
                 d_idx_x_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * H_);
                 d_idx_q_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_h_ * idx_d_);
                 d_idx_w_      = union_bump.template operator()<__half>(uoff, static_cast<size_t>(T_max) * idx_h_);
                 d_dsa_scores_ = union_bump.template operator()<float>(uoff, static_cast<size_t>(dsa_score_batch_) * max_ctx_);
                 d_dsa_topk_   = union_bump.template operator()<int32_t>(uoff, static_cast<size_t>(T_max) * idx_budget_);
             } else {
+                d_idx_k_raw_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_d_);
                 d_idx_x_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * H_);
                 d_idx_q_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_ * idx_d_);
                 d_idx_w_      = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * idx_h_);
@@ -4378,7 +4379,7 @@ private:
             }
             OPTC_CK(cudaEventRecord(ev_rtr_join_, st_rtr_));
 
-            const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
+            const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
             run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                                Exl3Epilogue::NONE, 16.0f, false, exl3_at);
@@ -4406,7 +4407,7 @@ private:
             }
 
             if (!skip_latent_down) {
-                const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
+                const int32_t* exl3_at = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
                 run_exl3_linear_ws(d_alt_resid_, L.latent_down, d_moe_lat_in_, T,
                                    d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                                    Exl3Epilogue::NONE, 16.0f, false, exl3_at);
@@ -4569,7 +4570,7 @@ private:
             T, top_k_, latent_dim_, rms_norm_eps_, moe_stream,
             optc_nemo_n8_dedc_propagate() ? d_active_T : nullptr);
 
-        const int32_t* exl3_at_up = (d_active_T != nullptr && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
+        const int32_t* exl3_at_up = (d_active_T != nullptr && optc_nemo_n8_dedc_propagate() && optc_nemo_n8_exl3_active_t()) ? d_active_T : nullptr;
         run_exl3_linear_ws(d_moe_lat_out_, L.latent_up, d_ffn_out_, T,
                            d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                            Exl3Epilogue::NONE, 16.0f, false, exl3_at_up);
@@ -4735,8 +4736,8 @@ private:
                                           ? &d_tree_plan_->size : nullptr;
         const int32_t* ops_active_T = (moe_active_T != nullptr && optc_nemo_n8_dedc_propagate())
                                           ? moe_active_T : nullptr;
-        const int32_t* exl3_active_T = (moe_active_T != nullptr && optc_nemo_n8_exl3_active_t())
-                                          ? moe_active_T : nullptr;
+        const int32_t* exl3_active_T = (ops_active_T != nullptr && optc_nemo_n8_exl3_active_t())
+                                          ? ops_active_T : nullptr;
         for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
@@ -13189,6 +13190,11 @@ private:
         }
 
         // 1) 40-Layer Hybrid Trunk (identical EXL3/WideResidual/2-stream MoE math as solo!)
+        if (n_gdp_layers_ > 0 && gdp_sub_cap_ > 0 && R_total > gdp_sub_cap_) {
+            throw std::runtime_error(
+                "NemoChonkRunner::forward_target_batch: R_total (" + std::to_string(R_total) +
+                ") exceeds GDP phase scratch capacity gdp_sub_cap_ (" + std::to_string(gdp_sub_cap_) + ")");
+        }
         for (int l = 0; l < n_layers_; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 

@@ -859,26 +859,26 @@ inline int optc_nemo_exl3_mxfp4_prefill_mode() noexcept {
     return mode;
 }
 
+inline bool nemo_env_bool_flag(const char* name, bool def) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
 // Wave N8-P1: Zero-FP64 (`cvt.rp.satfinite.ue8m0x2.f32` + 3-cycle INT32 `iamax`) +
 // Horizontally-Batched (`{Q,K,V}` / `{q,k,v,z}`) + PDL EXL3->MXFP4 1T Dense Prefill (default ON on sm_120+, `=0` opt-out).
 inline bool optc_nemo_n8_mxfp4_fast() noexcept {
     static const bool enabled = []() -> bool {
         if (!nemo_device_supports_sm120()) return false;
-        const char* v = std::getenv("OPTC_NANO_N8_MXFP4_FAST");
-        if (!v || !*v) return true;
-        return std::atoi(v) != 0;
+        return nemo_env_bool_flag("OPTC_NANO_N8_MXFP4_FAST", true);
     }();
     return enabled;
 }
 
-// Wave N8-P3: 1.5 KiB-SMEM Register-Only L_dim=768 MoE `input_had_i8` (0 binary search, suh CTA-cached, 48 warps/SM)
+// Wave N8-P3: 1.5 KiB-SMEM L_dim=768 MoE `input_had_i8` (0 binary search, CTA-shared `s_suh`, 48 warps/SM)
 // + Blackwell LDG.256.EF / STG.128 / `cvt.rni.sat.s8.f32` W2 `quant_tile_win` (both BM=64 & BM=128, default ON, `=0` opt-out).
 inline bool optc_nemo_n8_moe_had_fast() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("OPTC_NANO_N8_MOE_HAD_FAST");
-        if (!v || !*v) return true;
-        return std::atoi(v) != 0;
-    }();
+    static const bool enabled = nemo_env_bool_flag("OPTC_NANO_N8_MOE_HAD_FAST", true);
     return enabled;
 }
 
@@ -932,18 +932,18 @@ static __device__ __forceinline__ void nemo_n8_ldg256_ef_u32x8(const void* ptr, 
 static __device__ __forceinline__ int nemo_n8_ld_cg_s32(const int32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     int v;
-    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(v) : "l"(ptr) : "memory");
     return v;
 #else
     return *ptr;
 #endif
 }
 
-// Wave N8-P3 Kernel 1: 0-SMEM Register-Only L_dim=768 MoE CSR Input Hadamard + INT8 Quantizer!
+// Wave N8-P3 Kernel 1: 1.5 KiB-SMEM L_dim=768 MoE CSR Input Hadamard + INT8 Quantizer!
 // Consumes `work[]` from `build_moe_tile_worklist_kernel<TILE_M>`:
-//   - 0 B SMEM, 256T (8 warps/CTA -> 6 CTAs/SM = 48 warps/SM vs 16 warps/SM legacy!)
+//   - 1.5 KiB CTA-shared `s_suh[192]` (`9 KiB` @ 6 CTAs/SM = 48 warps/SM vs 16 warps/SM legacy, 0 B spills!)
 //   - ZERO binary search over `tok_offsets[0..U]`
-//   - `suh_e[0..767]` loaded ONCE per warp into 12 regs and reused across 4 rows (32 rows/CTA)!
+//   - `suh_e[0..767]` loaded ONCE per CTA into `s_suh` and reused across 32 rows/CTA!
 //   - 100% coalesced 128B cacheline INT8 stores (`uint32_t[lane]` per 128-elem chunk)!
 template <int TILE_M>
 __global__ __launch_bounds__(256, 6)
@@ -3063,7 +3063,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
                     });
                 };
 
-                // Case 1 (W1): 0-SMEM K=768 tile-driven input_had_i8 (0 binary search, suh reg-cached, 48 warps/SM)
+                // Case 1 (W1): 1.5 KiB-SMEM K=768 tile-driven input_had_i8 (0 binary search, CTA-shared s_suh, 48 warps/SM)
                 if (!x_is_pre_rotated && K == 768 && ws_rem >= wl_bytes + sc_bytes + xq_bytes) {
                     int32_t* d_total_tiles      = reinterpret_cast<int32_t*>(ws_base);
                     detail::MoeTileWork* d_work = reinterpret_cast<detail::MoeTileWork*>(ws_base + 16ULL);
@@ -3787,7 +3787,7 @@ cudaError_t exl3_mul1_moe_csr_i8tc_bm128_w1_w2_f16(
     const bool use_n8_had = optc_nemo_n8_moe_had_fast();
 
     if (use_n8_had && L_dim == 768) {
-        // Wave N8-P3: Build BM=128 tile worklist FIRST so 0-SMEM K=768 input_had_i8 skips binary search & caches suh_e!
+        // Wave N8-P3: Build BM=128 tile worklist FIRST so 1.5 KiB-SMEM K=768 input_had_i8 skips binary search & caches s_suh!
         cudaError_t ew = detail::launch_exl3_kernel(
             enable_pdl, dim3(1), dim3(512), 0, stream,
             detail::build_moe_tile_worklist_kernel<128>,

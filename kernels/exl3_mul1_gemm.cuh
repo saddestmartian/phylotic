@@ -770,7 +770,7 @@ __device__ __forceinline__ int exl3_load_eff_T(int T_max, const int32_t* d_activ
     if (d_active_T == nullptr) return T_max;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     int raw = 0;
-    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(raw) : "l"(d_active_T));
+    asm volatile("ld.global.cg.s32 %0, [%1];\n" : "=r"(raw) : "l"(d_active_T) : "memory");
 #else
     int raw = *d_active_T;
 #endif
@@ -3573,6 +3573,11 @@ inline cudaError_t exl3_mul1_gemm_decode(
     }
 
     // Path 3: Pre-rotated X_had (lm_head, T=17..64 tall-tile, or input_already_had).
+    const bool use_fsk_prerot = (wave_fix > 0) && fsk_t8_en && (SK > 1) && !plan.use_cluster &&
+                                (n_chunks <= 256) && (partial_ptr != nullptr);
+    const bool prerot_can_use_active_T =
+        ALLOW_ACTIVE_T && (d_active_T != nullptr) && (T <= 16) &&
+        ((plan.use_cluster && SK > 1 && SK <= 8) || (SK == 1) || use_fsk_prerot);
     const half* X_had_use = nullptr;
     if (input_already_had) {
         if constexpr (std::is_same_v<InT, half>) {
@@ -3582,19 +3587,18 @@ inline cudaError_t exl3_mul1_gemm_decode(
         }
     } else {
         if (x_had_ptr == nullptr) return cudaErrorInvalidValue;
-        cudaError_t err = had_128_transform<InT, half, ALLOW_ACTIVE_T>(X, x_had_ptr, suh, nullptr, T, K, stream, d_active_T);
+        const int32_t* const had_active_T = prerot_can_use_active_T ? d_active_T : nullptr;
+        cudaError_t err = had_128_transform<InT, half, ALLOW_ACTIVE_T>(X, x_had_ptr, suh, nullptr, T, K, stream, had_active_T);
         if (err != cudaSuccess) return err;
         X_had_use = x_had_ptr;
     }
 
-    const bool use_fsk_prerot = (wave_fix > 0) && fsk_t8_en && (SK > 1) && !plan.use_cluster &&
-                                (n_chunks <= 256) && (partial_ptr != nullptr);
     return detail::dispatch_bits_x2(bits_x2, [&](auto tag) -> cudaError_t {
         constexpr int BX2 = decltype(tag)::value;
         auto launch_rows = [&](auto rows_tag) -> cudaError_t {
             constexpr int R = decltype(rows_tag)::value;
             if constexpr (ALLOW_ACTIVE_T && (R == 8 || R == 16)) {
-                if (d_active_T != nullptr) {
+                if (prerot_can_use_active_T) {
                     if (plan.use_cluster && SK > 1 && SK <= 8) {
                         return detail::launch_exl3_cluster_kernel(
                             enable_pdl, SK, dim3(n_chunks * SK), dim3(256), 0, stream,
@@ -9810,12 +9814,15 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
 
         // High-occupancy pre-rotated batched path (e.g. QKVZ): 1 batched_had_128 + 1 prerot / prerot_cluster / prerot_fsk!
         if (x_had_all_ptr == nullptr) return cudaErrorInvalidValue;
+        const bool batched_prerot_can_use_active_T =
+            ALLOW_ACTIVE_T && (d_active_T != nullptr) && (T <= 16) &&
+            ((plan.use_cluster && SK > 1 && SK <= 8) || (SK == 1) || use_batched_fsk);
         {
             const int num_vecs = T * (K >> 7);
             const dim3 hgrid((num_vecs + 7) >> 3, num_projs);
             cudaError_t e0 = cudaSuccess;
             if constexpr (ALLOW_ACTIVE_T) {
-                if (d_active_T != nullptr && T <= 16) {
+                if (batched_prerot_can_use_active_T) {
                     e0 = detail::launch_exl3_kernel(
                         enable_pdl, hgrid, dim3(256), 0, stream,
                         detail::exl3_mul1_batched_had_128_kernel<InT, OutT, true>,
@@ -9837,7 +9844,7 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
         auto launch_prerot = [&](auto rows_tag) -> cudaError_t {
             constexpr int R = decltype(rows_tag)::value;
             if constexpr (ALLOW_ACTIVE_T && (R == 8 || R == 16)) {
-                if (d_active_T != nullptr) {
+                if (batched_prerot_can_use_active_T) {
                     if (plan.use_cluster && SK > 1 && SK <= 8) {
                         return detail::launch_exl3_cluster_kernel(
                             enable_pdl, SK, dim3(total_n_chunks * SK), dim3(256), 0, stream,
