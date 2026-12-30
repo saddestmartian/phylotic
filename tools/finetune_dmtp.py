@@ -1655,6 +1655,98 @@ if _HAS_TORCH:
                 return logits, scored_h
             return logits
 
+        def forward_jacobi_2pass(
+            self,
+            anchor_tok: torch.Tensor,                  # [B]
+            t1_tok: torch.Tensor,                      # [B]
+            anchor_taps: torch.Tensor | None = None,
+            *,
+            prefix_taps: torch.Tensor | None = None,
+            prefix_mask: torch.Tensor | None = None,
+            h_mtp: torch.Tensor | None = None,
+            ctx_ids: torch.Tensor | None = None,
+            block_size: int | None = None,
+            draft_to_local_id: torch.Tensor | None = None,  # [V_draft] -> local embed_tokens index (-1=OOV->mask)
+            return_hidden: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Trained 2-Pass Jacobi / Picard Sweep (Rank 3 PoC):
+            Computes `(ctx_k, ctx_v)` ONCE from target taps, runs Pass 1 on `[anchor, T1, mask..mask]`,
+            replaces mask slots `2..B-1` with detached Pass-1 predicted token embeddings `embed[p1_T2..T_{B-1}]`,
+            and runs Pass 2 reusing the exact cached `(ctx_k, ctx_v)`! Zero extra parameters, 100% `.jane` compatible.
+            """
+            B = int(anchor_tok.shape[0])
+            B_blk = int(block_size) if (block_size is not None and int(block_size) >= 3) else self.block_size
+            device = anchor_tok.device
+            work_dtype = self.fc.weight.dtype
+            if torch.is_autocast_enabled():
+                work_dtype = torch.get_autocast_dtype(device.type)
+
+            eff_prefix_mask: torch.Tensor | None = None
+            if prefix_taps is not None and prefix_taps.shape[1] > 0:
+                P = int(prefix_taps.shape[1])
+                taps_flat = prefix_taps.reshape(B, P, self.n_taps * self.H).to(dtype=work_dtype)
+                eff_prefix_mask = prefix_mask
+            elif anchor_taps is not None:
+                taps_flat = anchor_taps.reshape(B, 1, self.n_taps * self.H).to(dtype=work_dtype)
+            elif ctx_ids is not None:
+                taps_flat = self._build_proxy_taps(ctx_ids).to(dtype=work_dtype).reshape(B, 1, self.n_taps * self.H)
+            else:
+                raise ValueError("forward_jacobi_2pass requires anchor_taps, prefix_taps, or ctx_ids")
+
+            ctx_n = self.hidden_norm(self.fc(taps_flat))
+            P_ctx = int(ctx_n.shape[1])
+            cached_ctx_kv = [layer.compute_ctx_kv(ctx_n, pos_offset=0) for layer in self.layers]
+
+            emb_a = self.embed_tokens(anchor_tok.clamp(min=0)).to(dtype=work_dtype)
+            emb_t1 = self.embed_tokens(t1_tok.clamp(min=0)).to(dtype=work_dtype)
+            if h_mtp is not None:
+                emb_t1 = emb_t1 + self.conditioner(h_mtp.to(dtype=work_dtype)).to(dtype=work_dtype)
+
+            n_masks = B_blk - 2
+            mask_idx = torch.arange(n_masks, device=device, dtype=torch.long)
+            emb_masks = self.mask_embeddings(mask_idx).to(dtype=work_dtype).unsqueeze(0).expand(B, n_masks, self.H)
+
+            def _run_pass(slot_embs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                S = slot_embs.unsqueeze(2).expand(B, B_blk, self.hc_count, self.H).contiguous()
+                for layer, (ctx_k, ctx_v) in zip(self.layers, cached_ctx_kv):
+                    if self.grad_checkpoint and self.training:
+                        S = _torch_checkpoint(
+                            layer, S, ctx_k, ctx_v, eff_prefix_mask, P_ctx, use_reentrant=False
+                        )
+                    else:
+                        S = layer(S, ctx_k, ctx_v, prefix_mask=eff_prefix_mask, pos_frontier=P_ctx)
+                dmtp_out, _ = self.hc_mixer(S)
+                sh = dmtp_out[:, 1 : B_blk - 1, :]
+                lg = F.linear(sh, self.lm_head.weight.to(dtype=sh.dtype)).float()
+                return lg, sh
+
+            # Pass 1: standard `[anchor, T1, mask_0 .. mask_{B-3}]`
+            p1_emb = torch.cat([emb_a.unsqueeze(1), emb_t1.unsqueeze(1), emb_masks], dim=1)
+            logits_p1, _ = _run_pass(p1_emb)
+
+            # Pass 2: replace mask slots `2..B-1` with detached Pass-1 predicted token embeddings!
+            with torch.no_grad():
+                p1_draft = logits_p1.detach().argmax(dim=-1)  # [B, B_blk-2]
+                if draft_to_local_id is not None:
+                    p1_loc = draft_to_local_id[p1_draft]
+                    valid_loc = (p1_loc >= 0) & (p1_loc < self.embed_tokens.weight.shape[0])
+                    p1_safe = p1_loc.clamp(min=0, max=self.embed_tokens.weight.shape[0] - 1)
+                else:
+                    if self.lm_head.weight.shape[0] != self.embed_tokens.weight.shape[0]:
+                        raise ValueError(
+                            f"forward_jacobi_2pass requires draft_to_local_id when lm_head vocab "
+                            f"({self.lm_head.weight.shape[0]}) != embed_tokens vocab ({self.embed_tokens.weight.shape[0]})"
+                        )
+                    valid_loc = (p1_draft >= 0) & (p1_draft < self.embed_tokens.weight.shape[0])
+                    p1_safe = p1_draft.clamp(min=0, max=self.embed_tokens.weight.shape[0] - 1)
+                emb_p1_pred = self.embed_tokens(p1_safe).to(dtype=work_dtype)
+                emb_p2_slots = torch.where(valid_loc.unsqueeze(-1), emb_p1_pred, emb_masks)
+            p2_emb = torch.cat([emb_a.unsqueeze(1), emb_t1.unsqueeze(1), emb_p2_slots], dim=1)
+            logits_p2, scored_h_p2 = _run_pass(p2_emb)
+            if return_hidden:
+                return logits_p1, logits_p2, scored_h_p2
+            return logits_p1, logits_p2
+
 
 # ============================================================================
 # Lossless `.jane` (`optc_dmtp_v1`) Export & Binary Contract Verifier
@@ -2249,6 +2341,9 @@ def finetune_dmtp(
     weight_decay: float = 0.01,
     grad_clip: float = 1.0,
     distill_temp: float = 1.0,
+    first_rej_weight: float = 0.0,
+    jacobi_pass2: bool = False,
+    jacobi_pass2_weight: float = 1.0,
     eval_every: int = 100,
     save_every: int = 200,
     device_arg: str = "auto",
@@ -2502,29 +2597,60 @@ def finetune_dmtp(
 
     local_to_target_t = torch.from_numpy(vocab.local_to_target_id.astype(np.int64)).to(device)
     draft_vocab_t = torch.from_numpy(vocab.draft_vocab_ids.astype(np.int64)).to(device)
+    t2l_map = {int(t): idx for idx, t in enumerate(vocab.local_to_target_id.tolist()) if int(t) >= 0}
+    draft_to_local_np = np.array([t2l_map.get(int(t), -1) for t in vocab.draft_vocab_ids.tolist()], dtype=np.int64)
+    draft_to_local_t = torch.from_numpy(draft_to_local_np).to(device)
 
     def _run_forward_loss(cb: dict[str, Any]) -> tuple[Any, dict[str, np.ndarray]]:
         anchor_tok, t1_tok, tgt_ids, tgt_probs, pred_local_ids = _extract_dmtp_targets_from_batch(cb, n_scored_eval)
-        out = model(
-            anchor_tok,
-            t1_tok,
-            anchor_taps=cb["anchor_taps"],
-            prefix_taps=cb.get("prefix_taps"),
-            prefix_mask=cb.get("prefix_mask"),
-            h_mtp=None,  # Zero-delta guard: never pass target L39 features into `mtp_prefix_conditioner`!
-            ctx_ids=cb["ctx_ids"],
-            block_size=eff_block_size,
-            return_hidden=polish_selector,
-        )
-        if polish_selector:
-            logits, scored_h = out
-        else:
-            logits, scored_h = out, None
         s_eff = int(tgt_ids.shape[1])
-        logits_s = logits[:, :s_eff, :]
-        loss, stats = tdc.compute_sparse_first_rejection_loss_torch(
-            logits_s, tgt_ids, tgt_probs, temperature=distill_temp
-        )
+        if jacobi_pass2:
+            out = model.forward_jacobi_2pass(
+                anchor_tok,
+                t1_tok,
+                anchor_taps=cb["anchor_taps"],
+                prefix_taps=cb.get("prefix_taps"),
+                prefix_mask=cb.get("prefix_mask"),
+                h_mtp=None,
+                ctx_ids=cb["ctx_ids"],
+                block_size=eff_block_size,
+                draft_to_local_id=draft_to_local_t,
+                return_hidden=polish_selector,
+            )
+            if polish_selector:
+                logits_p1, logits_p2, scored_h = out
+            else:
+                logits_p1, logits_p2, scored_h = out[0], out[1], None
+            loss_p1, stats_p1 = tdc.compute_sparse_first_rejection_loss_torch(
+                logits_p1[:, :s_eff, :], tgt_ids, tgt_probs, temperature=distill_temp, first_rej_weight=first_rej_weight
+            )
+            loss_p2, stats = tdc.compute_sparse_first_rejection_loss_torch(
+                logits_p2[:, :s_eff, :], tgt_ids, tgt_probs, temperature=distill_temp, first_rej_weight=first_rej_weight
+            )
+            w2 = max(0.0, float(jacobi_pass2_weight))
+            loss = (loss_p1 + w2 * loss_p2) / (1.0 + w2)
+            logits_s = logits_p2[:, :s_eff, :]
+            stats["p1_expected_accept_len"] = stats_p1["expected_accept_len"]
+        else:
+            out = model(
+                anchor_tok,
+                t1_tok,
+                anchor_taps=cb["anchor_taps"],
+                prefix_taps=cb.get("prefix_taps"),
+                prefix_mask=cb.get("prefix_mask"),
+                h_mtp=None,  # Zero-delta guard: never pass target L39 features into `mtp_prefix_conditioner`!
+                ctx_ids=cb["ctx_ids"],
+                block_size=eff_block_size,
+                return_hidden=polish_selector,
+            )
+            if polish_selector:
+                logits, scored_h = out
+            else:
+                logits, scored_h = out, None
+            logits_s = logits[:, :s_eff, :]
+            loss, stats = tdc.compute_sparse_first_rejection_loss_torch(
+                logits_s, tgt_ids, tgt_probs, temperature=distill_temp, first_rej_weight=first_rej_weight
+            )
         if polish_selector and scored_h is not None and selector_loss_weight > 0.0:
             sel_loss = _compute_selector_polish_loss(
                 model,
@@ -2545,6 +2671,8 @@ def finetune_dmtp(
     def _evaluate() -> dict[str, Any]:
         model.eval()
         per_sample: list[dict[str, Any]] = []
+        p1_e_accs: list[float] = []
+        p2_e_accs: list[float] = []
         n_val = len(val_windows)
         bs_e = max(1, int(batch_size))
         for i in range(0, n_val, bs_e):
@@ -2563,6 +2691,10 @@ def finetune_dmtp(
                 bands = cb["bands"]
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 _, stats = _run_forward_loss(cb)
+            if "p1_expected_accept_len" in stats:
+                p1_e_accs.extend(stats["p1_expected_accept_len"].tolist())
+            if "expected_accept_len" in stats:
+                p2_e_accs.extend(stats["expected_accept_len"].tolist())
             for bi in range(j_end - i):
                 per_sample.append({
                     "domain": doms[bi],
@@ -2575,7 +2707,16 @@ def finetune_dmtp(
                     "gt_ranks": stats["gt_ranks"][bi],
                 })
         model.train()
-        return tdc.aggregate_validation_report(per_sample, k_steps=n_scored_eval)
+        rep = tdc.aggregate_validation_report(per_sample, k_steps=n_scored_eval)
+        if p2_e_accs:
+            rep["overall"]["val_e_acc"] = float(np.mean(p2_e_accs))
+        if p1_e_accs:
+            p1_m = float(np.mean(p1_e_accs))
+            p2_m = float(np.mean(p2_e_accs)) if p2_e_accs else p1_m
+            rep["overall"]["p1_val_e_acc"] = p1_m
+            rep["overall"]["p2_val_e_acc"] = p2_m
+            rep["overall"]["jacobi_delta_pct"] = 100.0 * (p2_m - p1_m) / max(1e-6, p1_m)
+        return rep
 
     # 6) Main training loop with best-val checkpoint tracking (`val_emit` + `emp_B16`)
     rng = np.random.default_rng(seed)
@@ -2651,10 +2792,15 @@ def finetune_dmtp(
                 best_step = step
                 best_eval = val_rep
                 best_weights_f32 = model.export_dmtp_weights_f32(include_selector_codebooks=polish_selector)
+            jac_str = ""
+            if "p1_val_e_acc" in ov:
+                jac_str = f" p1_e_acc={ov['p1_val_e_acc']:.4f} p2_e_acc={ov['p2_val_e_acc']:.4f} ({ov['jacobi_delta_pct']:+.2f}%)"
+            elif "val_e_acc" in ov:
+                jac_str = f" e_acc={ov['val_e_acc']:.4f}"
             print(
                 f"[STEP {step:5d}/{steps}] lr={cur_lr:.2e} train_loss={step_loss_val:.4f} | "
                 f"val_loss={val_loss:.4f} val_emit={val_emit:.3f} emp_B16={emp_b16:.3f} "
-                f"top1={ov.get('top1_acc', 0.0):.3f}"
+                f"top1={ov.get('top1_acc', 0.0):.3f}{jac_str}"
                 + (" [BEST]" if improved else ""),
                 flush=True,
             )
@@ -3057,6 +3203,38 @@ def run_self_test(require_torch: bool = False) -> None:
             f"conditioner.norm.weight looks shifted by +1.0: mean={full_w['dmtp.conditioner.norm.weight'].mean():.4f}"
         )
 
+        # Verify Rank 3 (`--jacobi-pass2`) 2-pass Jacobi/Picard sweep + Rank 1 (`--first-rej-weight 1.0`)
+        out_jac = td_p / "ft_jacobi_dmtp.jane"
+        res_jac = finetune_dmtp(
+            pretrained_jane=base_jane,
+            trace_inputs=[trace_file],
+            out_jane=out_jac,
+            work_dir=td_p / "work_jacobi",
+            init_lm_head=lm_npz,
+            mask_embed=mask_npz,
+            mode="lora",
+            lora_rank=8,
+            lora_alpha=16.0,
+            block_size=8,
+            ctx_taps=0,
+            window_stride=4,
+            steps=8,
+            batch_size=8,
+            lr=1.0e-2,
+            min_lr=2e-3,
+            warmup_steps=2,
+            first_rej_weight=1.0,
+            jacobi_pass2=True,
+            jacobi_pass2_weight=1.0,
+            eval_every=8,
+            save_every=0,
+            device_arg="cpu",
+            seed=44,
+        )
+        assert res_jac["final_loss"] < res_jac["initial_loss"], (
+            f"Jacobi-2pass loss failed to drop: {res_jac['initial_loss']:.4f} -> {res_jac['final_loss']:.4f}"
+        )
+
         print(
             f"[PASS] finetune_dmtp.py --self-test OK in {time.time() - t0:.2f}s | "
             f"lora loss {res_lora['initial_loss']:.3f}->{res_lora['final_loss']:.3f} "
@@ -3111,6 +3289,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (0.0 on all 1D norms/scalars)")
     ap.add_argument("--grad-clip", type=float, default=1.0, help="Gradient norm clip")
     ap.add_argument("--distill-temp", type=float, default=1.0, help="KL distillation temperature")
+    ap.add_argument(
+        "--first-rej-weight",
+        type=float,
+        default=0.0,
+        help="Opt-in #363 first-rejection continuation-value weight (0.0=survival-only, 1.0=exact dE[tau]/d alpha_k = S_k*C_k)",
+    )
+    ap.add_argument(
+        "--jacobi-pass2",
+        action="store_true",
+        help="Opt-in Rank 3 Trained 2-Pass Jacobi/Picard Sweep (reuses ctx KV, feeds detached Pass-1 embeddings into Pass 2)",
+    )
+    ap.add_argument(
+        "--jacobi-pass2-weight",
+        type=float,
+        default=1.0,
+        help="Weight on Pass-2 loss when --jacobi-pass2 is enabled (default: 1.0)",
+    )
     ap.add_argument("--eval-every", type=int, default=100, help="Validation evaluation interval (steps)")
     ap.add_argument("--save-every", type=int, default=200, help="Intermediate checkpoint save interval (steps)")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto", help="Execution device")
@@ -3181,6 +3376,9 @@ def main() -> None:
         weight_decay=args.weight_decay,
         grad_clip=args.grad_clip,
         distill_temp=args.distill_temp,
+        first_rej_weight=args.first_rej_weight,
+        jacobi_pass2=args.jacobi_pass2,
+        jacobi_pass2_weight=args.jacobi_pass2_weight,
         eval_every=args.eval_every,
         save_every=args.save_every,
         device_arg=args.device,

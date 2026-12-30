@@ -1109,6 +1109,89 @@ if _HAS_TORCH:
                 return logits, h_pred
             return logits
 
+        def forward_jacobi_2pass(
+            self,
+            anchor_tok_ids: torch.Tensor,
+            anchor_taps: torch.Tensor,
+            prefix_taps: torch.Tensor | None = None,
+            prefix_mask: torch.Tensor | None = None,
+            anchor_pos: int | torch.Tensor | None = None,
+            block_size: int | None = None,
+            draft_to_local_id: torch.Tensor | None = None,
+            return_hidden: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Trained 2-Pass Jacobi / Picard Sweep for DFlash-2 (Rank 3 PoC):
+            Computes per-layer `(k_ctx, v_ctx)` ONCE, runs Pass 1 on `[anchor, mask..mask]`,
+            feeds detached Pass-1 predicted embeddings into slots `1..B-1`, and runs Pass 2
+            reusing the exact cached `(k_ctx, v_ctx)`! Zero extra parameters.
+            """
+            b_len = int(block_size if block_size is not None else self.cfg.block_size)
+            taps = prefix_taps if prefix_taps is not None else anchor_taps
+            if taps.ndim == 3:
+                taps = taps.unsqueeze(1)
+            if taps.ndim != 4:
+                raise ValueError(f"Expected 3D/4D taps tensor, got shape {tuple(taps.shape)}")
+            batch, t_ctx, n_taps, h_dim = taps.shape
+            if n_taps != self.cfg.n_taps or h_dim != self.H:
+                raise ValueError(
+                    f"Tap shape mismatch: got (n_taps={n_taps}, H={h_dim}), "
+                    f"expected ({self.cfg.n_taps}, {self.H})"
+                )
+            target_dtype = self.fc.base.weight.dtype if isinstance(self.fc, LoRALinear) else self.fc.weight.dtype
+            ctx_proj = self.hidden_norm(self.fc(taps.reshape(batch, t_ctx, n_taps * h_dim).to(dtype=target_dtype)))
+
+            dev = ctx_proj.device
+            if anchor_pos is None:
+                ctx_positions = torch.arange(0, t_ctx, device=dev, dtype=torch.long)
+                block_positions = torch.arange(t_ctx, t_ctx + b_len, device=dev, dtype=torch.long)
+            elif isinstance(anchor_pos, int):
+                ctx_positions = torch.arange(anchor_pos - t_ctx, anchor_pos, device=dev, dtype=torch.long)
+                block_positions = torch.arange(anchor_pos, anchor_pos + b_len, device=dev, dtype=torch.long)
+            else:
+                ap = anchor_pos.to(device=dev, dtype=torch.long).view(batch, 1)
+                ctx_positions = ap - t_ctx + torch.arange(0, t_ctx, device=dev, dtype=torch.long).view(1, t_ctx)
+                block_positions = ap + torch.arange(0, b_len, device=dev, dtype=torch.long).view(1, b_len)
+
+            cached_kv = [layer.self_attn.project_ctx_kv(ctx_proj, ctx_positions) for layer in self.layers]
+
+            def _run_pass(h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                h = h_in
+                for layer, (k_ctx, v_ctx) in zip(self.layers, cached_kv):
+                    if self.grad_checkpoint and self.training:
+                        h = _torch_checkpoint(
+                            layer, h, k_ctx, v_ctx, ctx_positions, block_positions, prefix_mask, use_reentrant=False
+                        )
+                    else:
+                        h = layer(h, k_ctx, v_ctx, ctx_positions, block_positions, prefix_mask)
+                hp = self.final_norm(h[:, 1:, :])
+                lg = self.lm_head(hp.to(dtype=self.lm_head.weight.dtype)).float()
+                return lg, hp
+
+            h_p1 = self._build_block_embeddings(anchor_tok_ids, b_len).to(dtype=target_dtype)
+            logits_p1, _ = _run_pass(h_p1)
+
+            with torch.no_grad():
+                p1_draft = logits_p1.detach().argmax(dim=-1)  # [Batch, B - 1]
+                if draft_to_local_id is not None:
+                    p1_loc = draft_to_local_id[p1_draft]
+                    valid_loc = (p1_loc >= 0) & (p1_loc < self.embed_tokens.weight.shape[0])
+                    p1_safe = p1_loc.clamp(min=0, max=self.embed_tokens.weight.shape[0] - 1)
+                else:
+                    if self.lm_head.weight.shape[0] != self.embed_tokens.weight.shape[0]:
+                        raise ValueError(
+                            f"forward_jacobi_2pass requires draft_to_local_id when lm_head vocab "
+                            f"({self.lm_head.weight.shape[0]}) != embed_tokens vocab ({self.embed_tokens.weight.shape[0]})"
+                        )
+                    valid_loc = (p1_draft >= 0) & (p1_draft < self.embed_tokens.weight.shape[0])
+                    p1_safe = p1_draft.clamp(min=0, max=self.embed_tokens.weight.shape[0] - 1)
+                emb_p1 = self.embed_tokens(p1_safe).to(dtype=target_dtype)
+                p2_tail = torch.where(valid_loc.unsqueeze(-1), emb_p1, h_p1[:, 1:, :])
+            h_p2 = torch.cat([h_p1[:, :1, :], p2_tail], dim=1)
+            logits_p2, hp_p2 = _run_pass(h_p2)
+            if return_hidden:
+                return logits_p1, logits_p2, hp_p2
+            return logits_p1, logits_p2
+
 
 # ============================================================================
 # LoRA Injection, Merging, and AdamW Parameter Groups
@@ -1933,6 +2016,9 @@ def _evaluate_dflash2(
     batch_size: int,
     amp_dtype: Any | None,
     kl_temp: float,
+    first_rej_weight: float = 0.0,
+    jacobi_pass2: bool = False,
+    draft_to_local_id: Any | None = None,
     tap_pool_u16: np.ndarray | None = None,
     ctx_taps_len: int = 0,
     gpu_val_ds: _DFlash2GpuWindowDataset | None = None,
@@ -1958,18 +2044,28 @@ def _evaluate_dflash2(
                 bands = b["bands"]
 
             with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
-                logits = model(
-                    anchor_tok_ids=b["step_in_ids"][:, 0],
-                    anchor_taps=b["anchor_taps"],
-                    prefix_taps=b["prefix_taps"],
-                    prefix_mask=b["prefix_mask"],
-                )
+                if jacobi_pass2:
+                    _, logits = model.forward_jacobi_2pass(
+                        anchor_tok_ids=b["step_in_ids"][:, 0],
+                        anchor_taps=b["anchor_taps"],
+                        prefix_taps=b["prefix_taps"],
+                        prefix_mask=b["prefix_mask"],
+                        draft_to_local_id=draft_to_local_id,
+                    )
+                else:
+                    logits = model(
+                        anchor_tok_ids=b["step_in_ids"][:, 0],
+                        anchor_taps=b["anchor_taps"],
+                        prefix_taps=b["prefix_taps"],
+                        prefix_mask=b["prefix_mask"],
+                    )
             logits_k = logits[:, :k_steps, :]
             _, stats = tdc.compute_sparse_first_rejection_loss_torch(
                 logits_k,
                 b["target_top_ids"][:, :k_steps, :],
                 b["target_top_probs"][:, :k_steps, :],
                 temperature=kl_temp,
+                first_rej_weight=first_rej_weight,
             )
             for i in range(end - start):
                 per_sample.append(
@@ -2038,6 +2134,9 @@ def finetune_dflash2(
     weight_decay: float = 0.01,
     max_grad_norm: float = 1.0,
     kl_temp: float = 1.0,
+    first_rej_weight: float = 0.0,
+    jacobi_pass2: bool = False,
+    jacobi_pass2_weight: float = 1.0,
     ctx_taps_len: int = 0,
     window_stride: int = 4,
     val_frac: float = 0.15,
@@ -2300,6 +2399,10 @@ def finetune_dflash2(
     )
 
     local_to_target_t = torch.from_numpy(vocab.local_to_target_id.astype(np.int64)).to(device)
+    t2l_map = {int(t): idx for idx, t in enumerate(vocab.local_to_target_id.tolist()) if int(t) >= 0}
+    draft_to_local_t = torch.from_numpy(
+        np.array([t2l_map.get(int(t), -1) for t in vocab.draft_vocab_ids.tolist()], dtype=np.int64)
+    ).to(device)
 
     steps_per_epoch = max(1, math.ceil(len(train_w) / (bs * ga)))
     total_steps = int(max_steps) if int(max_steps) > 0 else (int(epochs) * steps_per_epoch)
@@ -2314,6 +2417,9 @@ def finetune_dflash2(
         batch_size=bs,
         amp_dtype=amp_dtype,
         kl_temp=kl_temp,
+        first_rej_weight=first_rej_weight,
+        jacobi_pass2=jacobi_pass2,
+        draft_to_local_id=draft_to_local_t,
         tap_pool_u16=tap_pool_u16,
         ctx_taps_len=ctx_taps_len,
         gpu_val_ds=gpu_val_ds,
@@ -2370,29 +2476,60 @@ def finetune_dflash2(
                 )
 
             with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
-                if train_selector:
-                    logits, h_pred = model(
+                if jacobi_pass2:
+                    out_j = model.forward_jacobi_2pass(
                         anchor_tok_ids=batch_d["step_in_ids"][:, 0],
                         anchor_taps=batch_d["anchor_taps"],
                         prefix_taps=batch_d["prefix_taps"],
                         prefix_mask=batch_d["prefix_mask"],
-                        return_hidden=True,
+                        draft_to_local_id=draft_to_local_t,
+                        return_hidden=train_selector,
                     )
+                    if train_selector:
+                        logits_p1, logits, h_pred = out_j
+                    else:
+                        logits_p1, logits, h_pred = out_j[0], out_j[1], None
+                    loss_p1, _ = tdc.compute_sparse_first_rejection_loss_torch(
+                        logits_p1[:, :k_loss, :],
+                        batch_d["target_top_ids"][:, :k_loss, :],
+                        batch_d["target_top_probs"][:, :k_loss, :],
+                        temperature=kl_temp,
+                        first_rej_weight=first_rej_weight,
+                    )
+                    loss_p2, _ = tdc.compute_sparse_first_rejection_loss_torch(
+                        logits[:, :k_loss, :],
+                        batch_d["target_top_ids"][:, :k_loss, :],
+                        batch_d["target_top_probs"][:, :k_loss, :],
+                        temperature=kl_temp,
+                        first_rej_weight=first_rej_weight,
+                    )
+                    w2 = max(0.0, float(jacobi_pass2_weight))
+                    loss_kl = (loss_p1 + w2 * loss_p2) / (1.0 + w2)
                 else:
-                    logits = model(
-                        anchor_tok_ids=batch_d["step_in_ids"][:, 0],
-                        anchor_taps=batch_d["anchor_taps"],
-                        prefix_taps=batch_d["prefix_taps"],
-                        prefix_mask=batch_d["prefix_mask"],
-                    )
-                    h_pred = None
+                    if train_selector:
+                        logits, h_pred = model(
+                            anchor_tok_ids=batch_d["step_in_ids"][:, 0],
+                            anchor_taps=batch_d["anchor_taps"],
+                            prefix_taps=batch_d["prefix_taps"],
+                            prefix_mask=batch_d["prefix_mask"],
+                            return_hidden=True,
+                        )
+                    else:
+                        logits = model(
+                            anchor_tok_ids=batch_d["step_in_ids"][:, 0],
+                            anchor_taps=batch_d["anchor_taps"],
+                            prefix_taps=batch_d["prefix_taps"],
+                            prefix_mask=batch_d["prefix_mask"],
+                        )
+                        h_pred = None
 
-                loss_kl, _ = tdc.compute_sparse_first_rejection_loss_torch(
-                    logits[:, :k_loss, :],
-                    batch_d["target_top_ids"][:, :k_loss, :],
-                    batch_d["target_top_probs"][:, :k_loss, :],
-                    temperature=kl_temp,
-                )
+                    loss_kl, _ = tdc.compute_sparse_first_rejection_loss_torch(
+                        logits[:, :k_loss, :],
+                        batch_d["target_top_ids"][:, :k_loss, :],
+                        batch_d["target_top_probs"][:, :k_loss, :],
+                        temperature=kl_temp,
+                        first_rej_weight=first_rej_weight,
+                    )
                 loss = loss_kl
                 if train_selector and h_pred is not None and selector_loss_weight > 0.0:
                     sel_loss = model.candidate_selector.compute_aux_loss(
@@ -2424,6 +2561,9 @@ def finetune_dflash2(
                 batch_size=bs,
                 amp_dtype=amp_dtype,
                 kl_temp=kl_temp,
+                first_rej_weight=first_rej_weight,
+                jacobi_pass2=jacobi_pass2,
+                draft_to_local_id=draft_to_local_t,
                 tap_pool_u16=tap_pool_u16,
                 ctx_taps_len=ctx_taps_len,
                 gpu_val_ds=gpu_val_ds,
@@ -2961,10 +3101,20 @@ def run_self_test() -> None:
                 merge_diff = float(np.max(np.abs(before_merge - after_merge)))
                 assert merge_diff < 1e-4, f"{fam}: LoRA merge parity diff too high: {merge_diff}"
 
+                # Verify Rank 3 (`forward_jacobi_2pass`) shared ctx KV + dual Pass-1/Pass-2 gradient flow
+                m_lora.train()
+                for p in m_lora.parameters():
+                    p.requires_grad_(False)
+                m_lora.fc.weight.requires_grad_(True)
+                lg_p1, lg_p2 = m_lora.forward_jacobi_2pass(tok_t, taps_t)
+                assert lg_p1.shape == lg_p2.shape == (2, cfg.k_pred, 64)
+                (lg_p1.mean() + lg_p2.mean()).backward()
+                assert m_lora.fc.weight.grad is not None and torch.isfinite(m_lora.fc.weight.grad).all()
+
     print(
         f"[PASS] finetune_dflash2.py --self-test OK in {time.perf_counter() - t0:.2f}s "
         f"(all 3 families flash_next/nano/muse: dynamic conv exact, LoRA+full loss drop, "
-        f"LoRA merge parity, HF -> pack_*_dflash2.py -> .jane reload verified)",
+        f"LoRA merge parity, jacobi_2pass, HF -> pack_*_dflash2.py -> .jane reload verified)",
         flush=True,
     )
 
@@ -2990,7 +3140,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--traces", nargs="+", default=None, help="Trace JSONL / .jsonl.gz / .jsonl.zst / manifest.json paths")
     ap.add_argument("--tap-cache", type=Path, default=None, help="Verified Stage-1 [5 x H] BF16 tap cache dir or manifest.json")
     ap.add_argument("--init-lm-head", type=str, default=None, help="Frozen teacher lm_head (.npz, .npy, .jane, or 'embed')")
-    ap.add_argument("--unfreeze-lm-head", action="store_true", help="Allow training lm_head (default: 100% frozen)")
+    ap.add_argument("--unfreeze-lm-head", action="store_true", help="Allow training lm_head (default: 100%% frozen)")
     ap.add_argument("--mask-embed", type=Path, default=None, help="Path to [H] BF16/FP32 .npz/.npy mask token embedding (keys: mask_embed_bf16 / embed_bf16)")
     ap.add_argument("--allow-synthetic-mask-embed", action="store_true", help="Allow zero fallback when mask_token_id is absent from tap_cache (synthetic tests only)")
     ap.add_argument("--allow-synthetic-lm-head", action="store_true", help="Allow partial/random lm_head initialization (synthetic tests only)")
@@ -3020,6 +3170,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay on 2D+ weights (0.0 on 1D norms/biases)")
     ap.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm")
     ap.add_argument("--kl-temp", type=float, default=1.0, help="Distillation KL temperature")
+    ap.add_argument(
+        "--first-rej-weight",
+        type=float,
+        default=0.0,
+        help="Opt-in #363 first-rejection continuation-value weight (0.0=survival-only, 1.0=exact dE[tau]/d alpha_k = S_k*C_k)",
+    )
+    ap.add_argument(
+        "--jacobi-pass2",
+        action="store_true",
+        help="Opt-in Rank 3 Trained 2-Pass Jacobi/Picard Sweep (reuses ctx KV, feeds detached Pass-1 embeddings into Pass 2)",
+    )
+    ap.add_argument(
+        "--jacobi-pass2-weight",
+        type=float,
+        default=1.0,
+        help="Weight on Pass-2 loss when --jacobi-pass2 is enabled (default: 1.0)",
+    )
     ap.add_argument("--val-frac", type=float, default=0.15, help="Stratified record-level validation fraction")
     ap.add_argument("--eval-every", type=int, default=50, help="Evaluate held-out val every N optimizer steps")
     ap.add_argument("--seed", type=int, default=20261229, help="Random seed")
@@ -3136,6 +3303,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         weight_decay=args.weight_decay,
         max_grad_norm=args.max_grad_norm,
         kl_temp=args.kl_temp,
+        first_rej_weight=args.first_rej_weight,
+        jacobi_pass2=args.jacobi_pass2,
+        jacobi_pass2_weight=args.jacobi_pass2_weight,
         ctx_taps_len=args.ctx_taps_len,
         window_stride=args.window_stride,
         val_frac=args.val_frac,
