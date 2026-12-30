@@ -113,7 +113,7 @@ static inline size_t fn_align256(size_t n) noexcept {
 static inline bool fn_ops_env_bool(const char* name, bool def) noexcept {
     const char* v = std::getenv(name);
     if (!v || !v[0]) return def;
-    return !(v[0] == '0' && v[1] == '\0');
+    return std::atoi(v) != 0;
 }
 
 static inline int fn_ops_env_int(const char* name, int def) noexcept {
@@ -3739,15 +3739,6 @@ fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool 
 #endif
 }
 
-void fast_boot_join_async_cleanup(FastBootHandle* h) noexcept {
-#if defined(_WIN32)
-    if (!h) return;
-    h->loader.join_async_cleanup();
-#else
-    (void)h;
-#endif
-}
-
 // PR #64 FN-2: Lightweight lock-free/seqlock 256 MB 6-way CLOCK/LRU RAM hot-cache for `ng3` PLE rows (62 B/row).
 //   - Wait-free optimistic seqlock reads (zero mutex contention -> <5 us for 128 rows B=8 / <1 us for 16 rows T=1!).
 //   - Strictly honors Dead-End #33 (zero changes to 6-thread NVMe io_spin_us=2000 / prefetcher spin_us=2000).
@@ -4174,12 +4165,24 @@ void ple_store_fetch_ng3_tree_tokens_inline(
         if (!overlap_root) {
             ple_hot_drain_and_warm_pending(h);
         }
+        struct PendingRootDrainGuard {
+            PleStoreHandle* handle = nullptr;
+            bool active = false;
+            ~PendingRootDrainGuard() noexcept {
+                if (active && handle != nullptr) {
+                    try {
+                        ple_hot_drain_and_warm_pending(handle);
+                    } catch (...) {}
+                }
+            }
+        } drain_guard{h, overlap_root};
         uint64_t row_ids[kMaxSpecCap * 16];
         const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
         uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
             static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
         ple_hot_fetch_rows(h, row_ids, out_r, dst_off);
         if (overlap_root) {
+            drain_guard.active = false;
             ple_hot_drain_and_warm_pending(h);
         }
         if (ack_ptr != nullptr) {

@@ -11147,7 +11147,9 @@ inline cudaError_t flash_next_gdn_step_tree_dfs_plan(
                               d_dfs_order, d_dfs_load_slot, d_dfs_save_slot, d_tree_size, T_cap, Hk, Hv, eps);
 }
 
-// F1-E1c + Wave F2 Persistent `max_ctas` Cap) One-Shot All-36-Layers GDN Winning-Path Commit (`0-ULP` FP32!).
+// F1-E1c + Wave F2 Persistent `max_ctas` Cap + Wave F5-D3a Fast Streaming Commit) One-Shot All-36-Layers GDN Winning-Path Commit (`0-ULP` FP32!).
+//   - `max_ctas < 0` (Wave F5-D3a sentinel, e.g. `-1`): launches full-width streaming `gdn_commit_tree_all_layers_fast_kernel`
+//     (coherent `ld256_evict_f32x8` + `stg256_cs_f32x8`, 1-barrier `sh_k[8][128]` preload for `n_commit<=8`, 0-ULP bit-exact!).
 //   - `max_ctas == 0` (default): full-GPU `dim3(Hv * 4, n_gdn_layers)` commit (100% backward compatible!).
 //   - `max_ctas > 0` (e.g. `64`): launches a grid-stride persistent `max_ctas`-CTA kernel so async commit on `st_shared_`
 //     NEVER starves `dflash2_nvfp4_gather_tree` / Drafter 5L on `st_main_`!

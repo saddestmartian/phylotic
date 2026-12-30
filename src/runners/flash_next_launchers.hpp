@@ -12,6 +12,9 @@
 
 namespace optc {
 struct GpuTokenLogprobPod;
+namespace fast_boot {
+struct FastBootStats;
+} // namespace fast_boot
 } // namespace optc
 
 namespace optc::fn_launch {
@@ -485,6 +488,12 @@ extern cudaError_t hc_read_fast(
     HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
     __half* h_out, float* post_out, void* ws, int T, float eps, cudaStream_t stream);
 
+extern cudaError_t hc_read_fast_active(
+    const __nv_bfloat16* X_hc4, const float* gamma,
+    HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
+    __half* h_out, float* post_out, void* ws, int T, float eps, cudaStream_t stream,
+    const int32_t* d_active_T);
+
 extern void hc_read_generic(
     const __nv_bfloat16* X_hc4, const float* gamma,
     HcWeightViewPod w_down, HcWeightViewPod w_up, HcWeightViewPod w_inj,
@@ -494,6 +503,11 @@ extern cudaError_t hc_write_fast(
     __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
     const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
     const __half* y_add_gate_x = nullptr, const __half* y_add_gate_w = nullptr);
+
+extern cudaError_t hc_write_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T);
 
 extern void hc_write_generic(
     __nv_bfloat16* X_hc4, const __half* y_out, const __half* y_add, const float* post_w,
@@ -507,9 +521,22 @@ extern cudaError_t hc_write_and_read_fast(
     float eps, cudaStream_t stream,
     const __half* y_add_gate_x = nullptr, const __half* y_add_gate_w = nullptr);
 
+extern cudaError_t hc_write_and_read_fast_active(
+    __nv_bfloat16* X_hc4, const __half* y_out, const float* post_w,
+    const float* next_gamma, HcWeightViewPod next_w_down, HcWeightViewPod next_w_up, HcWeightViewPod next_w_inj,
+    __half* next_h_out, float* next_post_out, void* ws, int T,
+    const __half* y_add, __nv_bfloat16* tap_out, int tap_slot, int tap_n_taps,
+    float eps, cudaStream_t stream,
+    const __half* y_add_gate_x, const __half* y_add_gate_w, const int32_t* d_active_T);
+
 extern cudaError_t hc_final_collapse_fast(
     const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
     __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream);
+
+extern cudaError_t hc_final_collapse_fast_active(
+    const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
+    __half* lm_in_out, void* ws, int T_lm, float eps, cudaStream_t stream,
+    const int32_t* d_active_T);
 
 extern void hc_final_collapse_generic(
     const __nv_bfloat16* x_src, const float* gamma, HcWeightViewPod w_down, HcWeightViewPod w_up,
@@ -544,10 +571,20 @@ extern void ple_req_publish(
     const int32_t* d_toks, const int32_t* d_parent_idx,
     PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T, cudaStream_t stream);
 
+extern void ple_req_publish_active(
+    const int32_t* d_toks, const int32_t* d_parent_idx,
+    PleHistDevice* d_ple_hist, PleServiceMappedIO* d_ple_io, int T,
+    const int32_t* d_active_T, cudaStream_t stream);
+
 extern void ple_wait_copy(
     const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
     uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq, cudaStream_t stream,
     bool fast_mode = false);
+
+extern void ple_wait_copy_active(
+    const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq,
+    const int32_t* d_active_T, cudaStream_t stream, bool fast_mode = false);
 
 // Router Top-K CSR
 extern cudaError_t router_topk_csr(
@@ -579,6 +616,11 @@ extern void exl3_sticky_router_accum(
 extern cudaError_t gdn_ab_proj(
     const __half* h_in, const __half* w_a, __half* a_raw, int hv_a,
     const __half* w_b, __half* b_raw, int hv_b, int T, int H, cudaStream_t stream);
+
+extern cudaError_t gdn_ab_proj_active(
+    const __half* h_in, const __half* w_a, __half* a_raw, int hv_a,
+    const __half* w_b, __half* b_raw, int hv_b, int T, int H, cudaStream_t stream,
+    const int32_t* d_active_T);
 
 extern cudaError_t gdn_conv1d_silu_tree_plan(
     const __half* qkv_raw, const __nv_bfloat16* conv_w, __nv_bfloat16* conv_live,
@@ -837,6 +879,10 @@ extern void moe_csr_reduce(
     const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
     __half* Y_moe, int T, int H, int K, cudaStream_t stream);
 
+extern void moe_csr_reduce_active(
+    const __half* Y_down, const int32_t* tok_slot_map, const float* raw_w,
+    __half* Y_moe, int T, int H, int K, const int32_t* d_active_T, cudaStream_t stream);
+
 // Sampler & WHILE / SPEC_WHILE
 extern void sample_logits(
     const float* logits, const int32_t* token_counts, const SampleParamsDevice* d_sp,
@@ -956,6 +1002,7 @@ extern void fast_boot_destroy(FastBootHandle* h) noexcept;
 extern void fast_boot_start_preread(FastBootHandle* h, const FastBootSegPod* segs, size_t n_segs);
 extern void fast_boot_start_streaming_async(FastBootHandle* h, uint8_t* const* d_dsts, size_t n_dsts);
 extern void fast_boot_wait_streaming(FastBootHandle* h);
+extern fast_boot::FastBootStats fast_boot_wait_streaming_stats(FastBootHandle* h, bool defer_cleanup_async = false);
 
 struct PleStoreHandle;
 extern PleStoreHandle* ple_store_create();

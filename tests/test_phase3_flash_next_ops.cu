@@ -2203,7 +2203,9 @@ void run_wave_f1_paired_microbenchmarks() {
             CUDA_CHECK(detail::launch_pdl(dim3(T, 4), dim3(320), 0, st,
                 detail::hc_wb_rmsnorm_quant_kernel<__nv_bfloat16, float, false, false, true>,
                 d_X.ptr, static_cast<const __nv_bfloat16*>(nullptr), static_cast<const __nv_bfloat16*>(nullptr),
-                static_cast<const float*>(nullptr), d_nw.ptr, xn, xq, xs, T, 1e-6f));
+                static_cast<const float*>(nullptr), d_nw.ptr, xn, xq, xs, T, 1e-6f,
+                static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr),
+                static_cast<const int32_t*>(nullptr)));
             if (T == 1) {
                 CUDA_CHECK(detail::launch_pdl(dim3(162), dim3(320), 0, st, detail::hc_down_inj_int8_dec_kernel<1, true>,
                     xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, static_cast<const __half*>(nullptr), zb, d_p.ptr, T));
@@ -2471,7 +2473,9 @@ void test_wave_f2_parity() {
                 CUDA_CHECK(detail::launch_pdl(dim3(T, 4), dim3(320), 0, nullptr,
                     detail::hc_wb_rmsnorm_quant_kernel<__nv_bfloat16, float, false, false, true>,
                     d_X_ref.ptr, static_cast<const __nv_bfloat16*>(nullptr), static_cast<const __nv_bfloat16*>(nullptr),
-                    static_cast<const float*>(nullptr), d_nw.ptr, xn, xq, xs, T, 1e-6f));
+                    static_cast<const float*>(nullptr), d_nw.ptr, xn, xq, xs, T, 1e-6f,
+                    static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr),
+                    static_cast<const int32_t*>(nullptr)));
                 CUDA_CHECK(detail::launch_pdl(dim3(11, (T + 31) / 32), dim3(128), 0, nullptr,
                     detail::hc_down_inj_int8_tc_prefill_kernel<true>,
                     xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p_ref.ptr, T));
@@ -3114,7 +3118,9 @@ void run_wave_f2_paired_microbenchmarks() {
             auto* zs = reinterpret_cast<float*>(ws + norm_b + fq8_b + fsc_b + z_b + zq8_b);
             CUDA_CHECK(detail::launch_pdl(dim3(T, 4), dim3(320), 0, st,
                 detail::hc_wb_rmsnorm_quant_kernel<__nv_bfloat16, float, false, true, true, __half, __half>,
-                d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs, T, 1e-6f));
+                d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs, T, 1e-6f,
+                static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr),
+                static_cast<const int32_t*>(nullptr)));
             if (T == 1) {
                 CUDA_CHECK(detail::launch_pdl(dim3(324), dim3(160), 0, st, detail::hc_down_inj_int8_t1_kernel<1, true>,
                     xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, static_cast<const __half*>(nullptr), zb, d_p.ptr, T));
@@ -3128,17 +3134,17 @@ void run_wave_f2_paired_microbenchmarks() {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<16, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
                     CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 16>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T, static_cast<const int32_t*>(nullptr)));
                 } else if (T <= 32) {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<32, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
                     CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 32>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T, static_cast<const int32_t*>(nullptr)));
                 } else {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<64, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
                     CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 64>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T, static_cast<const int32_t*>(nullptr)));
                 }
             } else {
                 CUDA_CHECK(detail::launch_pdl(dim3(11, (T + 31) / 32), dim3(128), 0, st, detail::hc_down_inj_int8_tc_prefill_kernel<true>,
@@ -3174,13 +3180,16 @@ void run_wave_f2_paired_microbenchmarks() {
             const double wb_f1 = bench_graph_us([&](cudaStream_t st) {
                 CUDA_CHECK(detail::launch_pdl(dim3(2048, 4), dim3(320), 0, st,
                     detail::hc_wb_rmsnorm_quant_kernel<__nv_bfloat16, float, false, true, true, __half, __half>,
-                    d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs, 2048, 1e-6f));
+                    d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs, 2048, 1e-6f,
+                    static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr),
+                    static_cast<const int32_t*>(nullptr)));
             });
             const double wb_sf = bench_graph_us([&](cudaStream_t st) {
                 CUDA_CHECK(detail::launch_pdl(dim3(4, 2048), dim3(160), 0, st,
                     detail::hc_wb_rmsnorm_quant_v2_kernel<__nv_bfloat16, float, false, true, true, false, __half, __half>,
                     d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs,
-                    static_cast<__nv_bfloat16*>(nullptr), 0, 0, 2048, 1e-6f));
+                    static_cast<__nv_bfloat16*>(nullptr), 0, 0, 2048, 1e-6f,
+                    static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr)));
             });
             const double up_32 = bench_graph_us([&](cudaStream_t st) {
                 CUDA_CHECK(detail::launch_pdl(dim3(40, 64), dim3(256), 0, st,
@@ -3202,7 +3211,8 @@ void run_wave_f2_paired_microbenchmarks() {
                 CUDA_CHECK(detail::launch_pdl(dim3(4, 1), dim3(160), 0, st,
                     detail::hc_wb_rmsnorm_quant_v2_kernel<__nv_bfloat16, float, false, true, true, false, __half, __half>,
                     d_X.ptr, d_y.ptr, static_cast<const __half*>(nullptr), d_p.ptr, d_nw.ptr, xn, xq, xs,
-                    static_cast<__nv_bfloat16*>(nullptr), 0, 0, 1, 1e-6f));
+                    static_cast<__nv_bfloat16*>(nullptr), 0, 0, 1, 1e-6f,
+                    static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr)));
                 CUDA_CHECK(detail::launch_pdl(dim3(324), dim3(160), 0, st, detail::hc_down_inj_int8_t1_kernel<1, true>,
                     xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, static_cast<const __half*>(nullptr), zb, d_p.ptr, 1));
                 CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(256), 0, st, detail::hc_up_mix_int8_t1_kernel<__half, 1>,
@@ -3579,6 +3589,182 @@ static void test_wave_f3_iter2_hc_fused_quant() {
     std::printf("  [PASS] Wave F3-5b HC Fused Group-64 Quant 0-bit exact parity!\n");
 }
 
+// ============================================================================
+// WAVE F5 L1 PARITY TEST: F5-D3a Streaming GDN Commit (`max_ctas=-1` vs `64`)
+//                         & F5-D2 `HAS_ACTIVE_T=true` Active-Slot Exact Parity
+// ============================================================================
+void test_wave_f5_gdn_commit_and_active_t_parity() {
+    std::printf("\n=== [Wave F5] GDN Fast Commit (max_ctas=-1 vs 64) & HAS_ACTIVE_T Parity ===\n");
+    uint32_t rng = 0xF5D2D3A1u;
+
+    // 1) F5-D3a: `flash_next_gdn_commit_tree_all_layers` with `max_ctas = -1` vs `max_ctas = 64`
+    {
+        constexpr int n_gdn    = 4;
+        constexpr int Hk       = kGdnHk;
+        constexpr int Hv       = kGdnHv;
+        constexpr int C_qkv    = (2 * Hk + Hv) * kGdnD;
+        constexpr int spec_cap = 16;
+
+        std::vector<float>         h_S0(static_cast<size_t>(n_gdn) * Hv * kGdnD * kGdnD);
+        std::vector<__nv_bfloat16> h_conv0(static_cast<size_t>(n_gdn) * 3 * C_qkv);
+        std::vector<__nv_bfloat16> h_K(static_cast<size_t>(n_gdn) * spec_cap * Hk * kGdnD);
+        std::vector<__nv_bfloat16> h_V(static_cast<size_t>(n_gdn) * spec_cap * Hv * kGdnD);
+        std::vector<float>         h_dec(static_cast<size_t>(n_gdn) * spec_cap * Hv);
+        std::vector<float>         h_beta(static_cast<size_t>(n_gdn) * spec_cap * Hv);
+        std::vector<__nv_bfloat16> h_raw(static_cast<size_t>(n_gdn) * spec_cap * C_qkv);
+
+        for (auto& v : h_S0)    v = rand_sym(rng, 0.25f);
+        for (auto& v : h_conv0) v = __float2bfloat16_rn(rand_sym(rng, 0.5f));
+        for (auto& v : h_K)     v = __float2bfloat16_rn(rand_sym(rng, 0.1f));
+        for (auto& v : h_V)     v = __float2bfloat16_rn(rand_sym(rng, 0.3f));
+        for (auto& v : h_dec)   v = -0.05f - 0.2f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_beta)  v = 0.05f + 0.5f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_raw)   v = __float2bfloat16_rn(rand_sym(rng, 0.5f));
+
+        DevBuf<float>         d_S_ref, d_S_fast;
+        DevBuf<__nv_bfloat16> d_c_ref, d_c_fast;
+        DevBuf<__nv_bfloat16> d_K;    d_K.h2d(h_K);
+        DevBuf<__nv_bfloat16> d_V;    d_V.h2d(h_V);
+        DevBuf<float>         d_dec;  d_dec.h2d(h_dec);
+        DevBuf<float>         d_beta; d_beta.h2d(h_beta);
+        DevBuf<__nv_bfloat16> d_raw;  d_raw.h2d(h_raw);
+        DevBuf<int32_t>       d_win(12), d_nc(1);
+
+        const std::vector<int32_t> win_order = {0, 3, 1, 7, 2, 5, 4, 6, 9, 8, 11, 10};
+        d_win.h2d(win_order);
+
+        for (int nc : {1, 3, 8, 10}) {
+            d_S_ref.h2d(h_S0);  d_S_fast.h2d(h_S0);
+            d_c_ref.h2d(h_conv0); d_c_fast.h2d(h_conv0);
+            const std::vector<int32_t> h_nc = {nc};
+            d_nc.h2d(h_nc);
+
+            CUDA_CHECK(flash_next_gdn_commit_tree_all_layers<__nv_bfloat16>(
+                d_S_ref.ptr, d_c_ref.ptr, d_K.ptr, d_V.ptr, d_dec.ptr, d_beta.ptr, d_raw.ptr,
+                d_win.ptr, d_nc.ptr, /*host_n_commit=*/-1, spec_cap, n_gdn, Hk, Hv, nullptr, /*max_ctas=*/64));
+            CUDA_CHECK(flash_next_gdn_commit_tree_all_layers<__nv_bfloat16>(
+                d_S_fast.ptr, d_c_fast.ptr, d_K.ptr, d_V.ptr, d_dec.ptr, d_beta.ptr, d_raw.ptr,
+                d_win.ptr, d_nc.ptr, /*host_n_commit=*/-1, spec_cap, n_gdn, Hk, Hv, nullptr, /*max_ctas=*/-1));
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> s_ref, s_fast;
+            std::vector<__nv_bfloat16> c_ref, c_fast;
+            d_S_ref.d2h(s_ref);   d_S_fast.d2h(s_fast);
+            d_c_ref.d2h(c_ref);   d_c_fast.d2h(c_fast);
+            size_t s_diffs = 0, c_diffs = 0;
+            for (size_t i = 0; i < s_ref.size(); ++i) {
+                if (std::memcmp(&s_ref[i], &s_fast[i], sizeof(float)) != 0) ++s_diffs;
+            }
+            for (size_t i = 0; i < c_ref.size(); ++i) {
+                if (std::memcmp(&c_ref[i], &c_fast[i], sizeof(__nv_bfloat16)) != 0) ++c_diffs;
+            }
+            std::printf("  [F5-D3a gdn_commit nc=%2d] S_bit_diffs=%zu conv_bit_diffs=%zu\n", nc, s_diffs, c_diffs);
+            CHECK(s_diffs == 0 && c_diffs == 0, "F5-D3a gdn_commit_fast mismatch at nc=%d!", nc);
+        }
+    }
+
+    // 2) F5-D2: `HAS_ACTIVE_T=true` (`d_active_T = eff_T < T`) exact bit-parity on active slots `0..eff_T-1`
+    {
+        constexpr int T = 8;
+        constexpr int eff_T = 4;
+        DevBuf<int32_t> d_eff_T;
+        d_eff_T.h2d(std::vector<int32_t>{eff_T});
+
+        // 2a) `flash_next_hc_write_and_read` (`d_active_T != nullptr` vs `nullptr`)
+        std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * kHcFlatDim);
+        std::vector<__half>        h_y(static_cast<size_t>(T) * kHiddenSize);
+        std::vector<__half>        h_add(static_cast<size_t>(T) * kHiddenSize);
+        std::vector<float>         h_prev_p(static_cast<size_t>(T) * kHcStreams);
+        std::vector<float>         h_gamma(kHcFlatDim);
+        std::vector<int8_t>        h_Wd(static_cast<size_t>(kHcRank) * kHcFlatDim);
+        std::vector<float>         h_Wds(kHcRank);
+        std::vector<int8_t>        h_Wu(static_cast<size_t>(kHcFlatDim) * kHcRank);
+        std::vector<float>         h_Wus(kHcFlatDim);
+        std::vector<int8_t>        h_Wi(static_cast<size_t>(kHcStreams) * kHcFlatDim);
+        std::vector<float>         h_Wis(kHcStreams);
+
+        for (auto& v : h_x)      v = __float2bfloat16_rn(rand_sym(rng, 0.75f));
+        for (auto& v : h_y)      v = __float2half_rn(rand_sym(rng, 0.4f));
+        for (auto& v : h_add)    v = __float2half_rn(rand_sym(rng, 0.25f));
+        for (auto& v : h_prev_p) v = 0.5f + 0.5f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_gamma)  v = 0.9f + 0.2f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_Wd)     v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        for (auto& v : h_Wds)    v = 1e-3f + 2e-3f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_Wu)     v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        for (auto& v : h_Wus)    v = 1e-3f + 2e-3f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+        for (auto& v : h_Wi)     v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        for (auto& v : h_Wis)    v = 1e-3f + 2e-3f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+
+        DevBuf<__nv_bfloat16> d_x0, d_x1; d_x0.h2d(h_x); d_x1.h2d(h_x);
+        DevBuf<__half>        d_y;   d_y.h2d(h_y);
+        DevBuf<__half>        d_add; d_add.h2d(h_add);
+        DevBuf<float>         d_pp;  d_pp.h2d(h_prev_p);
+        DevBuf<float>         d_gam; d_gam.h2d(h_gamma);
+        DevBuf<int8_t>        d_Wd;  d_Wd.h2d(h_Wd);  DevBuf<float> d_Wds; d_Wds.h2d(h_Wds);
+        DevBuf<int8_t>        d_Wu;  d_Wu.h2d(h_Wu);  DevBuf<float> d_Wus; d_Wus.h2d(h_Wus);
+        DevBuf<int8_t>        d_Wi;  d_Wi.h2d(h_Wi);  DevBuf<float> d_Wis; d_Wis.h2d(h_Wis);
+        DevBuf<__half>        d_h0(static_cast<size_t>(T) * kHiddenSize), d_h1(static_cast<size_t>(T) * kHiddenSize);
+        DevBuf<float>         d_p0(static_cast<size_t>(T) * kHcStreams),  d_p1(static_cast<size_t>(T) * kHcStreams);
+        DevBuf<uint8_t>       d_ws0(hc_workspace_bytes(T)), d_ws1(hc_workspace_bytes(T));
+        d_h0.zero(); d_h1.zero(); d_p0.zero(); d_p1.zero();
+
+        HcWeightView W_down{d_Wd.ptr, d_Wds.ptr, nullptr, nullptr};
+        HcWeightView W_up  {d_Wu.ptr, d_Wus.ptr, nullptr, nullptr};
+        HcWeightView W_inj {d_Wi.ptr, d_Wis.ptr, nullptr, nullptr};
+
+        CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+            d_x0.ptr, d_y.ptr, d_pp.ptr, d_gam.ptr, W_down, W_up, W_inj,
+            d_h0.ptr, d_p0.ptr, d_ws0.ptr, T, d_add.ptr, nullptr, 0, 5, 1e-6f, nullptr, -1, nullptr, nullptr, nullptr)));
+        CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+            d_x1.ptr, d_y.ptr, d_pp.ptr, d_gam.ptr, W_down, W_up, W_inj,
+            d_h1.ptr, d_p1.ptr, d_ws1.ptr, T, d_add.ptr, nullptr, 0, 5, 1e-6f, nullptr, -1, nullptr, nullptr, d_eff_T.ptr)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> x0, x1; d_x0.d2h(x0); d_x1.d2h(x1);
+        std::vector<__half>        h0, h1; d_h0.d2h(h0); d_h1.d2h(h1);
+        std::vector<float>         p0, p1; d_p0.d2h(p0); d_p1.d2h(p1);
+        size_t x_diffs = 0, h_diffs = 0, p_diffs = 0;
+        for (size_t i = 0; i < static_cast<size_t>(eff_T) * kHcFlatDim; ++i)
+            if (std::memcmp(&x0[i], &x1[i], sizeof(__nv_bfloat16)) != 0) ++x_diffs;
+        for (size_t i = 0; i < static_cast<size_t>(eff_T) * kHiddenSize; ++i)
+            if (__half_as_ushort(h0[i]) != __half_as_ushort(h1[i])) ++h_diffs;
+        for (size_t i = 0; i < static_cast<size_t>(eff_T) * kHcStreams; ++i)
+            if (std::memcmp(&p0[i], &p1[i], sizeof(float)) != 0) ++p_diffs;
+        std::printf("  [F5-D2 hc_write_and_read eff_T=%d/%d] x_diffs=%zu h_diffs=%zu p_diffs=%zu\n",
+                    eff_T, T, x_diffs, h_diffs, p_diffs);
+        CHECK(x_diffs == 0 && h_diffs == 0 && p_diffs == 0, "F5-D2 hc_write_and_read active_T mismatch!");
+
+        // 2b) `flash_next_gdn_ab_proj` (`d_active_T != nullptr` vs `nullptr`)
+        std::vector<__half> h_wa(static_cast<size_t>(kGdnHv) * kHiddenSize);
+        std::vector<__half> h_wb(static_cast<size_t>(kGdnHv) * kHiddenSize);
+        for (auto& v : h_wa) v = __float2half_rn(rand_sym(rng, 0.2f));
+        for (auto& v : h_wb) v = __float2half_rn(rand_sym(rng, 0.2f));
+        DevBuf<__half> d_wa; d_wa.h2d(h_wa);
+        DevBuf<__half> d_wb; d_wb.h2d(h_wb);
+        DevBuf<__half> d_a0(static_cast<size_t>(T) * kGdnHv), d_a1(static_cast<size_t>(T) * kGdnHv);
+        DevBuf<__half> d_b0(static_cast<size_t>(T) * kGdnHv), d_b1(static_cast<size_t>(T) * kGdnHv);
+        d_a0.zero(); d_a1.zero(); d_b0.zero(); d_b1.zero();
+
+        CUDA_CHECK((flash_next_gdn_ab_proj<__half, __half, __half>(
+            d_y.ptr, d_wa.ptr, d_a0.ptr, kGdnHv, d_wb.ptr, d_b0.ptr, kGdnHv, T, kHiddenSize, nullptr, nullptr)));
+        CUDA_CHECK((flash_next_gdn_ab_proj<__half, __half, __half>(
+            d_y.ptr, d_wa.ptr, d_a1.ptr, kGdnHv, d_wb.ptr, d_b1.ptr, kGdnHv, T, kHiddenSize, nullptr, d_eff_T.ptr)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> a0, a1, b0, b1;
+        d_a0.d2h(a0); d_a1.d2h(a1); d_b0.d2h(b0); d_b1.d2h(b1);
+        size_t ab_diffs = 0;
+        for (size_t i = 0; i < static_cast<size_t>(eff_T) * kGdnHv; ++i) {
+            if (__half_as_ushort(a0[i]) != __half_as_ushort(a1[i])) ++ab_diffs;
+            if (__half_as_ushort(b0[i]) != __half_as_ushort(b1[i])) ++ab_diffs;
+        }
+        std::printf("  [F5-D2 gdn_ab_proj eff_T=%d/%d] ab_diffs=%zu\n", eff_T, T, ab_diffs);
+        CHECK(ab_diffs == 0, "F5-D2 gdn_ab_proj active_T mismatch!");
+    }
+
+    std::printf("  [PASS] Wave F5 GDN Commit Fast & HAS_ACTIVE_T 0-bit exact parity!\n");
+}
+
 } // namespace
 
 int main() {
@@ -3599,10 +3785,11 @@ int main() {
     test_wave_f2_parity();
     test_wave_f2_10x_cuda_graph();
     test_wave_f3_iter2_hc_fused_quant();
+    test_wave_f5_gdn_commit_and_active_t_parity();
     run_cold_l2_microbenchmarks();
     run_wave_f1_paired_microbenchmarks();
     run_wave_f2_paired_microbenchmarks();
 
-    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 + WAVE F3-5b FLASH-NEXT OPS TESTS PASSED!\n");
+    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 + WAVE F3-5b + WAVE F5 FLASH-NEXT OPS TESTS PASSED!\n");
     return 0;
 }
