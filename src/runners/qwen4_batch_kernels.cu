@@ -370,6 +370,23 @@ void launch_qwen4_batch_gdn_spec_commit(
         d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv, stream);
 }
 
+void launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+    const float*                   solo_gdn_S_all,
+    const __nv_bfloat16*           solo_gdn_conv_all,
+    const __nv_bfloat16*           solo_ple_conv,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            slot_id,
+    int                            n_gdn_layers,
+    int                            Hv,
+    size_t                         gdn_conv_layer_elems,
+    size_t                         ple_conv_elems,
+    cudaStream_t                   stream
+) {
+    kb::launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+        solo_gdn_S_all, solo_gdn_conv_all, solo_ple_conv, to_kb(slab),
+        slot_id, n_gdn_layers, Hv, gdn_conv_layer_elems, ple_conv_elems, stream);
+}
+
 // ============================================================================
 // Group C — Batched QSA Paged KV Scatter, Indexer & Attention (Kernels 7..12)
 // ============================================================================

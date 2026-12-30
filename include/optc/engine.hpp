@@ -24496,8 +24496,28 @@ public:
         int32_t committed_pos
     ) {
         wait_pending_commit_on(st_main);
+        // Wave D1b Lever Q-D1: When batch slots use FP16 GDN S (`solo_slot0_alias == nullptr`),
+        // convert solo FP32 `gdn_S_all` -> Slot[0] FP16 `slab.gdn_S` and copy `gdn_conv` + `ple_conv`!
+        if (slab.gdn_s_fp16 != 0) {
+            const int n_gdn = static_cast<int>(gdn_S.size());
+            const size_t gdn_conv_elems = (n_gdn > 0)
+                ? (static_cast<size_t>(2 * rt.shape.gdn_k_heads + rt.shape.gdn_v_heads) *
+                   static_cast<size_t>(rt.shape.gdn_head_dim) * 3ULL)
+                : 0ULL;
+            const size_t ple_conv_elems = (ple.enabled && dPleConvState != nullptr)
+                ? (static_cast<size_t>(4 * rt.shape.hidden_size) * 12ULL)
+                : 0ULL;
+            q4_batch::launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+                gdn_S_all, gdn_conv_all, ple.enabled ? dPleConvState : nullptr,
+                slab, /*slot_id=*/0, n_gdn, rt.shape.gdn_v_heads,
+                gdn_conv_elems, ple_conv_elems, st_main);
+        }
+
         const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
-        if (committed_pos <= 0 || n_qsa <= 0) return;
+        if (committed_pos <= 0 || n_qsa <= 0) {
+            if (slab.gdn_s_fp16 != 0) OPTC_CK(cudaStreamSynchronize(st_main));
+            return;
+        }
 
         if (static_cast<size_t>(n_qsa) > d_solo_qsa_layer_srcs_cap_) {
             if (d_solo_qsa_layer_srcs_ != nullptr) {

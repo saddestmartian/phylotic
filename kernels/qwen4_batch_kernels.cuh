@@ -2157,6 +2157,98 @@ inline void launch_qwen4_batch_gdn_spec_commit(
     }
 }
 
+// Kernel 6c: Wave D1b Lever Q-D1 — Solo FP32 `gdn_S_all` -> Slot[slot_id] FP16 `slab.gdn_S` (+ conv/PLE copy)
+// Coalesced float4 reads -> clamped [-65504, 65504] uint2 (__half2x2) stores; 0 B SMEM, 0 B spills, 0 `[R+UR]`.
+static __global__ __launch_bounds__(256, 4)
+void qwen4_batch_convert_solo_gdn_s_to_fp16_kernel(
+    const float* __restrict__ src_gdn_S_all,
+    Qwen4BatchStateSlabDesc   slab,
+    int                       slot_id,
+    int                       n_gdn_layers,
+    size_t                    layer_elems
+) {
+    const int gi = static_cast<int>(blockIdx.y);
+    if (gi >= n_gdn_layers || slot_id < 0 || slot_id >= slab.max_slots) return;
+    if (slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[slot_id] == nullptr) return;
+
+    const size_t n_vec4 = layer_elems >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(src_gdn_S_all + static_cast<size_t>(gi) * layer_elems);
+    uint2*        dst2 = reinterpret_cast<uint2*>(slab.gdn_s_fp16_ptr(slot_id, gi));
+    const size_t  idx0 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t  step = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx0; i < n_vec4; i += step) {
+        const float4 v = __ldg(src4 + i);
+        const float x0 = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
+        const float x1 = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
+        const float x2 = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
+        const float x3 = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
+        const __half2 h01 = __floats2half2_rn(x0, x1);
+        const __half2 h23 = __floats2half2_rn(x2, x3);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h01);
+        out.y = *reinterpret_cast<const uint32_t*>(&h23);
+        dst2[i] = out;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void qwen4_batch_copy_solo_conv_ple_kernel(
+    const __nv_bfloat16* __restrict__ solo_gdn_conv_all,
+    const __nv_bfloat16* __restrict__ solo_ple_conv,
+    Qwen4BatchStateSlabDesc           slab,
+    int                               slot_id,
+    int                               n_gdn_layers,
+    size_t                            gdn_conv_layer_elems,
+    size_t                            ple_conv_elems
+) {
+    if (slot_id < 0 || slot_id >= slab.max_slots) return;
+    if (slab.d_slot_ptrs == nullptr || slab.d_slot_ptrs[slot_id] == nullptr) return;
+    const int blk = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (blk < n_gdn_layers) {
+        if (solo_gdn_conv_all == nullptr || gdn_conv_layer_elems == 0) return;
+        const __nv_bfloat16* src = solo_gdn_conv_all + static_cast<size_t>(blk) * gdn_conv_layer_elems;
+        __nv_bfloat16*       dst = slab.gdn_conv_ptr(slot_id, blk);
+        for (size_t i = static_cast<size_t>(tid); i < gdn_conv_layer_elems; i += 256) {
+            dst[i] = __ldg(src + i);
+        }
+    } else if (blk == n_gdn_layers) {
+        if (solo_ple_conv == nullptr || ple_conv_elems == 0) return;
+        __nv_bfloat16* dst = slab.ple_conv_ptr(slot_id);
+        for (size_t i = static_cast<size_t>(tid); i < ple_conv_elems; i += 256) {
+            dst[i] = __ldg(solo_ple_conv + i);
+        }
+    }
+}
+
+inline void launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+    const float*                   solo_gdn_S_all,
+    const __nv_bfloat16*           solo_gdn_conv_all,
+    const __nv_bfloat16*           solo_ple_conv,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            slot_id,
+    int                            n_gdn_layers,
+    int                            Hv,
+    size_t                         gdn_conv_layer_elems,
+    size_t                         ple_conv_elems,
+    cudaStream_t                   stream = nullptr
+) {
+    if (slot_id < 0 || slot_id >= slab.max_slots) return;
+    if (solo_gdn_S_all != nullptr && n_gdn_layers > 0 && Hv > 0 && slab.gdn_s_fp16 != 0) {
+        const size_t layer_elems = static_cast<size_t>(Hv) * 128ULL * 128ULL;
+        const size_t n_vec4      = layer_elems >> 2;
+        const unsigned gx        = static_cast<unsigned>((n_vec4 + 255ULL) / 256ULL);
+        const dim3 grid(gx > 256u ? 256u : gx, static_cast<unsigned>(n_gdn_layers));
+        qwen4_batch_convert_solo_gdn_s_to_fp16_kernel<<<grid, 256, 0, stream>>>(
+            solo_gdn_S_all, slab, slot_id, n_gdn_layers, layer_elems);
+    }
+    const int copy_blks = n_gdn_layers + ((solo_ple_conv != nullptr && ple_conv_elems > 0) ? 1 : 0);
+    if (copy_blks > 0) {
+        qwen4_batch_copy_solo_conv_ple_kernel<<<static_cast<unsigned>(copy_blks), 256, 0, stream>>>(
+            solo_gdn_conv_all, solo_ple_conv, slab, slot_id, n_gdn_layers, gdn_conv_layer_elems, ple_conv_elems);
+    }
+}
+
 // ============================================================================
 // Group C — Kernels 7..12: QSA Paged Scatter, Indexer & Attention
 // ============================================================================

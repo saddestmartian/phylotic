@@ -9764,11 +9764,13 @@ public:
             state_slab_ptrs_dirty_ = false;
         }
 
-        // Migrate solo QSA KV + Indexer K + K4V4 tail + partial idx_k_raw -> Slot[0], then trim solo VMM KV to 0!
-        // Note: BF16 and K8V8 migration are lossless; K4V4 migration quantizes solo's rolling FP16 tail pages
-        // directly into paged INT4 K4V4 matching batched K4V4 storage.
-        if (slab_info_.n_qsa_layers > 0 && committed_pos > 0 && qsa_kv_pool_.is_valid()) {
-            const auto kv_desc = to_qwen4_kv_desc(qsa_kv_pool_.device_view());
+        // Migrate solo QSA KV + Indexer K + K4V4 tail + partial idx_k_raw (and FP16 GDN S + conv + PLE when Q-D1 active) -> Slot[0],
+        // then trim solo VMM KV to 0!
+        if ((slab_desc_.gdn_s_fp16 != 0) ||
+            (slab_info_.n_qsa_layers > 0 && committed_pos > 0 && qsa_kv_pool_.is_valid())) {
+            const auto kv_desc = qsa_kv_pool_.is_valid()
+                ? to_qwen4_kv_desc(qsa_kv_pool_.device_view())
+                : q4_batch::Qwen4BatchQsaKvDesc{};
             engine->migrate_solo_qsa_kv_to_slot0(kv_desc, slab_desc_, batch_kv_mode_, committed_pos);
         } else if (engine->st_main) {
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
@@ -10254,7 +10256,20 @@ private:
     bool can_solo_promote_fit(int32_t committed_pos) const noexcept {
         if (!batch_ready_ || batch_max_slots_configured_ < 2) return false;
         if (batch_slots_[0].active) return false;
-        if (slab_info_.n_qsa_layers <= 0) return true;
+        size_t est_extra_tot = 0ULL;
+        if (state_slab_.is_valid()) {
+            const auto st_s = state_slab_.stats();
+            if (!st_s.slot0_aliased) {
+                if (st_s.active_slots >= st_s.max_slots) return false;
+                if (st_s.active_slots >= st_s.committed_slabs && st_s.slot_stride_bytes > 0ULL) {
+                    est_extra_tot += paged_kv_align_up_any(
+                        st_s.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                }
+            }
+        }
+        if (slab_info_.n_qsa_layers <= 0) {
+            return (est_extra_tot == 0ULL) || check_unified_vram_headroom_locked(est_extra_tot);
+        }
         if (!qsa_kv_pool_.is_valid()) return false;
         const int32_t n_pages = (committed_pos > 0) ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens) : 0;
         const auto st_p = qsa_kv_pool_.stats();
@@ -10263,11 +10278,11 @@ private:
         if (n_pages > avail_phys || n_pages > avail_lease) return false;
         const int new_commit_pages = std::max(0, (st_p.active_pages + n_pages) - st_p.committed_pages);
         if (st_p.using_vmm && new_commit_pages > 0) {
-            const size_t est_extra = paged_kv_align_up_any(
+            est_extra_tot += paged_kv_align_up_any(
                 static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
                 VmmLazyKvArena::kDefaultChunkBytes);
-            if (!check_unified_vram_headroom_locked(est_extra)) return false;
         }
+        if (est_extra_tot > 0ULL && !check_unified_vram_headroom_locked(est_extra_tot)) return false;
         return true;
     }
 
@@ -10847,7 +10862,7 @@ private:
 
         // 4. Populate BatchCapabilities (all PR #33 Day-0, PR #39 & Track D1b invariants locked!)
         batch_caps_.supports_continuous_batching   = true;
-        batch_caps_.supports_solo_promotion        = !engine->cold_kv_enabled && !batch_gdn_fp16;
+        batch_caps_.supports_solo_promotion        = !engine->cold_kv_enabled;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.supports_batch_logprobs        = true;
         batch_caps_.supports_response_format       = true;

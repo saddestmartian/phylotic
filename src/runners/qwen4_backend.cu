@@ -2311,6 +2311,9 @@ bool dmtp_wide_ingest_batched(
         wide_dmtp_gather_slot_ptrs_kernel<<<1, 32, 0, stream>>>(
             raw_slab.d_slot_ptrs, d_group_ptrs_cur, gslots, g_sz, raw_slab.max_slots);
         d.raw->ingest_taps_and_mtp_batched(d_taps_5xTxH, d_x_Tx4H, T_verify, local_slab, grp, g_sz, stream);
+        // Sync each wide chunk so `batch_sc_.h_ing_meta` pinned H2D DMA + `d_group_ptrs_cur` never race across
+        // consecutive 8-slot groups (or into next round's `dmtp_wide_draft_batched` anchor load)!
+        OPTC_CK(cudaStreamSynchronize(stream));
         if (g_sz > 0) {
             dirty_added |= static_cast<uint8_t>((1u << static_cast<unsigned>(g_sz)) - 1u);
         }

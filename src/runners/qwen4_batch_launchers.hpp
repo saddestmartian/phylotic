@@ -277,6 +277,21 @@ void launch_qwen4_batch_gdn_spec_commit(
     int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv,
     cudaStream_t stream = nullptr);
 
+// 6c. Wave D1b Lever Q-D1: Solo FP32 recurrent state -> Slot[0] FP16 batch slab migration
+//     Converts solo `gdn_S_all` FP32 -> clamped FP16 in `slab.gdn_s_fp16_ptr(slot_id, gi)` AND copies
+//     `gdn_conv_all` + `ple_conv` into `slab` so `supports_solo_promotion` stays ON with 0 TTFT stall!
+void launch_qwen4_batch_convert_solo_gdn_s_to_fp16(
+    const float*                   solo_gdn_S_all,
+    const __nv_bfloat16*           solo_gdn_conv_all,
+    const __nv_bfloat16*           solo_ple_conv,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            slot_id,
+    int                            n_gdn_layers,
+    int                            Hv,
+    size_t                         gdn_conv_layer_elems,
+    size_t                         ple_conv_elems,
+    cudaStream_t                   stream = nullptr);
+
 // ============================================================================
 // Group C — Batched QSA Paged KV Scatter, Indexer & Attention (Kernels 7..12)
 // ============================================================================
