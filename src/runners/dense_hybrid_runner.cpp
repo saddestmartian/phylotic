@@ -5896,8 +5896,8 @@ public:
 
         sync_swa_ckpt_if_pending();
 
-        // PR #39: Batched DFlash-2 Speculation (`c = 2..8`, `plan.spec_draft_k > 0`).
-        // Leaves `c = 1` solo fast path and `c > 8` (`spec_draft_k == 0`) bucketed CUDA-graph path 100% untouched.
+        // PR #39: Batched DFlash-2 Speculation (`c = 1..8`, `plan.spec_draft_k > 0`).
+        // Leaves cold `c = 1` solo fast path (`generate_stream`) and `c > 8` (`spec_draft_k == 0`) bucketed CUDA-graph path 100% untouched.
         // Bypass batch-spec when any op requests logprobs or active response_format.
         if (plan.spec_draft_k > 0 && batch_caps_.supports_batch_speculation && !any_step_logprobs && !any_step_rf) {
             if (submit_batch_spec_step_locked(plan, t_step0, res)) {
@@ -6602,7 +6602,15 @@ public:
         if (n_swa_ > 0 && target_swa_slab_.is_valid()) {
             (void)target_swa_slab_.trim_unused_tail();
         }
-        if (has_drafter_ && draft_swa_slab_.is_valid()) {
+        const auto& surv_sl = batch_slots_[static_cast<size_t>(surviving_slot)];
+        const bool keep_surv_spec = has_drafter_ &&
+                                    optc_batch_spec_is_active_for_caps(batch_caps_) &&
+                                    !surv_sl.use_pen && !surv_sl.fsm;
+        if (keep_surv_spec) {
+            if (draft_swa_slab_.is_valid()) {
+                (void)draft_swa_slab_.trim_unused_tail();
+            }
+        } else if (has_drafter_ && draft_swa_slab_.is_valid()) {
             evict_all_draft_swa_slabs_locked(/*also_free_scratch=*/true);
         } else {
             release_batch_spec_scratch_locked();
@@ -13060,8 +13068,8 @@ private:
             }
             ++n_real_ops;
         }
-        if (n_real_ops < 2 || n_real_ops > dense_launch::kDFlash2BatchMaxSlots) {
-            return false; // Auto-disabled for c < 2 or c > 8
+        if (n_real_ops < 1 || n_real_ops > dense_launch::kDFlash2BatchMaxSlots) {
+            return false; // Auto-disabled for c < 1 or c > 8
         }
 
         std::array<bool, dense_launch::kDenseBatchMaxSlots>        op_failed{};
@@ -13101,7 +13109,7 @@ private:
             }
             ++valid_ops;
         }
-        if (n_spec_eligible == 0 || valid_ops < 2) {
+        if (n_spec_eligible == 0 || valid_ops < 1) {
             return false; // Fall back to bucketed CUDA-graph path WITHOUT allocating spec resources
         }
 

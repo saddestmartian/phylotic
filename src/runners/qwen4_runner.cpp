@@ -9002,7 +9002,7 @@ public:
             !any_decode_rf &&
             (plan.spec_draft_k > 0) &&
             (n_varlen_ops == 0) &&
-            (n_decode_ops >= 2) &&
+            (n_decode_ops >= 1) &&
             (n_decode_ops <= eff_q4_spec_max_slots) &&
             batch_caps_.supports_batch_speculation &&
             (drafter_dmtp != nullptr) &&
@@ -9034,7 +9034,8 @@ public:
                 run_batch_spec = false;
             } else {
                 // Atomic combined headroom check BEFORE lazy `dmtp_kv_slab_` init or scratch allocation!
-                const int est_need_T       = std::min<int>(max_T_verify, std::max<int>(n_decode_ops, n_decode_ops + n_spec_eligible * 3));
+                const int est_k_per_slot   = (n_decode_ops == 1) ? 7 : 3;
+                const int est_need_T       = std::min<int>(max_T_verify, std::max<int>(n_decode_ops, n_decode_ops + n_spec_eligible * est_k_per_slot));
                 const size_t est_eng_sc    = estimate_engine_batch_spec_scratch_bytes_locked(est_need_T);
                 const size_t est_dmtp_sc   = ((drafter_dmtp->batch_scratch_bytes() == 0ULL)
                     ? (drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL) : 0ULL)
@@ -9058,6 +9059,7 @@ public:
             std::array<std::array<int32_t, 8>, q4_batch::kQwen4BatchMaxSlots> slot_drafts{};
 
             // 1) Resolve per-slot K_i (mixed-slot CSR: K_i = 0 for ineligible / penalty / wrap / cold slots!)
+            //    - c = 1:     K_solo=7, T<=8 (draining batch straggler stays inside BF16-TC MoE T<=16 sweet spot!)
             //    - c = 2..4:  K_low=4, T<=16 (BF16-TC MoE sweet spot: c=2->K=4, c=3->K=4, c=4->K=3)
             //    - c = 5..8:  K_high=3, T<=32 when graphed (Wave 5D Fast-T32 MXF4-N16 decode MoE), else K=1 T<=16
             //    - c = 9..64: K_wide=3 (OPTC_QWEN4_BATCH_SPEC_K_WIDE), T<=OPTC_QWEN4_BATCH_SPEC_MAX_T (default 256; up to 512)
@@ -9067,7 +9069,9 @@ public:
             const int32_t active_k_ov = (n_dec <= 4) ? k_low_ov : k_high_ov;
             int32_t eff_step_k = (n_dec > q4::kDmtpBatchMaxSlots && k_high_ov <= 0)
                 ? std::min<int32_t>(plan.spec_draft_k, k_wide_env)
-                : plan.spec_draft_k;
+                : ((n_dec == 1 && k_low_ov <= 0)
+                    ? std::min<int32_t>(drafter_dmtp->dmtp_total_drafts, 7)
+                    : plan.spec_draft_k);
             const int32_t row_budget_cap = (n_dec <= 4)
                 ? 16
                 : ((n_dec <= 8) ? (q4_spec_graph_on ? 32 : 16) : max_T_verify);
@@ -10231,10 +10235,21 @@ public:
             return false;
         }
         // Keep `surviving_slot` live for subsequent `submit_batch_step()` while trimming unused VMM tails.
+        // Preserve `surviving_slot`'s warm DMTP KV slab when batch speculation stays active for c=1 drain
+        // (`release_batch_slot_locked` reclaims all batch-spec VRAM once the last slot completes -> 0 B idle!).
         if (engine->st_main) {
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
         }
-        evict_all_batch_spec_vram_locked(/*stream_already_synced=*/true);
+        const auto& surv_sl = batch_slots_[static_cast<size_t>(surviving_slot)];
+        const bool keep_surv_spec = optc_batch_spec_is_active_for_caps(batch_caps_) &&
+                                    !surv_sl.use_pen && !surv_sl.fsm;
+        if (keep_surv_spec) {
+            if (dmtp_kv_slab_.is_valid()) {
+                (void)dmtp_kv_slab_.trim_unused_tail();
+            }
+        } else {
+            evict_all_batch_spec_vram_locked(/*stream_already_synced=*/true);
+        }
         if (qsa_kv_pool_.is_valid()) {
             (void)qsa_kv_pool_.trim_unused_vmm_tail();
         }

@@ -666,6 +666,9 @@ inline int32_t optc_batch_spec_k_high(int32_t cap_default = 3) noexcept {
 // Adaptive step-level draft count K for batched speculation (0 = disabled).
 // Pass `n_active_slots` (total live GPU slots including any backpressured/ring-full slots) so
 // concurrency > effective max slots auto-disables speculation even when fewer decode ops are scheduled.
+// Note: `n_decode_ops == 1` inside BATCH mode (e.g. draining tail straggler of a concurrent batch or
+// post-promotion single active slot) stays speculative (`k_low`) instead of dropping to plain T=1 decode.
+// Cold c=1 requests still enter `SchedulerMode::SOLO` directly and never call this function.
 inline int32_t compute_adaptive_batch_spec_k(
     const BatchCapabilities& caps,
     int32_t n_decode_ops,
@@ -675,7 +678,7 @@ inline int32_t compute_adaptive_batch_spec_k(
     if (!optc_batch_spec_is_active_for_caps(caps)) return 0;
     if (prefill_tokens_in_step != 0) return 0;
     const int32_t eff_max_spec_slots = optc_batch_spec_effective_max_slots(caps);
-    if (n_decode_ops < 2 || n_decode_ops > eff_max_spec_slots) return 0;
+    if (n_decode_ops < 1 || n_decode_ops > eff_max_spec_slots) return 0;
     if (n_active_slots >= 0 && n_active_slots > eff_max_spec_slots) return 0;
     if (n_decode_ops <= 4) {
         return optc_batch_spec_k_low(caps.batch_spec_max_k_low);

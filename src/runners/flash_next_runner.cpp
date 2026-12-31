@@ -10018,15 +10018,15 @@ public:
             }
         }
 
-        // PR #39 Batched DFlash-2 Speculation fast-path (`2 <= n_decode_ops <= 8`, pure decode, `spec_draft_k > 0`):
-        // Leaves `c = 1` solo and `c > 8` (`spec_draft_k == 0` or `active_slots > 8`) bucketed CUDA-graph decode 100% untouched!
+        // PR #39 Batched DFlash-2 Speculation fast-path (`1 <= n_decode_ops <= 8`, pure decode, `spec_draft_k > 0`):
+        // Leaves cold `c = 1` solo fast path and `c > 8` (`spec_draft_k == 0` or `active_slots > 8`) bucketed CUDA-graph decode 100% untouched!
         // Bypassed whenever any decode op requests `logprobs == true` or active `response_format`.
         if (!any_decode_logprobs &&
             !any_decode_rf &&
             plan.spec_draft_k > 0 &&
             optc_batch_spec_is_active_for_caps(batch_caps_) &&
             n_varlen_ops == 0 &&
-            n_decode_ops >= 2 &&
+            n_decode_ops >= 1 &&
             n_decode_ops <= fn_batch::kFnBatchSpecMaxSlots &&
             count_active_batch_slots_locked() <= fn_batch::kFnBatchSpecMaxSlots) {
             if (submit_batch_spec_step_locked(
@@ -13257,7 +13257,7 @@ private:
         const int eff_max_spec_slots = optc_batch_spec_effective_max_slots(batch_caps_);
         if (active_slots > fn_batch::kFnBatchSpecMaxSlots ||
             active_slots > eff_max_spec_slots ||
-            n_decode_ops < 2 ||
+            n_decode_ops < 1 ||
             n_decode_ops > fn_batch::kFnBatchSpecMaxSlots ||
             n_decode_ops > eff_max_spec_slots) {
             return false;
