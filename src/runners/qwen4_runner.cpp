@@ -1762,10 +1762,11 @@ public:
         }();
         int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
         if (shape.lastkv.enabled) {
-            if (!drafter_v3_path.empty() || !solospec_lora_path.empty()) {
+            if (!drafter_v3_path.empty() || !solospec_lora_path.empty() ||
+                (!drafter_dmtp_path.empty() && dmtp_tree_mode_enabled())) {
                 throw std::invalid_argument(
                     "Qwen4Runner: LastKV cross-layer KV sharing does not support tree/TiDAR/SoloSpec drafters "
-                    "(use solo decode or flat DMTP verify)");
+                    "(use solo decode or flat DMTP verify with OPTC_DMTP_TREE_MODE=0)");
             }
             const int lkv_safe = shape.lastkv.max_safe_forward_T(512);
             if (lkv_safe > 0) {
@@ -10866,6 +10867,7 @@ private:
             return;
         }
         if (engine->loop_enabled()) { disable_batching("loop_adapter_enabled"); return; }
+        if (shape_.lastkv.enabled) { disable_batching("lastkv_solo_only"); return; }
         if (engine->has_causal_ema_router()) { disable_batching("causal_ema_router_enabled"); return; }
         if (engine->use_defect_kidx_z2) { disable_batching("defect_kidx_z2_enabled"); return; }
         if (engine->defect_only_kv) { disable_batching("defect_kv_enabled"); return; }
@@ -10958,10 +10960,6 @@ private:
             ? std::max(chunk, paged_kv_align_up_any(qsa_page_stride, chunk))
             : 0ULL;
 
-        if (shape_.lastkv.enabled) {
-            disable_batching("LastKV cross-layer KV sharing uses dedicated solo VMM KV path");
-            return;
-        }
         if (slab_info_.n_qsa_layers > 0 && avail_dynamic < min_qsa_budget) {
             disable_batching("insufficient dynamic VRAM for QSA KV pool");
             return;

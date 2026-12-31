@@ -6303,6 +6303,9 @@ public:
         d_lastkv_own_page_table_ = nullptr;
         lastkv_ws_ = q4_lastkv::LastKvScratchView{};
         if (s.lastkv.enabled && n_qsa_slots > 0) {
+            if (loop_active || loop_depth > 1) {
+                throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with loop_depth > 1");
+            }
             if (use_cold_kv) {
                 throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with cold_kv_enabled");
             }
@@ -10025,9 +10028,11 @@ public:
                     }
                     if (need_bf16_k8_repack) {
                         for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                            if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) {
-                                kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(n_pages_used, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
-                                    qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], n_pages_used, s.qsa_kv_heads);
+                            const int sp = std::min(n_pages_used, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                            if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr &&
+                                qsa_K_pages[i] != nullptr && qsa_V_pages[i] != nullptr && sp > 0) {
+                                kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(sp, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
+                                    qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], sp, s.qsa_kv_heads);
                             }
                         }
                     }
@@ -25797,7 +25802,7 @@ public:
         // Wave D1b Lever Q-D1: When batch slots use FP16 GDN S (`solo_slot0_alias == nullptr`),
         // convert solo FP32 `gdn_S_all` -> Slot[0] FP16 `slab.gdn_S` and copy `gdn_conv` + `ple_conv`!
         if (lastkv_enabled()) {
-            throw std::runtime_error("OptcEngine::migrate_solo_qsa_kv_to_paged: unsupported with LastKV cross-layer KV sharing");
+            throw std::runtime_error("OptcEngine::migrate_solo_qsa_kv_to_slot0: unsupported with LastKV cross-layer KV sharing");
         }
         if (slab.gdn_s_fp16 != 0) {
             const int n_gdn = static_cast<int>(gdn_S.size());
