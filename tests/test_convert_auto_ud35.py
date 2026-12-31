@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-CPU unit & pytest suites for Quick Hit M6c:
+"""Pure-CPU unit & pytest suites for UD3.5 preserve_thinking tooling:
   1. `tools/convert_auto.py --calibration-mix <default|agentic>` (UD3.5 multi-domain agentic calibration mix)
   2. `tools/check_thinking_length.py` (UD3.5 overthinking >1.15x / empty-think collapse <0.5x / accuracy gate)
 """
@@ -216,6 +216,26 @@ class TestConvertAutoUD35CalibrationMix(unittest.TestCase):
             self.assertEqual(cal["env"]["PHYLOTIC_CALIBRATION_SHA256"], cal["profile_sha256"])
             # Dry-run must NOT write sidecar file
             self.assertFalse(Path(f"{out_p}.calibration.json").exists())
+
+            # --export-calibration alongside --auto without explicit --calibration-mix defaults to agentic
+            auto_export_p = root / "auto_export.json"
+            rc_ae, out_ae, err_ae = _run_convert_cli(
+                [
+                    "--auto",
+                    str(ckpt),
+                    "--out",
+                    str(out_p),
+                    "--export-calibration",
+                    str(auto_export_p),
+                    "--dry-run",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_ae, 0, err_ae)
+            plan_ae = json.loads(out_ae)
+            self.assertIn("calibration", plan_ae)
+            self.assertEqual(plan_ae["calibration"]["mix"], "agentic")
+            self.assertEqual(plan_ae["calibration"]["profile_file"], "auto_export.json")
 
             # Standalone export writes deterministic JSON profile
             export_p = root / "ud35_agentic.json"
@@ -444,6 +464,60 @@ class TestCheckThinkingLengthGate(unittest.TestCase):
             self.assertEqual(rc_b, 2)
             rc_u, _, _ = _run_gate_cli(["--baseline", str(a_p), "--candidate", str(b_p)])
             self.assertEqual(rc_u, 2)
+
+    def test_edge_cases_empty_reasoning_fallthrough_unclosed_pretty_json_and_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ud35_gate_edge_") as td:
+            root = Path(td)
+            # Pretty-printed single JSON object (multi-line) + empty reasoning_content falling through to inline <think>
+            base_p = root / "base_pretty.json"
+            base_p.write_text(
+                json.dumps(
+                    {
+                        "id": "single_1",
+                        "reasoning_content": "",
+                        "content": "<think></think><think>one two three four five",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cand_p = root / "cand_pretty.json"
+            cand_p.write_text(
+                json.dumps(
+                    {
+                        "id": "single_1",
+                        "reasoning_content": "",
+                        "response": "<think>a b c d e</think>\nDone.",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc, out_txt, err_txt = _run_gate_cli(
+                ["--baseline", str(base_p), "--candidate", str(cand_p), "--json"]
+            )
+            self.assertEqual(rc, 0, err_txt)
+            rep = json.loads(out_txt)
+            self.assertTrue(rep["passed"])
+            self.assertAlmostEqual(rep["thinking_tokens"]["baseline_mean"], 5.0, places=4)
+            self.assertAlmostEqual(rep["thinking_tokens"]["candidate_mean"], 5.0, places=4)
+            self.assertAlmostEqual(rep["primary_ratio"], 1.0, places=4)
+
+            # Threshold validation: NaN/inf and negative rates/drops must fail closed (exit 2)
+            for bad_args in (
+                ["--max-ratio", "nan"],
+                ["--min-ratio", "inf"],
+                ["--max-empty-think-rate", "-0.1"],
+                ["--max-empty-think-rate", "1.5"],
+                ["--max-accuracy-drop-pp", "-1.0"],
+                ["--max-accuracy-drop-pp", "nan"],
+            ):
+                rc_bad, _, _ = _run_gate_cli(
+                    ["--baseline", str(base_p), "--candidate", str(cand_p), *bad_args]
+                )
+                self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_args}")
 
     def test_self_test_flag_passes(self) -> None:
         rc, out_txt, err_txt = _run_gate_cli(["--self-test"])

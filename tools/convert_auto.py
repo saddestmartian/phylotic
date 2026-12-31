@@ -2199,6 +2199,10 @@ def main(argv: list[str] | None = None) -> int:
         print("[convert_auto] --out <output_path> is required with --auto", file=sys.stderr)
         return 2
 
+    effective_cal_mix = args.calibration_mix
+    if effective_cal_mix is None and args.export_calibration is not None:
+        effective_cal_mix = "agentic"
+
     try:
         plan = build_conversion_plan(
             input_path=args.auto_input,
@@ -2209,7 +2213,7 @@ def main(argv: list[str] | None = None) -> int:
             name=args.name,
             mtp_path=args.mtp_path,
             ple_out=args.ple_out,
-            calibration_mix=args.calibration_mix,
+            calibration_mix=effective_cal_mix,
             calibration_out=args.calibration_out or args.export_calibration,
             extra_packer_args=extra_packer_args,
         )

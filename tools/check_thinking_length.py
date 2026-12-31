@@ -83,13 +83,25 @@ def _estimate_thinking_tokens_from_text(text: str) -> float:
 
 
 def _extract_inline_think_text(text: str) -> str | None:
-    matches = _THINK_BLOCK_RE.findall(text)
-    if matches:
-        parts = [a or b for a, b in matches if (a or b).strip()]
-        return "\n".join(parts)
-    unclosed = _UNCLOSED_THINK_RE.search(text)
+    parts: list[str] = []
+    last_end = 0
+    saw_any_tag = False
+    for m in _THINK_BLOCK_RE.finditer(text):
+        saw_any_tag = True
+        last_end = m.end()
+        body = (m.group(1) if m.group(1) is not None else m.group(2)) or ""
+        if body.strip():
+            parts.append(body)
+    tail = text[last_end:]
+    unclosed = _UNCLOSED_THINK_RE.search(tail)
     if unclosed is not None:
-        return unclosed.group(1)
+        saw_any_tag = True
+        if unclosed.group(1).strip():
+            parts.append(unclosed.group(1))
+    if parts:
+        return "\n".join(parts)
+    if saw_any_tag:
+        return ""
     return None
 
 
@@ -114,21 +126,29 @@ def _extract_thinking_tokens(rec: dict[str, Any]) -> tuple[float, bool]:
                 if val is not None:
                     return val, False
 
-    # 3) Explicit reasoning text field (whitespace-token estimate)
+    # 3) Explicit reasoning text field (whitespace-token estimate); if empty, fall through
+    #    to check inline `<think>`/`[THINK]` in response/content before returning 0.0.
+    saw_empty_reasoning = False
     for text_key in ("reasoning_content", "thinking", "reasoning"):
         raw = rec.get(text_key)
         if isinstance(raw, str):
-            return _estimate_thinking_tokens_from_text(raw), True
+            est = _estimate_thinking_tokens_from_text(raw)
+            if est > 0.0:
+                return est, True
+            saw_empty_reasoning = True
 
     # 4) Inline `<think>...</think>` or `[THINK]...[/THINK]` in response/output/content
+    saw_response_field = False
     for resp_key in ("response", "output", "content", "completion"):
         raw = rec.get(resp_key)
         if isinstance(raw, str):
+            saw_response_field = True
             extracted = _extract_inline_think_text(raw)
             if extracted is not None:
                 return _estimate_thinking_tokens_from_text(extracted), True
-            # Explicit response text present without any think tags -> 0 thinking tokens
-            return 0.0, True
+
+    if saw_empty_reasoning or saw_response_field:
+        return 0.0, True
 
     raise ThinkingGateError(
         "Record lacks thinking token count (thinking_tokens/reasoning_tokens/usage.reasoning_tokens) "
@@ -202,7 +222,7 @@ def load_eval_records(path: Path) -> list[EvalRecord]:
                 parsed_whole = True
                 raw_items.append(obj)
     elif stripped.startswith("{"):
-        # Multi-line JSON object vs JSONL: try whole JSON object with known list key first
+        # Multi-line JSON object (wrapped list OR pretty-printed single record) vs JSONL
         try:
             obj = json.loads(raw_text)
         except json.JSONDecodeError:
@@ -218,6 +238,9 @@ def load_eval_records(path: Path) -> list[EvalRecord]:
                             )
                         raw_items.append(item)
                     break
+            if not parsed_whole:
+                parsed_whole = True
+                raw_items.append(obj)
 
     if not parsed_whole:
         for lineno, line in enumerate(raw_text.splitlines(), start=1):
@@ -273,10 +296,24 @@ def evaluate_thinking_length(
     allow_zero_baseline: bool = False,
 ) -> dict[str, Any]:
     """Compares candidate vs baseline thinking lengths & accuracy and returns a structured gate report."""
-    if max_ratio <= 0.0 or min_ratio < 0.0 or min_ratio >= max_ratio:
+    if (
+        not math.isfinite(max_ratio)
+        or not math.isfinite(min_ratio)
+        or max_ratio <= 0.0
+        or min_ratio < 0.0
+        or min_ratio >= max_ratio
+    ):
         raise ThinkingGateError(
             f"Invalid ratio thresholds: min_ratio={min_ratio}, max_ratio={max_ratio} "
-            "(require 0 <= min_ratio < max_ratio)"
+            "(require finite 0 <= min_ratio < max_ratio)"
+        )
+    if not math.isfinite(max_empty_think_rate) or max_empty_think_rate < 0.0 or max_empty_think_rate > 1.0:
+        raise ThinkingGateError(
+            f"Invalid max_empty_think_rate={max_empty_think_rate} (require finite value in [0.0, 1.0])"
+        )
+    if not math.isfinite(max_accuracy_drop_pp) or max_accuracy_drop_pp < 0.0:
+        raise ThinkingGateError(
+            f"Invalid max_accuracy_drop_pp={max_accuracy_drop_pp} (require finite value >= 0.0)"
         )
     if ratio_metric not in ("mean", "median", "total"):
         raise ThinkingGateError(f"Unsupported ratio_metric={ratio_metric!r} (expected mean|median|total)")

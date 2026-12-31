@@ -1,4 +1,4 @@
-// Quick Hit M6c — UD3.5 `preserve_thinking=True` Multi-Turn Audit & Request Wiring Unit Tests
+// UD3.5 preserve_thinking Multi-Turn Audit & Request Wiring Unit Tests
 // Pure CPU C++20 test covering all 4 flagship chat templates:
 //   - Qwen4 (`qwen4`)
 //   - Muse-Glimmer (`muse`)
