@@ -1163,7 +1163,13 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--v3-greedy-only") == 0 && i + 1 < argc) cfg.v3_greedy_only = (std::atoi(argv[++i]) != 0);
         else if ((std::strcmp(argv[i], "--ple-file") == 0 || std::strcmp(argv[i], "--ple-path") == 0) && i + 1 < argc) cfg.ple_path = argv[++i];
         else if (std::strcmp(argv[i], "--ple-df11") == 0 && i + 1 < argc) cfg.ple_df11_path = argv[++i];
-        else if (std::strcmp(argv[i], "--ple-hot-file") == 0 && i + 1 < argc) cfg.ple_hot_path = argv[++i];
+        else if (std::strcmp(argv[i], "--ple-hot-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --ple-hot-file requires a path argument\n");
+                return false;
+            }
+            cfg.ple_hot_path = argv[++i];
+        }
         else if (std::strcmp(argv[i], "--no-ple-hot") == 0) cfg.ple_hot_disabled = true;
         else if (std::strcmp(argv[i], "--ple-vram-cache-mb") == 0 && i + 1 < argc) {
             cfg.ple_vram_cache_mb = static_cast<size_t>((std::max)(0, std::atoi(argv[++i])));
@@ -2504,7 +2510,7 @@ private:
         next_cfg.ple_low_ram_explicit = base_cfg.ple_low_ram_explicit;
         next_cfg.ple_cache_mb = base_cfg.ple_cache_mb;
         next_cfg.ple_vram_cache_mb = base_cfg.ple_vram_cache_mb;
-        next_cfg.ple_hot_path = base_cfg.ple_hot_path;
+        next_cfg.ple_hot_path = (target.full_path == base_cfg.model_path) ? base_cfg.ple_hot_path : std::string();
         next_cfg.ple_hot_disabled = base_cfg.ple_hot_disabled;
         next_cfg.lsa_indexer_enabled = base_cfg.lsa_indexer_enabled;
         next_cfg.cold_kv_enabled = base_cfg.cold_kv_enabled;

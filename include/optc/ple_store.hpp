@@ -232,7 +232,7 @@ struct alignas(8) OpZipfHotHeader {
     uint64_t rows_offset;
     uint64_t rows_bytes;
     uint64_t params_fnv1a;
-    uint64_t payload_fnv1a;
+    uint64_t source_identity_fnv1a;
     int64_t  multipliers[3];
     int64_t  head_sizes[kPleNgramHeads];
     int64_t  head_offsets[kPleNgramHeads];
@@ -338,6 +338,43 @@ inline uint64_t ple_hash_params_fnv1a(const PleHashParams& p) noexcept {
     return ple_hash_params_fnv1a(p.eos, p.multipliers, p.head_sizes, p.head_offsets);
 }
 
+// Deterministic 16-row sample indices across [0 .. total_rows - 1] for backing-table identity verification
+inline void ple_source_identity_sample_rows(uint64_t total_rows, uint64_t out_rids[16]) noexcept {
+    if (total_rows <= 1ULL) {
+        for (int i = 0; i < 16; ++i) out_rids[i] = 0ULL;
+        return;
+    }
+    const uint64_t last = total_rows - 1ULL;
+    for (int i = 0; i < 16; ++i) {
+        out_rids[i] = (static_cast<uint64_t>(i) * last) / 15ULL;
+    }
+}
+
+// Deterministic 64-bit FNV-1a backing-table identity digest (always non-zero):
+//   FNV-1a over `<QQI` (backing_header_crc, total_rows, row_bytes) + 16 sampled backing rows `[16 * row_bytes]`.
+inline uint64_t ple_compute_source_identity_fnv1a(
+    uint64_t backing_header_crc,
+    uint64_t total_rows,
+    uint32_t row_bytes,
+    const uint8_t* sample16_rows
+) noexcept {
+    uint8_t meta[20];
+    std::memcpy(meta + 0,  &backing_header_crc, 8);
+    std::memcpy(meta + 8,  &total_rows, 8);
+    std::memcpy(meta + 16, &row_bytes, 4);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < sizeof(meta); ++i) {
+        h ^= static_cast<uint64_t>(meta[i]);
+        h *= 1099511628211ULL;
+    }
+    const size_t sample_bytes = 16ULL * static_cast<size_t>(row_bytes);
+    for (size_t i = 0; i < sample_bytes; ++i) {
+        h ^= static_cast<uint64_t>(sample16_rows[i]);
+        h *= 1099511628211ULL;
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
 // ============================================================================
 // Immutable Lock-Free Pre-Hashed Zipf-Hot Contiguous PLE Tier (`OPZHv001`)
 //   - Zero locks, zero atomics, zero hash-table build at boot!
@@ -384,6 +421,16 @@ public:
         return x ^ (x >> 31);
     }
 
+    static constexpr uint64_t kMaxHtCap      = 1ULL << 33; // <= 64 GiB buckets, prevents ht_cap * 8 overflow
+    static constexpr uint64_t kMaxHotRows    = (1ULL << 31) - 1ULL;
+
+    static inline size_t align4k_checked(uint64_t v) {
+        if (v > static_cast<uint64_t>(SIZE_MAX) - 4095ULL) {
+            throw std::runtime_error("PleZipfHotTable: align4k size overflow");
+        }
+        return static_cast<size_t>((v + 4095ULL) & ~4095ULL);
+    }
+
     static inline size_t align4k(size_t v) noexcept {
         return (v + 4095ULL) & ~4095ULL;
     }
@@ -392,13 +439,18 @@ public:
         const OpZipfHotHeader& hdr,
         uint64_t file_size,
         const PleHashParams* expected_params = nullptr,
-        size_t expected_row_bytes = 0
+        size_t expected_row_bytes = 0,
+        int expected_euclid = -1, // -1 = skip check, 0 = require unsigned, 1 = require euclid
+        uint64_t expected_source_identity = 0
     ) {
         if (std::memcmp(hdr.magic, kOpZipfHotMagic, 8) != 0) {
             throw std::runtime_error("PleZipfHotTable: invalid magic (expected OPZHv001)");
         }
         if (hdr.version != kOpZipfHotVersion) {
             throw std::runtime_error("PleZipfHotTable: unsupported OPZHv001 version");
+        }
+        if ((hdr.flags & ~kOpZipfHotFlagEuclid) != 0u) {
+            throw std::runtime_error("PleZipfHotTable: unsupported/unknown header flags");
         }
         const uint64_t crc = ple_fnv1a_64(&hdr, offsetof(OpZipfHotHeader, header_crc_fnv1a));
         if (hdr.header_crc_fnv1a != crc) {
@@ -410,17 +462,25 @@ public:
         if (hdr.total_table_rows == 0 || hdr.total_table_rows >= static_cast<uint64_t>(UINT32_MAX)) {
             throw std::runtime_error("PleZipfHotTable: invalid total_table_rows");
         }
-        if (hdr.ht_cap < 2ULL || (hdr.ht_cap & (hdr.ht_cap - 1ULL)) != 0ULL) {
-            throw std::runtime_error("PleZipfHotTable: ht_cap must be a power of 2 >= 2");
+        if (hdr.ht_cap < 2ULL || hdr.ht_cap > kMaxHtCap || (hdr.ht_cap & (hdr.ht_cap - 1ULL)) != 0ULL) {
+            throw std::runtime_error("PleZipfHotTable: ht_cap must be a power of 2 in [2, 2^33]");
         }
-        if (hdr.num_hot_rows == 0 || hdr.num_hot_rows >= hdr.ht_cap || hdr.num_hot_rows > hdr.total_table_rows) {
+        if (hdr.num_hot_rows == 0 || hdr.num_hot_rows > kMaxHotRows ||
+            hdr.num_hot_rows >= hdr.ht_cap || hdr.num_hot_rows > hdr.total_table_rows) {
             throw std::runtime_error("PleZipfHotTable: invalid num_hot_rows vs ht_cap/total_table_rows");
         }
-        if (hdr.buckets_bytes != hdr.ht_cap * sizeof(Bucket)) {
+        const uint64_t exp_buckets_bytes = hdr.ht_cap * static_cast<uint64_t>(sizeof(Bucket));
+        const uint64_t exp_rows_bytes    = hdr.num_hot_rows * static_cast<uint64_t>(hdr.row_bytes);
+        if (hdr.buckets_bytes == 0 || hdr.buckets_bytes != exp_buckets_bytes) {
             throw std::runtime_error("PleZipfHotTable: buckets_bytes mismatch");
         }
-        if (hdr.rows_bytes != hdr.num_hot_rows * static_cast<uint64_t>(hdr.row_bytes)) {
+        if (hdr.rows_bytes == 0 || hdr.rows_bytes != exp_rows_bytes) {
             throw std::runtime_error("PleZipfHotTable: rows_bytes mismatch");
+        }
+        const size_t b_pad = align4k_checked(hdr.buckets_bytes);
+        const size_t r_pad = align4k_checked(hdr.rows_bytes);
+        if (b_pad > SIZE_MAX - r_pad) {
+            throw std::runtime_error("PleZipfHotTable: total allocation size overflow");
         }
         if (hdr.buckets_offset < sizeof(OpZipfHotHeader) || hdr.rows_offset < sizeof(OpZipfHotHeader)) {
             throw std::runtime_error("PleZipfHotTable: section overlaps header");
@@ -431,12 +491,36 @@ public:
             b_end > file_size || r_end > file_size) {
             throw std::runtime_error("PleZipfHotTable: truncated OPZHv001 file");
         }
+        // Strictly require disjoint buckets & rows byte ranges
+        if (!(b_end <= hdr.rows_offset || r_end <= hdr.buckets_offset)) {
+            throw std::runtime_error("PleZipfHotTable: overlapping buckets and rows sections");
+        }
+        // Strictly validate head geometry bounds
+        for (int h = 0; h < kPleNgramHeads; ++h) {
+            if (hdr.head_sizes[h] <= 0 || hdr.head_offsets[h] < 0) {
+                throw std::runtime_error("PleZipfHotTable: invalid non-positive head_size or negative head_offset");
+            }
+            const uint64_t ho = static_cast<uint64_t>(hdr.head_offsets[h]);
+            const uint64_t hs = static_cast<uint64_t>(hdr.head_sizes[h]);
+            if (ho > hdr.total_table_rows || hs > hdr.total_table_rows - ho) {
+                throw std::runtime_error("PleZipfHotTable: head_offset + head_size exceeds total_table_rows");
+            }
+        }
         const uint64_t p_crc = ple_hash_params_fnv1a(hdr.eos_token_id, hdr.multipliers, hdr.head_sizes, hdr.head_offsets);
         if (hdr.params_fnv1a != p_crc) {
             throw std::runtime_error("PleZipfHotTable: params_fnv1a mismatch in header");
         }
+        if (hdr.source_identity_fnv1a == 0ULL) {
+            throw std::runtime_error("PleZipfHotTable: missing backing source_identity_fnv1a digest");
+        }
         if (expected_row_bytes != 0 && static_cast<size_t>(hdr.row_bytes) != expected_row_bytes) {
             throw std::runtime_error("PleZipfHotTable: row_bytes mismatch with backing PLE store");
+        }
+        if (expected_euclid >= 0) {
+            const bool hdr_euclid = (hdr.flags & kOpZipfHotFlagEuclid) != 0u;
+            if (hdr_euclid != (expected_euclid != 0)) {
+                throw std::runtime_error("PleZipfHotTable: euclid-mod flag mismatch with backing PLE store");
+            }
         }
         if (expected_params != nullptr && expected_params->valid) {
             if (expected_params->total_rows > 0 && hdr.total_table_rows != expected_params->total_rows) {
@@ -447,24 +531,37 @@ public:
                 throw std::runtime_error("PleZipfHotTable: PLE hash parameters mismatch with backing store");
             }
         }
+        if (expected_source_identity != 0ULL && hdr.source_identity_fnv1a != expected_source_identity) {
+            throw std::runtime_error("PleZipfHotTable: backing table identity digest mismatch (cross-model or stale sidecar)");
+        }
     }
 
     // Fast header-only probe returning exact RAM bytes needed without allocating or reading payload
-    static OpZipfHotHeader probe_header(const std::string& path, size_t* out_alloc_bytes = nullptr) {
+    static OpZipfHotHeader probe_header(
+        const std::string& path,
+        size_t* out_alloc_bytes = nullptr,
+        const PleHashParams* expected_params = nullptr,
+        size_t expected_row_bytes = 0,
+        int expected_euclid = -1,
+        uint64_t expected_source_identity = 0
+    ) {
         OpZipfHotHeader hdr{};
         uint64_t fsz = 0;
         if (!read_header_unbuffered(path, hdr, fsz)) {
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             if (!f) throw std::runtime_error("PleZipfHotTable::probe_header: cannot open " + path);
-            fsz = static_cast<uint64_t>(f.tellg());
+            const std::streamoff pos = f.tellg();
+            if (pos < static_cast<std::streamoff>(sizeof(OpZipfHotHeader))) {
+                throw std::runtime_error("PleZipfHotTable::probe_header: truncated or unreadable file " + path);
+            }
+            fsz = static_cast<uint64_t>(pos);
             f.seekg(0, std::ios::beg);
             f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
             if (!f) throw std::runtime_error("PleZipfHotTable::probe_header: truncated header in " + path);
         }
-        validate_header(hdr, fsz, nullptr, 0);
+        validate_header(hdr, fsz, expected_params, expected_row_bytes, expected_euclid, expected_source_identity);
         if (out_alloc_bytes != nullptr) {
-            *out_alloc_bytes = align4k(static_cast<size_t>(hdr.buckets_bytes))
-                             + align4k(static_cast<size_t>(hdr.rows_bytes));
+            *out_alloc_bytes = align4k_checked(hdr.buckets_bytes) + align4k_checked(hdr.rows_bytes);
         }
         return hdr;
     }
@@ -472,7 +569,9 @@ public:
     void load_file(
         const std::string& path,
         const PleHashParams* expected_params = nullptr,
-        size_t expected_row_bytes = 0
+        size_t expected_row_bytes = 0,
+        int expected_euclid = -1,
+        uint64_t expected_source_identity = 0
     ) {
         close();
         const auto t0 = std::chrono::steady_clock::now();
@@ -482,15 +581,19 @@ public:
         if (!read_header_unbuffered(path, hdr, fsz)) {
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             if (!f) throw std::runtime_error("PleZipfHotTable::load_file: cannot open " + path);
-            fsz = static_cast<uint64_t>(f.tellg());
+            const std::streamoff pos = f.tellg();
+            if (pos < static_cast<std::streamoff>(sizeof(OpZipfHotHeader))) {
+                throw std::runtime_error("PleZipfHotTable::load_file: truncated or unreadable file " + path);
+            }
+            fsz = static_cast<uint64_t>(pos);
             f.seekg(0, std::ios::beg);
             f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
             if (!f) throw std::runtime_error("PleZipfHotTable::load_file: truncated header in " + path);
         }
-        validate_header(hdr, fsz, expected_params, expected_row_bytes);
+        validate_header(hdr, fsz, expected_params, expected_row_bytes, expected_euclid, expected_source_identity);
 
-        const size_t b_pad = align4k(static_cast<size_t>(hdr.buckets_bytes));
-        const size_t r_pad = align4k(static_cast<size_t>(hdr.rows_bytes));
+        const size_t b_pad = align4k_checked(hdr.buckets_bytes);
+        const size_t r_pad = align4k_checked(hdr.rows_bytes);
         const size_t total_alloc = b_pad + r_pad;
 
         uint8_t* slab = nullptr;
@@ -570,18 +673,30 @@ public:
         uint64_t total_table_rows
     ) {
         close();
-        if (row_ids == nullptr || rows_data == nullptr || num_hot_rows == 0 || row_bytes == 0 ||
-            total_table_rows == 0 || total_table_rows >= static_cast<uint64_t>(UINT32_MAX)) {
+        if (row_ids == nullptr || rows_data == nullptr || num_hot_rows == 0 ||
+            static_cast<uint64_t>(num_hot_rows) > kMaxHotRows ||
+            row_bytes == 0 || row_bytes > 4096ULL ||
+            total_table_rows == 0 || total_table_rows >= static_cast<uint64_t>(UINT32_MAX) ||
+            static_cast<uint64_t>(num_hot_rows) > total_table_rows) {
             throw std::invalid_argument("PleZipfHotTable::open_from_memory: invalid arguments");
         }
         const auto t0 = std::chrono::steady_clock::now();
 
-        size_t cap = 2ULL;
-        while (cap * 7ULL < num_hot_rows * 10ULL) cap <<= 1; // load factor <= 0.70
-        const size_t b_bytes = cap * sizeof(Bucket);
-        const size_t r_bytes = num_hot_rows * row_bytes;
-        const size_t b_pad   = align4k(b_bytes);
-        const size_t r_pad   = align4k(r_bytes);
+        uint64_t cap = 2ULL;
+        const uint64_t n64 = static_cast<uint64_t>(num_hot_rows);
+        while (cap <= n64 || (cap * 7ULL) < (n64 * 10ULL)) {
+            if (cap >= kMaxHtCap) {
+                throw std::overflow_error("PleZipfHotTable::open_from_memory: ht_cap exceeds bound");
+            }
+            cap <<= 1;
+        }
+        const uint64_t b_bytes = cap * static_cast<uint64_t>(sizeof(Bucket));
+        const uint64_t r_bytes = n64 * static_cast<uint64_t>(row_bytes);
+        const size_t b_pad = align4k_checked(b_bytes);
+        const size_t r_pad = align4k_checked(r_bytes);
+        if (b_pad > SIZE_MAX - r_pad) {
+            throw std::overflow_error("PleZipfHotTable::open_from_memory: allocation size overflow");
+        }
         const size_t total_alloc = b_pad + r_pad;
 
         uint8_t* slab = nullptr;
@@ -783,8 +898,7 @@ private:
                 slots[s].ov.Offset     = static_cast<DWORD>(jb.file_off & 0xFFFFFFFFULL);
                 slots[s].ov.OffsetHigh = static_cast<DWORD>(jb.file_off >> 32);
                 slots[s].need          = jb.need;
-                DWORD sync_got = 0;
-                BOOL ok = ReadFile(h, jb.dst, jb.read_len, &sync_got, &slots[s].ov);
+                BOOL ok = ReadFile(h, jb.dst, jb.read_len, nullptr, &slots[s].ov);
                 if (!ok && GetLastError() != ERROR_IO_PENDING) {
                     failed.store(true, std::memory_order_release);
                     return false;
@@ -797,11 +911,23 @@ private:
                 if (!submit_next(s)) break;
             }
             OVERLAPPED_ENTRY ents[kQd];
+            bool cancelled = false;
             while (in_flight > 0) {
                 ULONG removed = 0;
                 if (!GetQueuedCompletionStatusEx(iocp, ents, static_cast<ULONG>(kQd), &removed, INFINITE, FALSE) || removed == 0) {
                     failed.store(true, std::memory_order_release);
-                    CancelIoEx(h, nullptr);
+                    if (!cancelled) {
+                        CancelIoEx(h, nullptr);
+                        cancelled = true;
+                    }
+                    // Strictly drain all in-flight completions so kernel never writes to stack `slots` after return!
+                    while (in_flight > 0) {
+                        ULONG drained = 0;
+                        if (!GetQueuedCompletionStatusEx(iocp, ents, static_cast<ULONG>(kQd), &drained, 1000, FALSE) || drained == 0) {
+                            break;
+                        }
+                        in_flight = (drained >= in_flight) ? 0 : (in_flight - static_cast<size_t>(drained));
+                    }
                     break;
                 }
                 in_flight -= static_cast<size_t>(removed);
@@ -811,7 +937,11 @@ private:
                     const uint32_t ntstatus = static_cast<uint32_t>(ents[c].Internal);
                     if ((ntstatus != 0u && ntstatus != 0xC0000011u) || ents[c].dwNumberOfBytesTransferred < sl->need) {
                         failed.store(true, std::memory_order_release);
-                    } else {
+                        if (!cancelled) {
+                            CancelIoEx(h, nullptr);
+                            cancelled = true;
+                        }
+                    } else if (!cancelled) {
                         submit_next(s);
                     }
                 }
@@ -825,6 +955,16 @@ private:
         } else {
             std::vector<std::thread> ws;
             ws.reserve(n_threads);
+            struct ThreadJoinGuard {
+                std::vector<std::thread>& threads;
+                std::atomic<bool>& stop_flag;
+                ~ThreadJoinGuard() noexcept {
+                    stop_flag.store(true, std::memory_order_release);
+                    for (auto& th : threads) {
+                        if (th.joinable()) th.join();
+                    }
+                }
+            } join_guard{ws, failed};
             for (size_t t = 0; t < n_threads; ++t) ws.emplace_back(worker);
             for (auto& w : ws) w.join();
         }
@@ -2164,12 +2304,34 @@ public:
     size_t io_min_parallel_reads() const noexcept { return io_min_parallel_reads_; }
     bool compact_32bit_keys_active() const noexcept { return use_keys32_; }
 
-    // Lock-free contiguous Zipf-Hot Tier (`OPZHv001`) attachment
-    void load_zipf_hot_tier(const std::string& hot_path, const PleHashParams* expected_params = nullptr) {
+    // Deterministic 64-bit FNV-1a backing-table identity digest (16 sampled backing rows + backing_header_crc)
+    uint64_t compute_source_identity_fnv1a(uint64_t backing_header_crc = 0ULL) {
+        if (!is_open_ || total_rows_ == 0 || row_bytes_ == 0) {
+            throw std::logic_error("DirectNvmePleStore::compute_source_identity_fnv1a: store is not open");
+        }
+        uint64_t rids[16];
+        ple_source_identity_sample_rows(total_rows_, rids);
+        std::vector<uint8_t> sample(16ULL * row_bytes_);
+        fetch_rows_internal(rids, 16, sample.data(), /*insert_init_ref=*/0u, /*skip_hot_tier=*/true);
+        return ple_compute_source_identity_fnv1a(
+            backing_header_crc, total_rows_, static_cast<uint32_t>(row_bytes_), sample.data());
+    }
+
+    // Lock-free contiguous Zipf-Hot Tier (`OPZHv001`) attachment (requires valid params, euclid flag, & backing identity!)
+    void load_zipf_hot_tier(
+        const std::string& hot_path,
+        const PleHashParams* expected_params,
+        bool expected_euclid,
+        uint64_t backing_header_crc = 0ULL
+    ) {
         if (!is_open_) {
             throw std::logic_error("DirectNvmePleStore::load_zipf_hot_tier: store is not open");
         }
-        hot_tier_.load_file(hot_path, expected_params, row_bytes_);
+        if (expected_params == nullptr || !expected_params->valid) {
+            throw std::invalid_argument("DirectNvmePleStore::load_zipf_hot_tier: valid expected_params required");
+        }
+        const uint64_t expected_identity = compute_source_identity_fnv1a(backing_header_crc);
+        hot_tier_.load_file(hot_path, expected_params, row_bytes_, expected_euclid ? 1 : 0, expected_identity);
         stat_hot_tier_hits_.store(0, std::memory_order_relaxed);
         stat_hot_tier_misses_.store(0, std::memory_order_relaxed);
     }
@@ -2189,6 +2351,11 @@ public:
 
     void clear_zipf_hot_tier() noexcept {
         hot_tier_.close();
+        stat_hot_tier_hits_.store(0, std::memory_order_relaxed);
+        stat_hot_tier_misses_.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_hot_tier_stats() noexcept {
         stat_hot_tier_hits_.store(0, std::memory_order_relaxed);
         stat_hot_tier_misses_.store(0, std::memory_order_relaxed);
     }
@@ -2468,11 +2635,23 @@ public:
     // Core synchronous batch row gather (thread-safe, deduped, coalesced, direct unbuffered NVMe).
     // `dst_pinned_or_host` must have room for `count * row_bytes()` bytes.
     void fetch_rows(const uint64_t* row_ids, int count, void* dst_pinned_or_host) {
-        fetch_rows_internal(row_ids, count, dst_pinned_or_host, /*insert_init_ref=*/0u);
+        fetch_rows_internal(row_ids, count, dst_pinned_or_host, /*insert_init_ref=*/0u, /*skip_hot_tier=*/false);
+    }
+
+    // Cold-miss fallback gather skipping `hot_tier_` probe (prevents double-probing & double-counting
+    // when an outer fast-path already checked `zipf_hot_tier()` and recorded hits/misses).
+    void fetch_rows_skip_hot_tier(const uint64_t* row_ids, int count, void* dst_pinned_or_host) {
+        fetch_rows_internal(row_ids, count, dst_pinned_or_host, /*insert_init_ref=*/0u, /*skip_hot_tier=*/true);
     }
 
 private:
-    void fetch_rows_internal(const uint64_t* row_ids, int count, void* dst_pinned_or_host, uint8_t insert_init_ref) {
+    void fetch_rows_internal(
+        const uint64_t* row_ids,
+        int count,
+        void* dst_pinned_or_host,
+        uint8_t insert_init_ref,
+        bool skip_hot_tier = false
+    ) {
         if (count <= 0) return;
         if (!is_open_) {
             throw std::logic_error("DirectNvmePleStore::fetch_rows: store is not open");
@@ -2537,8 +2716,8 @@ private:
             }
         };
 
-        // Pass 1: Probe lock-free Zipf-Hot Tier (if attached) then sharded CLOCK cache
-        const bool has_hot   = hot_tier_.enabled();
+        // Pass 1: Probe lock-free Zipf-Hot Tier (if attached and not skipped) then sharded CLOCK cache
+        const bool has_hot   = (!skip_hot_tier) && hot_tier_.enabled();
         const bool has_cache = (cache_capacity_rows_ > 0);
         if (has_hot) {
             constexpr int kHotPre = 8;
@@ -6259,6 +6438,8 @@ public:
                                 int4_           = false;
                                 row_bytes_      = kPleFp8RowBytes;
                                 mode_           = HostPleStorageMode::DF11_FP8;
+                                backing_header_crc_ = hdr.header_crc_fnv1a;
+                                backing_is_euclid_  = false;
                                 mapped_ok       = true;
                             } else {
                                 UnmapViewOfFile(mp);
@@ -6301,6 +6482,8 @@ public:
                             int4_           = false;
                             row_bytes_      = kPleFp8RowBytes;
                             mode_           = HostPleStorageMode::DF11_FP8;
+                            backing_header_crc_ = hdr.header_crc_fnv1a;
+                            backing_is_euclid_  = false;
                             mapped_ok       = true;
                         } else {
                             ::munmap(mp, static_cast<size_t>(st.st_size));
@@ -6550,6 +6733,8 @@ public:
         int4_           = false;
         row_bytes_      = kPleFp8RowBytes;
         mode_           = HostPleStorageMode::DF11_FP8;
+        backing_header_crc_ = hdr.header_crc_fnv1a;
+        backing_is_euclid_  = false;
     }
 
     // Alias matching `open_safetensors` naming convention
@@ -6725,6 +6910,7 @@ public:
         uint64_t data_offset = 0;
         uint64_t total_rows = 0;
         uint32_t row_bytes = 0;
+        uint64_t ng3_hdr_crc = 0;
 
         if (std::memcmp(raw_hdr, kOpNg3Magic, 8) == 0) {
             OpNg3Header hdr{};
@@ -6752,6 +6938,7 @@ public:
             data_offset = hdr.data_offset;
             total_rows = hdr.total_rows;
             row_bytes = hdr.row_bytes;
+            ng3_hdr_crc = hdr.header_crc_fnv1a;
 
             if (out_head_bias_f16 != nullptr) {
                 out_head_bias_f16->clear();
@@ -6798,6 +6985,7 @@ public:
             data_offset = hdr.data_offset;
             total_rows = hdr.total_rows;
             row_bytes = hdr.row_bytes;
+            ng3_hdr_crc = hdr.header_crc_fnv1a;
             if (out_head_bias_f16 != nullptr) out_head_bias_f16->clear();
         } else {
             throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: unrecognized magic in " + ple_path);
@@ -6816,6 +7004,8 @@ public:
             cfg.max_cache_bytes = static_cast<size_t>(data_bytes_need);
         }
         open_direct_nvme(ple_path, data_offset, total_rows, cfg, p);
+        backing_header_crc_ = ng3_hdr_crc;
+        backing_is_euclid_  = true;
     }
 
     // Wave F2 Opt-In Full-RAM Resident `OPNG3v01`/`OPNG3v1` loader:
@@ -6924,6 +7114,15 @@ public:
         }
     }
 
+    void fetch_rows_skip_hot_tier(const uint64_t* row_ids, int count, void* dst_pinned_or_host) const {
+        if (count <= 0) return;
+        if (uses_nvme_store()) {
+            nvme_store_.fetch_rows_skip_hot_tier(row_ids, count, dst_pinned_or_host);
+            return;
+        }
+        fetch_rows(row_ids, count, dst_pinned_or_host);
+    }
+
     // Double-buffered async pinned H2D row fetch (`DIRECT_NVME_CACHE` / `RAM_RESIDENT_NG3` mode)
     void fetch_rows_async_h2d(
         const uint64_t* row_ids,
@@ -6992,6 +7191,8 @@ public:
         int4_           = false;
         row_bytes_      = kPleFp8RowBytes;
         mode_           = HostPleStorageMode::DF11_FP8;
+        backing_header_crc_ = 0ULL;
+        backing_is_euclid_  = false;
     }
 
     // Stage-1 helper: resolve `sm_ptr` and `exp_ptr` for a single DF11 row (bit-exact offset arithmetic!)
@@ -7262,16 +7463,40 @@ public:
         fetch_fp8_row_uncached(row_id, dst_128);
     }
 
+    // Deterministic 64-bit FNV-1a backing-table identity digest (matches `pack_ple_hot_tier.py`)
+    uint64_t compute_source_identity_fnv1a() const {
+        if (uses_nvme_store()) {
+            return nvme_store_.compute_source_identity_fnv1a(backing_header_crc_);
+        }
+        if (int4_ || !params_.valid || params_.total_rows == 0) {
+            throw std::logic_error("HostPleStore::compute_source_identity_fnv1a: requires FP8/DF11 or Direct-NVMe store");
+        }
+        uint64_t rids[16];
+        ple_source_identity_sample_rows(params_.total_rows, rids);
+        uint8_t sample[16 * kPleFp8RowBytes];
+        fetch_fp8_rows_uncached(rids, 16, sample, nullptr, /*force_serial=*/true);
+        return ple_compute_source_identity_fnv1a(
+            backing_header_crc_, params_.total_rows, static_cast<uint32_t>(kPleFp8RowBytes), sample);
+    }
+
+    uint64_t backing_header_crc() const noexcept { return backing_header_crc_; }
+    bool backing_is_euclid() const noexcept { return backing_is_euclid_; }
+
     // Contiguous Pre-Hashed Zipf-Hot Tier (`OPZHv001`) attachment for DF11/FP8 OR Direct-NVMe NG3!
     void load_zipf_hot_tier(const std::string& hot_path) {
         if (uses_nvme_store()) {
-            nvme_store_.load_zipf_hot_tier(hot_path, &params_);
+            nvme_store_.load_zipf_hot_tier(hot_path, &params_, backing_is_euclid_, backing_header_crc_);
             return;
         }
         if (int4_) {
             throw std::logic_error("HostPleStore::load_zipf_hot_tier: requires FP8/DF11 or Direct-NVMe store");
         }
-        host_hot_tier_.load_file(hot_path, &params_, kPleFp8RowBytes);
+        if (!params_.valid) {
+            throw std::logic_error("HostPleStore::load_zipf_hot_tier: backing PleHashParams invalid");
+        }
+        const uint64_t expected_identity = compute_source_identity_fnv1a();
+        host_hot_tier_.load_file(
+            hot_path, &params_, kPleFp8RowBytes, backing_is_euclid_ ? 1 : 0, expected_identity);
         stat_host_hot_hits_.store(0, std::memory_order_relaxed);
         stat_host_hot_misses_.store(0, std::memory_order_relaxed);
     }
@@ -7337,6 +7562,9 @@ public:
     }
 
     void reset_zipf_hot_stats() const noexcept {
+        if (uses_nvme_store()) {
+            nvme_store_.reset_hot_tier_stats();
+        }
         stat_host_hot_hits_.store(0, std::memory_order_relaxed);
         stat_host_hot_misses_.store(0, std::memory_order_relaxed);
     }
@@ -8098,6 +8326,8 @@ public:
         df11_exp_bytes_ = 0;
         df11_n_sb_ = 0;
         mode_ = HostPleStorageMode::NONE;
+        backing_header_crc_ = 0ULL;
+        backing_is_euclid_ = false;
         owned_mem_.clear();
         shard_base_.clear();
     }
@@ -8137,6 +8367,8 @@ private:
     std::thread              host_zipf_bg_warm_thread_;
     // Lock-free immutable contiguous Zipf-Hot Tier (`OPZHv001`) for DF11/FP8
     PleZipfHotTable          host_hot_tier_;
+    uint64_t                 backing_header_crc_ = 0ULL;
+    bool                     backing_is_euclid_  = false;
     mutable std::atomic<uint64_t> stat_host_hot_hits_{0};
     mutable std::atomic<uint64_t> stat_host_hot_misses_{0};
     // Phase 3 Direct unbuffered NVMe + <=2 GiB bounded CLOCK row cache

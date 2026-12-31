@@ -3975,7 +3975,11 @@ static inline void ple_hot_fetch_rows(
     if (n_miss == 0) return;
 
     uint8_t miss_buf[kMaxSpecCap * 16 * kOpNg3RowBytes];
-    h->store.fetch_rows(miss_rids, n_miss, miss_buf);
+    if (has_zipf_tier) {
+        h->store.fetch_rows_skip_hot_tier(miss_rids, n_miss, miss_buf);
+    } else {
+        h->store.fetch_rows(miss_rids, n_miss, miss_buf);
+    }
     for (int m = 0; m < n_miss; ++m) {
         const uint8_t* row_src = miss_buf + static_cast<size_t>(m) * kOpNg3RowBytes;
         std::memcpy(dst_bytes + static_cast<size_t>(miss_pos[m]) * kOpNg3RowBytes, row_src, kOpNg3RowBytes);
@@ -4024,21 +4028,74 @@ void ple_store_destroy(PleStoreHandle* h) noexcept {
 bool ple_store_open_ng3(
     PleStoreHandle* h, const char* ple_path, size_t max_cache_bytes,
     size_t staging_max_rows, bool start_async_prefetcher,
-    const char* ple_hot_path
+    const char* ple_hot_path, bool ple_hot_explicit
 ) {
     size_t probed_hot_bytes = 0;
-    const bool has_hot_file = (ple_hot_path != nullptr && ple_hot_path[0] != '\0');
-    if (has_hot_file) {
+    bool use_hot_file = (ple_hot_path != nullptr && ple_hot_path[0] != '\0');
+    if (use_hot_file) {
         try {
-            (void)PleZipfHotTable::probe_header(std::string(ple_hot_path), &probed_hot_bytes);
-        } catch (...) {
+            // Read backing NG3 header to pre-validate params/row_bytes/euclid BEFORE shrinking dyn_cache_bytes!
+            PleHashParams backing_p{};
+            bool have_backing_p = false;
+            {
+                std::ifstream bf(ple_path, std::ios::binary);
+                uint8_t rh[512] = {};
+                if (bf && bf.read(reinterpret_cast<char*>(rh), sizeof(rh))) {
+                    if (std::memcmp(rh, kOpNg3Magic, 8) == 0) {
+                        OpNg3Header nh{};
+                        std::memcpy(&nh, rh, sizeof(nh));
+                        backing_p.eos = nh.eos_token_id;
+                        backing_p.total_rows = nh.total_rows;
+                        for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
+                        for (int k = 0; k < kPleNgramHeads; ++k) {
+                            backing_p.head_sizes[k] = nh.head_sizes[k];
+                            backing_p.head_offsets[k] = nh.head_offsets[k];
+                        }
+                        backing_p.valid = true;
+                        have_backing_p = true;
+                    } else if (std::memcmp(rh, kOpPleNg3MagicV1, 8) == 0) {
+                        OpPleNg3HeaderV1 nh{};
+                        std::memcpy(&nh, rh, sizeof(nh));
+                        backing_p.eos = nh.eos_token_id;
+                        backing_p.total_rows = nh.total_rows;
+                        for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
+                        for (int k = 0; k < kPleNgramHeads; ++k) {
+                            backing_p.head_sizes[k] = nh.head_sizes[k];
+                            backing_p.head_offsets[k] = nh.head_offsets[k];
+                        }
+                        backing_p.valid = true;
+                        have_backing_p = true;
+                    }
+                }
+            }
+            (void)PleZipfHotTable::probe_header(
+                std::string(ple_hot_path),
+                &probed_hot_bytes,
+                have_backing_p ? &backing_p : nullptr,
+                kOpNg3RowBytes,
+                /*expected_euclid=*/1);
+            // Skip auto-discovered sidecar if it would exceed total max_cache_bytes budget (unless explicit!)
+            if (!ple_hot_explicit && max_cache_bytes > 0 && max_cache_bytes < (19500ULL << 20) &&
+                probed_hot_bytes > max_cache_bytes) {
+                std::fprintf(stderr,
+                    "[FlashNext] Skipping auto-discovered PLE hot tier '%s' (%.1f MiB > budget %.1f MiB; pass --ple-hot-file to force)\n",
+                    ple_hot_path,
+                    static_cast<double>(probed_hot_bytes) / 1048576.0,
+                    static_cast<double>(max_cache_bytes) / 1048576.0);
+                use_hot_file = false;
+                probed_hot_bytes = 0;
+            }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[FlashNext] Warning: ignoring PLE hot tier '%s' (probe failed): %s\n",
+                         ple_hot_path, ex.what());
+            use_hot_file = false;
             probed_hot_bytes = 0;
         }
     }
 
     // Reserve RAM for the contiguous Zipf-Hot Tier inside max_cache_bytes (keeping >= 64 MiB for dynamic CLOCK)
     size_t dyn_cache_bytes = max_cache_bytes;
-    if (probed_hot_bytes > 0 && max_cache_bytes < (19500ULL << 20)) {
+    if (use_hot_file && probed_hot_bytes > 0 && max_cache_bytes < (19500ULL << 20)) {
         const size_t min_dyn = std::min<size_t>(max_cache_bytes, 64ULL << 20);
         dyn_cache_bytes = (max_cache_bytes > probed_hot_bytes + min_dyn)
             ? (max_cache_bytes - probed_hot_bytes)
@@ -4058,11 +4115,16 @@ bool ple_store_open_ng3(
     dcfg.strict_direct_io       = false;
 
     h->store.open_ng3_direct_nvme(std::string(ple_path), dcfg, nullptr);
-    if (has_hot_file && !h->store.is_ram_resident()) {
+    if (use_hot_file && !h->store.is_ram_resident()) {
         try {
             h->store.load_zipf_hot_tier(std::string(ple_hot_path));
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "[FlashNext] Warning: ignoring PLE hot tier '%s': %s\n", ple_hot_path, ex.what());
+            if (dyn_cache_bytes < max_cache_bytes) {
+                dcfg.max_cache_bytes = max_cache_bytes;
+                dyn_cache_bytes = max_cache_bytes;
+                h->store.open_ng3_direct_nvme(std::string(ple_path), dcfg, nullptr);
+            }
         }
     }
     if (start_async_prefetcher) {
@@ -4179,7 +4241,10 @@ uint64_t ple_store_submit_ng3_root(
             }
         }
         if (all_hit) {
-            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+            if (has_zipf_tier) {
+                if (zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+                if (zipf_hits < 16ULL) h->store.nvme_store().note_hot_tier_misses(16ULL - zipf_hits);
+            }
             h->has_pending_root = false;
             h->pending_root_dst = nullptr;
             return 0ULL;
@@ -4285,7 +4350,11 @@ void ple_store_submit_ng3_tree_tokens(
             }
         }
         if (all_hit) {
-            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+            if (has_zipf_tier) {
+                if (zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+                const uint64_t total_r = static_cast<uint64_t>(out_r);
+                if (zipf_hits < total_r) h->store.nvme_store().note_hot_tier_misses(total_r - zipf_hits);
+            }
             ple_hot_drain_and_warm_pending(h);
             if (ack_ptr != nullptr) {
                 std::atomic_thread_fence(std::memory_order_release);
@@ -4329,7 +4398,11 @@ void ple_store_submit_ng3_tokens(
             }
         }
         if (all_hit) {
-            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+            if (has_zipf_tier) {
+                if (zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+                const uint64_t total_r = static_cast<uint64_t>(T) * 16ULL;
+                if (zipf_hits < total_r) h->store.nvme_store().note_hot_tier_misses(total_r - zipf_hits);
+            }
             if (ack_ptr != nullptr) {
                 std::atomic_thread_fence(std::memory_order_release);
                 *ack_ptr = seq;

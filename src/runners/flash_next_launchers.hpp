@@ -1018,7 +1018,7 @@ extern void ple_store_destroy(PleStoreHandle* h) noexcept;
 extern bool ple_store_open_ng3(
     PleStoreHandle* h, const char* ple_path, size_t max_cache_bytes,
     size_t staging_max_rows, bool start_async_prefetcher,
-    const char* ple_hot_path = nullptr);
+    const char* ple_hot_path = nullptr, bool ple_hot_explicit = false);
 extern bool ple_store_has_hot_tier(const PleStoreHandle* h) noexcept;
 extern void ple_store_stop(PleStoreHandle* h) noexcept;
 extern bool ple_store_is_ram_resident(const PleStoreHandle* h) noexcept;

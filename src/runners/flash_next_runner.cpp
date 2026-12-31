@@ -1914,13 +1914,22 @@ private:
         ple_cache_bytes_ = cache_mb << 20;
 
         // Resolve optional contiguous Zipf-Hot PLE tier (`OPZHv001`) sidecar
+        auto parse_hot_auto_bool = [](const char* v) noexcept -> bool {
+            if (!v || !*v) return true;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            return true;
+        };
         std::string ple_hot_path;
+        bool ple_hot_explicit = false;
         if (!cfg_.ple_hot_disabled) {
             if (!cfg_.ple_hot_path.empty()) {
                 ple_hot_path = cfg_.ple_hot_path;
+                ple_hot_explicit = true;
             } else if (const char* eh = std::getenv("OPTC_PLE_HOT_FILE"); eh && *eh) {
                 ple_hot_path = eh;
-            } else if (fn_env_bool("OPTC_PLE_HOT_AUTO", true)) {
+                ple_hot_explicit = true;
+            } else if (!want_low_ram && parse_hot_auto_bool(std::getenv("OPTC_PLE_HOT_AUTO"))) {
                 const std::string auto_cand = ple_path + ".hot";
                 std::error_code ec;
                 if (std::filesystem::exists(auto_cand, ec) && std::filesystem::is_regular_file(auto_cand, ec)) {
@@ -1934,7 +1943,7 @@ private:
         ple_store_.reset(fn_launch::ple_store_create());
         ple_prefetcher_running_ = fn_launch::ple_store_open_ng3(
             ple_store_.get(), ple_path.c_str(), ple_cache_bytes_, staging_max_rows, fn_ple_async_enabled(),
-            ple_hot_path.empty() ? nullptr : ple_hot_path.c_str());
+            ple_hot_path.empty() ? nullptr : ple_hot_path.c_str(), ple_hot_explicit);
         if (fn_launch::ple_store_has_hot_tier(ple_store_.get())) {
             const auto hs = fn_launch::ple_store_stats(ple_store_.get());
             std::fprintf(stderr,

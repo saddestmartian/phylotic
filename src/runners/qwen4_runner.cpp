@@ -1682,21 +1682,31 @@ public:
 #endif
 
         // Resolve optional contiguous Zipf-Hot PLE tier (`OPZHv001`) sidecar
+        auto parse_env_bool_ple_hot = [](const char* v, bool def_val) noexcept -> bool {
+            if (!v || !*v) return def_val;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            return true;
+        };
+        const char* low_ram_env_pre = std::getenv("OPTC_PLE_LOW_RAM");
+        const bool env_low_ram_set_pre = (low_ram_env_pre != nullptr && *low_ram_env_pre != '\0');
+        const uint64_t host_phys_ram_pre = q4::detect_host_total_ram_bytes();
+        const bool auto_low_ram_pre = (host_phys_ram_pre > 0ULL) && (host_phys_ram_pre <= (28ULL << 30));
+        const bool low_ram_pre = cfg_.ple_low_ram_explicit
+            ? cfg_.ple_low_ram
+            : (env_low_ram_set_pre ? parse_env_bool_ple_hot(low_ram_env_pre, false) : auto_low_ram_pre);
+
         std::string ple_hot_path;
         if (!cfg_.ple_hot_disabled) {
             if (!cfg_.ple_hot_path.empty()) {
                 ple_hot_path = cfg_.ple_hot_path;
             } else if (const char* eh = std::getenv("OPTC_PLE_HOT_FILE"); eh && *eh) {
                 ple_hot_path = eh;
-            } else {
-                const char* ea = std::getenv("OPTC_PLE_HOT_AUTO");
-                const bool auto_on = (!ea || !*ea) || !(ea[0] == '0' || ea[0] == 'f' || ea[0] == 'F' || ea[0] == 'n' || ea[0] == 'N');
-                if (auto_on && !ple_df11_path.empty()) {
-                    const std::string auto_cand = ple_df11_path + ".hot";
-                    std::error_code ec;
-                    if (std::filesystem::exists(auto_cand, ec) && std::filesystem::is_regular_file(auto_cand, ec)) {
-                        ple_hot_path = auto_cand;
-                    }
+            } else if (!low_ram_pre && parse_env_bool_ple_hot(std::getenv("OPTC_PLE_HOT_AUTO"), true) && !ple_df11_path.empty()) {
+                const std::string auto_cand = ple_df11_path + ".hot";
+                std::error_code ec;
+                if (std::filesystem::exists(auto_cand, ec) && std::filesystem::is_regular_file(auto_cand, ec)) {
+                    ple_hot_path = auto_cand;
                 }
             }
         }
