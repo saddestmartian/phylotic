@@ -1491,11 +1491,12 @@ public:
             ? (static_cast<double>(qsa_kv_pool_.stats().committed_bytes) / 1048576.0) : 0.0;
         const double vmm_bslb_mb = state_slab_.is_valid()
             ? (static_cast<double>(state_slab_.stats().committed_bytes) / 1048576.0) : 0.0;
-        char buf[1024];
+        const auto pstats_h = ple_loaded_ ? fn_launch::ple_store_stats(ple_store_.get()) : fn_launch::PleCacheStatsPod{};
+        char buf[1280];
         std::snprintf(buf, sizeof(buf),
             "\"solospec_lora\":false,\"solospec_mode\":\"off\",\"drafter_v3\":false,\"drafter_dmtp\":false,"
             "\"drafter_dflash2\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
-            "\"tail_pages\":%d,\"ple_cache_mb\":%zu,\"boot_ms\":%.1f,"
+            "\"tail_pages\":%d,\"ple_cache_mb\":%zu,\"ple_hot_tier\":%s,\"ple_hot_rows\":%zu,\"ple_hot_mib\":%.1f,\"ple_hot_load_ms\":%.1f,\"boot_ms\":%.1f,"
             "\"vmm_kv\":%s,\"vmm_kv_committed_mb\":%.2f,\"vmm_batch_kv_mb\":%.2f,\"vmm_batch_slab_mb\":%.2f,"
             "\"batch_max_slots\":%d,\"batch_kv_pages\":%d,"
             "\"spec_bayesian\":%s,\"sam_short_hit\":%s,\"disk_kv_cache\":%s",
@@ -1506,6 +1507,10 @@ public:
             sam_enabled_ ? sam_max_k_ : 0,
             tail_pages_,
             ple_cache_bytes_ >> 20,
+            pstats_h.hot_tier_active ? "true" : "false",
+            pstats_h.hot_tier_rows,
+            static_cast<double>(pstats_h.hot_tier_bytes) / 1048576.0,
+            pstats_h.hot_tier_load_ms,
             boot_ms_,
             vmm_kv_active_any() ? "true" : "false",
             vmm_solo_mb,
@@ -1531,12 +1536,14 @@ public:
             ? (static_cast<double>(qsa_kv_pool_.stats().committed_bytes) / 1048576.0) : 0.0;
         const double vmm_bslb_mib = state_slab_.is_valid()
             ? (static_cast<double>(state_slab_.stats().committed_bytes) / 1048576.0) : 0.0;
-        char buf[1792];
+        char buf[2048];
         const auto ptree_stats = prefix_pool_.stats();
         std::snprintf(buf, sizeof(buf),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"kv_mode_key\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
             "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"boot_ms\":%.1f,"
             "\"ple_hit_rate\":%.4f,\"ple_cache_mib\":%.1f,"
+            "\"ple_hot_tier\":%s,\"ple_hot_rows\":%zu,\"ple_hot_mib\":%.1f,\"ple_hot_load_ms\":%.1f,"
+            "\"ple_hot_hit_rate\":%.4f,\"ple_nvme_reads\":%llu,\"ple_nvme_bytes_mib\":%.2f,\"ple_lookups\":%llu,"
             "\"vmm_kv\":%s,\"vmm_kv_committed_mib\":%.1f,\"vmm_kv_reserved_mib\":%.1f,"
             "\"vmm_batch_kv_mb\":%.2f,\"vmm_batch_slab_mb\":%.2f,\"batch_max_slots\":%d,\"batch_kv_pages\":%d,"
             "\"spec_bayesian\":%s,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu,\"spec_while_hijacks\":%llu,"
@@ -1550,6 +1557,14 @@ public:
             max_ctx_, used_mib, tot_mib, boot_ms_,
             pstats.hit_rate,
             static_cast<double>(pstats.cache_allocated_bytes) / 1048576.0,
+            pstats.hot_tier_active ? "true" : "false",
+            pstats.hot_tier_rows,
+            static_cast<double>(pstats.hot_tier_bytes) / 1048576.0,
+            pstats.hot_tier_load_ms,
+            pstats.hot_tier_hit_rate,
+            static_cast<unsigned long long>(pstats.nvme_read_ops),
+            static_cast<double>(pstats.nvme_bytes_read) / 1048576.0,
+            static_cast<unsigned long long>(pstats.lookups),
             vmm_kv_active_any() ? "true" : "false",
             static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0,
             static_cast<double>(vmm_kv_reserved_bytes()) / 1048576.0,
@@ -1898,17 +1913,52 @@ private:
             : ((env_mb > 0) ? static_cast<size_t>(env_mb) : default_mb);
         ple_cache_bytes_ = cache_mb << 20;
 
+        // Resolve optional contiguous Zipf-Hot PLE tier (`OPZHv001`) sidecar
+        auto parse_hot_auto_bool = [](const char* v) noexcept -> bool {
+            if (!v || !*v) return true;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            return true;
+        };
+        std::string ple_hot_path;
+        bool ple_hot_explicit = false;
+        if (!cfg_.ple_hot_disabled) {
+            if (!cfg_.ple_hot_path.empty()) {
+                ple_hot_path = cfg_.ple_hot_path;
+                ple_hot_explicit = true;
+            } else if (const char* eh = std::getenv("OPTC_PLE_HOT_FILE"); eh && *eh) {
+                ple_hot_path = eh;
+                ple_hot_explicit = true;
+            } else if (!want_low_ram && parse_hot_auto_bool(std::getenv("OPTC_PLE_HOT_AUTO"))) {
+                const std::string auto_cand = ple_path + ".hot";
+                std::error_code ec;
+                if (std::filesystem::exists(auto_cand, ec) && std::filesystem::is_regular_file(auto_cand, ec)) {
+                    ple_hot_path = auto_cand;
+                }
+            }
+        }
+
         const size_t staging_max_rows =
             (std::max)(static_cast<size_t>(8192ULL), static_cast<size_t>((std::max)(prefill_chunk_, 64)) * 16ULL);
         ple_store_.reset(fn_launch::ple_store_create());
         ple_prefetcher_running_ = fn_launch::ple_store_open_ng3(
-            ple_store_.get(), ple_path.c_str(), ple_cache_bytes_, staging_max_rows, fn_ple_async_enabled());
+            ple_store_.get(), ple_path.c_str(), ple_cache_bytes_, staging_max_rows, fn_ple_async_enabled(),
+            ple_hot_path.empty() ? nullptr : ple_hot_path.c_str(), ple_hot_explicit);
+        if (fn_launch::ple_store_has_hot_tier(ple_store_.get())) {
+            const auto hs = fn_launch::ple_store_stats(ple_store_.get());
+            std::fprintf(stderr,
+                "[FlashNext] Loaded Zipf-Hot PLE Tier '%s': %zu rows (%.1f MiB) in %.1f ms (0-ULP lossless)\n",
+                ple_hot_path.c_str(), hs.hot_tier_rows,
+                static_cast<double>(hs.hot_tier_bytes) / 1048576.0, hs.hot_tier_load_ms);
+        }
         ple_loaded_        = true;
         ple_path_resolved_ = ple_path;
     }
 
     void start_ple_background_warm() {
         if (!ple_loaded_ || !fn_ple_bg_warm_enabled()) return;
+        // Skip tiny random 4 KiB warm sweep when a contiguous Zipf-Hot Tier is already loaded!
+        if (fn_launch::ple_store_has_hot_tier(ple_store_.get())) return;
         // Skip tiny synthetic mini models or sub-16 MiB cache caps; allow <128 MiB low-RAM Zipf pinning!
         if (ple_cache_bytes_ < (16ULL << 20) || V_ < 4096) return;
         std::vector<int32_t> hot_toks;
@@ -9968,15 +10018,15 @@ public:
             }
         }
 
-        // PR #39 Batched DFlash-2 Speculation fast-path (`2 <= n_decode_ops <= 8`, pure decode, `spec_draft_k > 0`):
-        // Leaves `c = 1` solo and `c > 8` (`spec_draft_k == 0` or `active_slots > 8`) bucketed CUDA-graph decode 100% untouched!
+        // PR #39 Batched DFlash-2 Speculation fast-path (`1 <= n_decode_ops <= 8`, pure decode, `spec_draft_k > 0`):
+        // Leaves cold `c = 1` solo fast path and `c > 8` (`spec_draft_k == 0` or `active_slots > 8`) bucketed CUDA-graph decode 100% untouched!
         // Bypassed whenever any decode op requests `logprobs == true` or active `response_format`.
         if (!any_decode_logprobs &&
             !any_decode_rf &&
             plan.spec_draft_k > 0 &&
             optc_batch_spec_is_active_for_caps(batch_caps_) &&
             n_varlen_ops == 0 &&
-            n_decode_ops >= 2 &&
+            n_decode_ops >= 1 &&
             n_decode_ops <= fn_batch::kFnBatchSpecMaxSlots &&
             count_active_batch_slots_locked() <= fn_batch::kFnBatchSpecMaxSlots) {
             if (submit_batch_spec_step_locked(
@@ -13207,7 +13257,7 @@ private:
         const int eff_max_spec_slots = optc_batch_spec_effective_max_slots(batch_caps_);
         if (active_slots > fn_batch::kFnBatchSpecMaxSlots ||
             active_slots > eff_max_spec_slots ||
-            n_decode_ops < 2 ||
+            n_decode_ops < 1 ||
             n_decode_ops > fn_batch::kFnBatchSpecMaxSlots ||
             n_decode_ops > eff_max_spec_slots) {
             return false;

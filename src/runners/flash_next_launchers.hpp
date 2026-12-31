@@ -985,8 +985,16 @@ struct PleNgramHistoryPod {
 };
 
 struct PleCacheStatsPod {
-    double hit_rate              = 0.0;
-    size_t cache_allocated_bytes = 0;
+    double   hit_rate              = 0.0;
+    size_t   cache_allocated_bytes = 0;
+    bool     hot_tier_active       = false;
+    size_t   hot_tier_rows         = 0;
+    size_t   hot_tier_bytes        = 0;
+    double   hot_tier_load_ms      = 0.0;
+    double   hot_tier_hit_rate     = 0.0;
+    uint64_t nvme_read_ops         = 0;
+    uint64_t nvme_bytes_read       = 0;
+    uint64_t lookups               = 0;
 };
 
 extern void bulk_upload_optc_tensors(
@@ -1009,7 +1017,9 @@ extern PleStoreHandle* ple_store_create();
 extern void ple_store_destroy(PleStoreHandle* h) noexcept;
 extern bool ple_store_open_ng3(
     PleStoreHandle* h, const char* ple_path, size_t max_cache_bytes,
-    size_t staging_max_rows, bool start_async_prefetcher);
+    size_t staging_max_rows, bool start_async_prefetcher,
+    const char* ple_hot_path = nullptr, bool ple_hot_explicit = false);
+extern bool ple_store_has_hot_tier(const PleStoreHandle* h) noexcept;
 extern void ple_store_stop(PleStoreHandle* h) noexcept;
 extern bool ple_store_is_ram_resident(const PleStoreHandle* h) noexcept;
 extern int32_t ple_store_eos(const PleStoreHandle* h) noexcept;

@@ -831,6 +831,12 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_a_a5_gdn_qsa_tma tests/test_track_a_a5_gdn_qsa_tma.cu inner qwen4)
         phylotic_add_cuda_test(test_track_a_a2_moe_mixed_tm tests/test_track_a_a2_moe_mixed_tm.cu inner qwen4)
         phylotic_add_cuda_test(test_ple_df11_zipf tests/test_ple_df11_zipf.cu inner qwen4)
+        phylotic_add_cuda_test(test_ple_tiered tests/test_ple_tiered.cu inner qwen4)
+        add_test(NAME py_pack_ple_hot_tier_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_ple_hot_tier.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_pack_ple_hot_tier_selftest PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_track_b_b5_loop_gate tests/test_track_b_b5_loop_gate.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b2_tree_dedc tests/test_track_b_b2_tree_dedc.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b1_eagle3_megakernel tests/test_track_b_b1_eagle3_megakernel.cu inner qwen4)
@@ -872,6 +878,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_wave_z3_outgraph_gdn_pack tests/test_wave_z3_outgraph_gdn_pack.cu outer qwen4)
         phylotic_add_cuda_test(test_qsa_k4v4 tests/test_qsa_k4v4.cu outer qwen4)
         phylotic_add_cuda_test(test_qsa_nvfp4_k6v4 tests/test_qsa_nvfp4_k6v4.cu inner qwen4)
+        phylotic_add_cuda_test(test_lastkv_adapter tests/test_lastkv_adapter.cu inner qwen4)
+        add_test(NAME test_lastkv_adapter_cpu
+            COMMAND $<TARGET_FILE:test_lastkv_adapter> --cpu-only
+        )
+        set_tests_properties(test_lastkv_adapter_cpu PROPERTIES LABELS "inner;qwen4;cpu")
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
         phylotic_add_cuda_test(test_wave_z8 tests/test_wave_z8.cu inner qwen4)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)

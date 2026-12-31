@@ -83,6 +83,108 @@ enum class QuantFormat : uint8_t {
     MXFP4_UE8M0_G32 = 12, // Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0, 4.25 bpw)
 };
 
+enum class LastKvPrevChunkMode : uint8_t {
+    BLEND = 0,               // Chunk-aligned prev-chunk alpha blend
+    SLIDING_1C = 1,          // APC-safe sliding window [q_pos - chunk + 1 .. q_pos] + sink tokens
+    SLIDING_1C_BLEND_1C = 2, // Sliding window + 1-chunk alpha blend
+};
+
+inline const char* lastkv_prev_chunk_mode_name(LastKvPrevChunkMode m) noexcept {
+    switch (m) {
+        case LastKvPrevChunkMode::BLEND:               return "blend";
+        case LastKvPrevChunkMode::SLIDING_1C:          return "sliding_1c";
+        case LastKvPrevChunkMode::SLIDING_1C_BLEND_1C: return "sliding_1c_blend_1c";
+    }
+    return "sliding_1c";
+}
+
+// Optional Cross-Layer KV Sharing configuration (LastKV: e.g. 10 QSA layers -> 1 global donor [L27]).
+// Disabled by default (`enabled == false`) for 100% backward compatibility on standard `.jane` containers.
+struct LastKvConfig {
+    bool enabled = false;
+    int chunk_size = 0;                       // Local sliding/chunk window (0 => pure-donor 0-byte consumer mode)
+    int sink_tokens = 0;                      // Permanent sink tokens at start of sequence (e.g. 1024; 0 => none)
+    LastKvPrevChunkMode prev_chunk_mode = LastKvPrevChunkMode::SLIDING_1C;
+    bool keep_own_indexer = true;
+    bool use_cross_head_dual_donor = false;   // Cross-head RoPE-equivariant dual subspace projection (xhdual)
+    bool use_dyn_adapter = false;             // Low-rank gated SwiGLU dynamic residual (DynQ / DynO)
+    int dyn_rank = 0;                         // e.g. 128 when use_dyn_adapter == true
+    std::array<int8_t, kMaxLayers> consumer_to_donor{}; // -1 = not a consumer; >=0 = donor layer index
+    std::vector<int> donor_layers;            // Sorted donor layer indices (e.g. {27})
+    std::vector<int> consumer_layers;         // Sorted consumer layer indices (e.g. {3,7,11,15,19,23,31,35,39})
+
+    LastKvConfig() { consumer_to_donor.fill(-1); }
+
+    bool is_consumer(int layer_idx) const noexcept {
+        return enabled && layer_idx >= 0 && layer_idx < kMaxLayers && consumer_to_donor[layer_idx] >= 0;
+    }
+
+    int donor_of(int layer_idx) const noexcept {
+        return is_consumer(layer_idx) ? static_cast<int>(consumer_to_donor[layer_idx]) : -1;
+    }
+
+    bool is_donor(int layer_idx) const noexcept {
+        if (!enabled) return false;
+        for (int d : donor_layers) {
+            if (d == layer_idx) return true;
+        }
+        return false;
+    }
+
+    int consumer_ordinal(int layer_idx) const noexcept {
+        for (size_t i = 0; i < consumer_layers.size(); ++i) {
+            if (consumer_layers[i] == layer_idx) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    bool has_donor_after_consumer() const noexcept {
+        if (!enabled) return false;
+        for (int c : consumer_layers) {
+            if (donor_of(c) > c) return true;
+        }
+        return false;
+    }
+
+    int own_sink_pages(int page_tokens = 512) const noexcept {
+        if (!enabled || sink_tokens <= 0 || page_tokens <= 0) return 0;
+        return (sink_tokens + page_tokens - 1) / page_tokens;
+    }
+
+    int own_window_tokens() const noexcept {
+        if (!enabled || chunk_size <= 0) return 0;
+        return (prev_chunk_mode == LastKvPrevChunkMode::SLIDING_1C)
+            ? chunk_size : (2 * chunk_size);
+    }
+
+    int own_window_pages(int page_tokens = 512) const noexcept {
+        if (!enabled || chunk_size <= 0 || page_tokens <= 0) return 0;
+        const int win_tok = own_window_tokens();
+        // Size the ring so BOTH the full active own-KV window (win_tok) AND an in-flight
+        // prefill chunk up to min(chunk_size, 2048) tokens stay strictly non-aliasing at any alignment.
+        const int pf_span  = (chunk_size < 2048) ? chunk_size : 2048;
+        const int span_tok = win_tok + pf_span - 1;
+        return (((span_tok > 1 ? span_tok : 1) - 1) / page_tokens) + 2;
+    }
+
+    // Exact maximum single-forward token count T guaranteed not to wrap/alias the own-KV ring.
+    // Returns 0 when disabled or in pure-donor mode (no own-KV ring).
+    int max_safe_forward_T(int page_tokens = 512) const noexcept {
+        if (!enabled || page_tokens <= 0 || consumer_own_pages(page_tokens) <= 0) return 0;
+        const int win_p   = own_window_pages(page_tokens);
+        const int win_tok = own_window_tokens();
+        const int lim     = (win_p - 1) * page_tokens - win_tok + 2;
+        return (lim > 1) ? lim : 1;
+    }
+
+    // O(1) bounded own-KV page count per consumer layer (0 in pure-donor mode when chunk_size == 0 && sink_tokens == 0).
+    int consumer_own_pages(int page_tokens = 512) const noexcept {
+        if (!enabled) return 0;
+        if (chunk_size <= 0 && sink_tokens <= 0) return 0;
+        return own_sink_pages(page_tokens) + own_window_pages(page_tokens);
+    }
+};
+
 struct ModelShape {
     std::string name;
 
@@ -175,6 +277,9 @@ struct ModelShape {
     // Paged KV Pool (512-token pages)
     int kv_page_tokens = 512;
     int max_context_tokens = 1048576; // 1M exact context
+
+    // Optional Cross-Layer KV Sharing (LastKV; disabled by default)
+    LastKvConfig lastkv{};
 
     void validate() const {
         auto check_m64 = [](int v, const char* label) {
@@ -358,6 +463,89 @@ struct ModelShape {
             ple_ng3_heads * ple_ng3_head_dim != ple_embed_dim) {
             throw std::invalid_argument("ple_ng3_heads * ple_ng3_head_dim must equal ple_embed_dim");
         }
+        if (lastkv.enabled) {
+            if (lastkv.chunk_size < 0) {
+                throw std::invalid_argument("lastkv.chunk_size must be >= 0");
+            }
+            if (lastkv.sink_tokens < 0) {
+                throw std::invalid_argument("lastkv.sink_tokens must be >= 0");
+            }
+            if (lastkv.chunk_size == 0 && lastkv.sink_tokens > 0) {
+                throw std::invalid_argument("lastkv.sink_tokens > 0 requires lastkv.chunk_size > 0");
+            }
+            if (!lastkv.keep_own_indexer) {
+                throw std::invalid_argument("lastkv requires keep_own_indexer == true");
+            }
+            if (lastkv.dyn_rank < 0 || lastkv.dyn_rank > 256) {
+                throw std::invalid_argument("lastkv.dyn_rank must be in [0, 256]");
+            }
+            if (lastkv.use_dyn_adapter && lastkv.dyn_rank <= 0) {
+                throw std::invalid_argument("lastkv.dyn_rank must be > 0 when use_dyn_adapter is enabled");
+            }
+            if (lastkv.use_dyn_adapter && !lastkv.use_cross_head_dual_donor) {
+                throw std::invalid_argument("lastkv.use_dyn_adapter requires use_cross_head_dual_donor == true");
+            }
+            if (qsa_head_dim != 256) {
+                throw std::invalid_argument("lastkv requires qsa_head_dim == 256");
+            }
+            if (rope_rot_dim != 64) {
+                throw std::invalid_argument("lastkv requires rope_rot_dim == 64");
+            }
+            if (qsa_q_heads <= 0 || qsa_kv_heads <= 0 || (qsa_q_heads % qsa_kv_heads) != 0) {
+                throw std::invalid_argument("lastkv requires qsa_q_heads divisible by qsa_kv_heads");
+            }
+            if (lastkv.donor_layers.empty()) {
+                throw std::invalid_argument("lastkv.donor_layers must not be empty when lastkv is enabled");
+            }
+            std::array<uint8_t, kMaxLayers> donor_seen{};
+            for (int d : lastkv.donor_layers) {
+                if (d < 0 || d >= n_layers || layer_types[d] != LayerType::QSA) {
+                    throw std::invalid_argument("lastkv donor layer must be a valid QSA layer: " + std::to_string(d));
+                }
+                if (donor_seen[static_cast<size_t>(d)]) {
+                    throw std::invalid_argument("lastkv.donor_layers contains duplicate layer: " + std::to_string(d));
+                }
+                donor_seen[static_cast<size_t>(d)] = 1;
+                if (lastkv.consumer_to_donor[static_cast<size_t>(d)] >= 0) {
+                    throw std::invalid_argument("lastkv donor layer cannot also be a consumer: " + std::to_string(d));
+                }
+            }
+            std::array<uint8_t, kMaxLayers> consumer_seen{};
+            for (int c : lastkv.consumer_layers) {
+                if (c < 0 || c >= n_layers) {
+                    throw std::invalid_argument("lastkv.consumer_layers contains out-of-range layer: " + std::to_string(c));
+                }
+                if (consumer_seen[static_cast<size_t>(c)]) {
+                    throw std::invalid_argument("lastkv.consumer_layers contains duplicate layer: " + std::to_string(c));
+                }
+                consumer_seen[static_cast<size_t>(c)] = 1;
+                if (lastkv.consumer_to_donor[static_cast<size_t>(c)] < 0) {
+                    throw std::invalid_argument("lastkv.consumer_layers entry missing from consumer_to_donor: " + std::to_string(c));
+                }
+            }
+            const bool pure_donor = (lastkv.consumer_own_pages(512) == 0);
+            for (int c = 0; c < kMaxLayers; ++c) {
+                const int d = static_cast<int>(lastkv.consumer_to_donor[static_cast<size_t>(c)]);
+                if (d < 0) continue;
+                if (c >= n_layers) {
+                    throw std::invalid_argument("lastkv consumer layer out of range (>= n_layers): " + std::to_string(c));
+                }
+                if (layer_types[c] != LayerType::QSA) {
+                    throw std::invalid_argument("lastkv consumer layer must be a QSA layer: " + std::to_string(c));
+                }
+                if (!lastkv.is_donor(d)) {
+                    throw std::invalid_argument("lastkv consumer " + std::to_string(c) + " references non-donor layer " + std::to_string(d));
+                }
+                if (pure_donor && d > c) {
+                    throw std::invalid_argument("lastkv pure-donor consumer (chunk_size==0) cannot precede its donor layer " + std::to_string(d));
+                }
+            }
+            if (lastkv.use_cross_head_dual_donor) {
+                if (qsa_kv_heads != 2) {
+                    throw std::invalid_argument("lastkv cross-head dual donor requires qsa_kv_heads == 2");
+                }
+            }
+        }
     }
 
     double avg_top_k() const {
@@ -375,6 +563,15 @@ struct ModelShape {
     int num_qsa_layers() const {
         int c = 0;
         for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::QSA) ++c;
+        return c;
+    }
+
+    int num_donor_qsa_layers() const {
+        if (!lastkv.enabled) return num_qsa_layers();
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) {
+            if (layer_types[i] == LayerType::QSA && !lastkv.is_consumer(i)) ++c;
+        }
         return c;
     }
 

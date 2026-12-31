@@ -15954,6 +15954,7 @@ private:
         batch_caps_.supports_batch_logprobs        = true;
         batch_caps_.supports_response_format       = true;
         batch_caps_.batch_spec_default_on          = false;
+        batch_caps_.batch_spec_min_decode_ops      = 2;
         batch_caps_.batch_spec_max_slots           = can_batch_spec ? nemo_batch::kNemoBatchSpecMaxSlots : 0;
         batch_caps_.batch_spec_max_k_low           = can_batch_spec ? 7 : 0;
         batch_caps_.batch_spec_max_k_high          = can_batch_spec ? 3 : 0;

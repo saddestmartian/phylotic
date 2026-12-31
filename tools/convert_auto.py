@@ -1182,6 +1182,16 @@ def detect_family(insp: InputInspection) -> DetectionResult:
         q4_sigs.append(f"model_type={mts}")
     if "hc_count" in tc and "linear_num_key_heads" in tc and "num_experts" in tc:
         q4_sigs.append("text_config:hc_count+linear_num_key_heads+num_experts")
+    if (
+        isinstance(tc.get("lastkv_donor_layers"), list)
+        and len(tc["lastkv_donor_layers"]) > 0
+        and isinstance(tc.get("lastkv_consumer_to_donor"), dict)
+        and len(tc["lastkv_consumer_to_donor"]) > 0
+    ):
+        q4_sigs.append(
+            f"lastkv:donors={tc['lastkv_donor_layers']},consumers={len(tc['lastkv_consumer_to_donor'])},"
+            f"mode={tc.get('lastkv_prev_chunk_mode', 'sliding_1c')}"
+        )
 
     if q4_sigs:
         is_exl3 = insp.source_format in ("exl3_mul1", "exl3")
@@ -1741,6 +1751,20 @@ def _verify_jane_container(path: Path, size: int) -> dict[str, Any]:
         "arch_family": meta.get("arch_family"),
         "schema_version": meta.get("schema_version", 1),
     }
+    ms_obj = meta.get("model_shape")
+    if isinstance(ms_obj, dict) and isinstance(ms_obj.get("lastkv"), dict) and ms_obj["lastkv"].get("enabled"):
+        lk = ms_obj["lastkv"]
+        header_info["lastkv"] = {
+            "enabled": True,
+            "donor_layers": lk.get("donor_layers", []),
+            "num_consumers": len(lk.get("consumer_to_donor", {})),
+            "prev_chunk_mode": lk.get("prev_chunk_mode", "sliding_1c"),
+            "chunk_size": lk.get("chunk_size", 0),
+            "sink_tokens": lk.get("sink_tokens", 0),
+            "use_cross_head_dual_donor": bool(lk.get("use_cross_head_dual_donor", False)),
+            "use_dyn_adapter": bool(lk.get("use_dyn_adapter", False)),
+            "dyn_rank": lk.get("dyn_rank", 0),
+        }
 
     if meta.get("section") == "vision":
         pvj = _load_pack_vision_jane_module()

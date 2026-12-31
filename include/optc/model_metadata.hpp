@@ -383,6 +383,24 @@ inline const char* output_gate_name(OutputGateType og) {
     return "silu";
 }
 
+inline LastKvPrevChunkMode parse_lastkv_prev_chunk_mode(const JsonVal& v) {
+    if (v.kind == JsonVal::JNum) {
+        const int iv = detail::parse_meta_int(v, "lastkv.prev_chunk_mode");
+        if (iv == 0) return LastKvPrevChunkMode::BLEND;
+        if (iv == 1) return LastKvPrevChunkMode::SLIDING_1C;
+        if (iv == 2) return LastKvPrevChunkMode::SLIDING_1C_BLEND_1C;
+        throw std::invalid_argument("unknown lastkv.prev_chunk_mode enum value: " + std::to_string(iv));
+    }
+    if (v.kind == JsonVal::JStr) {
+        const std::string s = detail::ascii_lower(v.str);
+        if (s == "blend") return LastKvPrevChunkMode::BLEND;
+        if (s == "sliding_1c") return LastKvPrevChunkMode::SLIDING_1C;
+        if (s == "sliding_1c_blend_1c") return LastKvPrevChunkMode::SLIDING_1C_BLEND_1C;
+        throw std::invalid_argument("unknown lastkv.prev_chunk_mode: " + v.str);
+    }
+    throw std::invalid_argument("metadata field 'lastkv.prev_chunk_mode' must be string or int");
+}
+
 inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     JsonVal root;
     if (!parse_json_root_public(meta_json, root) || root.kind != JsonVal::JObj) {
@@ -776,6 +794,84 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         }
     }
 
+    // Optional Cross-Layer KV Sharing (LastKV) metadata block
+    if (const JsonVal* lkv = get_field_or_root("lastkv")) {
+        if (lkv->kind != JsonVal::JObj) {
+            throw std::invalid_argument("metadata field 'lastkv' must be an object");
+        }
+        bool en = true;
+        if (const JsonVal* v = lkv->get("enabled")) {
+            en = detail::parse_meta_bool(*v, "lastkv.enabled");
+        }
+        s.lastkv.enabled = en;
+        if (en) {
+            if (const JsonVal* v = lkv->get("chunk_size")) {
+                s.lastkv.chunk_size = detail::parse_meta_int(*v, "lastkv.chunk_size");
+            }
+            if (const JsonVal* v = lkv->get("sink_tokens")) {
+                s.lastkv.sink_tokens = detail::parse_meta_int(*v, "lastkv.sink_tokens");
+            }
+            if (const JsonVal* v = lkv->get("prev_chunk_mode")) {
+                s.lastkv.prev_chunk_mode = parse_lastkv_prev_chunk_mode(*v);
+            }
+            if (const JsonVal* v = lkv->get("keep_own_indexer")) {
+                s.lastkv.keep_own_indexer = detail::parse_meta_bool(*v, "lastkv.keep_own_indexer");
+            }
+            if (const JsonVal* v = lkv->get("use_cross_head_dual_donor")) {
+                s.lastkv.use_cross_head_dual_donor = detail::parse_meta_bool(*v, "lastkv.use_cross_head_dual_donor");
+            }
+            if (const JsonVal* v = lkv->get("use_dyn_adapter")) {
+                s.lastkv.use_dyn_adapter = detail::parse_meta_bool(*v, "lastkv.use_dyn_adapter");
+            }
+            if (const JsonVal* v = lkv->get("dyn_rank")) {
+                s.lastkv.dyn_rank = detail::parse_meta_int(*v, "lastkv.dyn_rank");
+            }
+            if (const JsonVal* dl = lkv->get("donor_layers")) {
+                if (dl->kind != JsonVal::JArr) {
+                    throw std::invalid_argument("lastkv.donor_layers must be an array");
+                }
+                s.lastkv.donor_layers.clear();
+                std::array<uint8_t, kMaxLayers> d_seen{};
+                for (const auto& item : dl->arr) {
+                    const int d_idx = detail::parse_meta_int(item, "lastkv.donor_layers[]");
+                    if (d_idx < 0 || d_idx >= kMaxLayers) {
+                        throw std::invalid_argument("invalid donor index in lastkv.donor_layers: " + std::to_string(d_idx));
+                    }
+                    if (d_seen[static_cast<size_t>(d_idx)]) {
+                        throw std::invalid_argument("duplicate donor index in lastkv.donor_layers: " + std::to_string(d_idx));
+                    }
+                    d_seen[static_cast<size_t>(d_idx)] = 1;
+                    s.lastkv.donor_layers.push_back(d_idx);
+                }
+                std::sort(s.lastkv.donor_layers.begin(), s.lastkv.donor_layers.end());
+            }
+            if (const JsonVal* c2d = lkv->get("consumer_to_donor")) {
+                if (c2d->kind != JsonVal::JObj) {
+                    throw std::invalid_argument("lastkv.consumer_to_donor must be an object");
+                }
+                s.lastkv.consumer_to_donor.fill(-1);
+                s.lastkv.consumer_layers.clear();
+                for (const auto& kv : c2d->obj) {
+                    char* endp = nullptr;
+                    const long c_idx = std::strtol(kv.first.c_str(), &endp, 10);
+                    if (!endp || *endp != '\0' || c_idx < 0 || c_idx >= kMaxLayers) {
+                        throw std::invalid_argument("invalid layer key in lastkv.consumer_to_donor: " + kv.first);
+                    }
+                    if (s.lastkv.consumer_to_donor[static_cast<size_t>(c_idx)] >= 0) {
+                        throw std::invalid_argument("duplicate layer key in lastkv.consumer_to_donor: " + kv.first);
+                    }
+                    const int d_idx = detail::parse_meta_int(kv.second, "lastkv.consumer_to_donor[]");
+                    if (d_idx < 0 || d_idx >= kMaxLayers) {
+                        throw std::invalid_argument("invalid donor index in lastkv.consumer_to_donor: " + std::to_string(d_idx));
+                    }
+                    s.lastkv.consumer_to_donor[static_cast<size_t>(c_idx)] = static_cast<int8_t>(d_idx);
+                    s.lastkv.consumer_layers.push_back(static_cast<int>(c_idx));
+                }
+                std::sort(s.lastkv.consumer_layers.begin(), s.lastkv.consumer_layers.end());
+            }
+        }
+    }
+
     s.validate();
 
     ParsedModelMeta out;
@@ -938,7 +1034,32 @@ inline std::string serialize_model_shape_v2_json(
         if (i > 0) oss << ",";
         oss << s.eos_token_ids[i];
     }
-    oss << "]}}";
+    oss << "]";
+    if (s.lastkv.enabled) {
+        oss << ",\"lastkv\":{"
+            << "\"enabled\":true"
+            << ",\"chunk_size\":" << s.lastkv.chunk_size
+            << ",\"sink_tokens\":" << s.lastkv.sink_tokens
+            << ",\"prev_chunk_mode\":\"" << lastkv_prev_chunk_mode_name(s.lastkv.prev_chunk_mode) << "\""
+            << ",\"keep_own_indexer\":" << (s.lastkv.keep_own_indexer ? "true" : "false")
+            << ",\"use_cross_head_dual_donor\":" << (s.lastkv.use_cross_head_dual_donor ? "true" : "false")
+            << ",\"use_dyn_adapter\":" << (s.lastkv.use_dyn_adapter ? "true" : "false")
+            << ",\"dyn_rank\":" << s.lastkv.dyn_rank
+            << ",\"donor_layers\":[";
+        for (size_t i = 0; i < s.lastkv.donor_layers.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << s.lastkv.donor_layers[i];
+        }
+        oss << "],\"consumer_to_donor\":{";
+        bool first_c = true;
+        for (int c : s.lastkv.consumer_layers) {
+            if (!first_c) oss << ",";
+            first_c = false;
+            oss << "\"" << c << "\":" << static_cast<int>(s.lastkv.consumer_to_donor[static_cast<size_t>(c)]);
+        }
+        oss << "}}";
+    }
+    oss << "}}";
     return oss.str();
 }
 

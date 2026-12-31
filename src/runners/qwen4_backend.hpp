@@ -162,6 +162,14 @@ struct HostPleStoreBox {
     bool has_vram_cache() const noexcept;
     PleVramCacheView vram_cache() const noexcept;
     void start_background_df11_warm();
+    void load_zipf_hot_tier(const std::string& hot_path);
+    bool has_zipf_hot_tier() const noexcept;
+    size_t zipf_hot_allocated_bytes() const noexcept;
+    size_t zipf_hot_rows() const noexcept;
+    double zipf_hot_load_ms() const noexcept;
+    double zipf_hot_hit_rate() const noexcept;
+    uint64_t zipf_hot_hits() const noexcept;
+    uint64_t zipf_hot_misses() const noexcept;
     void enable_host_zipf_cache(size_t budget_bytes, bool try_mlock = true);
     bool has_host_zipf_cache() const noexcept;
     size_t host_zipf_allocated_bytes() const noexcept;

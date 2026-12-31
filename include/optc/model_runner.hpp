@@ -228,6 +228,8 @@ struct ServerConfig {
     float solospec_supertree_alpha = 0.65f;
     std::string ple_path;
     std::string ple_df11_path;
+    std::string ple_hot_path;      // Optional contiguous Zipf-Hot PLE tier (`OPZHv001`, Qwen4 & Flash-Next)
+    bool ple_hot_disabled = false; // Disable automatic `<ple_file>.hot` sidecar discovery
     bool ple_int4 = true;
     size_t ple_vram_cache_mb = 0;
     size_t ple_cache_mb = 0;       // Direct NVMe CLOCK / low-RAM host Zipf cache budget in MiB (0 = auto)
@@ -488,15 +490,17 @@ struct BatchCapabilities {
     bool    supports_batch_speculation     = false; // True when drafter is loaded and runner supports batched speculation
     bool    separate_decode_prefill_budget = false;
     int32_t batch_spec_max_slots           = 8;     // Max concurrent decode slots for batch spec in ForceOn mode (default 8)
-    int32_t batch_spec_max_k_low           = 7;     // Scheduler upper cap for draft count K at c in [2..4] (B = K+1 <= 8; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
+    int32_t batch_spec_max_k_low           = 7;     // Scheduler upper cap for draft count K at c in [1..4] (B = K+1 <= 8; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
     int32_t batch_spec_max_k_high          = 3;     // Scheduler upper cap for draft count K at c in [5..8] (B = K+1 <= 4; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
+    int32_t batch_spec_max_k_c1            = 0;     // Optional c=1 draining-straggler draft count K override when > 0 and OPTC_BATCH_SPEC_K_LOW is unset (0 = use batch_spec_max_k_low)
+    int32_t batch_spec_min_decode_ops      = 1;     // Minimum decode ops eligible for batch speculation (1 = keep c=1 draining stragglers speculative; 2 = require c>=2)
     bool    batch_spec_default_on          = true;  // Auto-mode default when OPTC_BATCH_SPEC is unset/"auto" (set false on runners that opt in only under ForceOn)
     int32_t batch_spec_auto_max_slots      = 8;     // Max concurrent decode slots in Auto mode (clamped by batch_spec_max_slots; e.g. 3 on Qwen4)
     bool    supports_batch_logprobs        = false; // True when runner computes per-slot GPU top-K logprobs in submit_batch_step()
     bool    supports_response_format       = false; // True when runner supports constrained JSON/schema decoding
 };
 
-// PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) unified environment controls.
+// PR #39 Batched Speculation (`c = 1..8`, auto-disabled `c > 8`) unified environment controls.
 // Defined here in `model_runner.hpp` so both `BatchScheduler` and all runners share the exact same parser.
 enum class BatchSpecEnvMode : uint8_t {
     Auto     = 0,
@@ -664,6 +668,9 @@ inline int32_t optc_batch_spec_k_high(int32_t cap_default = 3) noexcept {
 // Adaptive step-level draft count K for batched speculation (0 = disabled).
 // Pass `n_active_slots` (total live GPU slots including any backpressured/ring-full slots) so
 // concurrency > effective max slots auto-disables speculation even when fewer decode ops are scheduled.
+// Note: `n_decode_ops == 1` inside BATCH mode (e.g. draining tail straggler of a concurrent batch or
+// post-promotion single active slot) stays speculative (`k_low`) instead of dropping to plain T=1 decode.
+// Cold c=1 requests still enter `SchedulerMode::SOLO` directly and never call this function.
 inline int32_t compute_adaptive_batch_spec_k(
     const BatchCapabilities& caps,
     int32_t n_decode_ops,
@@ -672,9 +679,13 @@ inline int32_t compute_adaptive_batch_spec_k(
 {
     if (!optc_batch_spec_is_active_for_caps(caps)) return 0;
     if (prefill_tokens_in_step != 0) return 0;
+    const int32_t min_spec_slots     = (caps.batch_spec_min_decode_ops > 1) ? caps.batch_spec_min_decode_ops : 1;
     const int32_t eff_max_spec_slots = optc_batch_spec_effective_max_slots(caps);
-    if (n_decode_ops < 2 || n_decode_ops > eff_max_spec_slots) return 0;
+    if (n_decode_ops < min_spec_slots || n_decode_ops > eff_max_spec_slots) return 0;
     if (n_active_slots >= 0 && n_active_slots > eff_max_spec_slots) return 0;
+    if (n_decode_ops == 1 && caps.batch_spec_max_k_c1 > 0 && optc_batch_spec_k_low_override() < 0) {
+        return (std::min)(caps.batch_spec_max_k_c1, int32_t{7});
+    }
     if (n_decode_ops <= 4) {
         return optc_batch_spec_k_low(caps.batch_spec_max_k_low);
     }

@@ -28,6 +28,7 @@
 #include "qsa_defect_kv.cuh"
 #include "qsa_nvfp4.cuh"
 #include "qsa_k6v4.cuh"
+#include "../../src/runners/qwen4_lastkv_launchers.hpp"
 #include "vocab_block_v1.cuh"
 #include "qsa_lsa_ward.cuh"
 #include "ple_embed_conv.cuh"
@@ -2368,6 +2369,11 @@ struct LayerWeights {
     const float* qsa_idx_qn         = nullptr; // [D_idx]
     const float* qsa_idx_kn         = nullptr; // [D_idx]
 
+    // Optional Cross-Layer KV Sharing (LastKV) consumer adapter weights (null on standard models)
+    bool is_lastkv_consumer = false;
+    int  lastkv_donor_layer = -1;
+    q4_lastkv::LastKvAdapterDesc lastkv_adapter{};
+
     // MoE + Shared Expert weights (+ exact shared_expert_gate!)
     Nvfp4ExpertBankView moe;
     H64Int6WeightView shared_gate_up;          // [2 * Is, H]
@@ -3322,6 +3328,57 @@ public:
     std::vector<int> core_gdn_rank;
     std::vector<int> core_qsa_rank;
     std::vector<int> qsa_layer_of_slot;
+    std::vector<int> qsa_kv_cap_pages_;  // Per-QSA-slot physical page capacity (0 for pure-donor LastKV consumers, O(1) for sliding_1c, vram_kv_pages for donors)
+    std::vector<int> qsa_donor_slot_of_; // Per-QSA-slot donor QSA slot index (-1 for donors / standard layers)
+    int32_t* d_lastkv_own_page_table_ = nullptr; // [max_pages] logical page -> consumer O(1) sink+ring physical page
+    q4_lastkv::LastKvScratchView lastkv_ws_{};
+
+    inline bool lastkv_enabled() const noexcept { return rt.shape.lastkv.enabled; }
+
+    inline int qsa_slot_kv_cap_pages(int qi) const noexcept {
+        if (qi >= 0 && static_cast<size_t>(qi) < qsa_kv_cap_pages_.size()) {
+            return qsa_kv_cap_pages_[static_cast<size_t>(qi)];
+        }
+        return (vram_kv_pages > 0) ? vram_kv_pages : max_pages;
+    }
+
+    size_t qsa_kv_slot_reserved_bytes(int qi) const noexcept {
+        size_t total = 0;
+        const size_t idx = static_cast<size_t>(qi);
+        if (vmm_kv_active_) {
+            if (idx < vmm_qsa_k_bf16_.size()) total += vmm_qsa_k_bf16_[idx].reserved_bytes();
+            if (idx < vmm_qsa_v_bf16_.size()) total += vmm_qsa_v_bf16_[idx].reserved_bytes();
+            if (idx < vmm_qsa_kv_.size())     total += vmm_qsa_kv_[idx].reserved_bytes();
+            if (idx < vmm_qsa_sc_.size())     total += vmm_qsa_sc_[idx].reserved_bytes();
+            return total;
+        }
+        const int cap = qsa_slot_kv_cap_pages(qi);
+        if (cap <= 0) return 0ULL;
+        const auto& s = rt.shape;
+        if (idx < qsa_K_pages.size() && qsa_K_pages[idx] != nullptr) {
+            total += 2ULL * static_cast<size_t>(cap) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__nv_bfloat16);
+        }
+        if (idx < qsa_KV_defect.size() && qsa_KV_defect[idx] != nullptr) {
+            total += static_cast<size_t>(cap) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+        } else if (idx < qsa_KV_nvfp4.size() && qsa_KV_nvfp4[idx] != nullptr) {
+            total += static_cast<size_t>(cap) * s.qsa_kv_heads * 128ULL * (kernels::qsa_nvfp4::kNvfp4BlockBytes + 32ULL);
+        } else if (idx < qsa_KV_k6v4.size() && qsa_KV_k6v4[idx] != nullptr) {
+            total += static_cast<size_t>(cap) * s.qsa_kv_heads * 128ULL * (kernels::qsa_k6v4::kK6V4BlockBytes + 32ULL);
+        } else if (idx < qsa_KV_k4v4.size() && qsa_KV_k4v4[idx] != nullptr) {
+            total += static_cast<size_t>(cap) * s.qsa_kv_heads * 128ULL * (1024ULL + 32ULL);
+        } else if (idx < qsa_KV_k8v8.size() && qsa_KV_k8v8[idx] != nullptr) {
+            total += static_cast<size_t>(cap) * s.qsa_kv_heads * 128ULL * (2048ULL + 32ULL);
+        }
+        return total;
+    }
+
+    size_t qsa_kv_total_reserved_bytes() const noexcept {
+        size_t total = 0;
+        for (size_t qi = 0; qi < qsa_layer_of_slot.size(); ++qi) {
+            total += qsa_kv_slot_reserved_bytes(static_cast<int>(qi));
+        }
+        return total;
+    }
 
     bool loop_enabled() const noexcept {
         return loop_depth > 1 && loop_adapter != nullptr && loop_adapter->enabled();
@@ -4337,8 +4394,12 @@ public:
         cudaStream_t zst = zero_stream ? zero_stream : st_main;
         auto commit_vec = [&](std::vector<VmmLazyKvArena>& vec, size_t bytes_per_page) noexcept -> bool {
             if (vec.empty() || bytes_per_page == 0) return true;
-            const size_t need_bytes = static_cast<size_t>(need_pages) * bytes_per_page;
-            for (auto& arena : vec) {
+            for (size_t i = 0; i < vec.size(); ++i) {
+                auto& arena = vec[i];
+                const int slot_cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                if (slot_cap <= 0 || arena.reserved_bytes() == 0) continue;
+                const int slot_need = std::min(need_pages, slot_cap);
+                const size_t need_bytes = static_cast<size_t>(slot_need) * bytes_per_page;
                 const size_t old_c = arena.committed_bytes();
                 if (need_bytes <= old_c) continue;
                 if (!arena.ensure_committed(need_bytes)) {
@@ -4372,9 +4433,12 @@ public:
         if (vmm_growth_guard_) {
             auto est_vec_extra = [&](const std::vector<VmmLazyKvArena>& vec, size_t bpp) noexcept -> size_t {
                 if (vec.empty() || bpp == 0ULL) return 0ULL;
-                const size_t need_bytes = static_cast<size_t>(need_pages) * bpp;
                 size_t tot = 0ULL;
-                for (const auto& arena : vec) {
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    const auto& arena = vec[i];
+                    const int slot_cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                    if (slot_cap <= 0 || arena.reserved_bytes() == 0) continue;
+                    const size_t need_bytes = static_cast<size_t>(std::min(need_pages, slot_cap)) * bpp;
                     const size_t gran = arena.granularity_bytes();
                     const size_t want = (gran > 0ULL)
                         ? std::min(arena.reserved_bytes(), ((need_bytes + gran - 1ULL) / gran) * gran)
@@ -4440,10 +4504,17 @@ public:
         return info;
     }
 
+    bool any_qsa_bf16_pages_() const noexcept {
+        for (const auto* p : qsa_K_pages) {
+            if (p != nullptr) return true;
+        }
+        return false;
+    }
+
     q4_batch::Qwen4BatchKvMode kv_mode_for_batch() const noexcept {
         if (k4v4_only_kv) return q4_batch::QWEN4_KV_K4V4;
         if (k8v8_only_kv) return q4_batch::QWEN4_KV_K8V8;
-        if (!qsa_K_pages.empty() && qsa_K_pages[0] != nullptr) return q4_batch::QWEN4_KV_BF16;
+        if (any_qsa_bf16_pages_()) return q4_batch::QWEN4_KV_BF16;
         return q4_batch::QWEN4_KV_K8V8;
     }
 
@@ -5926,6 +5997,85 @@ public:
                     lw.qsa_idx_kn = queue_f32(p + ".qsa.indexer.k_layernorm.weight");
                     any_qsa_idx = true;
                 }
+                if (s.lastkv.is_consumer(li)) {
+                    lw.is_lastkv_consumer = true;
+                    lw.lastkv_donor_layer = s.lastkv.donor_of(li);
+                    auto& ad = lw.lastkv_adapter;
+                    ad.cross_head = s.lastkv.use_cross_head_dual_donor;
+                    ad.has_dyn    = s.lastkv.use_dyn_adapter;
+                    ad.dyn_rank   = s.lastkv.dyn_rank;
+                    ad.rope_dim   = s.rope_rot_dim;
+                    ad.nope_dim   = s.qsa_head_dim - s.rope_rot_dim;
+                    const std::string lkp = p + ".qsa.lastkv.";
+                    auto check_nbytes = [&](const std::string& tname, size_t expected_bytes) {
+                        const size_t got = rd.entry(tname).nbytes;
+                        if (got != expected_bytes) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV tensor '" + tname +
+                                                     "' has " + std::to_string(got) + " bytes, expected " +
+                                                     std::to_string(expected_bytes));
+                        }
+                    };
+                    const size_t Hq_sz   = static_cast<size_t>(s.qsa_q_heads);
+                    const size_t Hkv_sz  = static_cast<size_t>(s.qsa_kv_heads);
+                    const size_t D_sz    = static_cast<size_t>(s.qsa_head_dim);
+                    const size_t rope_sz = static_cast<size_t>(s.rope_rot_dim);
+                    const size_t nope_sz = static_cast<size_t>(s.qsa_head_dim - s.rope_rot_dim);
+                    const size_t R_sz    = static_cast<size_t>(ad.dyn_rank);
+                    if (rd.has(lkp + "mk_rope_a")) ad.mk_rope_a = queue_f32(lkp + "mk_rope_a");
+                    if (rd.has(lkp + "mk_rope_b")) ad.mk_rope_b = queue_f32(lkp + "mk_rope_b");
+                    if (rd.has(lkp + "mk_nope"))   ad.mk_nope   = queue_bf16(lkp + "mk_nope");
+                    if (rd.has(lkp + "mv"))        ad.mv        = queue_bf16(lkp + "mv");
+                    if (rd.has(lkp + "dynq_w1"))   ad.dynq_w1   = queue_bf16(lkp + "dynq_w1");
+                    if (rd.has(lkp + "dynq_w3"))   ad.dynq_w3   = queue_bf16(lkp + "dynq_w3");
+                    if (rd.has(lkp + "dynq_w2"))   ad.dynq_w2   = queue_bf16(lkp + "dynq_w2");
+                    if (rd.has(lkp + "dyno_w1"))   ad.dyno_w1   = queue_bf16(lkp + "dyno_w1");
+                    if (rd.has(lkp + "dyno_wq"))   ad.dyno_wq   = queue_bf16(lkp + "dyno_wq");
+                    if (rd.has(lkp + "dyno_w2"))   ad.dyno_w2   = queue_bf16(lkp + "dyno_w2");
+                    if (rd.has(lkp + "alpha_k"))   ad.alpha_k   = queue_f32(lkp + "alpha_k");
+                    if (rd.has(lkp + "alpha_v"))   ad.alpha_v   = queue_f32(lkp + "alpha_v");
+                    if (ad.mk_nope == nullptr || ad.mv == nullptr) {
+                        throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
+                                                 " is missing required mk_nope/mv adapter tensors");
+                    }
+                    if (ad.cross_head) {
+                        if (ad.mk_rope_a == nullptr || ad.mk_rope_b == nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV xhdual consumer layer " + std::to_string(li) +
+                                                     " is missing required mk_rope_a/mk_rope_b tensors");
+                        }
+                        check_nbytes(lkp + "mk_rope_a", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
+                        check_nbytes(lkp + "mk_rope_b", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
+                        check_nbytes(lkp + "mk_nope",   Hkv_sz * nope_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
+                        check_nbytes(lkp + "mv",        Hkv_sz * (Hkv_sz * D_sz) * D_sz * sizeof(__nv_bfloat16));
+                        if (ad.has_dyn) {
+                            if (ad.dynq_w1 == nullptr || ad.dynq_w3 == nullptr || ad.dynq_w2 == nullptr ||
+                                ad.dyno_w1 == nullptr || ad.dyno_wq == nullptr || ad.dyno_w2 == nullptr) {
+                                throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
+                                                         " has use_dyn_adapter=true but is missing required dynq/dyno tensors");
+                            }
+                            check_nbytes(lkp + "dynq_w1", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dynq_w3", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dynq_w2", Hq_sz * R_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_w1", Hq_sz * (Hkv_sz * D_sz) * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_wq", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_w2", Hq_sz * R_sz * D_sz * sizeof(__nv_bfloat16));
+                        }
+                    } else {
+                        if (ad.mk_rope_a != nullptr || ad.mk_rope_b != nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV per-head consumer layer " + std::to_string(li) +
+                                                     " must not provide mk_rope_a/mk_rope_b when use_cross_head_dual_donor=false");
+                        }
+                        check_nbytes(lkp + "mk_nope", Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
+                        check_nbytes(lkp + "mv",      Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
+                    }
+                    if (s.lastkv.prev_chunk_mode != LastKvPrevChunkMode::SLIDING_1C) {
+                        if (ad.alpha_k == nullptr || ad.alpha_v == nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
+                                                     " requires alpha_k/alpha_v tensors for prev_chunk_mode != sliding_1c");
+                        }
+                    }
+                    if (ad.alpha_k != nullptr) check_nbytes(lkp + "alpha_k", Hkv_sz * sizeof(float));
+                    if (ad.alpha_v != nullptr) check_nbytes(lkp + "alpha_v", Hkv_sz * sizeof(float));
+                }
                 ++n_qsa;
             }
             lw.moe            = load_nvfp4_moe_fast(p + ".mlp");
@@ -6144,6 +6294,88 @@ public:
             ? (use_cold_kv_v2 ? std::max(min_v2_hot_pages, (cold_kv_hot_blocks + 127) / 128)
                               : std::max(8, (cold_kv_hot_blocks + 127) / 128))
             : max_pages;
+
+        // Cross-Layer KV Sharing (LastKV): per-QSA-slot physical page capacities & donor mapping.
+        // For standard non-LastKV models: every slot gets `vram_kv_pages` (100% unchanged!).
+        // For LastKV models: donors get `vram_kv_pages`; consumers get 0 (pure-donor) or O(1) bounded sink+ring pages!
+        qsa_kv_cap_pages_.assign(static_cast<size_t>(n_qsa_slots), vram_kv_pages);
+        qsa_donor_slot_of_.assign(static_cast<size_t>(n_qsa_slots), -1);
+        d_lastkv_own_page_table_ = nullptr;
+        lastkv_ws_ = q4_lastkv::LastKvScratchView{};
+        if (s.lastkv.enabled && n_qsa_slots > 0) {
+            if (loop_active || loop_depth > 1) {
+                throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with loop_depth > 1");
+            }
+            if (use_cold_kv) {
+                throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with cold_kv_enabled");
+            }
+            if (alloc_k6v4) {
+                throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing supports BF16, K8V8, K4V4, NVFP4, and DEFECT (not K6V4)");
+            }
+            const int req_own_p = s.lastkv.consumer_own_pages(512);
+            if (req_own_p > 0 && vram_kv_pages < req_own_p) {
+                throw std::invalid_argument(
+                    "OptcEngine::load_optc: LastKV consumer_own_pages(512)=" + std::to_string(req_own_p) +
+                    " exceeds max_pages=" + std::to_string(vram_kv_pages) +
+                    " (increase max_seq_tokens to at least " + std::to_string(req_own_p * 512) + ")");
+            }
+            const int own_p = req_own_p;
+            for (int i = 0; i < n_qsa_slots; ++i) {
+                const int li = qsa_layer_of_slot[static_cast<size_t>(i)];
+                if (li >= 0 && s.lastkv.is_consumer(li)) {
+                    const int dl = s.lastkv.donor_of(li);
+                    qsa_donor_slot_of_[static_cast<size_t>(i)] = qsa_slot_of(dl, 0);
+                    qsa_kv_cap_pages_[static_cast<size_t>(i)]  = own_p;
+                }
+            }
+            if (own_p > 0) {
+                d_lastkv_own_page_table_ = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(max_pages));
+                std::vector<int32_t> h_own_pt(static_cast<size_t>(max_pages), 0);
+                const int sink_p = std::min(own_p, s.lastkv.own_sink_pages(512));
+                const int win_p  = std::max(1, own_p - sink_p);
+                for (int lp = 0; lp < max_pages; ++lp) {
+                    h_own_pt[static_cast<size_t>(lp)] = (lp < sink_p)
+                        ? lp
+                        : (sink_p + ((lp - sink_p) % win_p));
+                }
+                OPTC_CK(cudaMemcpy(d_lastkv_own_page_table_, h_own_pt.data(),
+                                   static_cast<size_t>(max_pages) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            }
+            // Allocate LastKV workspace ONLY when enabled (0 B on standard non-LastKV `.jane`!)
+            const int lk_max_T  = std::max(1, max_batch_cap);
+            const int lk_dec_T  = std::min(lk_max_T, 16);
+            const int lk_splits = q4_lastkv::kLastKvDefaultSplits;
+            const int lk_Hq     = s.qsa_q_heads;
+            const int lk_D      = s.qsa_head_dim;
+            const int lk_nope   = std::max(1, lk_D - s.rope_rot_dim);
+            lastkv_ws_.max_T      = lk_max_T;
+            lastkv_ws_.dec_T_cap  = lk_dec_T;
+            lastkv_ws_.splits_cap = lk_splits;
+            lastkv_ws_.q_hi0      = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_D);
+            if (s.lastkv.use_cross_head_dual_donor) {
+                lastkv_ws_.q_hi1   = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_D);
+                lastkv_ws_.qn_u    = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_nope);
+                lastkv_ws_.qn_flat = rt.arena.alloc_typed<float>(static_cast<size_t>(lk_max_T) * lk_Hq * 2ULL * lk_nope);
+            }
+            lastkv_ws_.out_own = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_D);
+            lastkv_ws_.out_h0  = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_D);
+            if (s.lastkv.use_cross_head_dual_donor) {
+                lastkv_ws_.out_h1 = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(lk_max_T) * lk_Hq * lk_D);
+            }
+            const size_t part_elems = static_cast<size_t>(lk_splits) * lk_dec_T * lk_Hq * lk_D;
+            lastkv_ws_.part_own = rt.arena.alloc_typed<float>(part_elems);
+            lastkv_ws_.part_h0  = rt.arena.alloc_typed<float>(part_elems);
+            if (s.lastkv.use_cross_head_dual_donor) {
+                lastkv_ws_.part_h1 = rt.arena.alloc_typed<float>(part_elems);
+            }
+            lastkv_ws_.part_lse = rt.arena.alloc_typed<float>(static_cast<size_t>(lk_splits) * lk_dec_T * lk_Hq);
+            std::printf("[OPTC] LastKV Cross-Layer KV Sharing active (%zu donor(s), %zu consumer(s), mode=%s, chunk=%d, sink=%d, own_pages=%d, xhdual=%d, dyn_rank=%d)\n",
+                        s.lastkv.donor_layers.size(), s.lastkv.consumer_layers.size(),
+                        lastkv_prev_chunk_mode_name(s.lastkv.prev_chunk_mode),
+                        s.lastkv.chunk_size, s.lastkv.sink_tokens, own_p,
+                        s.lastkv.use_cross_head_dual_donor ? 1 : 0, s.lastkv.dyn_rank);
+        }
+
         vmm_qsa_k_bf16_.clear();
         vmm_qsa_v_bf16_.clear();
         vmm_qsa_kv_.clear();
@@ -6155,12 +6387,14 @@ public:
         qsa_K_pages.assign(n_qsa_slots, nullptr);
         qsa_V_pages.assign(n_qsa_slots, nullptr);
         if (!k8v8_only_kv && !k4v4_only_kv && !defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv) {
-            size_t page_elems = static_cast<size_t>(max_pages) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
+            const size_t bf16_elems_per_page = static_cast<size_t>(s.qsa_kv_heads) * 512ULL * s.qsa_head_dim;
             if (use_vmm_qsa) {
                 vmm_qsa_k_bf16_.resize(n_qsa_slots);
                 vmm_qsa_v_bf16_.resize(n_qsa_slots);
-                const size_t page_bytes = page_elems * sizeof(__nv_bfloat16);
                 for (int i = 0; i < n_qsa_slots; ++i) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue; // Pure-donor LastKV consumer: 0 B KV allocated!
+                    const size_t page_bytes = static_cast<size_t>(slot_p) * bf16_elems_per_page * sizeof(__nv_bfloat16);
                     if (!vmm_qsa_k_bf16_[i].reserve(page_bytes)) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM K BF16 reserve failed: " + vmm_qsa_k_bf16_[i].last_error());
                     }
@@ -6172,6 +6406,9 @@ public:
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    const size_t page_elems = static_cast<size_t>(slot_p) * bf16_elems_per_page;
                     qsa_K_pages[i] = rt.arena.alloc_typed<__nv_bfloat16>(page_elems);
                     qsa_V_pages[i] = rt.arena.alloc_typed<__nv_bfloat16>(page_elems);
                 }
@@ -6198,13 +6435,16 @@ public:
         qsa_V_tail.clear();
         qsa_tail_page_ids.clear();
         if (alloc_defect) {
-            qsa_KV_defect.resize(n_qsa_slots);
+            qsa_KV_defect.assign(n_qsa_slots, nullptr);
             qsa_defect_kv_descs.assign(n_qsa_slots, kernels::qsa_defect::DefectMainKvLayerDesc{nullptr, s.rope_theta});
-            const size_t def_bytes = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+            const size_t def_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+            const size_t def_bytes = static_cast<size_t>(vram_kv_pages) * def_bpp;
             if (use_vmm_qsa) {
                 vmm_qsa_kv_.resize(n_qsa_slots);
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    if (!vmm_qsa_kv_[i].reserve(def_bytes)) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    if (!vmm_qsa_kv_[i].reserve(static_cast<size_t>(slot_p) * def_bpp)) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM DEFECT KV reserve failed: " + vmm_qsa_kv_[i].last_error());
                     }
                     qsa_KV_defect[i] = vmm_qsa_kv_[i].data_as<uint32_t>();
@@ -6217,7 +6457,9 @@ public:
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    qsa_KV_defect[i] = rt.arena.alloc_typed<uint32_t>(def_bytes / sizeof(uint32_t));
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    qsa_KV_defect[i] = rt.arena.alloc_typed<uint32_t>((static_cast<size_t>(slot_p) * def_bpp) / sizeof(uint32_t));
                 }
             }
             // Optional calibrated DKM1 2D-VQ codebook (CLI `--defect-kv-codebook` or `OPTC_DEFECT_KV_CODEBOOK`)
@@ -6228,6 +6470,11 @@ public:
                 }
             }
             if (!dkm_path.empty() && n_qsa_slots > 0) {
+                if (s.lastkv.enabled) {
+                    throw std::invalid_argument(
+                        "OptcEngine::load_optc: LastKV with DEFECT KV supports Mode 0 Zero-Cal only "
+                        "(calibrated DKM1 codebook is not supported with LastKV)");
+                }
                 std::ifstream f(dkm_path, std::ios::binary);
                 if (!f) throw std::runtime_error("DEFECT Main KV: cannot open DKM1 codebook: " + dkm_path);
                 char magic[4] = {};
@@ -6305,19 +6552,23 @@ public:
             const size_t blk_bytes = alloc_nvfp4
                 ? static_cast<size_t>(kernels::qsa_nvfp4::kNvfp4BlockBytes)
                 : static_cast<size_t>(kernels::qsa_k6v4::kK6V4BlockBytes);
-            const size_t q_bytes   = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128ULL * blk_bytes;
-            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128ULL * 8ULL;
+            const size_t q_bpp     = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * blk_bytes;
+            const size_t sc_fpp    = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+            const size_t q_bytes   = static_cast<size_t>(vram_kv_pages) * q_bpp;
+            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * sc_fpp;
             auto& dst_vec = alloc_nvfp4 ? qsa_KV_nvfp4 : qsa_KV_k6v4;
-            dst_vec.resize(n_qsa_slots);
-            qsa_KV_sc.resize(n_qsa_slots);
+            dst_vec.assign(n_qsa_slots, nullptr);
+            qsa_KV_sc.assign(n_qsa_slots, nullptr);
             if (use_vmm_qsa) {
                 vmm_qsa_kv_.resize(n_qsa_slots);
                 vmm_qsa_sc_.resize(n_qsa_slots);
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    if (!vmm_qsa_kv_[i].reserve(q_bytes)) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    if (!vmm_qsa_kv_[i].reserve(static_cast<size_t>(slot_p) * q_bpp)) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM NVFP4/K6V4 KV reserve failed: " + vmm_qsa_kv_[i].last_error());
                     }
-                    if (!vmm_qsa_sc_[i].reserve(sc_floats * sizeof(float))) {
+                    if (!vmm_qsa_sc_[i].reserve(static_cast<size_t>(slot_p) * sc_fpp * sizeof(float))) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM NVFP4/K6V4 KV_sc reserve failed: " + vmm_qsa_sc_[i].last_error());
                     }
                     dst_vec[i]   = vmm_qsa_kv_[i].data_as<uint32_t>();
@@ -6325,8 +6576,10 @@ public:
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    dst_vec[i]   = rt.arena.alloc_typed<uint32_t>(q_bytes / sizeof(uint32_t));
-                    qsa_KV_sc[i] = rt.arena.alloc_typed<float>(sc_floats);
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    dst_vec[i]   = rt.arena.alloc_typed<uint32_t>((static_cast<size_t>(slot_p) * q_bpp) / sizeof(uint32_t));
+                    qsa_KV_sc[i] = rt.arena.alloc_typed<float>(static_cast<size_t>(slot_p) * sc_fpp);
                 }
             }
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
@@ -6367,18 +6620,22 @@ public:
                         (static_cast<double>(q_bytes + sc_floats * sizeof(float)) * n_qsa_slots) / (1024.0 * 1024.0),
                         vram_kv_pages);
         } else if (alloc_k4v4) {
-            qsa_KV_k4v4.resize(n_qsa_slots);
-            qsa_KV_sc.resize(n_qsa_slots);
-            const size_t k4_bytes  = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128 * 1024;
-            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128 * 8;
+            qsa_KV_k4v4.assign(n_qsa_slots, nullptr);
+            qsa_KV_sc.assign(n_qsa_slots, nullptr);
+            const size_t k4_bpp    = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL;
+            const size_t sc_fpp    = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+            const size_t k4_bytes  = static_cast<size_t>(vram_kv_pages) * k4_bpp;
+            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * sc_fpp;
             if (use_vmm_qsa) {
                 vmm_qsa_kv_.resize(n_qsa_slots);
                 vmm_qsa_sc_.resize(n_qsa_slots);
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    if (!vmm_qsa_kv_[i].reserve(k4_bytes)) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    if (!vmm_qsa_kv_[i].reserve(static_cast<size_t>(slot_p) * k4_bpp)) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM K4V4 reserve failed: " + vmm_qsa_kv_[i].last_error());
                     }
-                    if (!vmm_qsa_sc_[i].reserve(sc_floats * sizeof(float))) {
+                    if (!vmm_qsa_sc_[i].reserve(static_cast<size_t>(slot_p) * sc_fpp * sizeof(float))) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM KV_sc reserve failed: " + vmm_qsa_sc_[i].last_error());
                     }
                     qsa_KV_k4v4[i] = vmm_qsa_kv_[i].data_as<uint8_t>();
@@ -6393,8 +6650,10 @@ public:
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    qsa_KV_k4v4[i] = rt.arena.alloc_typed<uint8_t>(k4_bytes);
-                    qsa_KV_sc[i]   = rt.arena.alloc_typed<float>(sc_floats);
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    qsa_KV_k4v4[i] = rt.arena.alloc_typed<uint8_t>(static_cast<size_t>(slot_p) * k4_bpp);
+                    qsa_KV_sc[i]   = rt.arena.alloc_typed<float>(static_cast<size_t>(slot_p) * sc_fpp);
                 }
             }
             // Wave Z5: Allocate Rolling FP16 KV Tail ONLY when k4v4_only_kv == true && !use_cold_kv_v2 (20 MiB @ tp=2; 0 B K8V8 impact!)
@@ -6431,18 +6690,22 @@ public:
                 }
             }
         } else if (alloc_k8v8) {
-            qsa_KV_k8v8.resize(n_qsa_slots);
-            qsa_KV_sc.resize(n_qsa_slots);
-            const size_t k8_bytes  = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128 * 2048;
-            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128 * 8;
+            qsa_KV_k8v8.assign(n_qsa_slots, nullptr);
+            qsa_KV_sc.assign(n_qsa_slots, nullptr);
+            const size_t k8_bpp    = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL;
+            const size_t sc_fpp    = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+            const size_t k8_bytes  = static_cast<size_t>(vram_kv_pages) * k8_bpp;
+            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * sc_fpp;
             if (use_vmm_qsa) {
                 vmm_qsa_kv_.resize(n_qsa_slots);
                 vmm_qsa_sc_.resize(n_qsa_slots);
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    if (!vmm_qsa_kv_[i].reserve(k8_bytes)) {
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    if (!vmm_qsa_kv_[i].reserve(static_cast<size_t>(slot_p) * k8_bpp)) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM K8V8 reserve failed: " + vmm_qsa_kv_[i].last_error());
                     }
-                    if (!vmm_qsa_sc_[i].reserve(sc_floats * sizeof(float))) {
+                    if (!vmm_qsa_sc_[i].reserve(static_cast<size_t>(slot_p) * sc_fpp * sizeof(float))) {
                         throw std::runtime_error("OptcEngine::load_optc: VMM KV_sc reserve failed: " + vmm_qsa_sc_[i].last_error());
                     }
                     qsa_KV_k8v8[i] = vmm_qsa_kv_[i].data_as<uint8_t>();
@@ -6457,8 +6720,10 @@ public:
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
-                    qsa_KV_k8v8[i] = rt.arena.alloc_typed<uint8_t>(k8_bytes);
-                    qsa_KV_sc[i]   = rt.arena.alloc_typed<float>(sc_floats);
+                    const int slot_p = qsa_kv_cap_pages_[static_cast<size_t>(i)];
+                    if (slot_p <= 0) continue;
+                    qsa_KV_k8v8[i] = rt.arena.alloc_typed<uint8_t>(static_cast<size_t>(slot_p) * k8_bpp);
+                    qsa_KV_sc[i]   = rt.arena.alloc_typed<float>(static_cast<size_t>(slot_p) * sc_fpp);
                 }
             }
         }
@@ -7285,48 +7550,72 @@ public:
             OPTC_CK(cudaMemsetAsync(fo_gdn_beta_all, 0, n_gdn * 16 * s.gdn_v_heads * 4, st_main));
         }
         if (p_bytes > 0) {
+            const size_t bf16_bpp = static_cast<size_t>(s.qsa_kv_heads) * 512ULL * s.qsa_head_dim * 2ULL;
             for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
+                const int sp = std::min(zero_pages, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * bf16_bpp;
                 if (qsa_K_pages[i]) {
-                    const size_t b = (vmm_kv_active_ && i < vmm_qsa_k_bf16_.size()) ? std::min(p_bytes, vmm_qsa_k_bf16_[i].committed_bytes()) : p_bytes;
+                    const size_t b = (vmm_kv_active_ && i < vmm_qsa_k_bf16_.size()) ? std::min(sb, vmm_qsa_k_bf16_[i].committed_bytes()) : sb;
                     if (b > 0) OPTC_CK(cudaMemsetAsync(qsa_K_pages[i], 0, b, st_main));
                 }
                 if (qsa_V_pages[i]) {
-                    const size_t b = (vmm_kv_active_ && i < vmm_qsa_v_bf16_.size()) ? std::min(p_bytes, vmm_qsa_v_bf16_[i].committed_bytes()) : p_bytes;
+                    const size_t b = (vmm_kv_active_ && i < vmm_qsa_v_bf16_.size()) ? std::min(sb, vmm_qsa_v_bf16_[i].committed_bytes()) : sb;
                     if (b > 0) OPTC_CK(cudaMemsetAsync(qsa_V_pages[i], 0, b, st_main));
                 }
             }
         }
         if (!qsa_KV_defect.empty() && zero_kv_p > 0) {
-            const size_t def_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+            const size_t def_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
             for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(def_bytes, vmm_qsa_kv_[i].committed_bytes()) : def_bytes;
+                if (!qsa_KV_defect[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * def_bpp;
+                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(sb, vmm_qsa_kv_[i].committed_bytes()) : sb;
                 if (bk > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_defect[i], 0, bk, st_main));
             }
         }
         if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && zero_kv_p > 0) {
             const bool is_nv = !qsa_KV_nvfp4.empty();
             const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
-            const size_t q_bytes  = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128ULL
-                                  * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
-            const size_t sc_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+            const size_t q_bpp  = static_cast<size_t>(s.qsa_kv_heads) * 128ULL
+                                * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
+            const size_t sc_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL * sizeof(float);
             for (size_t i = 0; i < vec.size(); ++i) {
-                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(q_bytes, vmm_qsa_kv_[i].committed_bytes()) : q_bytes;
+                if (!vec[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * q_bpp;
+                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(sb, vmm_qsa_kv_[i].committed_bytes()) : sb;
                 if (bk > 0) OPTC_CK(cudaMemsetAsync(vec[i], 0, bk, st_main));
             }
             for (size_t i = 0; i < qsa_KV_sc.size(); ++i) {
-                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sc_bytes, vmm_qsa_sc_[i].committed_bytes()) : sc_bytes;
+                if (!qsa_KV_sc[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * sc_bpp;
+                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sb, vmm_qsa_sc_[i].committed_bytes()) : sb;
                 if (bs > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_sc[i], 0, bs, st_main));
             }
         }
         if (!qsa_KV_k4v4.empty() && zero_kv_p > 0) {
-            const size_t k4_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 1024;
-            const size_t sc_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 8 * sizeof(float);
+            const size_t k4_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL;
+            const size_t sc_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL * sizeof(float);
             for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(k4_bytes, vmm_qsa_kv_[i].committed_bytes()) : k4_bytes;
+                if (!qsa_KV_k4v4[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * k4_bpp;
+                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(sb, vmm_qsa_kv_[i].committed_bytes()) : sb;
                 if (bk > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_k4v4[i], 0, bk, st_main));
             }
             for (size_t i = 0; i < qsa_KV_sc.size(); ++i) {
-                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sc_bytes, vmm_qsa_sc_[i].committed_bytes()) : sc_bytes;
+                if (!qsa_KV_sc[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * sc_bpp;
+                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sb, vmm_qsa_sc_[i].committed_bytes()) : sb;
                 if (bs > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_sc[i], 0, bs, st_main));
             }
         }
@@ -7336,14 +7625,22 @@ public:
                 st_main, kernels::qsa_k4v4::kMaxTailPages);
         }
         if (!qsa_KV_k8v8.empty() && zero_kv_p > 0) {
-            const size_t k8_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 2048;
-            const size_t sc_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 8 * sizeof(float);
+            const size_t k8_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL;
+            const size_t sc_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL * sizeof(float);
             for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(k8_bytes, vmm_qsa_kv_[i].committed_bytes()) : k8_bytes;
+                if (!qsa_KV_k8v8[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * k8_bpp;
+                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(sb, vmm_qsa_kv_[i].committed_bytes()) : sb;
                 if (bk > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_k8v8[i], 0, bk, st_main));
             }
             for (size_t i = 0; i < qsa_KV_sc.size(); ++i) {
-                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sc_bytes, vmm_qsa_sc_[i].committed_bytes()) : sc_bytes;
+                if (!qsa_KV_sc[i]) continue;
+                const int sp = std::min(zero_kv_p, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                if (sp <= 0) continue;
+                const size_t sb = static_cast<size_t>(sp) * sc_bpp;
+                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sb, vmm_qsa_sc_[i].committed_bytes()) : sb;
                 if (bs > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_sc[i], 0, bs, st_main));
             }
         }
@@ -8237,7 +8534,7 @@ public:
         if (do_l2) {
             const size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
             if (kv_cnt > 0 && !qsa_K_pages.empty()) {
-                if (qsa_K_pages[0] != nullptr) {
+                if (any_qsa_bf16_pages_()) {
                     qsa_kv_kind = 1;
                     qsa_a_per = kv_cnt * 2ULL;
                     qsa_b_per = kv_cnt * 2ULL;
@@ -8377,34 +8674,51 @@ public:
             OPTC_CK(cudaMemcpyAsync(slab + ck.off_qsa_tail_ids, qsa_tail_page_ids_all, k4_tail_ids_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
         }
         if (do_l2 && qsa_snap_pinned_ != nullptr) {
+            auto slot_ratio = [&](size_t i, size_t full_bytes) -> size_t {
+                const int cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                if (cap <= 0 || n_pages_used <= 0) return 0ULL;
+                if (cap >= n_pages_used) return full_bytes;
+                return (full_bytes / static_cast<size_t>(n_pages_used)) * static_cast<size_t>(cap);
+            };
             if (qsa_kv_kind == 1) {
                 for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_K_pages[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_V_pages[i], qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    const size_t bb = slot_ratio(i, qsa_b_per);
+                    if (qsa_K_pages[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_K_pages[i], ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    if (qsa_V_pages[i] && bb > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_V_pages[i], bb, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 4) {
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_defect[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    if (qsa_KV_defect[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_defect[i], ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 5) {
                 for (size_t i = 0; i < qsa_KV_nvfp4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_nvfp4[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    const size_t bb = slot_ratio(i, qsa_b_per);
+                    if (qsa_KV_nvfp4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_nvfp4[i], ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    if (qsa_KV_sc[i]    && bb > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 6) {
                 for (size_t i = 0; i < qsa_KV_k6v4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k6v4[i],  qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    const size_t bb = slot_ratio(i, qsa_b_per);
+                    if (qsa_KV_k6v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k6v4[i],  ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 2) {
                 for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k4v4[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    const size_t bb = slot_ratio(i, qsa_b_per);
+                    if (qsa_KV_k4v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k4v4[i], ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 3) {
                 for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k8v8[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    const size_t ba = slot_ratio(i, qsa_a_per);
+                    const size_t bb = slot_ratio(i, qsa_b_per);
+                    if (qsa_KV_k8v8[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k8v8[i], ba, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             }
             if (want_idx && idx_i8_tot > 0) {
@@ -8594,34 +8908,52 @@ public:
             if (j.commit_l2 && pending_z1_dbg_qsa_b_ > 0) {
                 j.debug_ref_qsa.assign(pending_z1_dbg_qsa_b_, 0);
                 uint8_t* rq = j.debug_ref_qsa.data();
+                const int dbg_pages_used = (j.kv_len + 511) / 512;
+                auto dbg_slot_ratio = [&](size_t i, size_t full_bytes) -> size_t {
+                    const int cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                    if (cap <= 0 || dbg_pages_used <= 0) return 0ULL;
+                    if (cap >= dbg_pages_used) return full_bytes;
+                    return (full_bytes / static_cast<size_t>(dbg_pages_used)) * static_cast<size_t>(cap);
+                };
                 if (j.qsa_kv_kind == 1) {
                     for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_K_pages[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_V_pages[i], pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_K_pages[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_K_pages[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_V_pages[i] && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_V_pages[i], bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 4) {
                     for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_defect[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        if (qsa_KV_defect[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_defect[i], ba, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 5) {
                     for (size_t i = 0; i < qsa_KV_nvfp4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_nvfp4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_nvfp4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_nvfp4[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]    && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 6) {
                     for (size_t i = 0; i < qsa_KV_k6v4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k6v4[i],  pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k6v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k6v4[i],  ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 2) {
                     for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k4v4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k4v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k4v4[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 3) {
                     for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k8v8[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k8v8[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k8v8[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 }
                 if (j.has_idx_boundary && j.bytes_idx_i8 > 0) {
@@ -8797,20 +9129,32 @@ public:
             }
         }
         if (kv_cnt > 0 && !qsa_K_pages.empty()) {
-            if (qsa_K_pages[0] != nullptr) {
+            const bool any_bf16_pages = std::any_of(qsa_K_pages.begin(), qsa_K_pages.end(), [](const __nv_bfloat16* p) { return p != nullptr; });
+            auto slot_pages_used = [&](size_t i) -> int {
+                return std::min(n_pages_used, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+            };
+            if (any_bf16_pages) {
                 snap.qsa_k_host.resize(qsa_K_pages.size() * kv_cnt);
                 snap.qsa_v_host.resize(qsa_V_pages.size() * kv_cnt);
+                const size_t per_p = static_cast<size_t>(s.qsa_kv_heads) * 512ULL * s.qsa_head_dim;
                 for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k_host.data() + i * kv_cnt, qsa_K_pages[i], kv_cnt * 2, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_v_host.data() + i * kv_cnt, qsa_V_pages[i], kv_cnt * 2, cudaMemcpyDeviceToHost, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_K_pages[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k_host.data() + i * kv_cnt, qsa_K_pages[i], static_cast<size_t>(sp) * per_p * 2, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_v_host.data() + i * kv_cnt, qsa_V_pages[i], static_cast<size_t>(sp) * per_p * 2, cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 async_d2h_issued = true;
             } else if (!qsa_KV_defect.empty()) {
-                const size_t def_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+                const size_t def_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+                const size_t def_cnt = static_cast<size_t>(n_pages_used) * def_bpp;
                 snap.qsa_k4v4_host.resize(qsa_KV_defect.size() * def_cnt);
                 snap.qsa_kv_sc_host.clear();
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * def_cnt, qsa_KV_defect[i], def_cnt, cudaMemcpyDeviceToHost, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_defect[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * def_cnt, qsa_KV_defect[i], static_cast<size_t>(sp) * def_bpp, cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -8836,14 +9180,19 @@ public:
             } else if (!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) {
                 const bool is_nv = !qsa_KV_nvfp4.empty();
                 const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
-                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
+                const size_t q_bpp  = static_cast<size_t>(s.qsa_kv_heads) * 128ULL
                                     * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * q_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 snap.qsa_k4v4_host.resize(vec.size() * q_cnt);
                 snap.qsa_kv_sc_host.resize(qsa_KV_sc.size() * sc_cnt);
                 for (size_t i = 0; i < vec.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * q_cnt, vec[i], q_cnt, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], sc_cnt * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (vec[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * q_cnt, vec[i], static_cast<size_t>(sp) * q_bpp, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -8867,13 +9216,18 @@ public:
                 }
                 async_d2h_issued = true;
             } else if (!qsa_KV_k4v4.empty()) {
-                const size_t k4_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 1024;
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
+                const size_t k4_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t k4_cnt = static_cast<size_t>(n_pages_used) * k4_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 snap.qsa_k4v4_host.resize(qsa_KV_k4v4.size() * k4_cnt);
                 snap.qsa_kv_sc_host.resize(qsa_KV_sc.size() * sc_cnt);
                 for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * k4_cnt, qsa_KV_k4v4[i], k4_cnt, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], sc_cnt * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_k4v4[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * k4_cnt, qsa_KV_k4v4[i], static_cast<size_t>(sp) * k4_bpp, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -8897,13 +9251,18 @@ public:
                 }
                 async_d2h_issued = true;
             } else if (!qsa_KV_k8v8.empty()) {
-                const size_t k8_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 2048;
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
+                const size_t k8_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t k8_cnt = static_cast<size_t>(n_pages_used) * k8_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 snap.qsa_k8v8_host.resize(qsa_KV_k8v8.size() * k8_cnt);
                 snap.qsa_kv_sc_host.resize(qsa_KV_sc.size() * sc_cnt);
                 for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k8v8_host.data() + i * k8_cnt, qsa_KV_k8v8[i], k8_cnt, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], sc_cnt * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_k8v8[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k8v8_host.data() + i * k8_cnt, qsa_KV_k8v8[i], static_cast<size_t>(sp) * k8_bpp, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 async_d2h_issued = true;
             }
@@ -9062,7 +9421,8 @@ public:
                (defect_only_kv ? 8u : 0u) |
                (d_defect_kv_cb != nullptr ? 16u : 0u) |
                (nvfp4_only_kv ? 32u : 0u) |
-               (k6v4_only_kv ? 64u : 0u);
+               (k6v4_only_kv ? 64u : 0u) |
+               (rt.shape.lastkv.enabled ? 128u : 0u);
     }
 
     bool serialize_prefix_snapshot_(const PrefixSnapshot& snap, std::vector<uint8_t>& out) const {
@@ -9517,23 +9877,34 @@ public:
                 bool need_tail_reset     = false;
                 if (layout_ok && kv_cnt > 0 && !qsa_K_pages.empty()) {
                     if (!ensure_vmm_kv_committed(hdr.kv_len, st_main)) return false;
-                    if (qsa_K_pages[0] != nullptr) {
+                    auto dma_slot_bytes = [&](size_t i, uint64_t full_per_b) -> uint64_t {
+                        const int cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                        if (cap <= 0 || n_pages_used <= 0) return 0ULL;
+                        if (cap >= n_pages_used) return full_per_b;
+                        return (full_per_b / static_cast<uint64_t>(n_pages_used)) * static_cast<uint64_t>(cap);
+                    };
+                    if (any_qsa_bf16_pages_()) {
                         const uint64_t per_b = static_cast<uint64_t>(kv_cnt) * sizeof(__nv_bfloat16);
                         if (hdr.sec[5].bytes != qsa_K_pages.size() * per_b || hdr.sec[6].bytes != qsa_V_pages.size() * per_b) {
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                                add_span(qsa_K_pages[i], hdr.sec[5].offset + i * per_b, per_b);
-                                add_span(qsa_V_pages[i], hdr.sec[6].offset + i * per_b, per_b);
-                                if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                if (qsa_K_pages[i] != nullptr && sb > 0) {
+                                    add_span(qsa_K_pages[i], hdr.sec[5].offset + i * per_b, sb);
+                                    add_span(qsa_V_pages[i], hdr.sec[6].offset + i * per_b, sb);
+                                    if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
+                                }
                             }
                         }
                     } else if (!qsa_KV_defect.empty()) {
                         const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
                         if (hdr.sec[8].bytes != qsa_KV_defect.size() * per_b) layout_ok = false;
                         else {
-                            for (size_t i = 0; i < qsa_KV_defect.size(); ++i)
-                                add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, per_b);
+                            for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                if (qsa_KV_defect[i] != nullptr && sb > 0) add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, sb);
+                            }
                         }
                     } else if (!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) {
                         const bool is_nv = !qsa_KV_nvfp4.empty();
@@ -9545,8 +9916,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < vec.size(); ++i) {
-                                add_span(vec[i],       hdr.sec[8].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (vec[i] != nullptr && sb > 0) add_span(vec[i], hdr.sec[8].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     } else if (!qsa_KV_k4v4.empty()) {
@@ -9556,8 +9929,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                                add_span(qsa_KV_k4v4[i], hdr.sec[8].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (qsa_KV_k4v4[i] != nullptr && sb > 0) add_span(qsa_KV_k4v4[i], hdr.sec[8].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     } else if (!qsa_KV_k8v8.empty()) {
@@ -9567,8 +9942,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                                add_span(qsa_KV_k8v8[i], hdr.sec[7].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (qsa_KV_k8v8[i] != nullptr && sb > 0) add_span(qsa_KV_k8v8[i], hdr.sec[7].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     }
@@ -9651,9 +10028,11 @@ public:
                     }
                     if (need_bf16_k8_repack) {
                         for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                            if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) {
-                                kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(n_pages_used, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
-                                    qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], n_pages_used, s.qsa_kv_heads);
+                            const int sp = std::min(n_pages_used, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+                            if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr &&
+                                qsa_K_pages[i] != nullptr && qsa_V_pages[i] != nullptr && sp > 0) {
+                                kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(sp, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
+                                    qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], sp, s.qsa_kv_heads);
                             }
                         }
                     }
@@ -9750,20 +10129,31 @@ public:
         }
         if (kv_cnt > 0 && !qsa_K_pages.empty()) {
             if (!ensure_vmm_kv_committed(snap.kv_len, st_main)) return false;
-            if (qsa_K_pages[0] != nullptr && !snap.qsa_k_host.empty()) {
+            const bool any_bf16_pages = std::any_of(qsa_K_pages.begin(), qsa_K_pages.end(), [](const __nv_bfloat16* p) { return p != nullptr; });
+            auto slot_pages_used = [&](size_t i) -> int {
+                return std::min(n_pages_used, qsa_slot_kv_cap_pages(static_cast<int>(i)));
+            };
+            if (any_bf16_pages && !snap.qsa_k_host.empty()) {
+                const size_t per_p = static_cast<size_t>(s.qsa_kv_heads) * 512ULL * s.qsa_head_dim;
                 for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_K_pages[i], snap.qsa_k_host.data() + i * kv_cnt, kv_cnt * 2, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_V_pages[i], snap.qsa_v_host.data() + i * kv_cnt, kv_cnt * 2, cudaMemcpyHostToDevice, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (!qsa_K_pages[i] || sp <= 0) continue;
+                    OPTC_CK(cudaMemcpyAsync(qsa_K_pages[i], snap.qsa_k_host.data() + i * kv_cnt, static_cast<size_t>(sp) * per_p * 2, cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(qsa_V_pages[i], snap.qsa_v_host.data() + i * kv_cnt, static_cast<size_t>(sp) * per_p * 2, cudaMemcpyHostToDevice, st_main));
                     if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) {
-                        kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(n_pages_used, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
-                            qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], n_pages_used, s.qsa_kv_heads);
+                        kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(sp, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
+                            qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], sp, s.qsa_kv_heads);
                     }
                 }
             } else if (!qsa_KV_defect.empty() && !snap.qsa_k4v4_host.empty()) {
-                const size_t def_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+                const size_t def_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+                const size_t def_cnt = static_cast<size_t>(n_pages_used) * def_bpp;
                 if (snap.qsa_k4v4_host.size() < qsa_KV_defect.size() * def_cnt) return false;
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_defect[i], snap.qsa_k4v4_host.data() + i * def_cnt, def_cnt, cudaMemcpyHostToDevice, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_defect[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_defect[i], snap.qsa_k4v4_host.data() + i * def_cnt, static_cast<size_t>(sp) * def_bpp, cudaMemcpyHostToDevice, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -9781,13 +10171,18 @@ public:
             } else if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && !snap.qsa_k4v4_host.empty()) {
                 const bool is_nv = !qsa_KV_nvfp4.empty();
                 const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
-                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
+                const size_t q_bpp  = static_cast<size_t>(s.qsa_kv_heads) * 128ULL
                                     * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * q_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 if (snap.qsa_k4v4_host.size() < vec.size() * q_cnt || snap.qsa_kv_sc_host.size() < qsa_KV_sc.size() * sc_cnt) return false;
                 for (size_t i = 0; i < vec.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(vec[i], snap.qsa_k4v4_host.data() + i * q_cnt, q_cnt, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (vec[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(vec[i], snap.qsa_k4v4_host.data() + i * q_cnt, static_cast<size_t>(sp) * q_bpp, cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -9803,11 +10198,16 @@ public:
                     }
                 }
             } else if (!qsa_KV_k4v4.empty() && !snap.qsa_k4v4_host.empty()) {
-                const size_t k4_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 1024;
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
+                const size_t k4_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t k4_cnt = static_cast<size_t>(n_pages_used) * k4_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_k4v4[i], snap.qsa_k4v4_host.data() + i * k4_cnt, k4_cnt, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_k4v4[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_k4v4[i], snap.qsa_k4v4_host.data() + i * k4_cnt, static_cast<size_t>(sp) * k4_bpp, cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    }
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -9823,11 +10223,16 @@ public:
                     }
                 }
             } else if (!qsa_KV_k8v8.empty() && !snap.qsa_k8v8_host.empty()) {
-                const size_t k8_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 2048;
-                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
+                const size_t k8_bpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL;
+                const size_t sc_fpp = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+                const size_t k8_cnt = static_cast<size_t>(n_pages_used) * k8_bpp;
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * sc_fpp;
                 for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_k8v8[i], snap.qsa_k8v8_host.data() + i * k8_cnt, k8_cnt, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    const int sp = slot_pages_used(i);
+                    if (qsa_KV_k8v8[i] && sp > 0) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_k8v8[i], snap.qsa_k8v8_host.data() + i * k8_cnt, static_cast<size_t>(sp) * k8_bpp, cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, static_cast<size_t>(sp) * sc_fpp * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    }
                 }
             }
         }
@@ -13778,6 +14183,108 @@ public:
                 uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                 const bool d3b_pf_joined = use_cold_kv_v2 && (qi >= 0 && qi < kMaxQsaIdxIfHandles && pf_launched[qi]);
+                if (lw.is_lastkv_consumer) {
+                    // Cross-Layer KV Sharing (LastKV) Consumer Path:
+                    //   - Pure-donor (own_cap == 0): 0 bytes of own KV written; Q-only RMSNorm + IMRoPE(64)
+                    //   - Sliding-1c (own_cap > 0): O(1) bounded sink+ring scatter via d_lastkv_own_page_table_
+                    //   - Composes seamlessly with ALL 5 KV formats (BF16, K8V8, K4V4, NVFP4, DEFECT)!
+                    const int own_cap  = qsa_slot_kv_cap_pages(qi);
+                    const int donor_qi = qsa_donor_slot_of_[static_cast<size_t>(qi)];
+                    if (donor_qi < 0 || T > lastkv_ws_.max_T) {
+                        throw std::runtime_error("OptcEngine: invalid LastKV donor slot or T > lastkv_ws_.max_T");
+                    }
+                    if (own_cap > 0) {
+                        const int max_safe_T = s.lastkv.max_safe_forward_T(512);
+                        if (T > max_safe_T) {
+                            throw std::runtime_error(
+                                "OptcEngine: LastKV forward T=" + std::to_string(T) +
+                                " exceeds non-aliasing own-KV ring limit " + std::to_string(max_safe_T) +
+                                " (sub-chunk prefill to <= " + std::to_string(std::min(2048, max_safe_T)) + ")");
+                        }
+                    }
+                    if (own_cap <= 0) {
+                        q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
+                            dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
+                    } else {
+                        kernels::qsa_k4v4::RollingTailView<__half> empty_tail{};
+                        if (def_ptr != nullptr) {
+                            kernels::qsa_defect::launch_qsa_defect_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, empty_tail,
+                                def_ptr, qsa_defect_kv_descs[qi], d_lastkv_own_page_table_, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                1e-6f, st_main, nullptr);
+                        } else if (nv_ptr != nullptr) {
+                            kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, empty_tail,
+                                nv_ptr, sc_ptr, d_lastkv_own_page_table_, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        } else if (k4_ptr != nullptr) {
+                            kernels::launch_qsa_fused_norm_rope_scatter_k4v4<256, 64>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                                k4_ptr, sc_ptr, d_lastkv_own_page_table_, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        } else {
+                            kernels::launch_qsa_fused_norm_rope_scatter_k8v8<256, 64>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                                k8_ptr, sc_ptr, d_lastkv_own_page_table_, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        }
+                    }
+                    if (lw.qsa_idx_qk != nullptr && use_dual) {
+                        OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                    }
+
+                    auto make_lkv_view = [&](int slot, const int32_t* pt, bool with_tail) {
+                        q4_lastkv::LastKvCacheView cv{};
+                        cv.page_tbl = pt;
+                        if (!qsa_KV_defect.empty() && qsa_KV_defect[slot] != nullptr) {
+                            cv.kind     = q4_lastkv::LastKvStorageKind::DEFECT;
+                            cv.quant_kv = qsa_KV_defect[slot];
+                        } else if (!qsa_KV_nvfp4.empty() && qsa_KV_nvfp4[slot] != nullptr) {
+                            cv.kind     = q4_lastkv::LastKvStorageKind::NVFP4;
+                            cv.quant_kv = qsa_KV_nvfp4[slot];
+                            cv.quant_sc = qsa_KV_sc[slot];
+                        } else if (!qsa_KV_k4v4.empty() && qsa_KV_k4v4[slot] != nullptr) {
+                            cv.kind     = q4_lastkv::LastKvStorageKind::K4V4;
+                            cv.quant_kv = reinterpret_cast<const uint32_t*>(qsa_KV_k4v4[slot]);
+                            cv.quant_sc = qsa_KV_sc[slot];
+                        } else if (!qsa_KV_k8v8.empty() && qsa_KV_k8v8[slot] != nullptr && qsa_K_pages[slot] == nullptr) {
+                            cv.kind     = q4_lastkv::LastKvStorageKind::K8V8;
+                            cv.quant_kv = reinterpret_cast<const uint32_t*>(qsa_KV_k8v8[slot]);
+                            cv.quant_sc = qsa_KV_sc[slot];
+                        } else {
+                            cv.kind   = q4_lastkv::LastKvStorageKind::BF16;
+                            cv.bf16_k = qsa_K_pages[slot];
+                            cv.bf16_v = qsa_V_pages[slot];
+                        }
+                        if (with_tail && qsa_k4v4_tail_pages > 0) {
+                            const auto tv = qsa_k4v4_tail_view(slot);
+                            cv.tail_k        = tv.K_tail;
+                            cv.tail_v        = tv.V_tail;
+                            cv.tail_page_ids = tv.tail_page_ids;
+                            cv.tail_pages    = tv.tail_pages;
+                        }
+                        return cv;
+                    };
+
+                    const auto donor_cv = make_lkv_view(donor_qi, d_page_table, true);
+                    auto own_cv = (own_cap > 0) ? make_lkv_view(qi, d_lastkv_own_page_table_, false)
+                                                : q4_lastkv::LastKvCacheView{};
+                    if (own_cap <= 0) own_cv.kind = donor_cv.kind;
+
+                    q4_lastkv::LastKvZoneConfig zone{};
+                    zone.chunk_size           = s.lastkv.chunk_size;
+                    zone.sink_tokens          = s.lastkv.sink_tokens;
+                    zone.prev_chunk_mode      = static_cast<int>(s.lastkv.prev_chunk_mode);
+                    zone.donor_after_consumer = (lw.lastkv_donor_layer > li);
+                    zone.own_cap_pages        = own_cap;
+
+                    const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
+                    q4_lastkv::launch_qwen4_lastkv_consumer_attention(
+                        dQ, own_cv, donor_cv, lw.lastkv_adapter, zone, lastkv_ws_,
+                        dPosIds, sparse_ptr, B_budget, dTmp + C_q, 2 * C_q, dAttnRot,
+                        T, s.qsa_q_heads, s.qsa_kv_heads, qsa_rot, st_main);
+                    launch_dense_main_prerot(dAttnRot, lw.qsa_o_proj, dY, T, st_main, pq8_main, psc_main, false, dAttnRot, false);
+                } else {
                 if (use_cold_kv_v2) {
                     // Join overlapped aux_st (score_resident_i8 + lookup_resident_slots) AND st_io_ (L-3 UVA IO) BEFORE scatter & attention!
                     if (lw.qsa_idx_qk != nullptr && use_dual) {
@@ -14499,6 +15006,7 @@ public:
                     }
                 }
                 launch_dense_main_prerot(dAttnRot, lw.qsa_o_proj, dY, T, st_main, pq8_main, psc_main, false, dAttnRot, qsa_out_already_mxf4);
+                }
             }
             apply_thinkingless_attn_out_(lw, T, /*is_batch=*/false, st_main);
 
@@ -14966,6 +15474,9 @@ public:
     //   - 100% of MoE + Dense + HC + LM-Head weight HBM reads are shared across all `T = B_br * L_br` tokens!
     //   - Only the 3 sequence-state ops (Layer-1 PLE conv, 30 GDN conv+WY, 10 QSA scatter+decode+indexer) loop per branch!
     void enqueue_forward_body_branches(int B_br, int L_br, bool use_dev_sampler = false, bool argmax_only = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_forward_body_branches: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T = B_br * L_br;
         const int H = s.hidden_size;
@@ -15543,6 +16054,9 @@ public:
 
     // Capture a Multi-Branch Read-Only Speculative Verify Dual-Stream CUDA Graph keyed by `(B_br << 8) | L_br`!
     void capture_branch_verify_graph(int B_br, int L_br) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_branch_verify_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_g = B_br * L_br;
         if (B_br < 1 || L_br < 1 || T_g > spec_T_cap || T_g > max_batch_cap) return;
         ensure_fixed_origin_gdn();
@@ -17166,6 +17680,9 @@ public:
     // Commits `n_commit` tokens from winning branch `win_b` into untouched live gdn_S, gdn_conv, dPleConvState,
     // ple_history, QSA KV + QSA Indexer (restoring winning branch slots whenever win_b != B_br - 1!), dTapBuf, and cur_pos!
     void commit_spec_state_branch(int win_b, int n_commit, int B_br, int L_br, const int32_t* win_tokens) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_spec_state_branch: unsupported with LastKV cross-layer KV sharing");
+        }
         wait_pending_commit_on(st_main);
         if (n_commit <= 0) return;
         if (win_b < 0 || win_b >= B_br || n_commit > L_br || (B_br * L_br) > spec_T_cap) {
@@ -17375,6 +17892,9 @@ public:
     //   - 100% CUDA-Graphable across advancing `cur_pos` via `dTreeMeta` (`dTreeBasePos`, `dTreeCommittedPos`)!
     // ========================================================================
     void enqueue_tree_verify_body(int T, bool use_dev_sampler = false, bool argmax_only = false, bool sparse_mode = true, bool extract_dist = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_tree_verify_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         if (T < 1 || T > kTreeVerifyMaxNodes || T > spec_T_cap) {
             throw std::invalid_argument("OptcEngine::enqueue_tree_verify_body: T must be in [1, 32]");
@@ -17981,6 +18501,9 @@ public:
 
     // Capture Tree-16/32 Read-Only Speculative Verify Dual-Stream CUDA Graph(s) for bucket T_g in {4, 8, ..., 32}!
     void capture_tree_verify_graph(int T_g) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_tree_verify_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         if (T_g < 1 || T_g > kTreeVerifyMaxNodes || T_g > spec_T_cap || T_g > max_batch_cap) return;
         ensure_fixed_origin_gdn();
         if (tree_verify_graphs.count(T_g)) {
@@ -18425,6 +18948,9 @@ public:
     // Commits ONLY `win_nodes[0 .. n_commit - 1]` into live `(gdn_S, gdn_conv, dPleConvState, ple_history, QSA KV, QSA Indexer, dTapBuf, cur_pos)`.
     // Wave G4: Optional `commit_st` (e.g. `st_commit`) overlaps tree commit with next round's `draft_graph`!
     void commit_spec_state_tree(const TreeVerifyPlan& plan, const std::vector<int32_t>& win_nodes, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_spec_state_tree: unsupported with LastKV cross-layer KV sharing");
+        }
         if (commit_pending) {
             // Ensure prior async commit finished reading h_io_pinned->tree_commit before overwriting it!
             OPTC_CK(cudaEventSynchronize(ev_commit_done));
@@ -18844,6 +19370,9 @@ public:
         int pass_a_lm_tail_mode = 0, int pass_a_tree_mode = 0,
         int pass_a_k_top = 20, int pass_a_tree_size = 16, int pass_a_mask_id = -1
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_tidar_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T_tot = T_ver + T_msk;
         if (T_ver < 1 || T_ver > 16 || T_msk < 0 || T_msk > 16 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) {
@@ -19382,6 +19911,9 @@ public:
 
     // Capture a MoE-TiDAR Dual-Mode CUDA Graph keyed by `(T_ver, T_msk, sparse_mode)`!
     void capture_tidar_graph(int T_ver, int T_msk, bool sparse_mode) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_tidar_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_tot = T_ver + T_msk;
         if (T_ver < 1 || T_ver > 16 || T_msk < 0 || T_msk > 16 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) return;
         const uint64_t key = tidar_graph_key(T_ver, T_msk, sparse_mode);
@@ -19863,6 +20395,9 @@ public:
         bool draft_w9c_lm_topk = false,
         int  in_graph_tree16_mode = 0
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_solospec_duallane_tree_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T_lane2 = 1 + B_d;
         const int T_tot   = T_ver + T_lane2;
@@ -20724,6 +21259,9 @@ public:
     }
 
     void capture_solospec_duallane_tree_graph(int T_ver, int B_d, bool sparse_mode, int draft_ver_attn_mode = 0) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_solospec_duallane_tree_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_tot = T_ver + 1 + B_d;
         if (T_ver < 1 || T_ver > 16 || B_d < 1 || B_d > 15 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) return;
         const uint64_t key     = duallane_graph_key(T_ver, B_d, sparse_mode, draft_ver_attn_mode);
@@ -21069,6 +21607,9 @@ public:
     //   - 10L QSA permanent KV pages + QSA Indexer (`qsa_idx_K_raw`, `qsa_idx_K_i8`, `qsa_idx_K_sc`)
     //   - DMTP taps + `cur_pos` + LSA clusters!
     void commit_tidar_state(int n_accept) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_tidar_state: unsupported with LastKV cross-layer KV sharing");
+        }
         wait_pending_commit_on(st_main);
         if (n_accept <= 0) return;
         if (n_accept > last_tidar_T_ver || last_tidar_T_ver <= 0 || n_accept > spec_T_cap) {
@@ -23094,6 +23635,9 @@ public:
         , bool run_head = true
         , bool skip_penalties = false
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_batched_core_body: LastKV cross-layer sharing uses solo VMM path");
+        }
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
         const int C_k   = s.gdn_k_heads * s.gdn_head_dim;
@@ -25257,6 +25801,9 @@ public:
         wait_pending_commit_on(st_main);
         // Wave D1b Lever Q-D1: When batch slots use FP16 GDN S (`solo_slot0_alias == nullptr`),
         // convert solo FP32 `gdn_S_all` -> Slot[0] FP16 `slab.gdn_S` and copy `gdn_conv` + `ple_conv`!
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::migrate_solo_qsa_kv_to_slot0: unsupported with LastKV cross-layer KV sharing");
+        }
         if (slab.gdn_s_fp16 != 0) {
             const int n_gdn = static_cast<int>(gdn_S.size());
             const size_t gdn_conv_elems = (n_gdn > 0)
