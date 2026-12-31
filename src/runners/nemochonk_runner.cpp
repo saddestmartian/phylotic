@@ -7144,6 +7144,94 @@ private:
         return sam_verify_finish_locked(st_in, out_emitted, out_accepted);
     }
 
+    // Out-of-line helper so `generate()`'s unconstrained hot loop keeps identical codegen/frame to baseline.
+#ifdef _MSC_VER
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    int run_grammar_collapsed_spec_step_locked(
+        int32_t anchor,
+        int chunk_token_cap,
+        const nemo_launch::SampleParamsDevice& sp,
+        bool greedy,
+        bool want_logprobs,
+        int req_lp_top_k,
+        const JsonSchemaFsm& solo_fsm,
+        int32_t* out_emitted, // [nemo_launch::kMaxSamTokens]
+        int& out_drafted,
+        int& out_accepted
+    ) {
+        out_drafted  = 0;
+        out_accepted = 0;
+        // Cap to `T <= 16` (buckets 8/16) so 95B Nano never instantiates extra T=24/32 SAM graphs.
+        const int max_k_cap = std::min({
+            static_cast<int>(nemo_launch::kMaxSamTokens) - 1,
+            15,
+            chunk_token_cap - 1,
+            max_ctx_ - cur_pos_ - 3
+        });
+        if (max_k_cap < 1) return 0;
+
+        GrammarSpecPlan gplan;
+        bool used_pure_bridge = false;
+        if (!solo_fsm.in_thinking_prefix()) {
+            GrammarSpecPlan bplan = solo_fsm.build_spec_plan(
+                nullptr, 0, max_k_cap, nullptr,
+                /*allow_bridge_stitch=*/true,
+                /*allow_schema_key_order=*/!drafter_enabled_);
+            const int nb = static_cast<int>(bplan.draft_tokens.size());
+            if ((!drafter_enabled_ && nb >= 1) || nb >= 4 || (nb >= 1 && bplan.reaches_eos)) {
+                gplan = std::move(bplan);
+                used_pure_bridge = true;
+            }
+        }
+        if (!used_pure_bridge && drafter_enabled_) {
+            int32_t d_raw[nemo_launch::kMaxSamTokens];
+            std::vector<int32_t> cand_ids;
+            int cand_k = 0;
+            const int n_dr = draft_dflash2_linear_to_host_locked(
+                anchor, cur_pos_, d_raw, max_k_cap, cand_ids, cand_k);
+            std::vector<GrammarSpecCandidateList> c_lists;
+            if (n_dr > 0 && cand_k > 0 &&
+                cand_ids.size() >= static_cast<size_t>(n_dr) * static_cast<size_t>(cand_k)) {
+                c_lists.resize(static_cast<size_t>(n_dr));
+                for (int i = 0; i < n_dr; ++i) {
+                    c_lists[static_cast<size_t>(i)] = GrammarSpecCandidateList{
+                        cand_ids.data() + static_cast<size_t>(i) * static_cast<size_t>(cand_k),
+                        nullptr, cand_k
+                    };
+                }
+            }
+            gplan = solo_fsm.build_spec_plan(
+                (n_dr > 0) ? d_raw : nullptr, n_dr, max_k_cap,
+                c_lists.empty() ? nullptr : c_lists.data(),
+                /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+        }
+
+        const int K_run = static_cast<int>(gplan.draft_tokens.size());
+        if (K_run < 1) return 0;
+
+        out_drafted = K_run;
+        const int n_commit = sam_verify_burst_masked_locked(
+            anchor, gplan.draft_tokens.data(), K_run, sp, greedy,
+            solo_fsm, gplan.row_states, out_emitted, out_accepted);
+
+        if (want_logprobs && n_commit > 0) {
+            const int lp_n = std::min(n_commit, kLogprobsMaxRows);
+            nemo_launch::launch_nemo_gpu_top_logprobs(
+                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
+            OPTC_CK(cudaMemcpyAsync(
+                h_lp_out_pinned_, d_lp_out_,
+                static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
+                cudaMemcpyDeviceToHost, st_main_));
+            OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+            wddm_safe_wait_event(ev_done_);
+        }
+        return n_commit;
+    }
+
     // ========================================================================
     // Prefix Snapshot & Live State Management
     // ========================================================================
@@ -10470,94 +10558,34 @@ public:
 #endif
 
             // Path G: Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact!)
-            // Combines 0-us strictly-forced FSM bridge jumps + DFlash-2 linear drafting + top-K rescue
-            // + forced-bridge tail stitching, verified in ONE graphed target pass with overlapped FSM masking.
+            // Out-of-line helper preserves zero overhead on unconstrained decode.
             if (has_fsm && !use_solo_rep_pen && use_pen == 0 && !cold_kv_tier3_active() &&
                 !solo_fsm->is_dead() && !solo_fsm->is_finished() &&
                 chunk_token_cap >= 2 && cur_pos_ + 4 <= max_ctx_) {
-                const int max_k_cap = std::min({
-                    static_cast<int>(nemo_launch::kMaxSamTokens) - 1,
-                    31,
-                    chunk_token_cap - 1,
-                    max_ctx_ - cur_pos_ - 3
-                });
-                if (max_k_cap >= 1) {
-                    GrammarSpecPlan gplan;
-                    bool used_pure_bridge = false;
-                    if (!solo_fsm->in_thinking_prefix()) {
-                        GrammarSpecPlan bplan = solo_fsm->build_spec_plan(
-                            nullptr, 0, max_k_cap, nullptr,
-                            /*allow_bridge_stitch=*/true,
-                            /*allow_schema_key_order=*/!drafter_enabled_);
-                        const int nb = static_cast<int>(bplan.draft_tokens.size());
-                        if ((!drafter_enabled_ && nb >= 1) || nb >= 4 || (nb >= 1 && bplan.reaches_eos)) {
-                            gplan = std::move(bplan);
-                            used_pure_bridge = true;
+                int32_t g_emitted[nemo_launch::kMaxSamTokens];
+                int g_drafted = 0, g_acc = 0;
+                const int n_commit = run_grammar_collapsed_spec_step_locked(
+                    next_tok, chunk_token_cap, sp, greedy, req.logprobs, req_lp_top_k,
+                    *solo_fsm, g_emitted, g_drafted, g_acc);
+                if (n_commit > 0) {
+                    st.spec_rounds   += 1;
+                    st.spec_drafted  += g_drafted;
+                    st.spec_accepted += g_acc;
+                    st.spec_emitted  += n_commit;
+                    for (int k = 0; k < n_commit; ++k) {
+                        next_tok = g_emitted[k];
+                        if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
+                        if (st.completion_tokens >= max_gen) break;
+                    }
+                    if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                        st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
+                        hit_eos = false;
+                        next_tok = inject_think_wrap(/*pending_anchor=*/-1);
+                        if (client_ok && st.completion_tokens < max_gen) {
+                            (void)emit_token(next_tok);
                         }
                     }
-                    if (!used_pure_bridge && drafter_enabled_) {
-                        int32_t d_raw[nemo_launch::kMaxSamTokens];
-                        std::vector<int32_t> cand_ids;
-                        int cand_k = 0;
-                        const int n_dr = draft_dflash2_linear_to_host_locked(
-                            next_tok, cur_pos_, d_raw, max_k_cap, cand_ids, cand_k);
-                        std::vector<GrammarSpecCandidateList> c_lists;
-                        if (n_dr > 0 && cand_k > 0 &&
-                            cand_ids.size() >= static_cast<size_t>(n_dr) * static_cast<size_t>(cand_k)) {
-                            c_lists.resize(static_cast<size_t>(n_dr));
-                            for (int i = 0; i < n_dr; ++i) {
-                                c_lists[static_cast<size_t>(i)] = GrammarSpecCandidateList{
-                                    cand_ids.data() + static_cast<size_t>(i) * static_cast<size_t>(cand_k),
-                                    nullptr, cand_k
-                                };
-                            }
-                        }
-                        gplan = solo_fsm->build_spec_plan(
-                            (n_dr > 0) ? d_raw : nullptr, n_dr, max_k_cap,
-                            c_lists.empty() ? nullptr : c_lists.data(),
-                            /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
-                    }
-
-                    const int K_run = static_cast<int>(gplan.draft_tokens.size());
-                    if (K_run >= 1) {
-                        int32_t g_emitted[nemo_launch::kMaxSamTokens];
-                        int g_acc = 0;
-                        const int n_commit = sam_verify_burst_masked_locked(
-                            next_tok, gplan.draft_tokens.data(), K_run, sp, greedy,
-                            *solo_fsm, gplan.row_states, g_emitted, g_acc);
-                        st.spec_rounds   += 1;
-                        st.spec_drafted  += K_run;
-                        st.spec_accepted += g_acc;
-                        st.spec_emitted  += n_commit;
-
-                        if (req.logprobs && n_commit > 0) {
-                            const int lp_n = std::min(n_commit, kLogprobsMaxRows);
-                            nemo_launch::launch_nemo_gpu_top_logprobs(
-                                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
-                                lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
-                            OPTC_CK(cudaMemcpyAsync(
-                                h_lp_out_pinned_, d_lp_out_,
-                                static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
-                                cudaMemcpyDeviceToHost, st_main_));
-                            OPTC_CK(cudaEventRecord(ev_done_, st_main_));
-                            wddm_safe_wait_event(ev_done_);
-                        }
-
-                        for (int k = 0; k < n_commit; ++k) {
-                            next_tok = g_emitted[k];
-                            if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
-                            if (st.completion_tokens >= max_gen) break;
-                        }
-                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
-                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
-                            hit_eos = false;
-                            next_tok = inject_think_wrap(/*pending_anchor=*/-1);
-                            if (client_ok && st.completion_tokens < max_gen) {
-                                (void)emit_token(next_tok);
-                            }
-                        }
-                        continue;
-                    }
+                    continue;
                 }
             }
 

@@ -5840,13 +5840,15 @@ public:
                         return false;
                     };
 
+                    const bool dmtp_sam_active = dmtp_use_sam && !has_fsm;
+
                     auto push_emitted_sam_and_stats = [&](size_t phase_start_idx) {
                         const size_t phase_end_idx = phase_ids.size();
                         const int emitted_this_round = static_cast<int>(phase_end_idx - phase_start_idx);
                         if (emitted_this_round > 0) {
                             hooks_.emit_tokens(emitted_this_round);
                         }
-                        if (dmtp_use_sam) {
+                        if (dmtp_sam_active) {
                             for (size_t idx = phase_start_idx; idx < phase_end_idx; ++idx) {
                                 session_sam.push_token(phase_ids[idx]);
                             }
@@ -5916,7 +5918,7 @@ public:
                     const bool adaptive_b_active = (dmtp_B > dmtp::kDmtpBlock) && dmtp_adaptive_b_enabled();
                     dmtp::DmtpAdaptiveBState adapt_b;
                     adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
-                    const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
+                    const bool sam_tail_ext   = dmtp_sam_active && dmtp_sam_tail_ext_enabled();
                     const float tau_sam_ext   = dmtp_sam_tail_tau();
                     const bool tree_mode      = !has_fsm && dmtp_tree_mode_enabled();
                     const int tree_size       = dmtp_tree_size();
@@ -6001,7 +6003,7 @@ public:
                     auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1, bool const_probe = false) -> PrefetchedSamState {
                         PrefetchedSamState res{};
                         res.valid = true;
-                        if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
+                        if (!(dmtp_sam_active && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
                         const int ask_k = std::min({dmtp_sam_max_k, cur_eff_rem, max_spec_drafts, 63});
                         if (ask_k < 2) return res;
                         const int base_min_match = (sam_short_on && !sam_min_match_explicit)
@@ -6268,7 +6270,7 @@ public:
                                 const bool next_hit_engine_cap = (eff_cur_pos + dmtp_B > engine->max_seq_cap);
                                 const bool next_hit_dmtp_cap   = !next_hit_engine_cap && ((eff_cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
                                 bool sam_will_hit = false;
-                                if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                                if (dmtp_sam_active && !sam_tail_only && dmtp_sam_max_k > 0) {
                                     prefetched_sam = probe_sam_fast_path(next_eff_rem, eff_cur_pos);
                                     sam_will_hit = prefetched_sam.hit;
                                 }
@@ -6315,7 +6317,7 @@ public:
                         if (eff_rem <= 0) break;
 
                         // 1) Hybrid SessionSam K<=63 fast path (Wave J2: adaptive K(match_len, prev_sam_accepted), padded to graphed verify bucket 4/8/16/20/32/48/64!)
-                        if (!eager_draft.launched && dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                        if (!eager_draft.launched && dmtp_sam_active && !sam_tail_only && dmtp_sam_max_k > 0) {
                             PrefetchedSamState sres{};
                             if (prefetched_sam.valid) {
                                 sres = prefetched_sam;
@@ -6901,7 +6903,7 @@ public:
                                         ++r_drained;
                                         if (stop_hit || rec.hit_eos || !client_ok || static_cast<int>(phase_ids.size()) >= phase_budget) {
                                             cancel_while_now();
-                                        } else if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                                        } else if (dmtp_sam_active && !sam_tail_only && dmtp_sam_max_k > 0) {
                                             const int next_rem = phase_budget - static_cast<int>(phase_ids.size());
                                             const int next_ctx_rem = std::max(0, engine->max_seq_cap - rec.next_pos - 1);
                                             const int next_eff = std::min(next_rem, next_ctx_rem);
