@@ -787,7 +787,27 @@ struct EngineProxy {
     bool can_run_decode_chain_t1() const noexcept;
     bool should_draft_first(int n_commit) const noexcept;
     void attach_host_ple(const std::string& ple_safetensors_path, bool use_int4 = false);
-    static uint64_t hash_prefix(const std::vector<int32_t>& ids);
+    static uint64_t hash_prefix(const std::vector<int32_t>& ids, uint64_t steering_salt = 0ULL);
+
+    // Zero-Tax Inline Rank-1 Thinkingless Steering + All-Layer Custom Tap Extraction
+    bool     load_thinkingless_adapter(const std::string& path, float default_scale, const std::string& effort_gate_str, std::string& err_out);
+    bool     thinkingless_loaded() const noexcept;
+    uint64_t thinkingless_fingerprint() const noexcept;
+    float    solo_thinkingless_scale() const noexcept;
+    uint64_t active_steering_salt() const noexcept;
+    float    resolve_thinkingless_request_scale(
+        bool has_req_scale, float req_scale, bool enable_thinking,
+        const std::string& req_effort, const std::string& server_effort) const noexcept;
+    void     set_solo_thinkingless_state(float scale, uint64_t steering_salt);
+    void     upload_batch_thinkingless_scales(const float* host_row_scales, int n_rows);
+    bool     extract_custom_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_vec,
+        const std::string& tap_mode,
+        std::vector<uint16_t>& out_taps_bf16,
+        std::vector<uint16_t>& out_hidden_bf16,
+        std::string& err_out);
     static void store_release_u64_host(uint64_t* p, uint64_t v) noexcept;
     void invalidate_inplace_prefix() noexcept;
     void abort_pending_prefix_checkpoint_z1() noexcept;
@@ -840,6 +860,9 @@ struct EngineProxy {
     void sync_pending_prefill_ple_io();
     std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens, bool need_logits = false);
     const TargetTopKDist* forward_tokens_spec_verify_sampled(const std::vector<int32_t>& tokens);
+    void enqueue_spec_verify_logits_only(const std::vector<int32_t>& tokens);
+    std::vector<int32_t> finish_spec_verify_masked_greedy(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride);
+    const TargetTopKDist* finish_spec_verify_masked_sampled(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride);
     void commit_spec_state_prefix(int n_commit, int T_verify, const int32_t* batch_tokens, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false);
     void capture_tree_verify_graph(int T_g);
     std::vector<int32_t> forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager = false, std::vector<float>* out_logits = nullptr, bool need_logits = false);

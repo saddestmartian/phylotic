@@ -330,6 +330,13 @@ struct ServerConfig {
     std::string                                  vision_section_path;
     std::unordered_map<std::string, std::string> sections;
 
+    // Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering (default OFF unless --thinkingless <path> is set)
+    std::string thinkingless_path;
+    float       thinkingless_scale = 1.0f;
+    std::string thinkingless_effort_gate = "high"; // "high" | "xhigh" | "always"
+    bool        thinkingless_scale_explicit = false;
+    bool        thinkingless_effort_gate_explicit = false;
+
     // P0 Synergy #2 (B8-0D): Opt-In Mass-Preserving MoE Dynamic Top-P / Relative-Weight Pruning (default OFF)
     float   moe_topp                 = 1.0f; // (0, 1]; >= 1.0 disables Top-P pruning
     float   moe_min_rel_w            = 0.0f; // [0, 1); <= 0.0 disables relative-weight pruning
@@ -688,6 +695,9 @@ struct BatchSlotInit {
     float                    frequency_penalty  = 0.0f;
     float                    repetition_penalty     = 1.0f;
     bool                     enable_thinking        = true;
+    std::string              reasoning_effort;
+    bool                     has_thinkingless_scale = false;
+    float                    thinkingless_scale     = 0.0f;
     std::vector<std::string> stop;
     bool                     has_temperature        = false;
     bool                     has_top_p              = false;

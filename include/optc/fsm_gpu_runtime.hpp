@@ -236,6 +236,84 @@ public:
         return res;
     }
 
+    // Computes and uploads batched bitmasks for speculative verification FSM snapshots
+    // `[S_0, S_1, ..., S_{T-1}]` on `stream`. Fails closed (throws `std::runtime_error`)
+    // if `row_states.size() != expected_rows` (when `expected_rows > 0`), if row 0 is
+    // finished/dead, or if any non-finished row is dead or has 0 allowed tokens.
+    // Only rows with `r > 0 && st.finished_eos` (immediately following a speculated EOS)
+    // are marked inactive (`d_active[r] = 0`).
+    // Reuses `base_fsm`'s shared VocabIndex and O(1) MaskLruCache without mutating `base_fsm`.
+    BatchUpload upload_spec_snapshots(
+        const JsonSchemaFsm& base_fsm,
+        const std::vector<JsonFsmSnapshot>& row_states,
+        int vocab_size,
+        cudaStream_t stream,
+        size_t expected_rows = 0u)
+    {
+        BatchUpload res;
+        if (expected_rows > 0u && row_states.size() != expected_rows) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row_states size mismatch");
+        }
+        if (row_states.empty() || vocab_size <= 0) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: empty row_states or invalid vocab_size");
+        }
+        const size_t n_rows = row_states.size();
+        const size_t n_words = (static_cast<size_t>(vocab_size) + 31u) / 32u;
+        if (row_states[0].dead || row_states[0].finished_eos) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row 0 FSM is dead or already finished");
+        }
+        if (!ensure_capacity(n_rows, n_words)) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: GPU/pinned mask allocation failed");
+        }
+
+        int actual_active = 0;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const JsonFsmSnapshot& st = row_states[r];
+            if (st.dead) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: speculative row FSM is dead");
+            }
+            if (st.finished_eos) {
+                if (r == 0u) {
+                    throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row 0 FSM already finished");
+                }
+                h_active_[r] = 0u;
+                continue;
+            }
+            const size_t allowed = base_fsm.compute_allowed_mask_for_snapshot(st, tmp_mask_);
+            if (allowed == 0u || tmp_mask_.empty()) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: active speculative row has 0 allowed tokens");
+            }
+            uint32_t* dst = h_mask_ + r * n_words;
+            const size_t copy_words = (std::min)(n_words, tmp_mask_.size());
+            std::memcpy(dst, tmp_mask_.data(), copy_words * sizeof(uint32_t));
+            if (copy_words < n_words) {
+                std::memset(dst + copy_words, 0, (n_words - copy_words) * sizeof(uint32_t));
+            }
+            h_active_[r] = 1u;
+            ++actual_active;
+        }
+        if (actual_active == 0) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: no active rows");
+        }
+
+        const size_t total_mask_bytes = n_rows * n_words * sizeof(uint32_t);
+        const cudaError_t err1 = cudaMemcpyAsync(d_mask_, h_mask_, total_mask_bytes, cudaMemcpyHostToDevice, stream);
+        if (err1 != cudaSuccess) {
+            throw std::runtime_error(std::string("FsmGpuMaskBuffer::upload_spec_snapshots: mask H2D failed: ") + cudaGetErrorString(err1));
+        }
+        const cudaError_t err2 = cudaMemcpyAsync(d_active_, h_active_, n_rows * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+        if (err2 != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            throw std::runtime_error(std::string("FsmGpuMaskBuffer::upload_spec_snapshots: active H2D failed: ") + cudaGetErrorString(err2));
+        }
+
+        res.d_masks = d_mask_;
+        res.d_active = d_active_;
+        res.mask_row_stride = n_words;
+        res.n_active_rows = actual_active;
+        return res;
+    }
+
 private:
     bool ensure_capacity(size_t rows, size_t words_per_row) {
         if (rows <= cap_rows_ && words_per_row <= cap_words_per_row_ &&

@@ -14,6 +14,7 @@
 
 #include "optc/batch_scheduler.hpp"
 #include "optc/chat_template.hpp"
+#include "optc/thinkingless.hpp"
 #include "optc/container.hpp"
 #include "optc/http_server.hpp"
 #include "optc/model_metadata.hpp"
@@ -891,7 +892,7 @@ static void set_proc_env_str(const char* name, const std::string& val) {
 #endif
 }
 
-static void init_env_defaults(ServerConfig& cfg) {
+static bool init_env_defaults(ServerConfig& cfg) {
     if (const std::string env_ov = get_env_str("OPTC_V3_OVERLAP_INGEST"); !env_ov.empty()) {
         cfg.v3_overlap_ingest = (std::atoi(env_ov.c_str()) != 0);
     }
@@ -943,6 +944,28 @@ static void init_env_defaults(ServerConfig& cfg) {
             cfg.moe_prune_min_t = v;
         }
     }
+    if (const std::string env_tl = get_env_str("OPTC_THINKINGLESS"); !env_tl.empty()) {
+        cfg.thinkingless_path = env_tl;
+    }
+    if (const std::string env_tls = get_env_str("OPTC_THINKINGLESS_SCALE"); !env_tls.empty()) {
+        double v = 1.0;
+        if (!parse_strict_double(env_tls.c_str(), v) || !std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_THINKINGLESS_SCALE '%s' (expected finite float)\n",
+                    env_tls.c_str());
+            return false;
+        }
+        cfg.thinkingless_scale = static_cast<float>(v);
+    }
+    if (const std::string env_tlg = get_env_str("OPTC_THINKINGLESS_EFFORT_GATE"); !env_tlg.empty()) {
+        ThinkinglessEffortGate g = ThinkinglessEffortGate::High;
+        if (!parse_thinkingless_effort_gate(env_tlg, g) || g == ThinkinglessEffortGate::Off) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_THINKINGLESS_EFFORT_GATE '%s' (expected high|xhigh|always)\n",
+                    env_tlg.c_str());
+            return false;
+        }
+        cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
+    }
+    return true;
 }
 
 static void print_cli_usage(const char* prog) {
@@ -1013,6 +1036,11 @@ static void print_cli_usage(const char* prog) {
         "  --moe-min-rel-w <float>        Opt-in MoE relative tail-expert weight floor in [0, 1) (default: 0.0 = OFF; env: OPTC_MOE_MIN_REL_W)\n"
         "  --moe-min-k <int>              Minimum kept experts per token when MoE pruning is active (0 = auto K/2; env: OPTC_MOE_MIN_K)\n"
         "  --moe-prune-min-t <int>        Minimum batch T to apply MoE pruning (default: 2; env: OPTC_MOE_PRUNE_MIN_T)\n"
+        "  --thinkingless <path.safetensors>\n"
+        "                                 Opt-in zero-tax inline Rank-1 Thinkingless steering adapter (default: OFF; env: OPTC_THINKINGLESS)\n"
+        "  --thinkingless-scale <float>   Default Rank-1 steering scale (default: 1.0; 0.0 = bit-exact no-op; env: OPTC_THINKINGLESS_SCALE)\n"
+        "  --thinkingless-effort-gate <high|xhigh|always>\n"
+        "                                 Effort gate for Thinkingless steering (default: high; env: OPTC_THINKINGLESS_EFFORT_GATE)\n"
         "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
@@ -1020,7 +1048,7 @@ static void print_cli_usage(const char* prog) {
 }
 
 static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
-    init_env_defaults(cfg);
+    if (!init_env_defaults(cfg)) return false;
     opts.auto_vram_yield = optc_env_bool_flag("OPTC_AUTO_VRAM_YIELD", false);
     if (const std::string env_res = get_env_str("OPTC_VRAM_RESERVE_MB"); !env_res.empty()) {
         size_t parsed_mb = 0;
@@ -1350,6 +1378,40 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             }
             cfg.moe_prune_min_t = v;
             cfg.moe_prune_min_t_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--thinkingless") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "[OPTC-SERVER] Error: --thinkingless requires a .safetensors adapter path\n");
+                return false;
+            }
+            cfg.thinkingless_path = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--thinkingless-scale") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --thinkingless-scale requires a finite float\n");
+                return false;
+            }
+            double v = 0.0;
+            if (!parse_strict_double(argv[++i], v) || !std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --thinkingless-scale '%s' (expected finite float)\n", argv[i]);
+                return false;
+            }
+            cfg.thinkingless_scale = static_cast<float>(v);
+            cfg.thinkingless_scale_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--thinkingless-effort-gate") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --thinkingless-effort-gate requires high|xhigh|always\n");
+                return false;
+            }
+            const char* raw_g = argv[++i];
+            ThinkinglessEffortGate g = ThinkinglessEffortGate::High;
+            if (!parse_thinkingless_effort_gate(raw_g, g) || g == ThinkinglessEffortGate::Off) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --thinkingless-effort-gate '%s' (expected high|xhigh|always)\n", raw_g);
+                return false;
+            }
+            cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
+            cfg.thinkingless_effort_gate_explicit = true;
         }
         else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) {
             if (cfg.defect_kv || cfg.nvfp4_kv ||
@@ -1807,6 +1869,15 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
             throw std::invalid_argument(
                 std::string("--defect-kv with --cold-kv/--cold-kv-prefetch is not supported on '") +
                 arch_family_name(parsed_meta.shape.arch_family) + "' (use --kv-mode k4v4 or k8v8)");
+        }
+        if (has_parsed_meta && !cfg.thinkingless_path.empty() &&
+            parsed_meta.shape.arch_family != ArchFamily::DENSE_HYBRID &&
+            parsed_meta.shape.arch_family != ArchFamily::QWEN4_EXP)
+        {
+            throw std::invalid_argument(
+                std::string("--thinkingless is not yet supported on architecture '") +
+                arch_family_name(parsed_meta.shape.arch_family) +
+                "' (currently supported on dense_hybrid and qwen4_exp)");
         }
     }
 
@@ -2438,6 +2509,11 @@ private:
         next_cfg.cold_kv_nvme_gb = base_cfg.cold_kv_nvme_gb;
         next_cfg.prefix_ram_mb = base_cfg.prefix_ram_mb;
         next_cfg.kv_retrieve_stride = base_cfg.kv_retrieve_stride;
+        next_cfg.thinkingless_path = base_cfg.thinkingless_path;
+        next_cfg.thinkingless_scale = base_cfg.thinkingless_scale;
+        next_cfg.thinkingless_scale_explicit = base_cfg.thinkingless_scale_explicit;
+        next_cfg.thinkingless_effort_gate = base_cfg.thinkingless_effort_gate;
+        next_cfg.thinkingless_effort_gate_explicit = base_cfg.thinkingless_effort_gate_explicit;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
         if (!target.ple_path.empty()) {

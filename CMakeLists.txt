@@ -479,6 +479,25 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         list(APPEND _phylotic_inner_build_targets test_d5_p5_tok_and_json_fsm)
 
+        add_executable(test_grammar_collapsed_spec
+            tests/test_grammar_collapsed_spec.cpp
+        )
+        target_include_directories(test_grammar_collapsed_spec PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_grammar_collapsed_spec PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>
+        )
+        add_test(NAME test_grammar_collapsed_spec
+            COMMAND $<TARGET_FILE:test_grammar_collapsed_spec>
+        )
+        set_tests_properties(test_grammar_collapsed_spec PROPERTIES
+            LABELS "inner;core;cpu"
+        )
+        list(APPEND _phylotic_inner_build_targets test_grammar_collapsed_spec)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -564,6 +583,15 @@ if(PHYLOTIC_BUILD_TESTS)
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(py_check_thinking_length_selftest PROPERTIES LABELS "inner;core;cpu")
+
+        # Zero-Tax Inline Rank-1 Thinkingless Steering (L0 CPU + Python Extractor + L1 CUDA kernel)
+        phylotic_add_cpu_test(test_thinkingless tests/test_thinkingless.cpp inner core)
+        add_test(NAME py_extract_thinkingless_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/extract_thinkingless_rank1.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_extract_thinkingless_selftest PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_rank1_steering tests/test_rank1_steering.cu inner core)
 
         add_test(NAME py_convert_auto_ud35
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_convert_auto_ud35.py"

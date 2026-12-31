@@ -609,12 +609,12 @@ inline std::string_view qwen4_reasoning_effort_instructions(
     if (reasoning_effort == "low") {
         return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
     }
-    if (reasoning_effort == "medium") {
+    if (reasoning_effort == "medium" || reasoning_effort == "high") {
         return {};
     }
     throw std::invalid_argument(
         "Unexpected reasoning_effort '" + std::string(reasoning_effort) +
-        "'. Supported types are xhigh, medium, and low.");
+        "'. Supported types are xhigh, high, medium, and low.");
 }
 
 inline std::string format_qwen4_chat_prompt(
@@ -1522,7 +1522,8 @@ inline std::string format_muse_chat_prompt(
     const std::vector<ChatMessage>& msgs,
     bool enable_thinking = true,
     const std::vector<std::string>& tools_json = {},
-    bool preserve_thinking = true)
+    bool preserve_thinking = true,
+    std::string_view reasoning_effort = {})
 {
     size_t est_bytes = 2560;
     for (const auto& tj : tools_json) est_bytes += tj.size() + 96;
@@ -1566,7 +1567,15 @@ inline std::string format_muse_chat_prompt(
     if (!muse_detail::contains_ascii_ci(instructions, "reasoning strength:")) {
         // Official reasoning_effort_map: {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
         out.append("\n\n");
-        out.append(enable_thinking ? "Reasoning strength: 512." : "Reasoning strength: 8.");
+        if (!enable_thinking || reasoning_effort == "off" || reasoning_effort == "none" || reasoning_effort == "low") {
+            out.append("Reasoning strength: 8.");
+        } else if (reasoning_effort == "medium") {
+            out.append("Reasoning strength: 32.");
+        } else if (reasoning_effort == "high") {
+            out.append("Reasoning strength: 256.");
+        } else {
+            out.append("Reasoning strength: 512.");
+        }
     }
     out.append("\n\n");
     out.append(trim_ascii(muse_detail::render_valid_recipients_from_first(!tools_json.empty(), first_tool_name)));
@@ -1964,10 +1973,10 @@ public:
         const std::vector<ChatMessage>& msgs,
         bool enable_thinking = true,
         const std::vector<std::string>& tools_json = {},
-        std::string_view /*reasoning_effort*/ = {},
+        std::string_view reasoning_effort = {},
         bool preserve_thinking = true) const override
     {
-        return format_muse_chat_prompt(msgs, enable_thinking, tools_json, preserve_thinking);
+        return format_muse_chat_prompt(msgs, enable_thinking, tools_json, preserve_thinking, reasoning_effort);
     }
 
     bool parse_tool_calls(

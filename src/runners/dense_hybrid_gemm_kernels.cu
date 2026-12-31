@@ -6,6 +6,7 @@
 #include "dense_hybrid_launchers.hpp"
 #include "dflash2_drafter.cuh"
 #include "nvfp4_dense_gemm.cuh"
+#include "rank1_steering.cuh"
 
 #include <type_traits>
 
@@ -2855,6 +2856,29 @@ void launch_dense_increment_token_counts(
     int32_t* counts, const int32_t* toks, int n, int V, cudaStream_t stream)
 {
     dense_increment_token_counts_kernel<<<1, 32, 0, stream>>>(counts, toks, n, V);
+}
+
+void launch_dense_rank1_add_bf16_inplace(
+    const __nv_bfloat16* x_in,
+    __nv_bfloat16*       out_io,
+    const float*         a_vec,
+    const float*         b_vec,
+    const float*         d_row_scales,
+    const float*         d_scalar_scale,
+    float                host_scale,
+    int                  num_tokens,
+    int                  K,
+    int                  N,
+    int64_t              x_row_stride,
+    int64_t              out_row_stride,
+    int64_t              out_col_offset,
+    cudaStream_t         stream)
+{
+    kernels::launch_rank1_add_bf16_inplace(
+        x_in, out_io, a_vec, b_vec,
+        d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, N,
+        x_row_stride, out_row_stride, out_col_offset, stream);
 }
 
 } // namespace optc::dense_launch

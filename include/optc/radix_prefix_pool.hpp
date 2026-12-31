@@ -106,6 +106,7 @@ public:
         NodeId id = kInvalidNode;
         NodeId parent = kInvalidNode;
         uint64_t edge_key = 0;
+        uint64_t namespace_salt = 0;  // Non-zero ONLY on direct children of kRootNode for isolated namespaces
         std::vector<int32_t> edge_tokens;
         size_t depth_tokens = 0;
         uint64_t prefix_hash = 0;
@@ -221,7 +222,8 @@ public:
         size_t ram_bytes,
         size_t vram_bytes = 0,
         int32_t kv_page_id = -1,
-        std::string disk_hash = "")
+        std::string disk_hash = "",
+        uint64_t namespace_salt = 0ULL)
     {
         const size_t aligned_len = (tokens.size() / chunk_tokens_) * chunk_tokens_;
         if (aligned_len == 0) {
@@ -232,12 +234,12 @@ public:
         size_t pos = 0;
 
         while (pos < aligned_len) {
-            const uint64_t key = make_edge_key(tokens.data() + pos);
+            const uint64_t key = make_edge_key_for_parent(cur, tokens.data() + pos, namespace_salt);
             auto it = nodes_[cur].children.find(key);
             if (it == nodes_[cur].children.end()) {
                 // Case A: Attach new leaf directly under `cur`.
                 const NodeId child_id = alloc_node();
-                const uint64_t parent_hash = nodes_[cur].prefix_hash;
+                const uint64_t parent_hash = (cur == kRootNode) ? namespace_salt : nodes_[cur].prefix_hash;
                 const size_t parent_depth  = nodes_[cur].depth_tokens;
 
                 if (nodes_[cur].in_evictable_set) {
@@ -245,8 +247,9 @@ public:
                 }
 
                 Node& child = nodes_[child_id];
-                child.parent       = cur;
-                child.edge_key     = key;
+                child.parent         = cur;
+                child.edge_key       = key;
+                child.namespace_salt = (cur == kRootNode) ? namespace_salt : 0ULL;
                 child.edge_tokens.assign(tokens.data() + pos, tokens.data() + aligned_len);
                 child.depth_tokens = parent_depth + child.edge_tokens.size();
                 child.prefix_hash  = radix_hash_chained(
@@ -271,6 +274,10 @@ public:
             }
 
             const NodeId child_id = it->second;
+            if (cur == kRootNode && nodes_[child_id].namespace_salt != namespace_salt) {
+                // Fail-closed on 64-bit hash collision across distinct namespace salts.
+                return kInvalidNode;
+            }
             const size_t common = common_chunk_prefix(
                 nodes_[child_id].edge_tokens,
                 tokens.data() + pos,
@@ -291,7 +298,7 @@ public:
 
             // Case B2: Mid-edge split at offset `common` (0 < common < child.edge_tokens.size()).
             const NodeId split_id = alloc_node();
-            const uint64_t parent_hash = nodes_[cur].prefix_hash;
+            const uint64_t parent_hash = (cur == kRootNode) ? namespace_salt : nodes_[cur].prefix_hash;
             const size_t parent_depth  = nodes_[cur].depth_tokens;
 
             // Split `child_id`'s edge into [0..common) for `split_id` and [common..end) for `child_id`.
@@ -311,6 +318,7 @@ public:
             Node& split_node = nodes_[split_id];
             split_node.parent         = cur;
             split_node.edge_key       = key;
+            split_node.namespace_salt = (cur == kRootNode) ? namespace_salt : 0ULL;
             split_node.edge_tokens    = std::move(upper_tokens);
             split_node.depth_tokens   = parent_depth + common;
             split_node.prefix_hash    = split_hash;
@@ -329,9 +337,10 @@ public:
 
             // Reparent `child_id` under `split_id` (preserves child's subtree, pin counts,
             // prefix_hash, depth_tokens, payload, ram/vram bytes, kv_page_id, disk_hash, lru_tick).
-            nodes_[cur].children[key] = split_id;
-            nodes_[child_id].parent   = split_id;
-            nodes_[child_id].edge_key = lower_key;
+            nodes_[cur].children[key]       = split_id;
+            nodes_[child_id].parent         = split_id;
+            nodes_[child_id].edge_key       = lower_key;
+            nodes_[child_id].namespace_salt = 0ULL;
             nodes_[split_id].children.emplace(lower_key, child_id);
             ++live_node_count_;
 
@@ -400,7 +409,7 @@ public:
 
     // Walks the longest matching prefix of `tokens` (aligned to `chunk_tokens`), refreshing
     // LRU recency on every fully-matched node along the path.
-    MatchResult match_longest(std::span<const int32_t> tokens) {
+    MatchResult match_longest(std::span<const int32_t> tokens, uint64_t namespace_salt = 0ULL) {
         MatchResult res;
         const size_t aligned_len = (tokens.size() / chunk_tokens_) * chunk_tokens_;
         if (aligned_len == 0) {
@@ -412,12 +421,15 @@ public:
         size_t pos = 0;
 
         while (pos < aligned_len) {
-            const uint64_t key = make_edge_key(tokens.data() + pos);
+            const uint64_t key = make_edge_key_for_parent(cur, tokens.data() + pos, namespace_salt);
             auto it = nodes_[cur].children.find(key);
             if (it == nodes_[cur].children.end()) {
                 break;
             }
             const NodeId child_id = it->second;
+            if (cur == kRootNode && nodes_[child_id].namespace_salt != namespace_salt) {
+                break;
+            }
             const auto& edge = nodes_[child_id].edge_tokens;
             const size_t common = common_chunk_prefix(edge, tokens.data() + pos, aligned_len - pos);
             if (common == 0) {
@@ -635,15 +647,17 @@ public:
             if (n.id != static_cast<NodeId>(i)) return false;
             if (n.parent >= nodes_.size() || !nodes_[n.parent].alive) return false;
             if (n.edge_tokens.empty() || (n.edge_tokens.size() % chunk_tokens_) != 0) return false;
-            if (n.edge_key != make_edge_key(n.edge_tokens.data())) return false;
+            if (n.parent != kRootNode && n.namespace_salt != 0ULL) return false;
+            if (n.edge_key != make_edge_key_for_parent(n.parent, n.edge_tokens.data(), n.namespace_salt)) return false;
 
             const Node& p = nodes_[n.parent];
             auto pit = p.children.find(n.edge_key);
             if (pit == p.children.end() || pit->second != n.id) return false;
 
             if (n.depth_tokens != p.depth_tokens + n.edge_tokens.size()) return false;
+            const uint64_t parent_seed = (n.parent == kRootNode) ? n.namespace_salt : p.prefix_hash;
             const uint64_t expected_hash = radix_hash_chained(
-                p.prefix_hash, n.edge_tokens.data(), n.edge_tokens.size(), chunk_tokens_);
+                parent_seed, n.edge_tokens.data(), n.edge_tokens.size(), chunk_tokens_);
             if (n.prefix_hash != expected_hash) return false;
 
             uint64_t child_pin_sum = 0;
@@ -755,6 +769,13 @@ private:
             return static_cast<uint64_t>(static_cast<uint32_t>(first_chunk[0]));
         }
         return radix_hash_prefix_block(0ULL, first_chunk, chunk_tokens_);
+    }
+
+    uint64_t make_edge_key_for_parent(NodeId parent_id, const int32_t* first_chunk, uint64_t namespace_salt) const noexcept {
+        if (parent_id != kRootNode || namespace_salt == 0ULL) {
+            return make_edge_key(first_chunk);
+        }
+        return radix_hash_prefix_block(namespace_salt ^ 0x544C5F4544474531ULL, first_chunk, chunk_tokens_);
     }
 
     size_t common_chunk_prefix(

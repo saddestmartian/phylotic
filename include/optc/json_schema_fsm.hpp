@@ -63,7 +63,7 @@ inline constexpr uint8_t kTypeAny     = kTypeNull | kTypeBool | kTypeNumber | kT
 inline constexpr uint32_t kInvalidNodeId   = 0xFFFFFFFFu;
 inline constexpr size_t   kMaxStackDepth   = 64u;
 inline constexpr size_t   kMaxActiveThread = 64u;
-inline constexpr size_t   kDefaultCacheCap = 256u;
+inline constexpr size_t   kDefaultCacheCap = 1024u;
 
 inline bool is_json_ws(unsigned char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -753,6 +753,11 @@ struct SchemaArena {
 
 // Pre-indexed flat vocabulary table for fast first-byte bucket pruning & O(1) safe-ASCII string masking.
 struct VocabIndex {
+    struct WsLeadEntry {
+        int32_t  id         = 0;
+        uint16_t non_ws_off = 0;
+    };
+
     size_t                        vocab_size = 0;
     std::string                   byte_arena;
     std::vector<uint32_t>         tok_off;
@@ -760,10 +765,52 @@ struct VocabIndex {
     std::vector<uint8_t>          is_eos;
     std::vector<uint8_t>          is_special;
     std::vector<uint8_t>          is_safe_json_str_ascii; // printable ASCII, no '"', no '\\', len > 0
+    std::vector<uint8_t>          is_safe_json_str_utf8;  // complete valid UTF-8, no <0x20/'"'/'\\', len > 0
     std::vector<int32_t>          eos_ids;
     std::array<std::vector<int32_t>, 256> first_byte_buckets;
-    std::vector<uint32_t>         safe_str_ascii_mask; // pre-packed bitmask for instant unconstrained InString!
+    std::vector<uint32_t>         safe_str_ascii_mask; // pre-packed ASCII-only safe mask
     size_t                        safe_str_ascii_count = 0;
+    std::vector<uint32_t>         safe_str_utf8_mask;  // pre-packed full UTF-8 safe mask (~97% of vocab!)
+    size_t                        safe_str_utf8_count = 0;
+    int32_t                       safe_str_utf8_last  = -1;
+    std::vector<int32_t>          non_safe_str_utf8_tokens; // non-safe tokens without an unescaped <0x20 before '"'
+    std::vector<uint32_t>         ws_only_mask;             // tokens composed purely of JSON whitespace
+    size_t                        ws_only_count = 0;
+    int32_t                       ws_only_last  = -1;
+    std::array<std::vector<WsLeadEntry>, 256> ws_then_byte_buckets; // ws-leading tokens grouped by 1st non-ws byte!
+
+    static bool is_valid_safe_json_str_utf8(std::string_view raw) noexcept {
+        if (raw.empty()) return false;
+        uint8_t rem = 0;
+        uint8_t b0 = 0;
+        uint8_t exp_b1 = 0;
+        for (unsigned char c : raw) {
+            if (rem == 0) {
+                if (c < 0x20u || c == '"' || c == '\\') return false;
+                if (c < 0x80u) continue;
+                if (c >= 0xC2u && c <= 0xDFu) {
+                    rem = 1; b0 = c; exp_b1 = 0;
+                } else if (c >= 0xE0u && c <= 0xEFu) {
+                    rem = 2; b0 = c; exp_b1 = 1;
+                } else if (c >= 0xF0u && c <= 0xF4u) {
+                    rem = 3; b0 = c; exp_b1 = 1;
+                } else {
+                    return false;
+                }
+            } else {
+                if ((c & 0xC0u) != 0x80u) return false;
+                if (exp_b1) {
+                    if (b0 == 0xE0u && c < 0xA0u) return false;
+                    if (b0 == 0xEDu && c > 0x9Fu) return false;
+                    if (b0 == 0xF0u && c < 0x90u) return false;
+                    if (b0 == 0xF4u && c > 0x8Fu) return false;
+                    exp_b1 = 0;
+                }
+                --rem;
+            }
+        }
+        return rem == 0;
+    }
 
     static std::shared_ptr<const VocabIndex> build(
         const ITokenizer& tok,
@@ -777,9 +824,12 @@ struct VocabIndex {
         idx->is_eos.assign(vsz, 0);
         idx->is_special.assign(vsz, 0);
         idx->is_safe_json_str_ascii.assign(vsz, 0);
+        idx->is_safe_json_str_utf8.assign(vsz, 0);
         idx->byte_arena.reserve(vsz * 6);
         const size_t n_words = (vsz + 31u) / 32u;
         idx->safe_str_ascii_mask.assign(n_words, 0u);
+        idx->safe_str_utf8_mask.assign(n_words, 0u);
+        idx->ws_only_mask.assign(n_words, 0u);
 
         const std::vector<int32_t> tok_eos =
             (runner_eos_ids != nullptr && !runner_eos_ids->empty())
@@ -802,19 +852,56 @@ struct VocabIndex {
             idx->byte_arena.append(raw);
 
             if (!raw.empty()) {
-                idx->first_byte_buckets[static_cast<uint8_t>(raw[0])].push_back(iid);
+                const unsigned char b0 = static_cast<unsigned char>(raw[0]);
+                idx->first_byte_buckets[b0].push_back(iid);
                 if (!sp && idx->is_eos[id] == 0) {
-                    bool safe = true;
+                    bool safe_ascii = true;
                     for (unsigned char c : raw) {
                         if (c < 0x20u || c >= 0x80u || c == '"' || c == '\\') {
-                            safe = false;
+                            safe_ascii = false;
                             break;
                         }
                     }
-                    if (safe) {
+                    if (safe_ascii) {
                         idx->is_safe_json_str_ascii[id] = 1;
                         idx->safe_str_ascii_mask[id >> 5] |= (1u << (id & 31));
                         ++idx->safe_str_ascii_count;
+                        idx->is_safe_json_str_utf8[id] = 1;
+                        idx->safe_str_utf8_mask[id >> 5] |= (1u << (id & 31));
+                        ++idx->safe_str_utf8_count;
+                        idx->safe_str_utf8_last = iid;
+                    } else if (is_valid_safe_json_str_utf8(raw)) {
+                        idx->is_safe_json_str_utf8[id] = 1;
+                        idx->safe_str_utf8_mask[id >> 5] |= (1u << (id & 31));
+                        ++idx->safe_str_utf8_count;
+                        idx->safe_str_utf8_last = iid;
+                    } else {
+                        // A token with an unescaped control byte (<0x20) BEFORE any '"' can NEVER
+                        // be legal inside a JSON string (RFC 8259 forbids unescaped control chars).
+                        bool ctrl_before_quote = false;
+                        for (unsigned char c : raw) {
+                            if (c == '"') break;
+                            if (c < 0x20u) { ctrl_before_quote = true; break; }
+                        }
+                        if (!ctrl_before_quote) {
+                            idx->non_safe_str_utf8_tokens.push_back(iid);
+                        }
+                    }
+
+                    if (is_json_ws(b0)) {
+                        size_t nw_off = 0;
+                        while (nw_off < raw.size() && is_json_ws(static_cast<unsigned char>(raw[nw_off]))) {
+                            ++nw_off;
+                        }
+                        if (nw_off == raw.size()) {
+                            idx->ws_only_mask[id >> 5] |= (1u << (id & 31));
+                            ++idx->ws_only_count;
+                            idx->ws_only_last = iid;
+                        } else if (nw_off <= 65535u) {
+                            const unsigned char nw = static_cast<unsigned char>(raw[nw_off]);
+                            idx->ws_then_byte_buckets[nw].push_back(
+                                WsLeadEntry{iid, static_cast<uint16_t>(nw_off)});
+                        }
                     }
                 }
             }
@@ -1002,7 +1089,12 @@ public:
         slots_.reserve(capacity_);
     }
 
-    bool lookup(const std::string& key, std::vector<uint32_t>& out, size_t& allowed_cnt_out) {
+    bool lookup(
+        const std::string& key,
+        std::vector<uint32_t>& out,
+        size_t& allowed_cnt_out,
+        int32_t* single_tok_out = nullptr)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = index_.find(key);
         if (it == index_.end()) {
@@ -1013,17 +1105,24 @@ public:
         e.last_tick = ++tick_;
         out = e.mask;
         allowed_cnt_out = e.allowed_cnt;
+        if (single_tok_out) *single_tok_out = e.single_tok;
         ++hits_;
         return true;
     }
 
-    void insert(const std::string& key, const std::vector<uint32_t>& mask, size_t allowed_cnt) {
+    void insert(
+        const std::string& key,
+        const std::vector<uint32_t>& mask,
+        size_t allowed_cnt,
+        int32_t single_tok = -1)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = index_.find(key);
         if (it != index_.end()) {
             Entry& e = slots_[it->second];
             e.mask = mask;
             e.allowed_cnt = allowed_cnt;
+            e.single_tok = single_tok;
             e.last_tick = ++tick_;
             return;
         }
@@ -1046,6 +1145,7 @@ public:
         e.key = key;
         e.mask = mask;
         e.allowed_cnt = allowed_cnt;
+        e.single_tok = single_tok;
         e.last_tick = ++tick_;
         index_[e.key] = slot_idx;
     }
@@ -1069,6 +1169,7 @@ private:
         std::string           key;
         std::vector<uint32_t> mask;
         size_t                allowed_cnt = 0;
+        int32_t               single_tok  = -1;
         uint64_t              last_tick   = 0;
     };
 
@@ -1083,6 +1184,18 @@ private:
 
 } // namespace json_fsm_detail
 
+struct JsonFormatStyle {
+    uint8_t seen_colon   = 0;
+    uint8_t colon_space  = 1; // 1 => ": ", 0 => ":"
+    uint8_t seen_comma   = 0;
+    uint8_t comma_space  = 1; // 1 => ", ", 0 => "," (when pretty_nl == 0)
+    uint8_t seen_open    = 0;
+    uint8_t pretty_nl    = 0; // 1 => newline + indented pretty JSON
+    uint8_t indent_step  = 2; // spaces per nesting level when pretty_nl == 1
+    uint8_t pending_kind = 0; // 0=none, 1=after_colon, 2=after_comma, 3=after_open, 4=counting_indent
+    uint8_t nl_spaces    = 0;
+};
+
 struct JsonFsmSnapshot {
     json_fsm_detail::ThinkingPhase           thinking_phase  = json_fsm_detail::ThinkingPhase::JsonActive;
     size_t                                   think_match_pos = 0;
@@ -1090,7 +1203,24 @@ struct JsonFsmSnapshot {
     bool                                     dead            = false;
     bool                                     finished_eos    = false;
     uint32_t                                 next_oneof_id   = 1;
+    JsonFormatStyle                          style{};
     std::vector<json_fsm_detail::ParseThread> threads;
+};
+
+struct GrammarSpecCandidateList {
+    const int32_t* ids   = nullptr;
+    const float*   probs = nullptr;
+    int            count = 0;
+};
+
+struct GrammarSpecPlan {
+    std::vector<int32_t>         draft_tokens;        // K <= max_drafts grammar-valid tokens after anchor
+    std::vector<uint8_t>         from_forced_bridge;  // 1 if slot came from deterministic bridge / rescue
+    std::vector<JsonFsmSnapshot> row_states;          // size = 1 + draft_tokens.size()
+    int                          n_drafter_kept    = 0;
+    int                          n_drafter_rescued = 0;
+    int                          n_bridge_appended = 0;
+    bool                         reaches_eos       = false;
 };
 
 class JsonSchemaFsm {
@@ -1344,17 +1474,704 @@ public:
     // Computes exact packed 32-bit allowed-token bitmask for the bound tokenizer.
     // Bit `id` is 1 iff `advance_token(id)` from the current state succeeds (EOS iff `is_accepting()`).
     // Returns the number of allowed tokens.
-    size_t compute_allowed_mask(std::vector<uint32_t>& bitmask_out) {
+    size_t compute_allowed_mask(std::vector<uint32_t>& bitmask_out, int32_t* single_tok_out = nullptr) {
         if (!vocab_idx_) {
             bitmask_out.clear();
+            if (single_tok_out) *single_tok_out = -1;
             return 0;
         }
-        return compute_allowed_mask_impl(*vocab_idx_, bitmask_out);
+        return compute_allowed_mask_for_state(state_, *vocab_idx_, bitmask_out, single_tok_out);
     }
 
-    size_t compute_allowed_mask(const ITokenizer& tok, std::vector<uint32_t>& bitmask_out) {
+    size_t compute_allowed_mask(
+        const ITokenizer& tok,
+        std::vector<uint32_t>& bitmask_out,
+        int32_t* single_tok_out = nullptr)
+    {
         bind_tokenizer(tok);
-        return compute_allowed_mask_impl(*vocab_idx_, bitmask_out);
+        return compute_allowed_mask_for_state(state_, *vocab_idx_, bitmask_out, single_tok_out);
+    }
+
+    // Computes exact packed 32-bit allowed-token bitmask for an arbitrary snapshot using
+    // this FSM's shared SchemaArena, VocabIndex, and O(1) MaskLruCache without mutating `state_`.
+    size_t compute_allowed_mask_for_snapshot(
+        const JsonFsmSnapshot& snap,
+        std::vector<uint32_t>& bitmask_out,
+        int32_t* single_tok_out = nullptr) const
+    {
+        if (!vocab_idx_) {
+            bitmask_out.clear();
+            if (single_tok_out) *single_tok_out = -1;
+            return 0;
+        }
+        return compute_allowed_mask_for_state(snap, *vocab_idx_, bitmask_out, single_tok_out);
+    }
+
+    // Returns true iff `|allowed_tokens(state_)| == 1`, outputting that unique forced token.
+    bool try_get_forced_token(int32_t& tok_out) const {
+        tok_out = -1;
+        if (!vocab_idx_ || state_.dead || state_.finished_eos) return false;
+        std::vector<uint32_t> tmp;
+        int32_t single = -1;
+        const size_t cnt = compute_allowed_mask_for_state(state_, *vocab_idx_, tmp, &single);
+        if (cnt == 1u && single >= 0) {
+            tok_out = single;
+            return true;
+        }
+        return false;
+    }
+
+    // Expands deterministic schema-forced structural/key/const/enum-suffix bytes from `state_`
+    // without mutating `this`. Sets `wants_eos_out = true` if expansion reaches an accepting Done state.
+    std::string predict_forced_bridge_bytes(
+        size_t max_bytes = 192u,
+        bool allow_schema_key_order = true,
+        bool* wants_eos_out = nullptr,
+        bool* used_key_hint_out = nullptr) const
+    {
+        if (wants_eos_out) *wants_eos_out = false;
+        if (used_key_hint_out) *used_key_hint_out = false;
+        if (!arena_ || state_.dead || state_.finished_eos) return {};
+        if (state_.thinking_phase != json_fsm_detail::ThinkingPhase::JsonActive) return {};
+        if (state_.at_start && opt_open_think_tok_ >= 0) return {};
+
+        JsonFsmSnapshot probe = state_;
+        std::string out;
+        out.reserve((std::min)(max_bytes, size_t{192}));
+
+        auto emit_str = [&](std::string_view sv) -> bool {
+            if (sv.empty()) return false;
+            if (out.size() + sv.size() > max_bytes) return false;
+            for (unsigned char c : sv) {
+                if (!step_state_byte(probe, c)) return false;
+                out.push_back(static_cast<char>(c));
+            }
+            probe.at_start = false;
+            return true;
+        };
+
+        auto append_indent = [&](std::string& dst, size_t depth) {
+            if (!probe.style.pretty_nl) return;
+            dst.push_back('\n');
+            const size_t nsp = (std::min)(depth * static_cast<size_t>(probe.style.indent_step), size_t{32});
+            dst.append(nsp, ' ');
+        };
+
+        auto json_escape_str = [](std::string_view raw) -> std::string {
+            std::string esc;
+            esc.reserve(raw.size() + 4u);
+            for (unsigned char c : raw) {
+                switch (c) {
+                    case '"':  esc += "\\\""; break;
+                    case '\\': esc += "\\\\"; break;
+                    case '\b': esc += "\\b"; break;
+                    case '\f': esc += "\\f"; break;
+                    case '\n': esc += "\\n"; break;
+                    case '\r': esc += "\\r"; break;
+                    case '\t': esc += "\\t"; break;
+                    default:
+                        if (c < 0x20u) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                            esc += buf;
+                        } else {
+                            esc.push_back(static_cast<char>(c));
+                        }
+                        break;
+                }
+            }
+            return esc;
+        };
+
+        auto longest_common_ext = [](const std::vector<std::string_view>& matches, size_t prefix_len) -> std::string_view {
+            if (matches.empty()) return {};
+            const std::string_view first = matches[0];
+            size_t lcp = first.size();
+            for (size_t i = 1; i < matches.size(); ++i) {
+                const std::string_view cur = matches[i];
+                const size_t lim = (std::min)(lcp, cur.size());
+                size_t k = prefix_len;
+                while (k < lim && first[k] == cur[k]) ++k;
+                lcp = k;
+                if (lcp <= prefix_len) return {};
+            }
+            // Trim any trailing incomplete UTF-8 multi-byte sequence so we never split a codepoint
+            if (lcp > prefix_len) {
+                size_t k = lcp;
+                while (k > prefix_len && (static_cast<unsigned char>(first[k - 1u]) & 0xC0u) == 0x80u) {
+                    --k;
+                }
+                if (k > prefix_len) {
+                    const unsigned char lead = static_cast<unsigned char>(first[k - 1u]);
+                    size_t expected_len = 1u;
+                    if ((lead & 0x80u) == 0x00u) expected_len = 1u;
+                    else if ((lead & 0xE0u) == 0xC0u) expected_len = 2u;
+                    else if ((lead & 0xF0u) == 0xE0u) expected_len = 3u;
+                    else if ((lead & 0xF8u) == 0xF0u) expected_len = 4u;
+                    const size_t avail = lcp - (k - 1u);
+                    if (avail < expected_len) {
+                        lcp = k - 1u;
+                    }
+                } else {
+                    lcp = prefix_len;
+                }
+            }
+            return (lcp > prefix_len) ? first.substr(prefix_len, lcp - prefix_len) : std::string_view{};
+        };
+
+        auto deterministic_open_byte_for_schema = [&](uint32_t sid) -> char {
+            if (sid == json_fsm_detail::kInvalidNodeId || sid >= arena_->nodes.size()) return '\0';
+            const auto& n = arena_->nodes[sid];
+            if (n.has_combinator) return '\0';
+            if (n.type_mask == json_fsm_detail::kTypeObject) return '{';
+            if (n.type_mask == json_fsm_detail::kTypeArray) return '[';
+            if (n.type_mask == json_fsm_detail::kTypeString) return '"';
+            if (n.type_mask == json_fsm_detail::kTypeNull) return 'n';
+            if (n.type_mask == json_fsm_detail::kTypeBool && n.allow_true != n.allow_false) {
+                return n.allow_true ? 't' : 'f';
+            }
+            if ((n.type_mask & ~(json_fsm_detail::kTypeInteger | json_fsm_detail::kTypeNumber)) == 0u &&
+                n.type_mask != 0u && n.has_num_enum && n.num_enum.size() == 1u &&
+                !n.num_enum[0].canon.empty()) {
+                return n.num_enum[0].canon[0];
+            }
+            return '\0';
+        };
+
+        for (size_t iter = 0; iter < 64u && out.size() < max_bytes; ++iter) {
+            if (probe.dead || probe.finished_eos || probe.threads.size() != 1u) break;
+            const auto& stack = probe.threads[0].stack;
+            if (stack.empty()) break;
+            const auto& f = stack.back();
+            const auto& node = arena_->nodes[f.schema_id];
+            const size_t depth = stack.size();
+
+            using json_fsm_detail::FramePhase;
+            bool progressed = false;
+
+            switch (f.phase) {
+                case FramePhase::Done:
+                    if (is_state_accepting(probe) && wants_eos_out) {
+                        *wants_eos_out = true;
+                    }
+                    return out;
+
+                case FramePhase::ExpectValue: {
+                    if (node.has_combinator) break;
+                    if (node.type_mask == json_fsm_detail::kTypeObject) {
+                        progressed = emit_str("{");
+                    } else if (node.type_mask == json_fsm_detail::kTypeArray) {
+                        progressed = emit_str("[");
+                    } else if (node.type_mask == json_fsm_detail::kTypeNull) {
+                        progressed = emit_str("null");
+                    } else if (node.type_mask == json_fsm_detail::kTypeBool &&
+                               node.allow_true != node.allow_false) {
+                        progressed = emit_str(node.allow_true ? "true" : "false");
+                    } else if (node.type_mask == json_fsm_detail::kTypeString) {
+                        if (node.has_str_enum && node.str_enum.size() == 1u) {
+                            const std::string lit = "\"" + json_escape_str(node.str_enum[0]) + "\"";
+                            progressed = emit_str(lit);
+                        } else if (node.has_str_enum && node.str_enum.size() > 1u) {
+                            std::vector<std::string_view> all;
+                            all.reserve(node.str_enum.size());
+                            for (const auto& s : node.str_enum) all.push_back(s);
+                            const std::string_view lcp = longest_common_ext(all, 0u);
+                            const std::string lit = "\"" + json_escape_str(lcp);
+                            progressed = emit_str(lit);
+                            if (progressed) return out; // branch starts right after common prefix
+                        } else {
+                            progressed = emit_str("\"");
+                            if (progressed) return out; // free-form string content starts here
+                        }
+                    } else if ((node.type_mask & ~(json_fsm_detail::kTypeInteger | json_fsm_detail::kTypeNumber)) == 0u &&
+                               node.type_mask != 0u && node.has_num_enum && node.num_enum.size() == 1u) {
+                        progressed = emit_str(node.num_enum[0].canon);
+                    }
+                    break;
+                }
+
+                case FramePhase::InLiteral: {
+                    const char* lit = nullptr;
+                    if (f.lit_kind == json_fsm_detail::LiteralKind::True) lit = "true";
+                    else if (f.lit_kind == json_fsm_detail::LiteralKind::False) lit = "false";
+                    else if (f.lit_kind == json_fsm_detail::LiteralKind::Null) lit = "null";
+                    if (lit) {
+                        const std::string_view sv(lit);
+                        if (f.lit_pos < sv.size()) {
+                            progressed = emit_str(sv.substr(f.lit_pos));
+                        }
+                    }
+                    break;
+                }
+
+                case FramePhase::InString: {
+                    if (!node.has_str_enum || f.utf8_rem != 0) break;
+                    std::vector<std::string_view> matches;
+                    for (const auto& s : node.str_enum) {
+                        if (s.size() >= f.cur_str.size() &&
+                            std::memcmp(s.data(), f.cur_str.data(), f.cur_str.size()) == 0) {
+                            matches.push_back(s);
+                        }
+                    }
+                    if (matches.size() == 1u) {
+                        const std::string suffix = json_escape_str(matches[0].substr(f.cur_str.size())) + "\"";
+                        progressed = emit_str(suffix);
+                    } else if (matches.size() > 1u) {
+                        const std::string_view ext = longest_common_ext(matches, f.cur_str.size());
+                        if (!ext.empty()) {
+                            progressed = emit_str(json_escape_str(ext));
+                            if (progressed) return out;
+                        }
+                    }
+                    break;
+                }
+
+                case FramePhase::ObjAfterOpen: {
+                    if (!node.additional_props_allowed && !has_any_unseen_declared_prop(f, node)) {
+                        if (all_required_seen(f, node)) {
+                            progressed = emit_str("}");
+                        }
+                        break;
+                    }
+                    std::vector<size_t> unseen;
+                    std::vector<size_t> unseen_req;
+                    for (size_t i = 0; i < node.properties.size(); ++i) {
+                        if (!is_prop_seen(f, i)) {
+                            unseen.push_back(i);
+                            if (node.properties[i].required) unseen_req.push_back(i);
+                        }
+                    }
+                    const bool all_req = all_required_seen(f, node);
+                    if (!node.additional_props_allowed && unseen.size() == 1u && !all_req) {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        seg += json_escape_str(node.properties[unseen[0]].name);
+                        seg.push_back('"');
+                        progressed = emit_str(seg);
+                    } else if (allow_schema_key_order && !all_req && !unseen_req.empty()) {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        seg += json_escape_str(node.properties[unseen_req[0]].name);
+                        seg.push_back('"');
+                        if (used_key_hint_out) *used_key_hint_out = true;
+                        progressed = emit_str(seg);
+                    } else if (!all_req) {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        progressed = emit_str(seg);
+                        if (progressed) return out;
+                    }
+                    break;
+                }
+
+                case FramePhase::ObjInKey: {
+                    if (node.additional_props_allowed || f.utf8_rem != 0) break;
+                    std::vector<size_t> matches;
+                    for (size_t i = 0; i < node.properties.size(); ++i) {
+                        if (is_prop_seen(f, i)) continue;
+                        const std::string& nm = node.properties[i].name;
+                        if (nm.size() >= f.cur_key.size() &&
+                            std::memcmp(nm.data(), f.cur_key.data(), f.cur_key.size()) == 0) {
+                            matches.push_back(i);
+                        }
+                    }
+                    if (matches.size() == 1u) {
+                        const std::string& nm = node.properties[matches[0]].name;
+                        const std::string suffix = json_escape_str(std::string_view(nm).substr(f.cur_key.size())) + "\"";
+                        progressed = emit_str(suffix);
+                    } else if (matches.size() > 1u) {
+                        std::vector<std::string_view> mviews;
+                        mviews.reserve(matches.size());
+                        for (size_t idx : matches) mviews.push_back(node.properties[idx].name);
+                        const std::string_view ext = longest_common_ext(mviews, f.cur_key.size());
+                        if (!ext.empty()) {
+                            progressed = emit_str(json_escape_str(ext));
+                            if (progressed && !allow_schema_key_order) return out;
+                        }
+                        if (!progressed && allow_schema_key_order) {
+                            size_t pick = matches[0];
+                            for (size_t idx : matches) {
+                                if (node.properties[idx].required) { pick = idx; break; }
+                            }
+                            const std::string& nm = node.properties[pick].name;
+                            const std::string suffix = json_escape_str(std::string_view(nm).substr(f.cur_key.size())) + "\"";
+                            if (used_key_hint_out) *used_key_hint_out = true;
+                            progressed = emit_str(suffix);
+                        }
+                    }
+                    break;
+                }
+
+                case FramePhase::ObjAfterKey: {
+                    progressed = emit_str(probe.style.colon_space ? ": " : ":");
+                    break;
+                }
+
+                case FramePhase::ObjAfterValue: {
+                    const bool all_req = all_required_seen(f, node);
+                    if (!all_req) {
+                        std::string seg = ",";
+                        if (!probe.style.pretty_nl && probe.style.comma_space) seg.push_back(' ');
+                        progressed = emit_str(seg);
+                    } else if (!node.additional_props_allowed && !has_any_unseen_declared_prop(f, node)) {
+                        std::string seg;
+                        if (probe.style.pretty_nl) append_indent(seg, depth > 0 ? depth - 1 : 0);
+                        seg.push_back('}');
+                        progressed = emit_str(seg);
+                    }
+                    break;
+                }
+
+                case FramePhase::ObjAfterComma: {
+                    std::vector<size_t> unseen;
+                    std::vector<size_t> unseen_req;
+                    for (size_t i = 0; i < node.properties.size(); ++i) {
+                        if (!is_prop_seen(f, i)) {
+                            unseen.push_back(i);
+                            if (node.properties[i].required) unseen_req.push_back(i);
+                        }
+                    }
+                    if (!node.additional_props_allowed && unseen.size() == 1u) {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        seg += json_escape_str(node.properties[unseen[0]].name);
+                        seg.push_back('"');
+                        progressed = emit_str(seg);
+                    } else if (allow_schema_key_order && !unseen_req.empty()) {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        seg += json_escape_str(node.properties[unseen_req[0]].name);
+                        seg.push_back('"');
+                        if (used_key_hint_out) *used_key_hint_out = true;
+                        progressed = emit_str(seg);
+                    } else {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back('"');
+                        progressed = emit_str(seg);
+                        if (progressed) return out;
+                    }
+                    break;
+                }
+
+                case FramePhase::ArrAfterOpen: {
+                    if (node.max_items == 0) {
+                        progressed = emit_str("]");
+                    } else if (node.min_items > 0) {
+                        uint32_t child_sid = arena_->any_id;
+                        if (static_cast<size_t>(f.elem_count) < node.prefix_items.size()) {
+                            child_sid = node.prefix_items[static_cast<size_t>(f.elem_count)];
+                        } else if (node.allow_extra_items && node.items_schema != json_fsm_detail::kInvalidNodeId) {
+                            child_sid = node.items_schema;
+                        }
+                        const char open_ch = deterministic_open_byte_for_schema(child_sid);
+                        if (open_ch != '\0') {
+                            std::string seg;
+                            append_indent(seg, depth);
+                            seg.push_back(open_ch);
+                            progressed = emit_str(seg);
+                        }
+                    }
+                    break;
+                }
+
+                case FramePhase::ArrAfterValue: {
+                    if (f.elem_count < node.min_items) {
+                        std::string seg = ",";
+                        if (!probe.style.pretty_nl && probe.style.comma_space) seg.push_back(' ');
+                        progressed = emit_str(seg);
+                    } else if ((node.max_items >= 0 && f.elem_count >= node.max_items) ||
+                               (static_cast<size_t>(f.elem_count) >= node.prefix_items.size() && !node.allow_extra_items)) {
+                        std::string seg;
+                        if (probe.style.pretty_nl) append_indent(seg, depth > 0 ? depth - 1 : 0);
+                        seg.push_back(']');
+                        progressed = emit_str(seg);
+                    }
+                    break;
+                }
+
+                case FramePhase::ArrAfterComma: {
+                    uint32_t child_sid = arena_->any_id;
+                    if (static_cast<size_t>(f.elem_count) < node.prefix_items.size()) {
+                        child_sid = node.prefix_items[static_cast<size_t>(f.elem_count)];
+                    } else if (!node.allow_extra_items) {
+                        break;
+                    } else if (node.items_schema != json_fsm_detail::kInvalidNodeId) {
+                        child_sid = node.items_schema;
+                    }
+                    const char open_ch = deterministic_open_byte_for_schema(child_sid);
+                    if (open_ch != '\0') {
+                        std::string seg;
+                        append_indent(seg, depth);
+                        seg.push_back(open_ch);
+                        progressed = emit_str(seg);
+                    }
+                    break;
+                }
+
+                case FramePhase::NumAfterMinus:
+                case FramePhase::NumZero:
+                case FramePhase::NumIntDigits:
+                case FramePhase::NumFracStart:
+                case FramePhase::NumFracDigits:
+                case FramePhase::NumExpStart:
+                case FramePhase::NumExpSign:
+                case FramePhase::NumExpDigits: {
+                    // When inside a single-value numeric `const`, emit any remaining canonical digits first;
+                    // once exact match is reached, emit the forced parent delimiter (`,` / `}` / `]`).
+                    if (!node.has_num_enum || node.num_enum.size() != 1u) {
+                        break;
+                    }
+                    const std::string& canon = node.num_enum[0].canon;
+                    if (f.cur_num.size() < canon.size() &&
+                        std::memcmp(canon.data(), f.cur_num.data(), f.cur_num.size()) == 0) {
+                        progressed = emit_str(std::string_view(canon).substr(f.cur_num.size()));
+                        break;
+                    }
+                    if (!num_enum_exact_match(node, f.cur_num)) {
+                        break;
+                    }
+                    if (stack.size() == 1u) {
+                        if (is_state_accepting(probe) && wants_eos_out) *wants_eos_out = true;
+                        return out;
+                    }
+                    const auto& pf = stack[stack.size() - 2u];
+                    const auto& pnode = arena_->nodes[pf.schema_id];
+                    if (pf.phase == FramePhase::ObjAfterKey) {
+                        const bool all_req = all_required_seen(pf, pnode);
+                        if (!all_req) {
+                            std::string seg = ",";
+                            if (!probe.style.pretty_nl && probe.style.comma_space) seg.push_back(' ');
+                            progressed = emit_str(seg);
+                        } else if (!pnode.additional_props_allowed && !has_any_unseen_declared_prop(pf, pnode)) {
+                            std::string seg;
+                            if (probe.style.pretty_nl) append_indent(seg, (stack.size() >= 2u) ? (stack.size() - 2u) : 0u);
+                            seg.push_back('}');
+                            progressed = emit_str(seg);
+                        }
+                    } else if (pf.phase == FramePhase::ArrAfterOpen || pf.phase == FramePhase::ArrAfterComma) {
+                        if (pf.elem_count < pnode.min_items) {
+                            std::string seg = ",";
+                            if (!probe.style.pretty_nl && probe.style.comma_space) seg.push_back(' ');
+                            progressed = emit_str(seg);
+                        } else if ((pnode.max_items >= 0 && pf.elem_count >= pnode.max_items) ||
+                                   (static_cast<size_t>(pf.elem_count) >= pnode.prefix_items.size() && !pnode.allow_extra_items)) {
+                            std::string seg;
+                            if (probe.style.pretty_nl) append_indent(seg, (stack.size() >= 2u) ? (stack.size() - 2u) : 0u);
+                            seg.push_back(']');
+                            progressed = emit_str(seg);
+                        }
+                    }
+                    break;
+                }
+
+                default:
+                    break;
+            }
+            if (!progressed) break;
+        }
+
+        if (!probe.dead && !probe.finished_eos && is_state_accepting(probe) && wants_eos_out) {
+            *wants_eos_out = true;
+        }
+        return out;
+    }
+
+    // Proposes up to `max_tokens` grammar-valid forced-bridge tokens starting from `state_`
+    // without mutating `this`. Every returned token is verified legal by the FSM.
+    int propose_bridge_tokens(
+        int max_tokens,
+        std::vector<int32_t>& out_tokens,
+        bool allow_schema_key_order = true,
+        bool* reaches_eos_out = nullptr) const
+    {
+        out_tokens.clear();
+        if (reaches_eos_out) *reaches_eos_out = false;
+        if (max_tokens <= 0 || !vocab_idx_ || state_.dead || state_.finished_eos) return 0;
+        if (state_.thinking_phase != json_fsm_detail::ThinkingPhase::JsonActive) return 0;
+        if (state_.at_start && opt_open_think_tok_ >= 0) return 0;
+
+        bool wants_eos = false;
+        const std::string bridge_bytes = predict_forced_bridge_bytes(
+            static_cast<size_t>((std::min)(max_tokens * 12, 256)),
+            allow_schema_key_order,
+            &wants_eos);
+
+        JsonSchemaFsm probe = clone();
+        if (!bridge_bytes.empty()) {
+            std::vector<int32_t> cand_ids;
+            if (tokenizer_ != nullptr) {
+                std::vector<int32_t> enc = tokenizer_->encode(bridge_bytes, /*add_bos=*/false, /*parse_special=*/false);
+                if (verify_exact_token_bytes(enc, bridge_bytes)) {
+                    cand_ids = std::move(enc);
+                } else {
+                    // Guard against SentencePiece/Metaspace leading space insertion on offset 0
+                    const std::string prefixed = "|" + bridge_bytes;
+                    std::vector<int32_t> enc2 = tokenizer_->encode(prefixed, /*add_bos=*/false, /*parse_special=*/false);
+                    if (enc2.size() >= 2u &&
+                        enc2[0] >= 0 && static_cast<size_t>(enc2[0]) < vocab_idx_->vocab_size &&
+                        vocab_idx_->token_bytes(enc2[0]) == "|") {
+                        std::vector<int32_t> tail(enc2.begin() + 1, enc2.end());
+                        if (verify_exact_token_bytes(tail, bridge_bytes)) {
+                            cand_ids = std::move(tail);
+                        }
+                    }
+                }
+            }
+            if (!cand_ids.empty()) {
+                for (int32_t tid : cand_ids) {
+                    if (static_cast<int>(out_tokens.size()) >= max_tokens) break;
+                    if (!probe.advance_token(tid)) break;
+                    out_tokens.push_back(tid);
+                }
+            } else {
+                // Exact greedy longest-match fallback over VocabIndex first-byte buckets
+                size_t pos = 0;
+                while (pos < bridge_bytes.size() && static_cast<int>(out_tokens.size()) < max_tokens) {
+                    const unsigned char b0 = static_cast<unsigned char>(bridge_bytes[pos]);
+                    const auto& bucket = vocab_idx_->first_byte_buckets[static_cast<size_t>(b0)];
+                    int32_t best_id = -1;
+                    size_t best_len = 0;
+                    const std::string_view rem(bridge_bytes.data() + pos, bridge_bytes.size() - pos);
+                    for (int32_t id : bucket) {
+                        const size_t uid = static_cast<size_t>(id);
+                        if (vocab_idx_->is_eos[uid] || vocab_idx_->is_special[uid]) continue;
+                        const std::string_view raw = vocab_idx_->token_bytes(id);
+                        if (raw.size() <= best_len || raw.size() > rem.size()) continue;
+                        if (std::memcmp(raw.data(), rem.data(), raw.size()) == 0 &&
+                            probe.can_advance_bytes(raw)) {
+                            best_id = id;
+                            best_len = raw.size();
+                        }
+                    }
+                    if (best_id < 0 || !probe.advance_token(best_id)) break;
+                    out_tokens.push_back(best_id);
+                    pos += best_len;
+                }
+            }
+        } else {
+            // Check exact |allowed| == 1 forced token chain (e.g., last byte of a constrained literal)
+            while (static_cast<int>(out_tokens.size()) < max_tokens &&
+                   !probe.is_dead() && !probe.is_finished()) {
+                int32_t forced_tid = -1;
+                if (!probe.try_get_forced_token(forced_tid)) break;
+                if (!probe.advance_token(forced_tid)) break;
+                out_tokens.push_back(forced_tid);
+                if (probe.is_finished()) {
+                    if (reaches_eos_out) *reaches_eos_out = true;
+                    break;
+                }
+            }
+        }
+
+        if (wants_eos && static_cast<int>(out_tokens.size()) < max_tokens &&
+            !probe.is_dead() && !probe.is_finished() &&
+            probe.is_accepting() && !vocab_idx_->eos_ids.empty()) {
+            const int32_t eid = vocab_idx_->eos_ids[0];
+            if (probe.advance_token(eid)) {
+                out_tokens.push_back(eid);
+                if (reaches_eos_out) *reaches_eos_out = true;
+            }
+        }
+
+        return static_cast<int>(out_tokens.size());
+    }
+
+    // Builds an exact grammar-valid speculative verification plan combining optional neural
+    // drafter proposals (with optional per-slot top-K candidate rescue) and deterministic
+    // forced-bridge expansion. Does NOT mutate `this`.
+    GrammarSpecPlan build_spec_plan(
+        const int32_t* drafter_toks,
+        int n_drafter,
+        int max_total_drafts,
+        const GrammarSpecCandidateList* drafter_cands = nullptr,
+        bool allow_bridge_stitch = true,
+        bool allow_schema_key_order = true) const
+    {
+        GrammarSpecPlan plan;
+        if (max_total_drafts <= 0 || !vocab_idx_ || state_.dead || state_.finished_eos) {
+            if (!state_.dead && !state_.finished_eos) {
+                plan.row_states.push_back(state_);
+            }
+            return plan;
+        }
+        plan.draft_tokens.reserve(static_cast<size_t>(max_total_drafts));
+        plan.from_forced_bridge.reserve(static_cast<size_t>(max_total_drafts));
+        plan.row_states.reserve(static_cast<size_t>(max_total_drafts + 1));
+
+        JsonSchemaFsm probe = clone();
+        plan.row_states.push_back(probe.snapshot());
+
+        // 1. Validate / rescue neural drafter tokens through the live FSM
+        if (drafter_toks != nullptr && n_drafter > 0) {
+            for (int i = 0; i < n_drafter && static_cast<int>(plan.draft_tokens.size()) < max_total_drafts; ++i) {
+                if (probe.is_dead() || probe.is_finished()) break;
+                const int32_t dt = drafter_toks[i];
+                if (probe.is_token_allowed(dt) && probe.advance_token(dt)) {
+                    plan.draft_tokens.push_back(dt);
+                    plan.from_forced_bridge.push_back(0u);
+                    plan.row_states.push_back(probe.snapshot());
+                    ++plan.n_drafter_kept;
+                    if (probe.is_finished()) {
+                        plan.reaches_eos = true;
+                        break;
+                    }
+                    continue;
+                }
+                // Try rescuing from drafter's top-K candidates at slot `i`
+                int32_t rescued = -1;
+                if (drafter_cands != nullptr && drafter_cands[i].ids != nullptr && drafter_cands[i].count > 0) {
+                    const auto& cl = drafter_cands[i];
+                    for (int c = 0; c < cl.count; ++c) {
+                        const int32_t cid = cl.ids[c];
+                        if (cid != dt && probe.is_token_allowed(cid)) {
+                            rescued = cid;
+                            break;
+                        }
+                    }
+                }
+                if (rescued >= 0 && probe.advance_token(rescued)) {
+                    plan.draft_tokens.push_back(rescued);
+                    plan.from_forced_bridge.push_back(1u);
+                    plan.row_states.push_back(probe.snapshot());
+                    ++plan.n_drafter_rescued;
+                    if (probe.is_finished()) {
+                        plan.reaches_eos = true;
+                    }
+                }
+                // Subsequent drafter slots were conditioned on the rejected token; stop drafter chain
+                // and let deterministic forced-bridge expansion stitch any remaining slots!
+                break;
+            }
+        }
+
+        // 2. Stitch / extend remaining draft slots with deterministic FSM forced bridges
+        if (allow_bridge_stitch && !probe.is_dead() && !probe.is_finished() &&
+            !probe.in_thinking_prefix() &&
+            static_cast<int>(plan.draft_tokens.size()) < max_total_drafts) {
+            std::vector<int32_t> bridge;
+            const int rem = max_total_drafts - static_cast<int>(plan.draft_tokens.size());
+            bool b_eos = false;
+            const int nb = probe.propose_bridge_tokens(rem, bridge, allow_schema_key_order, &b_eos);
+            for (int i = 0; i < nb && static_cast<int>(plan.draft_tokens.size()) < max_total_drafts; ++i) {
+                if (!probe.advance_token(bridge[static_cast<size_t>(i)])) break;
+                plan.draft_tokens.push_back(bridge[static_cast<size_t>(i)]);
+                plan.from_forced_bridge.push_back(1u);
+                plan.row_states.push_back(probe.snapshot());
+                ++plan.n_bridge_appended;
+                if (probe.is_finished()) {
+                    plan.reaches_eos = true;
+                    break;
+                }
+            }
+        }
+
+        return plan;
     }
 
     bool is_token_allowed(int32_t token_id) const {
@@ -2672,6 +3489,108 @@ private:
         }
     }
 
+    bool verify_exact_token_bytes(const std::vector<int32_t>& ids, std::string_view expected) const noexcept {
+        if (ids.empty() || !vocab_idx_) return false;
+        size_t pos = 0;
+        for (int32_t id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= vocab_idx_->vocab_size) return false;
+            const size_t uid = static_cast<size_t>(id);
+            if (vocab_idx_->is_eos[uid] || vocab_idx_->is_special[uid]) return false;
+            const std::string_view raw = vocab_idx_->token_bytes(id);
+            if (raw.empty() || pos + raw.size() > expected.size()) return false;
+            if (std::memcmp(raw.data(), expected.data() + pos, raw.size()) != 0) return false;
+            pos += raw.size();
+        }
+        return pos == expected.size();
+    }
+
+    static void observe_style_byte(JsonFsmSnapshot& st, unsigned char c) noexcept {
+        if (st.thinking_phase != json_fsm_detail::ThinkingPhase::JsonActive ||
+            st.threads.size() != 1u || st.threads[0].stack.empty()) {
+            return;
+        }
+        auto& sy = st.style;
+        const auto& stack = st.threads[0].stack;
+        const auto phase = stack.back().phase;
+        using json_fsm_detail::FramePhase;
+
+        if (sy.pending_kind == 4u) {
+            if (c == ' ') {
+                if (sy.nl_spaces < 32u) ++sy.nl_spaces;
+                return;
+            }
+            if (c == '\r') return;
+            if (c == '\n') {
+                sy.nl_spaces = 0;
+                return;
+            }
+            const size_t depth = stack.size();
+            if (depth >= 1u && sy.nl_spaces > 0u) {
+                const uint8_t step = static_cast<uint8_t>((sy.nl_spaces + depth / 2u) / depth);
+                sy.indent_step = (step < 1u) ? 1u : ((step > 8u) ? 8u : step);
+            }
+            sy.pending_kind = 0u;
+        } else if (sy.pending_kind == 1u) { // just saw ':'
+            if (!sy.seen_colon) {
+                if (c == ' ') {
+                    sy.seen_colon = 1u;
+                    sy.colon_space = 1u;
+                    sy.pending_kind = 0u;
+                } else if (!json_fsm_detail::is_json_ws(c)) {
+                    sy.seen_colon = 1u;
+                    sy.colon_space = 0u;
+                    sy.pending_kind = 0u;
+                }
+            } else {
+                sy.pending_kind = 0u;
+            }
+        } else if (sy.pending_kind == 2u) { // just saw ','
+            if (!sy.seen_comma) {
+                if (c == '\n') {
+                    sy.seen_comma = 1u;
+                    sy.pretty_nl = 1u;
+                    sy.pending_kind = 4u;
+                    sy.nl_spaces = 0u;
+                    return;
+                } else if (c == ' ') {
+                    sy.seen_comma = 1u;
+                    sy.comma_space = 1u;
+                    sy.pending_kind = 0u;
+                } else if (!json_fsm_detail::is_json_ws(c)) {
+                    sy.seen_comma = 1u;
+                    sy.comma_space = 0u;
+                    sy.pending_kind = 0u;
+                }
+            } else {
+                sy.pending_kind = 0u;
+            }
+        } else if (sy.pending_kind == 3u) { // just saw '{' or '['
+            if (!sy.seen_open) {
+                if (c == '\n') {
+                    sy.seen_open = 1u;
+                    sy.pretty_nl = 1u;
+                    sy.pending_kind = 4u;
+                    sy.nl_spaces = 0u;
+                    return;
+                } else if (!json_fsm_detail::is_json_ws(c)) {
+                    sy.seen_open = 1u;
+                    sy.pretty_nl = 0u;
+                    sy.pending_kind = 0u;
+                }
+            } else {
+                sy.pending_kind = 0u;
+            }
+        }
+
+        if (phase == FramePhase::ObjAfterKey && c == ':') {
+            sy.pending_kind = 1u;
+        } else if ((phase == FramePhase::ObjAfterValue || phase == FramePhase::ArrAfterValue) && c == ',') {
+            sy.pending_kind = 2u;
+        } else if (phase == FramePhase::ExpectValue && (c == '{' || c == '[')) {
+            sy.pending_kind = 3u;
+        }
+    }
+
     bool step_state_byte(JsonFsmSnapshot& st, unsigned char c) const {
         if (st.dead || st.finished_eos) {
             st.dead = true;
@@ -2694,6 +3613,8 @@ private:
             }
             return true;
         }
+
+        observe_style_byte(st, c);
 
         // Advance all active parse threads by byte `c`, enforcing exact `oneOf` completion uniqueness
         std::vector<json_fsm_detail::ParseThread> next_threads;
@@ -2817,29 +3738,51 @@ private:
         return !node.has_str_enum && node.max_length < 0;
     }
 
-    size_t compute_allowed_mask_impl(
+    size_t compute_allowed_mask_for_state(
+        const JsonFsmSnapshot& st,
         const json_fsm_detail::VocabIndex& vidx,
-        std::vector<uint32_t>& bitmask_out)
+        std::vector<uint32_t>& bitmask_out,
+        int32_t* single_tok_out = nullptr) const
     {
         const size_t vsz = vidx.vocab_size;
         const size_t n_words = (vsz + 31u) / 32u;
-        if (state_.dead || state_.finished_eos) {
+        if (single_tok_out) *single_tok_out = -1;
+        if (st.dead || st.finished_eos) {
             bitmask_out.assign(n_words, 0u);
             return 0;
         }
 
-        const std::string skey = compute_state_key(state_);
+        const std::string skey = compute_state_key(st);
         size_t allowed_cnt = 0;
-        if (cache_ && cache_->lookup(skey, bitmask_out, allowed_cnt)) {
+        int32_t cached_single = -1;
+        if (cache_ && cache_->lookup(skey, bitmask_out, allowed_cnt, &cached_single)) {
+            if (single_tok_out) *single_tok_out = cached_single;
             return allowed_cnt;
         }
 
         bitmask_out.assign(n_words, 0u);
+        int32_t last_allowed = -1;
+        auto mark_allowed = [&](size_t uid) {
+            const uint32_t bit = (1u << (uid & 31u));
+            if ((bitmask_out[uid >> 5] & bit) == 0u) {
+                bitmask_out[uid >> 5] |= bit;
+                ++allowed_cnt;
+                last_allowed = static_cast<int32_t>(uid);
+            }
+        };
+
+        auto can_advance_from = [&](const JsonFsmSnapshot& base, std::string_view raw) -> bool {
+            JsonFsmSnapshot probe = base;
+            for (unsigned char c : raw) {
+                if (!step_state_byte(probe, c)) return false;
+            }
+            return !probe.dead;
+        };
 
         // Fast path 1: Inside `<think>...</think>` prefix with think_match_pos == 0:
         // Any non-EOS, non-empty token is valid (except tokens that close `</think>` AND have
         // invalid trailing JSON bytes after `</think>`!).
-        if (state_.thinking_phase == json_fsm_detail::ThinkingPhase::InThinking) {
+        if (st.thinking_phase == json_fsm_detail::ThinkingPhase::InThinking) {
             const char lead_end = end_think_str_.empty() ? '\0' : end_think_str_[0];
             for (size_t id = 0; id < vsz; ++id) {
                 if (vidx.is_eos[id]) continue;
@@ -2847,53 +3790,47 @@ private:
                 if (raw.empty()) continue;
                 // Only tokens that could complete `end_think_str_` need byte-level simulation
                 const bool could_close =
-                    (state_.think_match_pos > 0) ||
+                    (st.think_match_pos > 0) ||
                     (raw.find(lead_end) != std::string_view::npos);
-                if (!could_close || can_advance_bytes(raw)) {
-                    bitmask_out[id >> 5] |= (1u << (id & 31));
-                    ++allowed_cnt;
+                if (!could_close || can_advance_from(st, raw)) {
+                    mark_allowed(id);
                 }
             }
-            if (cache_) cache_->insert(skey, bitmask_out, allowed_cnt);
+            const int32_t single_tok = (allowed_cnt == 1u) ? last_allowed : -1;
+            if (single_tok_out) *single_tok_out = single_tok;
+            if (cache_) cache_->insert(skey, bitmask_out, allowed_cnt, single_tok);
             return allowed_cnt;
         }
 
-        // Fast path 2: Unconstrained InString — copy pre-packed safe-ASCII mask in O(1), then
-        // test only the tiny subset of non-safe tokens (quotes, backslashes, UTF-8 multibyte)!
-        const bool fast_str = is_unconstrained_in_string(state_);
+        // Fast path 2: Unconstrained InString — copy pre-packed safe UTF-8 mask (~97% of vocab!)
+        // in O(1) memcpy, then test ONLY the tiny ~3% `non_safe_str_utf8_tokens` subset!
+        const bool fast_str = is_unconstrained_in_string(st);
         if (fast_str) {
-            bitmask_out = vidx.safe_str_ascii_mask;
-            allowed_cnt = vidx.safe_str_ascii_count;
-        }
+            bitmask_out = vidx.safe_str_utf8_mask;
+            allowed_cnt = vidx.safe_str_utf8_count;
+            if (allowed_cnt == 1u) last_allowed = vidx.safe_str_utf8_last;
 
-        // 1. Probe all 256 possible first bytes once (< 5 us!) to prune dead vocab buckets in O(1)
-        std::array<uint8_t, 256> first_byte_ok{};
-        std::array<JsonFsmSnapshot, 256> after_first;
-        for (int b = 0; b < 256; ++b) {
-            if (vidx.first_byte_buckets[static_cast<size_t>(b)].empty()) continue;
-            JsonFsmSnapshot probe = state_;
-            if (step_state_byte(probe, static_cast<unsigned char>(b))) {
-                first_byte_ok[static_cast<size_t>(b)] = 1;
-                after_first[static_cast<size_t>(b)] = std::move(probe);
+            std::array<uint8_t, 256> first_byte_ok{};
+            std::array<JsonFsmSnapshot, 256> after_first;
+            JsonFsmSnapshot probe;
+            for (int b = 0; b < 256; ++b) {
+                if (vidx.first_byte_buckets[static_cast<size_t>(b)].empty()) continue;
+                probe = st;
+                if (step_state_byte(probe, static_cast<unsigned char>(b))) {
+                    first_byte_ok[static_cast<size_t>(b)] = 1;
+                    after_first[static_cast<size_t>(b)] = std::move(probe);
+                }
             }
-        }
-
-        // 2. Test only tokens in live first-byte buckets (starting from byte 1 using `after_first[b]`!)
-        for (int b = 0; b < 256; ++b) {
-            if (!first_byte_ok[static_cast<size_t>(b)]) continue;
-            const auto& bucket = vidx.first_byte_buckets[static_cast<size_t>(b)];
-            const JsonFsmSnapshot& st1 = after_first[static_cast<size_t>(b)];
-            for (int32_t id : bucket) {
+            for (int32_t id : vidx.non_safe_str_utf8_tokens) {
                 const size_t uid = static_cast<size_t>(id);
-                if (vidx.is_eos[uid] || vidx.is_special[uid]) continue;
-                if (fast_str && vidx.is_safe_json_str_ascii[uid]) continue; // already set!
                 const std::string_view raw = vidx.token_bytes(id);
+                const unsigned char b0 = static_cast<unsigned char>(raw[0]);
+                if (!first_byte_ok[b0]) continue;
                 if (raw.size() == 1u) {
-                    bitmask_out[uid >> 5] |= (1u << (uid & 31));
-                    ++allowed_cnt;
+                    mark_allowed(uid);
                     continue;
                 }
-                JsonFsmSnapshot probe = st1;
+                probe = after_first[b0];
                 bool ok = true;
                 for (size_t k = 1; k < raw.size(); ++k) {
                     if (!step_state_byte(probe, static_cast<unsigned char>(raw[k]))) {
@@ -2901,36 +3838,245 @@ private:
                         break;
                     }
                 }
-                if (ok) {
-                    bitmask_out[uid >> 5] |= (1u << (uid & 31));
-                    ++allowed_cnt;
+                if (ok) mark_allowed(uid);
+            }
+        } else {
+            auto is_ws_loop_state = [](const JsonFsmSnapshot& s) noexcept -> bool {
+                if (s.dead || s.finished_eos || s.threads.empty() ||
+                    s.thinking_phase != json_fsm_detail::ThinkingPhase::JsonActive) {
+                    return false;
+                }
+                for (const auto& th : s.threads) {
+                    if (th.stack.empty()) return false;
+                    using json_fsm_detail::FramePhase;
+                    switch (th.stack.back().phase) {
+                        case FramePhase::ExpectValue:
+                        case FramePhase::Done:
+                        case FramePhase::ArrAfterOpen:
+                        case FramePhase::ArrAfterValue:
+                        case FramePhase::ArrAfterComma:
+                        case FramePhase::ObjAfterOpen:
+                        case FramePhase::ObjAfterKey:
+                        case FramePhase::ObjAfterValue:
+                        case FramePhase::ObjAfterComma:
+                            break;
+                        default:
+                            return false;
+                    }
+                }
+                return true;
+            };
+            const bool ws_self_loop = is_ws_loop_state(st);
+
+            JsonFsmSnapshot probe;
+            auto compute_b2_filter = [&](const JsonFsmSnapshot& st1, std::array<uint8_t, 256>& b2_ok) {
+                b2_ok.fill(0u);
+                for (int b2 = 0; b2 < 256; ++b2) {
+                    if (b2 < 0x20 && !json_fsm_detail::is_json_ws(static_cast<unsigned char>(b2))) continue;
+                    probe = st1;
+                    if (step_state_byte(probe, static_cast<unsigned char>(b2))) {
+                        b2_ok[static_cast<size_t>(b2)] = 1u;
+                    }
+                }
+            };
+
+            if (ws_self_loop) {
+                // Fast path 3: Structural JSON state!
+                // Copy pre-packed `ws_only_mask` in O(1), then visit ONLY non-whitespace first bytes
+                // and their corresponding `ws_then_byte_buckets[b]` — skips 99.8% of 100K+ space-prefixed tokens!
+                bitmask_out = vidx.ws_only_mask;
+                allowed_cnt = vidx.ws_only_count;
+                if (allowed_cnt == 1u) last_allowed = vidx.ws_only_last;
+
+                std::array<uint8_t, 256> first_byte_ok{};
+                std::array<JsonFsmSnapshot, 256> after_first;
+                for (int b = 0; b < 256; ++b) {
+                    if (json_fsm_detail::is_json_ws(static_cast<unsigned char>(b))) continue;
+                    if (vidx.first_byte_buckets[static_cast<size_t>(b)].empty() &&
+                        vidx.ws_then_byte_buckets[static_cast<size_t>(b)].empty()) continue;
+                    probe = st;
+                    if (step_state_byte(probe, static_cast<unsigned char>(b))) {
+                        first_byte_ok[static_cast<size_t>(b)] = 1u;
+                        after_first[static_cast<size_t>(b)] = std::move(probe);
+                    }
+                }
+
+                std::array<uint8_t, 256> b2_ok{};
+                for (int b = 0; b < 256; ++b) {
+                    if (!first_byte_ok[static_cast<size_t>(b)]) continue;
+                    const auto& bucket = vidx.first_byte_buckets[static_cast<size_t>(b)];
+                    const auto& ws_bucket = vidx.ws_then_byte_buckets[static_cast<size_t>(b)];
+                    const JsonFsmSnapshot& st1 = after_first[static_cast<size_t>(b)];
+                    const bool use_b2 = (bucket.size() + ws_bucket.size() > 24u);
+                    if (use_b2) compute_b2_filter(st1, b2_ok);
+
+                    for (int32_t id : bucket) {
+                        const size_t uid = static_cast<size_t>(id);
+                        if (vidx.is_eos[uid] || vidx.is_special[uid]) continue;
+                        const std::string_view raw = vidx.token_bytes(id);
+                        if (raw.size() == 1u) {
+                            mark_allowed(uid);
+                            continue;
+                        }
+                        if (use_b2 && !b2_ok[static_cast<unsigned char>(raw[1])]) continue;
+                        probe = st1;
+                        bool ok = true;
+                        for (size_t k = 1; k < raw.size(); ++k) {
+                            if (!step_state_byte(probe, static_cast<unsigned char>(raw[k]))) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) mark_allowed(uid);
+                    }
+
+                    for (const auto& entry : ws_bucket) {
+                        const size_t uid = static_cast<size_t>(entry.id);
+                        const std::string_view raw = vidx.token_bytes(entry.id);
+                        const size_t next_off = static_cast<size_t>(entry.non_ws_off) + 1u;
+                        if (next_off >= raw.size()) {
+                            mark_allowed(uid);
+                            continue;
+                        }
+                        if (use_b2 && !b2_ok[static_cast<unsigned char>(raw[next_off])]) continue;
+                        probe = st1;
+                        bool ok = true;
+                        for (size_t k = next_off; k < raw.size(); ++k) {
+                            if (!step_state_byte(probe, static_cast<unsigned char>(raw[k]))) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) mark_allowed(uid);
+                    }
+                }
+            } else {
+                // General path (ObjInKey, constrained InString, InLiteral, Number, escapes):
+                // 1. Probe live first bytes with a reused `probe`
+                std::array<uint8_t, 256> first_byte_ok{};
+                std::array<JsonFsmSnapshot, 256> after_first;
+                for (int b = 0; b < 256; ++b) {
+                    if (vidx.first_byte_buckets[static_cast<size_t>(b)].empty()) continue;
+                    probe = st;
+                    if (step_state_byte(probe, static_cast<unsigned char>(b))) {
+                        first_byte_ok[static_cast<size_t>(b)] = 1u;
+                        after_first[static_cast<size_t>(b)] = std::move(probe);
+                    }
+                }
+
+                // 2. Filter multi-byte tokens with a 1-ns `b2_ok[raw[1]]` lookup before cloning `st1`.
+                //    Fast path for Number phases (NumZero/NumIntDigits/NumFracDigits/NumExpDigits):
+                //    if whitespace closes the number into a `ws_self_loop` parent state, handle ALL
+                //    100K+ whitespace-leading tokens via `ws_only_mask` + `ws_then_byte_buckets` in O(1)!
+                const bool ws_transitions_to_loop =
+                    first_byte_ok[' '] && first_byte_ok['\t'] && first_byte_ok['\r'] && first_byte_ok['\n'] &&
+                    is_ws_loop_state(after_first[' ']) &&
+                    after_first[' '].threads == after_first['\t'].threads &&
+                    after_first[' '].threads == after_first['\r'].threads &&
+                    after_first[' '].threads == after_first['\n'].threads;
+
+                std::array<uint8_t, 256> b2_ok{};
+                if (ws_transitions_to_loop) {
+                    const JsonFsmSnapshot& ws_st = after_first[' '];
+                    for (size_t w = 0; w < n_words; ++w) {
+                        const uint32_t add = vidx.ws_only_mask[w] & ~bitmask_out[w];
+                        if (add) {
+                            bitmask_out[w] |= add;
+                            uint32_t tmp = add;
+                            while (tmp) {
+                                ++allowed_cnt;
+                                tmp &= (tmp - 1u);
+                            }
+                            if (allowed_cnt == 1u) last_allowed = vidx.ws_only_last;
+                        }
+                    }
+                    std::array<uint8_t, 256> ws_next_ok{};
+                    std::array<JsonFsmSnapshot, 256> ws_after;
+                    for (int nw = 0; nw < 256; ++nw) {
+                        if (json_fsm_detail::is_json_ws(static_cast<unsigned char>(nw))) continue;
+                        if (vidx.ws_then_byte_buckets[static_cast<size_t>(nw)].empty()) continue;
+                        probe = ws_st;
+                        if (step_state_byte(probe, static_cast<unsigned char>(nw))) {
+                            ws_next_ok[static_cast<size_t>(nw)] = 1u;
+                            ws_after[static_cast<size_t>(nw)] = std::move(probe);
+                        }
+                    }
+                    for (int nw = 0; nw < 256; ++nw) {
+                        if (!ws_next_ok[static_cast<size_t>(nw)]) continue;
+                        const auto& ws_bucket = vidx.ws_then_byte_buckets[static_cast<size_t>(nw)];
+                        const JsonFsmSnapshot& st2 = ws_after[static_cast<size_t>(nw)];
+                        const bool use_b2 = (ws_bucket.size() > 24u);
+                        if (use_b2) compute_b2_filter(st2, b2_ok);
+                        for (const auto& entry : ws_bucket) {
+                            const size_t uid = static_cast<size_t>(entry.id);
+                            const std::string_view raw = vidx.token_bytes(entry.id);
+                            const size_t next_off = static_cast<size_t>(entry.non_ws_off) + 1u;
+                            if (next_off >= raw.size()) {
+                                mark_allowed(uid);
+                                continue;
+                            }
+                            if (use_b2 && !b2_ok[static_cast<unsigned char>(raw[next_off])]) continue;
+                            probe = st2;
+                            bool ok = true;
+                            for (size_t k = next_off; k < raw.size(); ++k) {
+                                if (!step_state_byte(probe, static_cast<unsigned char>(raw[k]))) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok) mark_allowed(uid);
+                        }
+                    }
+                }
+
+                for (int b = 0; b < 256; ++b) {
+                    if (!first_byte_ok[static_cast<size_t>(b)]) continue;
+                    if (ws_transitions_to_loop && json_fsm_detail::is_json_ws(static_cast<unsigned char>(b))) continue;
+                    const auto& bucket = vidx.first_byte_buckets[static_cast<size_t>(b)];
+                    const JsonFsmSnapshot& st1 = after_first[static_cast<size_t>(b)];
+                    const bool use_b2 = (bucket.size() > 24u);
+                    if (use_b2) compute_b2_filter(st1, b2_ok);
+
+                    for (int32_t id : bucket) {
+                        const size_t uid = static_cast<size_t>(id);
+                        if (vidx.is_eos[uid] || vidx.is_special[uid]) continue;
+                        const std::string_view raw = vidx.token_bytes(id);
+                        if (raw.size() == 1u) {
+                            mark_allowed(uid);
+                            continue;
+                        }
+                        if (use_b2 && !b2_ok[static_cast<unsigned char>(raw[1])]) continue;
+                        probe = st1;
+                        bool ok = true;
+                        for (size_t k = 1; k < raw.size(); ++k) {
+                            if (!step_state_byte(probe, static_cast<unsigned char>(raw[k]))) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) mark_allowed(uid);
+                    }
                 }
             }
         }
 
         // 3. EOS tokens allowed iff FSM is in an accepting final state
-        if (is_state_accepting(state_)) {
+        if (is_state_accepting(st)) {
             for (int32_t eid : vidx.eos_ids) {
-                const size_t uid = static_cast<size_t>(eid);
-                if ((bitmask_out[uid >> 5] & (1u << (uid & 31))) == 0u) {
-                    bitmask_out[uid >> 5] |= (1u << (uid & 31));
-                    ++allowed_cnt;
-                }
+                mark_allowed(static_cast<size_t>(eid));
             }
         }
 
         // 4. Optional thinking-open token allowed at token 0 before any JSON byte is emitted
-        if (state_.thinking_phase == json_fsm_detail::ThinkingPhase::JsonActive &&
-            state_.at_start && opt_open_think_tok_ >= 0 &&
+        if (st.thinking_phase == json_fsm_detail::ThinkingPhase::JsonActive &&
+            st.at_start && opt_open_think_tok_ >= 0 &&
             static_cast<size_t>(opt_open_think_tok_) < vsz) {
-            const size_t uid = static_cast<size_t>(opt_open_think_tok_);
-            if ((bitmask_out[uid >> 5] & (1u << (uid & 31))) == 0u) {
-                bitmask_out[uid >> 5] |= (1u << (uid & 31));
-                ++allowed_cnt;
-            }
+            mark_allowed(static_cast<size_t>(opt_open_think_tok_));
         }
 
-        if (cache_) cache_->insert(skey, bitmask_out, allowed_cnt);
+        const int32_t single_tok = (allowed_cnt == 1u) ? last_allowed : -1;
+        if (single_tok_out) *single_tok_out = single_tok;
+        if (cache_) cache_->insert(skey, bitmask_out, allowed_cnt, single_tok);
         return allowed_cnt;
     }
 };
