@@ -48,6 +48,13 @@ struct DeepSelectLayerDesc {
     int       hot_cap         = 0;
     int       Hkv             = 2;
     int       raw_miss_cap    = 0;
+    // Quick Hit M6d: Pinned GPU Prefix Mirror + Opt-In BasinKV `--horizon` Selective Prefill
+    int            prefix_mirror_blocks    = 0;       // First N sink blocks pinned in Hot-LRU (never evicted!)
+    int            horizon_recent_blocks   = 0;       // >0 enables opt-in BasinKV --horizon selective prefill
+    float          horizon_salience_thresh = 0.0f;    // Sealed middle blocks with salience < thresh skip host archive
+    const float*   d_blk_salience          = nullptr; // optional [max_blocks] FP32 block salience
+    uint8_t*       d_blk_horizon_pruned    = nullptr; // optional [max_blocks] 1 if low-salience sealed block skipped
+    int32_t*       d_horizon_stats         = nullptr; // optional [4]: {skipped_evicts, skipped_loads, preserved_salient, preserved_window}
 };
 
 // Cooperative 128-thread 128-bit UVA transfer helpers (1 uint4/thread = 2048 B exact!)
@@ -88,11 +95,14 @@ __device__ __forceinline__ void uva_copy_host_to_hot_blk(
 }
 
 // Single-threaded CLOCK second-chance victim selection skipping currently pinned slots
+// and pinned GPU Prefix Mirror blocks (`[0, prefix_mirror_blocks)`).
 __device__ __forceinline__ int32_t clock_pick_victim(
     const uint32_t* __restrict__ d_slot_pin_gen,
     uint8_t* __restrict__ d_slot_ref,
     int32_t* __restrict__ d_clock_hand,
-    int hot_cap, uint32_t pin_gen
+    int hot_cap, uint32_t pin_gen,
+    const int32_t* __restrict__ d_slot_to_blk = nullptr,
+    int prefix_mirror_blocks = 0
 ) {
     int hand = *d_clock_hand;
     if (hand < 0 || hand >= hot_cap) hand = 0;
@@ -101,6 +111,10 @@ __device__ __forceinline__ int32_t clock_pick_victim(
             const int s = hand;
             hand = (hand + 1 < hot_cap) ? (hand + 1) : 0;
             if (d_slot_pin_gen[s] == pin_gen) continue;
+            if (prefix_mirror_blocks > 0 && d_slot_to_blk != nullptr) {
+                const int32_t cur_blk = d_slot_to_blk[s];
+                if (cur_blk >= 0 && cur_blk < prefix_mirror_blocks) continue;
+            }
             if (pass == 0 && d_slot_ref[s] != 0) {
                 d_slot_ref[s] = 0;
                 continue;
@@ -111,6 +125,38 @@ __device__ __forceinline__ int32_t clock_pick_victim(
     }
     *d_clock_hand = hand;
     return -1; // Exhausted: all hot_cap slots are pinned in this step!
+}
+
+// Opt-in BasinKV `--horizon` selective prefill eviction filter (called by thread 0 only).
+// Skips dense D2H host-archive writeback ONLY for low-salience sealed prefix blocks strictly
+// outside the pinned sink mirror (`[0, prefix_mirror_blocks)`) and recent horizon window
+// (`[head_blk - horizon_recent_blocks, head_blk]`). High-salience needles & unscored blocks
+// (`+1e30f` default) are ALWAYS preserved to Host RAM.
+__device__ __forceinline__ bool horizon_should_skip_evict_blk(
+    int32_t old_blk, int32_t head_blk,
+    int prefix_mirror_blocks, int horizon_recent_blocks, float horizon_salience_thresh,
+    const float* __restrict__ d_blk_salience,
+    uint8_t* __restrict__ d_blk_horizon_pruned,
+    int32_t* __restrict__ d_horizon_stats
+) {
+    if (horizon_recent_blocks <= 0 || d_blk_salience == nullptr || d_blk_horizon_pruned == nullptr) {
+        return false;
+    }
+    if (old_blk < prefix_mirror_blocks) {
+        return false;
+    }
+    if (head_blk - old_blk <= horizon_recent_blocks) {
+        if (d_horizon_stats != nullptr) d_horizon_stats[3] += 1;
+        return false;
+    }
+    const float sal = __ldg(d_blk_salience + old_blk);
+    if (sal >= horizon_salience_thresh) {
+        if (d_horizon_stats != nullptr) d_horizon_stats[2] += 1;
+        return false;
+    }
+    d_blk_horizon_pruned[old_blk] = 1;
+    if (d_horizon_stats != nullptr) d_horizon_stats[0] += 1;
+    return true;
 }
 
 // ============================================================================
@@ -164,6 +210,7 @@ void deepselect_prepare_scatter_plan_kernel(
     if (pin_gen == 0u) pin_gen = 1u;
     *desc.d_cur_pin_gen = pin_gen;
 
+    int32_t head_blk = 0;
     for (int t = 0; t < T; ++t) {
         const int32_t pos = __ldg(d_pos_ids + t);
         if (pos < 0) {
@@ -175,6 +222,10 @@ void deepselect_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t] = 0;
             continue;
         }
+        if (blk > head_blk) head_blk = blk;
+        if (desc.d_blk_horizon_pruned != nullptr) {
+            desc.d_blk_horizon_pruned[blk] = 0;
+        }
         int32_t slot = desc.d_blk_to_slot[blk];
         if (slot >= 0) {
             desc.d_slot_ref[slot]     = 1;
@@ -183,7 +234,8 @@ void deepselect_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t]     = slot;
         } else {
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_scatter_phys_blk[t] = 0;
@@ -192,7 +244,13 @@ void deepselect_prepare_scatter_plan_kernel(
             const int32_t old_blk = desc.d_slot_to_blk[vic];
             if (old_blk >= 0) {
                 if (desc.d_slot_dirty[vic] != 0) {
-                    if (n_ev < desc.hot_cap) {
+                    const bool skip_ev = horizon_should_skip_evict_blk(
+                        old_blk, head_blk, desc.prefix_mirror_blocks,
+                        desc.horizon_recent_blocks, desc.horizon_salience_thresh,
+                        desc.d_blk_salience, desc.d_blk_horizon_pruned, desc.d_horizon_stats);
+                    if (skip_ev) {
+                        desc.d_slot_dirty[vic] = 0;
+                    } else if (n_ev < desc.hot_cap) {
                         desc.d_evict_slot[n_ev] = vic;
                         desc.d_evict_blk[n_ev]  = old_blk;
                         ++n_ev;
@@ -359,8 +417,16 @@ void deepselect_resolve_attention_plan_kernel(
                 desc.d_slot_pin_gen[slot] = pin_gen;
                 continue;
             }
+            if (desc.horizon_recent_blocks > 0 &&
+                desc.d_blk_horizon_pruned != nullptr &&
+                desc.d_blk_horizon_pruned[blk_id] != 0) {
+                d_sparse_hot_slots[idx] = 0;
+                if (desc.d_horizon_stats != nullptr) desc.d_horizon_stats[1] += 1;
+                continue;
+            }
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_sparse_hot_slots[idx] = 0;
@@ -404,7 +470,11 @@ void deepselect_resolve_attention_plan_kernel(
 static __global__ __launch_bounds__(256)
 void deepselect_reset_dir_kernel(DeepSelectLayerDesc desc) {
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (tid < desc.max_blocks) desc.d_blk_to_slot[tid] = -1;
+    if (tid < desc.max_blocks) {
+        desc.d_blk_to_slot[tid] = -1;
+        if (desc.d_blk_horizon_pruned != nullptr) desc.d_blk_horizon_pruned[tid] = 0;
+        if (desc.d_blk_salience != nullptr) const_cast<float*>(desc.d_blk_salience)[tid] = 1e30f;
+    }
     if (tid < desc.hot_cap) {
         desc.d_slot_to_blk[tid]  = -1;
         desc.d_slot_dirty[tid]   = 0;
@@ -418,6 +488,12 @@ void deepselect_reset_dir_kernel(DeepSelectLayerDesc desc) {
             desc.d_xfer_counts[0] = 0;
             desc.d_xfer_counts[1] = 0;
             desc.d_xfer_counts[2] = 0;
+        }
+        if (desc.d_horizon_stats != nullptr) {
+            desc.d_horizon_stats[0] = 0;
+            desc.d_horizon_stats[1] = 0;
+            desc.d_horizon_stats[2] = 0;
+            desc.d_horizon_stats[3] = 0;
         }
     }
 }
@@ -534,40 +610,53 @@ struct DeepSelectV2LayerDesc {
     int            stride_s         = 1;       // StrideKV reuse stride (1 = every step, 2 = skip odd steps)
     // Track D3a-3: Optional Tier-3 NVMe Spill logical->Tier-2 RAM slot indirection (nullptr when disabled)
     const int32_t* d_blk_to_ram_slot = nullptr; // optional [max_blocks] -> [0..ram_blocks-1] or -1
+    // Quick Hit M6d: Pinned GPU Prefix Mirror + Opt-In BasinKV `--horizon` Selective Prefill
+    int            prefix_mirror_blocks    = 0;       // First N sink blocks pinned in Hot-LRU (never evicted!)
+    int            horizon_recent_blocks   = 0;       // >0 enables opt-in BasinKV --horizon selective prefill
+    float          horizon_salience_thresh = 0.0f;    // Sealed middle blocks with salience < thresh skip host archive
+    const float*   d_blk_salience          = nullptr; // optional [max_blocks] FP32 block salience
+    uint8_t*       d_blk_horizon_pruned    = nullptr; // optional [max_blocks] 1 if low-salience sealed block skipped
+    int32_t*       d_horizon_stats         = nullptr; // optional [4]: {skipped_evicts, skipped_loads, preserved_salient, preserved_window}
 };
 
 inline DeepSelectV2LayerDesc make_v2_from_v1(const DeepSelectLayerDesc& v1) noexcept {
     DeepSelectV2LayerDesc v2{};
-    v2.d_hot_kv       = v1.d_hot_kv;
-    v2.d_hot_sc       = v1.d_hot_sc;
-    v2.d_host_kv_uva  = v1.d_host_kv_uva;
-    v2.d_host_sc_uva  = v1.d_host_sc_uva;
-    v2.d_blk_to_slot  = v1.d_blk_to_slot;
-    v2.d_slot_to_blk  = v1.d_slot_to_blk;
-    v2.d_slot_dirty   = v1.d_slot_dirty;
-    v2.d_slot_ref     = v1.d_slot_ref;
-    v2.d_slot_pin_gen = v1.d_slot_pin_gen;
-    v2.d_clock_hand   = v1.d_clock_hand;
-    v2.d_cur_pin_gen  = v1.d_cur_pin_gen;
-    v2.d_evict_slot   = v1.d_evict_slot;
-    v2.d_evict_blk    = v1.d_evict_blk;
-    v2.d_miss_slot    = v1.d_miss_slot;
-    v2.d_miss_blk     = v1.d_miss_blk;
-    v2.d_raw_miss_idx = v1.d_raw_miss_idx;
-    v2.d_raw_miss_blk = v1.d_raw_miss_blk;
-    v2.d_xfer_counts  = v1.d_xfer_counts;
-    v2.max_blocks     = v1.max_blocks;
-    v2.hot_cap        = v1.hot_cap;
-    v2.Hkv            = v1.Hkv;
-    v2.raw_miss_cap   = v1.raw_miss_cap;
-    v2.kv_blk_bytes   = 2048;
-    v2.sc_floats      = 8;
-    v2.blk_shift      = 0;
-    v2.tok_shift      = 2;
-    v2.page_shift     = 7;
-    v2.layer_q        = 0;
-    v2.io_depth       = 256;
-    v2.stride_s       = 1;
+    v2.d_hot_kv                = v1.d_hot_kv;
+    v2.d_hot_sc                = v1.d_hot_sc;
+    v2.d_host_kv_uva           = v1.d_host_kv_uva;
+    v2.d_host_sc_uva           = v1.d_host_sc_uva;
+    v2.d_blk_to_slot           = v1.d_blk_to_slot;
+    v2.d_slot_to_blk           = v1.d_slot_to_blk;
+    v2.d_slot_dirty            = v1.d_slot_dirty;
+    v2.d_slot_ref              = v1.d_slot_ref;
+    v2.d_slot_pin_gen          = v1.d_slot_pin_gen;
+    v2.d_clock_hand            = v1.d_clock_hand;
+    v2.d_cur_pin_gen           = v1.d_cur_pin_gen;
+    v2.d_evict_slot            = v1.d_evict_slot;
+    v2.d_evict_blk             = v1.d_evict_blk;
+    v2.d_miss_slot             = v1.d_miss_slot;
+    v2.d_miss_blk              = v1.d_miss_blk;
+    v2.d_raw_miss_idx          = v1.d_raw_miss_idx;
+    v2.d_raw_miss_blk          = v1.d_raw_miss_blk;
+    v2.d_xfer_counts           = v1.d_xfer_counts;
+    v2.max_blocks              = v1.max_blocks;
+    v2.hot_cap                 = v1.hot_cap;
+    v2.Hkv                     = v1.Hkv;
+    v2.raw_miss_cap            = v1.raw_miss_cap;
+    v2.kv_blk_bytes            = 2048;
+    v2.sc_floats               = 8;
+    v2.blk_shift               = 0;
+    v2.tok_shift               = 2;
+    v2.page_shift              = 7;
+    v2.layer_q                 = 0;
+    v2.io_depth                = 256;
+    v2.stride_s                = 1;
+    v2.prefix_mirror_blocks    = v1.prefix_mirror_blocks;
+    v2.horizon_recent_blocks   = v1.horizon_recent_blocks;
+    v2.horizon_salience_thresh = v1.horizon_salience_thresh;
+    v2.d_blk_salience          = v1.d_blk_salience;
+    v2.d_blk_horizon_pruned    = v1.d_blk_horizon_pruned;
+    v2.d_horizon_stats         = v1.d_horizon_stats;
     return v2;
 }
 
@@ -1206,8 +1295,17 @@ void deepselect_v2_prefetch_plan_kernel(
                 desc.d_slot_pin_gen[slot] = pin_gen;
                 continue;
             }
+            if (desc.horizon_recent_blocks > 0 &&
+                desc.d_blk_horizon_pruned != nullptr &&
+                desc.d_blk_horizon_pruned[blk_id] != 0) {
+                d_hot_slots[idx] = 0;
+                if (prev_slots != nullptr && prev_slots != d_hot_slots) prev_slots[idx] = 0;
+                if (desc.d_horizon_stats != nullptr) desc.d_horizon_stats[1] += 1;
+                continue;
+            }
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_hot_slots[idx] = 0;
@@ -1283,6 +1381,7 @@ void deepselect_v2_prepare_scatter_plan_kernel(
     const int tok_shift = desc.tok_shift;
     const int tok_mask  = (1 << tok_shift) - 1;
 
+    int32_t head_blk = 0;
     for (int t = 0; t < T; ++t) {
         if (t >= eff_T) {
             d_scatter_phys_blk[t] = -1;
@@ -1307,6 +1406,10 @@ void deepselect_v2_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t] = 0;
             continue;
         }
+        if (bases_ptr == nullptr && blk > head_blk) head_blk = blk;
+        if (desc.d_blk_horizon_pruned != nullptr) {
+            desc.d_blk_horizon_pruned[blk] = 0;
+        }
         int32_t slot = desc.d_blk_to_slot[blk];
         if (slot >= 0) {
             desc.d_slot_ref[slot]     = 1;
@@ -1315,7 +1418,8 @@ void deepselect_v2_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t]     = slot;
         } else {
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_scatter_phys_blk[t] = 0;
@@ -1324,7 +1428,13 @@ void deepselect_v2_prepare_scatter_plan_kernel(
             const int32_t old_blk = desc.d_slot_to_blk[vic];
             if (old_blk >= 0) {
                 if (desc.d_slot_dirty[vic] != 0) {
-                    if (n_ev < desc.hot_cap) {
+                    const bool skip_ev = (bases_ptr == nullptr) && horizon_should_skip_evict_blk(
+                        old_blk, head_blk, desc.prefix_mirror_blocks,
+                        desc.horizon_recent_blocks, desc.horizon_salience_thresh,
+                        desc.d_blk_salience, desc.d_blk_horizon_pruned, desc.d_horizon_stats);
+                    if (skip_ev) {
+                        desc.d_slot_dirty[vic] = 0;
+                    } else if (n_ev < desc.hot_cap) {
                         desc.d_evict_slot[n_ev] = vic;
                         desc.d_evict_blk[n_ev]  = old_blk;
                         ++n_ev;
@@ -1409,7 +1519,11 @@ void deepselect_v2_lookup_resident_slots_kernel(
 static __global__ __launch_bounds__(256)
 void deepselect_v2_reset_dir_kernel(DeepSelectV2LayerDesc desc, bool reset_step_idx) {
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (tid < desc.max_blocks) desc.d_blk_to_slot[tid] = -1;
+    if (tid < desc.max_blocks) {
+        desc.d_blk_to_slot[tid] = -1;
+        if (desc.d_blk_horizon_pruned != nullptr) desc.d_blk_horizon_pruned[tid] = 0;
+        if (desc.d_blk_salience != nullptr) const_cast<float*>(desc.d_blk_salience)[tid] = 1e30f;
+    }
     if (tid < desc.hot_cap) {
         desc.d_slot_to_blk[tid]  = -1;
         desc.d_slot_dirty[tid]   = 0;
@@ -1424,11 +1538,69 @@ void deepselect_v2_reset_dir_kernel(DeepSelectV2LayerDesc desc, bool reset_step_
             desc.d_xfer_counts[1] = 0;
             desc.d_xfer_counts[2] = 0;
         }
+        if (desc.d_horizon_stats != nullptr) {
+            desc.d_horizon_stats[0] = 0;
+            desc.d_horizon_stats[1] = 0;
+            desc.d_horizon_stats[2] = 0;
+            desc.d_horizon_stats[3] = 0;
+        }
         if (desc.d_price != nullptr && desc.layer_q >= 0) {
             desc.d_price[desc.layer_q] = 0.0f;
         }
         if (reset_step_idx && desc.d_step_idx != nullptr) {
             *desc.d_step_idx = 0;
+        }
+    }
+}
+
+// ============================================================================
+// Quick Hit M6d: BasinKV `--horizon` Salience & Pruned-Block Logit Mask Kernels
+//   100% CUDA-Graph safe, 0 B spills, 0 B stack, 0 B static SMEM, 0 [R+UR].
+// ============================================================================
+static __global__ __launch_bounds__(256, 4)
+void deepselect_horizon_update_salience_kernel(
+    float*       __restrict__ d_blk_salience,
+    const float* __restrict__ d_scores,
+    int start_blk, int count, int max_blocks, int keep_max
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= count) return;
+    const int blk = start_blk + i;
+    if (blk < 0 || blk >= max_blocks) return;
+    const float s = __ldg(d_scores + i);
+    if (keep_max != 0) {
+        const float prev = d_blk_salience[blk];
+        // Treat reset sentinel (>= 1e29f) as unscored so first real score initializes salience cleanly.
+        d_blk_salience[blk] = (prev >= 1e29f) ? s : fmaxf(prev, s);
+    } else {
+        d_blk_salience[blk] = s;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void deepselect_horizon_mask_pruned_logits_kernel(
+    float*         __restrict__ d_logits,
+    const uint8_t* __restrict__ d_blk_horizon_pruned,
+    const int32_t* __restrict__ d_req_bases,
+    const int32_t* __restrict__ d_row_lens,
+    int bs, int n_cols, int score_stride, int max_blocks, int blk_shift
+) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= bs) return;
+
+    int row_n = (d_row_lens != nullptr) ? __ldg(d_row_lens + b) : n_cols;
+    if (row_n < 0) row_n = 0;
+    if (row_n > score_stride) row_n = score_stride;
+
+    const int32_t base    = (d_req_bases != nullptr) ? __ldg(d_req_bases + b) : 0;
+    const float   neg_inf = ds_v2_neg_inf_f32();
+    float*        row     = d_logits + static_cast<size_t>(b) * static_cast<size_t>(score_stride);
+
+    const int step = static_cast<int>(gridDim.x) * 256;
+    for (int j = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x); j < row_n; j += step) {
+        const int32_t dir_idx = base + (j >> blk_shift);
+        if (dir_idx >= 0 && dir_idx < max_blocks && __ldg(d_blk_horizon_pruned + dir_idx) != 0) {
+            row[j] = neg_inf;
         }
     }
 }
@@ -1643,6 +1815,30 @@ inline void launch_deepselect_v2_lookup_resident_slots(
         desc.d_blk_to_slot, touch_ref ? desc.d_slot_ref : nullptr,
         d_selected_ids, d_row_valid_k, eff_bases, d_hot_slots, eff_prev,
         bs, topk, desc.max_blocks, desc.blk_shift, eff_stride, eff_step_ptr, step_idx, miss_sentinel);
+}
+
+inline void launch_deepselect_horizon_update_salience(
+    float* d_blk_salience, const float* d_scores,
+    int start_blk, int count, int max_blocks,
+    bool keep_max = true, cudaStream_t stream = nullptr
+) {
+    if (d_blk_salience == nullptr || d_scores == nullptr || count <= 0 || max_blocks <= 0) return;
+    deepselect_horizon_update_salience_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+        d_blk_salience, d_scores, start_blk, count, max_blocks, keep_max ? 1 : 0);
+}
+
+inline void launch_deepselect_horizon_mask_pruned_logits(
+    float* d_logits, const uint8_t* d_blk_horizon_pruned,
+    const int32_t* d_req_bases, const int32_t* d_row_lens,
+    int bs, int n_cols, int score_stride, int max_blocks,
+    int blk_shift = 0, cudaStream_t stream = nullptr
+) {
+    if (d_logits == nullptr || d_blk_horizon_pruned == nullptr || bs <= 0 || n_cols <= 0) return;
+    const int gx_raw = (n_cols + 255) / 256;
+    const int gx = (gx_raw < 1024) ? gx_raw : 1024;
+    deepselect_horizon_mask_pruned_logits_kernel<<<dim3(gx, bs), 256, 0, stream>>>(
+        d_logits, d_blk_horizon_pruned, d_req_bases, d_row_lens,
+        bs, n_cols, score_stride, max_blocks, blk_shift);
 }
 
 } // namespace optc::kernels::deepselect

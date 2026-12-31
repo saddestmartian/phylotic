@@ -73,6 +73,7 @@ struct PagedKvPoolConfig {
     std::array<size_t, kPagedKvMaxSubTensors> sub_tensor_bytes{}; // Per-layer bytes of each sub-tensor for 1 page
     size_t vram_budget_bytes          = 0;                  // Hard physical commit cap (0 = unbounded up to total_pages)
     size_t vmm_chunk_bytes            = VmmLazyKvArena::kDefaultChunkBytes; // 2 MiB
+    size_t vmm_yield_segment_bytes    = 0;                  // Optional cap per VMM segment for partial elastic yielding (0 = unbounded)
     int    device                     = 0;
     bool   force_cuda_malloc_fallback = false;
     bool   enable_cow_prefix_cache    = true;
@@ -81,7 +82,8 @@ struct PagedKvPoolConfig {
 struct PagedKvPoolStats {
     int    total_pages            = 0; // Configured pool page capacity
     int    free_pages             = 0; // Immediately free (unmapped or unbound) pages
-    int    cached_evictable_pages = 0; // Refcount==0 CoW prefix blocks retained in LRU cache
+    int    cached_evictable_pages = 0; // Refcount==0 unpinned CoW prefix blocks retained in LRU cache
+    int    pinned_cached_pages    = 0; // Refcount==0 pinned CoW prefix blocks immune to eviction/yielding
     int    active_pages           = 0; // Pages with refcount > 0
     int    leased_pages           = 0; // Journaled pre-charged page leases (always >= active_pages)
     int    committed_pages        = 0; // High-water physical VMM-backed page count
@@ -94,6 +96,8 @@ struct PagedKvPoolStats {
     uint64_t cow_evictions        = 0;
     uint64_t cow_copies           = 0;
     uint64_t oom_rollbacks        = 0;
+    uint64_t yield_events         = 0;
+    size_t   yield_reclaimed_bytes = 0;
     bool   using_vmm              = false;
 };
 
@@ -124,6 +128,59 @@ struct PagedKvDeviceView {
              + static_cast<size_t>(layer_idx) * static_cast<size_t>(layer_stride_bytes)
              + static_cast<size_t>(sub_offsets[sub_idx]);
     }
+};
+
+class VmmPagedBlockPool;
+class LazySlotStateSlab;
+
+// Process-wide registry of live `VmmPagedBlockPool` & `LazySlotStateSlab` instances for
+// opt-in between-request elastic VRAM yielding (`--auto-vram-yield`).
+// Zero overhead during active decode: only queried when `--auto-vram-yield` triggers between requests.
+class VmmIdleYieldRegistry {
+public:
+    static VmmIdleYieldRegistry& instance() noexcept {
+        static auto* s_reg = new VmmIdleYieldRegistry();
+        return *s_reg;
+    }
+
+    void register_pool(VmmPagedBlockPool* p) {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (std::find(pools_.begin(), pools_.end(), p) == pools_.end()) {
+            pools_.push_back(p);
+        }
+    }
+
+    void unregister_pool(VmmPagedBlockPool* p) noexcept {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        pools_.erase(std::remove(pools_.begin(), pools_.end(), p), pools_.end());
+    }
+
+    void register_slab(LazySlotStateSlab* s) {
+        if (!s) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (std::find(slabs_.begin(), slabs_.end(), s) == slabs_.end()) {
+            slabs_.push_back(s);
+        }
+    }
+
+    void unregister_slab(LazySlotStateSlab* s) noexcept {
+        if (!s) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        slabs_.erase(std::remove(slabs_.begin(), slabs_.end(), s), slabs_.end());
+    }
+
+    size_t total_reclaimable_idle_bytes(bool include_unpinned_cow_prefixes = true) const;
+    size_t yield_all_idle(
+        size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)(),
+        bool evict_unpinned_cow_prefixes = true);
+
+private:
+    VmmIdleYieldRegistry() = default;
+    mutable std::mutex              mu_;
+    std::vector<VmmPagedBlockPool*> pools_;
+    std::vector<LazySlotStateSlab*> slabs_;
 };
 
 class VmmPagedBlockPool {
@@ -237,6 +294,9 @@ public:
             last_error_ = arena_.last_error();
             return false;
         }
+        if (cfg.vmm_yield_segment_bytes > 0ULL) {
+            arena_.set_max_segment_bytes(cfg.vmm_yield_segment_bytes);
+        }
 
         int effective_pages = derived_pages;
         if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active()) {
@@ -301,10 +361,13 @@ public:
         next_lease_id_          = 1ULL;
         active_pages_           = 0;
         cached_evictable_pages_ = 0;
+        pinned_cached_pages_    = 0;
         cow_hits_               = 0;
         cow_evictions_          = 0;
         cow_copies_             = 0;
         oom_rollbacks_          = 0;
+        yield_events_           = 0;
+        yield_reclaimed_bytes_  = 0;
 
         view_ = PagedKvDeviceView{};
         view_.pool_base          = arena_.data_as<uint8_t>();
@@ -322,6 +385,7 @@ public:
         }
 
         valid_.store(true, std::memory_order_release);
+        VmmIdleYieldRegistry::instance().register_pool(this);
         return true;
     }
 
@@ -350,6 +414,7 @@ public:
         s.total_pages            = total_pages_;
         s.free_pages             = static_cast<int>(free_heap_.size());
         s.cached_evictable_pages = cached_evictable_pages_;
+        s.pinned_cached_pages    = pinned_cached_pages_;
         s.active_pages           = active_pages_;
         s.leased_pages           = leased_pages_locked();
         s.page_stride_bytes      = page_stride_bytes_;
@@ -364,6 +429,8 @@ public:
         s.cow_evictions          = cow_evictions_;
         s.cow_copies             = cow_copies_;
         s.oom_rollbacks          = oom_rollbacks_;
+        s.yield_events           = yield_events_;
+        s.yield_reclaimed_bytes  = yield_reclaimed_bytes_;
         s.using_vmm              = arena_.is_vmm_active();
         return s;
     }
@@ -505,6 +572,7 @@ public:
             PageMeta& pm = pages_[static_cast<size_t>(pid)];
             pm.state          = PageState::kActive;
             pm.refcount       = 1;
+            pm.pinned         = false;
             pm.has_hash       = false;
             pm.block_hash     = 0;
             pm.block_tokens.clear();
@@ -563,15 +631,19 @@ public:
                 return false;
             }
         }
-        if (pm.state == PageState::kEvictable) {
-            // Promoting refcount 0 -> 1 consumes 1 physical page from evictable pool;
+        if (pm.state == PageState::kEvictable || pm.state == PageState::kPinnedCached) {
+            // Promoting refcount 0 -> 1 consumes 1 physical page from cached pool;
             // respect pre-charged leases held by other slots.
             LeaseRecord* slot_lease = find_unmaterialized_lease_for_slot_locked(slot_id);
             if (slot_lease == nullptr && leased_pages_locked() >= effective_total_pages_) {
                 return false;
             }
-            cow_lru_.erase(pm.lru_it);
-            --cached_evictable_pages_;
+            if (pm.state == PageState::kEvictable) {
+                cow_lru_.erase(pm.lru_it);
+                --cached_evictable_pages_;
+            } else {
+                --pinned_cached_pages_;
+            }
             pm.state    = PageState::kActive;
             pm.refcount = 1;
             if (slot_lease != nullptr) {
@@ -688,6 +760,7 @@ public:
                 old_pm.block_hash = 0;
                 old_pm.block_tokens.clear();
             }
+            old_pm.pinned = false;
             return old_pid;
         }
 
@@ -732,6 +805,7 @@ public:
         PageMeta& new_pm = pages_[static_cast<size_t>(new_pid)];
         new_pm.state          = PageState::kActive;
         new_pm.refcount       = 1;
+        new_pm.pinned         = false;
         new_pm.has_hash       = false;
         new_pm.block_hash     = 0;
         new_pm.block_tokens.clear();
@@ -776,10 +850,15 @@ public:
                             pm.owner_lease_id = 0ULL;
                         }
                         if (keep_cow_prefix && cfg_.enable_cow_prefix_cache && pm.has_hash) {
-                            pm.state = PageState::kEvictable;
-                            cow_lru_.push_back(pid);
-                            pm.lru_it = std::prev(cow_lru_.end());
-                            ++cached_evictable_pages_;
+                            if (pm.pinned) {
+                                pm.state = PageState::kPinnedCached;
+                                ++pinned_cached_pages_;
+                            } else {
+                                pm.state = PageState::kEvictable;
+                                cow_lru_.push_back(pid);
+                                pm.lru_it = std::prev(cow_lru_.end());
+                                ++cached_evictable_pages_;
+                            }
                         } else {
                             if (pm.has_hash) {
                                 cow_hash_to_page_.erase(pm.block_hash);
@@ -787,7 +866,8 @@ public:
                                 pm.block_hash = 0;
                                 pm.block_tokens.clear();
                             }
-                            pm.state = PageState::kFree;
+                            pm.pinned = false;
+                            pm.state  = PageState::kFree;
                             free_heap_.push(pid);
                         }
                     }
@@ -800,8 +880,47 @@ public:
         }
     }
 
-    // Evicts all refcount==0 cached prefix blocks back to `free_list_` (for reset / leak checks).
-    void evict_all_prefix_cache() {
+    // Pin / unpin a registered CoW prefix block so idle VRAM yielding & LRU eviction never evict it.
+    bool pin_prefix_block(uint64_t block_hash) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !cfg_.enable_cow_prefix_cache) return false;
+        auto it = cow_hash_to_page_.find(block_hash);
+        if (it == cow_hash_to_page_.end()) return false;
+        return pin_page_locked(it->second);
+    }
+
+    bool unpin_prefix_block(uint64_t block_hash) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !cfg_.enable_cow_prefix_cache) return false;
+        auto it = cow_hash_to_page_.find(block_hash);
+        if (it == cow_hash_to_page_.end()) return false;
+        return unpin_page_locked(it->second);
+    }
+
+    bool pin_page(int32_t page_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire)) return false;
+        return pin_page_locked(page_id);
+    }
+
+    bool unpin_page(int32_t page_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire)) return false;
+        return unpin_page_locked(page_id);
+    }
+
+    bool is_prefix_block_pinned(uint64_t block_hash) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire)) return false;
+        auto it = cow_hash_to_page_.find(block_hash);
+        if (it == cow_hash_to_page_.end()) return false;
+        const int32_t pid = it->second;
+        return (pid >= 0 && pid < total_pages_) ? pages_[static_cast<size_t>(pid)].pinned : false;
+    }
+
+    // Evicts refcount==0 cached prefix blocks back to `free_list_` (for reset / leak checks).
+    // Pinned prefixes (`kPinnedCached`) remain protected unless `include_pinned == true`.
+    void evict_all_prefix_cache(bool include_pinned = false) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!valid_.load(std::memory_order_acquire)) return;
         while (!cow_lru_.empty()) {
@@ -814,12 +933,127 @@ public:
                 pm.block_hash = 0;
                 pm.block_tokens.clear();
             }
+            pm.pinned   = false;
             pm.state    = PageState::kFree;
             pm.refcount = 0;
             free_heap_.push(pid);
             --cached_evictable_pages_;
             ++cow_evictions_;
         }
+        if (include_pinned && pinned_cached_pages_ > 0) {
+            for (int32_t p = 0; p < total_pages_; ++p) {
+                PageMeta& pm = pages_[static_cast<size_t>(p)];
+                if (pm.state != PageState::kPinnedCached) continue;
+                if (pm.has_hash) {
+                    cow_hash_to_page_.erase(pm.block_hash);
+                    pm.has_hash   = false;
+                    pm.block_hash = 0;
+                    pm.block_tokens.clear();
+                }
+                pm.pinned   = false;
+                pm.state    = PageState::kFree;
+                pm.refcount = 0;
+                free_heap_.push(p);
+                --pinned_cached_pages_;
+                ++cow_evictions_;
+            }
+        }
+    }
+
+    // Minimum VMM bytes currently protected by active OR pinned-cached pages.
+    size_t pinned_protected_vmm_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active()) {
+            return 0ULL;
+        }
+        const int32_t highest_prot = highest_protected_page_locked();
+        if (highest_prot < 0) return 0ULL;
+        const size_t raw_bytes = (static_cast<size_t>(highest_prot) + 1ULL) * page_stride_bytes_;
+        const size_t gran = arena_.granularity_bytes();
+        return (gran > 0ULL) ? paged_kv_align_up_any(raw_bytes, gran) : raw_bytes;
+    }
+
+    // Physical VMM bytes reclaimable right now without touching active or pinned prefix pages.
+    size_t reclaimable_idle_vmm_bytes(
+        bool include_unpinned_cow_prefixes = true,
+        bool require_zero_active = false
+    ) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active()) {
+            return 0ULL;
+        }
+        if (require_zero_active && active_pages_ > 0) {
+            return 0ULL;
+        }
+        const int32_t floor_page = include_unpinned_cow_prefixes
+            ? highest_protected_page_locked()
+            : highest_used_page_locked();
+        const size_t keep_bytes = (floor_page < 0)
+            ? 0ULL
+            : (static_cast<size_t>(floor_page) + 1ULL) * page_stride_bytes_;
+        return arena_.reclaimable_bytes(keep_bytes);
+    }
+
+    // Elastic desktop VRAM yield (`M6e`): safely releases trailing free VMM segments and (if needed
+    // to meet `target_reclaim_bytes`) unpinned `kEvictable` prefix pages strictly above the highest
+    // active or pinned prefix page. Active slots & pinned prefixes stay 100% intact.
+    // Caller MUST synchronize GPU streams touching this pool before calling!
+    size_t yield_idle_vram(
+        size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)(),
+        bool evict_unpinned_cow_prefixes = true,
+        bool require_zero_active = false
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active() || target_reclaim_bytes == 0ULL) {
+            return 0ULL;
+        }
+        if (require_zero_active && active_pages_ > 0) {
+            return 0ULL;
+        }
+
+        const int32_t highest_prot = highest_protected_page_locked();
+        int32_t highest_used = highest_used_page_locked();
+        auto keep_bytes_for = [this](int32_t page_idx) noexcept -> size_t {
+            return (page_idx < 0) ? 0ULL : (static_cast<size_t>(page_idx) + 1ULL) * page_stride_bytes_;
+        };
+
+        size_t cur_keep = keep_bytes_for(highest_used);
+        if (evict_unpinned_cow_prefixes &&
+            arena_.reclaimable_bytes(cur_keep) < target_reclaim_bytes &&
+            highest_used > highest_prot)
+        {
+            for (int32_t p = highest_used; p > highest_prot; --p) {
+                PageMeta& pm = pages_[static_cast<size_t>(p)];
+                if (pm.state == PageState::kEvictable) {
+                    cow_lru_.erase(pm.lru_it);
+                    if (pm.has_hash) {
+                        cow_hash_to_page_.erase(pm.block_hash);
+                        pm.has_hash   = false;
+                        pm.block_hash = 0;
+                        pm.block_tokens.clear();
+                    }
+                    pm.pinned   = false;
+                    pm.state    = PageState::kFree;
+                    pm.refcount = 0;
+                    free_heap_.push(p);
+                    --cached_evictable_pages_;
+                    ++cow_evictions_;
+
+                    highest_used = highest_used_page_locked();
+                    cur_keep = keep_bytes_for(highest_used);
+                    if (arena_.reclaimable_bytes(cur_keep) >= target_reclaim_bytes) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        const size_t reclaimed = arena_.yield_to_reclaimed_bytes(cur_keep, target_reclaim_bytes);
+        if (reclaimed > 0ULL) {
+            ++yield_events_;
+            yield_reclaimed_bytes_ += reclaimed;
+        }
+        return reclaimed;
     }
 
     // Minimum VMM bytes currently pinned by active (non-evictable) pages (0 when VMM is inactive or idle).
@@ -951,20 +1185,77 @@ public:
 
 private:
     enum class PageState : uint8_t {
-        kFree      = 0,
-        kActive    = 1,
-        kEvictable = 2,
+        kFree         = 0,
+        kActive       = 1,
+        kEvictable    = 2,
+        kPinnedCached = 3,
     };
 
     struct PageMeta {
         int32_t                      refcount       = 0;
         PageState                    state          = PageState::kFree;
+        bool                         pinned         = false;
         bool                         has_hash       = false;
         uint64_t                     block_hash     = 0;
         uint64_t                     owner_lease_id = 0;
         std::vector<int32_t>         block_tokens;
         std::list<int32_t>::iterator lru_it{};
     };
+
+    int32_t highest_protected_page_locked() const noexcept {
+        for (int32_t p = static_cast<int32_t>(total_pages_) - 1; p >= 0; --p) {
+            const PageState st = pages_[static_cast<size_t>(p)].state;
+            if (st == PageState::kActive || st == PageState::kPinnedCached) {
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    int32_t highest_used_page_locked() const noexcept {
+        for (int32_t p = static_cast<int32_t>(total_pages_) - 1; p >= 0; --p) {
+            if (pages_[static_cast<size_t>(p)].state != PageState::kFree) {
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    bool pin_page_locked(int32_t pid) {
+        if (pid < 0 || pid >= total_pages_) return false;
+        PageMeta& pm = pages_[static_cast<size_t>(pid)];
+        if (pm.state == PageState::kFree) return false;
+        if (pm.pinned) return true;
+        pm.pinned = true;
+        if (pm.state == PageState::kEvictable) {
+            cow_lru_.erase(pm.lru_it);
+            --cached_evictable_pages_;
+            pm.state = PageState::kPinnedCached;
+            ++pinned_cached_pages_;
+        }
+        return true;
+    }
+
+    bool unpin_page_locked(int32_t pid) {
+        if (pid < 0 || pid >= total_pages_) return false;
+        PageMeta& pm = pages_[static_cast<size_t>(pid)];
+        if (pm.state == PageState::kFree) return false;
+        if (!pm.pinned) return true;
+        pm.pinned = false;
+        if (pm.state == PageState::kPinnedCached) {
+            --pinned_cached_pages_;
+            if (cfg_.enable_cow_prefix_cache && pm.has_hash) {
+                pm.state = PageState::kEvictable;
+                cow_lru_.push_back(pid);
+                pm.lru_it = std::prev(cow_lru_.end());
+                ++cached_evictable_pages_;
+            } else {
+                pm.state = PageState::kFree;
+                free_heap_.push(pid);
+            }
+        }
+        return true;
+    }
 
     struct LeaseRecord {
         uint64_t lease_id     = 0;
@@ -1098,6 +1389,7 @@ private:
     }
 
     void reset_locked() noexcept {
+        VmmIdleYieldRegistry::instance().unregister_pool(this);
         valid_.store(false, std::memory_order_release);
         if (d_block_tables_ != nullptr) {
             (void)cudaFree(d_block_tables_);
@@ -1121,11 +1413,14 @@ private:
         vram_budget_bytes_      = 0;
         active_pages_           = 0;
         cached_evictable_pages_ = 0;
+        pinned_cached_pages_    = 0;
         next_lease_id_          = 1ULL;
         cow_hits_               = 0;
         cow_evictions_          = 0;
         cow_copies_             = 0;
         oom_rollbacks_          = 0;
+        yield_events_           = 0;
+        yield_reclaimed_bytes_  = 0;
     }
 
     mutable std::mutex mu_;
@@ -1153,11 +1448,14 @@ private:
     size_t   vram_budget_bytes_      = 0;
     int      active_pages_           = 0;
     int      cached_evictable_pages_ = 0;
+    int      pinned_cached_pages_    = 0;
     uint64_t next_lease_id_          = 1ULL;
     uint64_t cow_hits_               = 0;
     uint64_t cow_evictions_          = 0;
     uint64_t cow_copies_             = 0;
     uint64_t oom_rollbacks_          = 0;
+    uint64_t yield_events_           = 0;
+    size_t   yield_reclaimed_bytes_  = 0;
     std::string last_error_;
 };
 
@@ -1171,19 +1469,22 @@ struct SlotStateSlabConfig {
     void*  solo_slot0_alias           = nullptr;          // Non-null -> Slot[0] aliases existing solo buffer (0 VMM!)
     size_t vram_budget_bytes          = 0;                // Hard commit cap (0 = unbounded up to max_slots)
     size_t vmm_chunk_bytes            = VmmLazyKvArena::kDefaultChunkBytes;
+    size_t vmm_yield_segment_bytes    = 0;                // Optional cap per VMM segment for partial elastic yielding (0 = unbounded)
     int    device                     = 0;
     bool   force_cuda_malloc_fallback = false;
 };
 
 struct SlotStateSlabStats {
-    int    max_slots         = 0;
-    int    active_slots      = 0;
-    int    committed_slabs   = 0;
-    size_t slot_stride_bytes = 0;
-    size_t committed_bytes   = 0;
-    size_t reserved_bytes    = 0;
-    bool   slot0_aliased     = false;
-    bool   using_vmm         = false;
+    int      max_slots             = 0;
+    int      active_slots          = 0;
+    int      committed_slabs       = 0;
+    size_t   slot_stride_bytes     = 0;
+    size_t   committed_bytes       = 0;
+    size_t   reserved_bytes        = 0;
+    uint64_t yield_events          = 0;
+    size_t   yield_reclaimed_bytes = 0;
+    bool     slot0_aliased         = false;
+    bool     using_vmm             = false;
 };
 
 class LazySlotStateSlab {
@@ -1241,6 +1542,9 @@ public:
             if (!arena_.reserve(reserve_bytes, cfg.device, cfg.force_cuda_malloc_fallback, cfg.vmm_chunk_bytes)) {
                 last_error_ = arena_.last_error();
                 return false;
+            }
+            if (cfg.vmm_yield_segment_bytes > 0ULL) {
+                arena_.set_max_segment_bytes(cfg.vmm_yield_segment_bytes);
             }
             if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active()) {
                 const size_t gran = arena_.granularity_bytes();
@@ -1316,9 +1620,12 @@ public:
         for (int i = 0; i < dynamic_slab_count_; ++i) {
             free_slabs_.push(i);
         }
-        active_slots_ = 0;
+        active_slots_          = 0;
+        yield_events_          = 0;
+        yield_reclaimed_bytes_ = 0;
 
         valid_.store(true, std::memory_order_release);
+        VmmIdleYieldRegistry::instance().register_slab(this);
         return true;
     }
 
@@ -1339,10 +1646,12 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         SlotStateSlabStats s;
         if (!valid_.load(std::memory_order_acquire)) return s;
-        s.max_slots         = max_slots_;
-        s.active_slots      = active_slots_;
-        s.slot_stride_bytes = slot_stride_bytes_;
-        s.slot0_aliased     = slot0_aliased_;
+        s.max_slots             = max_slots_;
+        s.active_slots          = active_slots_;
+        s.slot_stride_bytes     = slot_stride_bytes_;
+        s.yield_events          = yield_events_;
+        s.yield_reclaimed_bytes = yield_reclaimed_bytes_;
+        s.slot0_aliased         = slot0_aliased_;
         if (dynamic_slab_count_ > 0 && arena_.is_valid()) {
             s.committed_bytes = arena_.committed_bytes();
             s.reserved_bytes  = arena_.reserved_bytes();
@@ -1494,6 +1803,60 @@ public:
         return arena_.has_trimmable_segments(keep_bytes);
     }
 
+    // Physical VMM bytes reclaimable right now without touching active dynamic slabs.
+    size_t reclaimable_idle_vmm_bytes(bool require_zero_active = false) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active() || dynamic_slab_count_ == 0) {
+            return 0ULL;
+        }
+        if (require_zero_active && active_slots_ > 0) {
+            return 0ULL;
+        }
+        int highest_used = -1;
+        for (int i = dynamic_slab_count_ - 1; i >= 0; --i) {
+            if (slab_in_use_[static_cast<size_t>(i)]) {
+                highest_used = i;
+                break;
+            }
+        }
+        const size_t keep_bytes = (highest_used < 0)
+            ? 0ULL
+            : (static_cast<size_t>(highest_used) + 1ULL) * slot_stride_bytes_;
+        return arena_.reclaimable_bytes(keep_bytes);
+    }
+
+    // Elastic desktop VRAM yield (`M6e`): releases trailing unused dynamic VMM segments up to
+    // `target_reclaim_bytes`, leaving all active slots 100% intact. Caller must sync GPU streams first!
+    size_t yield_idle_vram(
+        size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)(),
+        bool require_zero_active = false
+    ) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active() ||
+            dynamic_slab_count_ == 0 || target_reclaim_bytes == 0ULL) {
+            return 0ULL;
+        }
+        if (require_zero_active && active_slots_ > 0) {
+            return 0ULL;
+        }
+        int highest_used = -1;
+        for (int i = dynamic_slab_count_ - 1; i >= 0; --i) {
+            if (slab_in_use_[static_cast<size_t>(i)]) {
+                highest_used = i;
+                break;
+            }
+        }
+        const size_t keep_bytes = (highest_used < 0)
+            ? 0ULL
+            : (static_cast<size_t>(highest_used) + 1ULL) * slot_stride_bytes_;
+        const size_t reclaimed = arena_.yield_to_reclaimed_bytes(keep_bytes, target_reclaim_bytes);
+        if (reclaimed > 0ULL) {
+            ++yield_events_;
+            yield_reclaimed_bytes_ += reclaimed;
+        }
+        return reclaimed;
+    }
+
     // Releases trailing unused physical VMM segments (caller MUST synchronize GPU streams first!).
     bool trim_unused_tail() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1557,6 +1920,7 @@ private:
     using MinHeap = std::priority_queue<int, std::vector<int>, std::greater<int>>;
 
     void reset_locked() noexcept {
+        VmmIdleYieldRegistry::instance().unregister_slab(this);
         valid_.store(false, std::memory_order_release);
         if (d_slot_ptrs_ != nullptr) {
             (void)cudaFree(d_slot_ptrs_);
@@ -1567,14 +1931,16 @@ private:
         slot_to_slab_.clear();
         slot_active_.clear();
         slab_in_use_.clear();
-        free_slabs_         = MinHeap{};
-        max_slots_          = 0;
-        dynamic_slab_count_ = 0;
-        active_slots_       = 0;
-        slot_stride_bytes_  = 0;
-        vram_budget_bytes_  = 0;
-        slot0_aliased_      = false;
-        solo_slot0_alias_   = nullptr;
+        free_slabs_            = MinHeap{};
+        max_slots_             = 0;
+        dynamic_slab_count_    = 0;
+        active_slots_          = 0;
+        slot_stride_bytes_     = 0;
+        vram_budget_bytes_     = 0;
+        yield_events_          = 0;
+        yield_reclaimed_bytes_ = 0;
+        slot0_aliased_         = false;
+        solo_slot0_alias_      = nullptr;
     }
 
     mutable std::mutex mu_;
@@ -1588,14 +1954,68 @@ private:
     std::vector<bool>  slab_in_use_;
     MinHeap            free_slabs_;
 
-    int         max_slots_          = 0;
-    int         dynamic_slab_count_ = 0;
-    int         active_slots_       = 0;
-    size_t      slot_stride_bytes_  = 0;
-    size_t      vram_budget_bytes_  = 0;
-    bool        slot0_aliased_      = false;
-    void*       solo_slot0_alias_   = nullptr;
+    int         max_slots_             = 0;
+    int         dynamic_slab_count_    = 0;
+    int         active_slots_          = 0;
+    size_t      slot_stride_bytes_     = 0;
+    size_t      vram_budget_bytes_     = 0;
+    uint64_t    yield_events_          = 0;
+    size_t      yield_reclaimed_bytes_ = 0;
+    bool        slot0_aliased_         = false;
+    void*       solo_slot0_alias_      = nullptr;
     std::string last_error_;
 };
+
+inline size_t VmmIdleYieldRegistry::total_reclaimable_idle_bytes(bool include_unpinned_cow_prefixes) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t total = 0ULL;
+    for (const auto* s : slabs_) {
+        if (s && s->is_valid()) {
+            total += s->reclaimable_idle_vmm_bytes(/*require_zero_active=*/true);
+        }
+    }
+    for (const auto* p : pools_) {
+        if (p && p->is_valid()) {
+            total += p->reclaimable_idle_vmm_bytes(include_unpinned_cow_prefixes, /*require_zero_active=*/true);
+        }
+    }
+    return total;
+}
+
+inline size_t VmmIdleYieldRegistry::yield_all_idle(
+    size_t target_reclaim_bytes,
+    bool evict_unpinned_cow_prefixes
+) {
+    if (target_reclaim_bytes == 0ULL) return 0ULL;
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t reclaimed = 0ULL;
+    for (auto* s : slabs_) {
+        if (reclaimed >= target_reclaim_bytes) break;
+        if (s && s->is_valid()) {
+            reclaimed += s->yield_idle_vram(target_reclaim_bytes - reclaimed, /*require_zero_active=*/true);
+        }
+    }
+    for (auto* p : pools_) {
+        if (reclaimed >= target_reclaim_bytes) break;
+        if (p && p->is_valid()) {
+            reclaimed += p->yield_idle_vram(
+                target_reclaim_bytes - reclaimed,
+                /*evict_unpinned_cow_prefixes=*/false,
+                /*require_zero_active=*/true);
+        }
+    }
+    if (evict_unpinned_cow_prefixes && reclaimed < target_reclaim_bytes) {
+        for (auto* p : pools_) {
+            if (reclaimed >= target_reclaim_bytes) break;
+            if (p && p->is_valid()) {
+                reclaimed += p->yield_idle_vram(
+                    target_reclaim_bytes - reclaimed,
+                    /*evict_unpinned_cow_prefixes=*/true,
+                    /*require_zero_active=*/true);
+            }
+        }
+    }
+    return reclaimed;
+}
 
 } // namespace optc

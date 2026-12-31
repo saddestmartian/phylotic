@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -280,45 +281,95 @@ public:
             return true;
         }
 
-        const size_t delta = target - committed_bytes_;
-        const size_t seg_offset = committed_bytes_;
+        const size_t total_delta = target - committed_bytes_;
+        const size_t seg_cap = (max_segment_bytes_ > 0)
+            ? align_up(max_segment_bytes_, granularity_)
+            : total_delta;
+        const size_t orig_committed = committed_bytes_;
+        const size_t orig_seg_count = segments_.size();
 
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = device_;
 
-        CUmemGenericAllocationHandle handle = 0;
-        CUresult cr = api.p_cuMemCreate(&handle, delta, &prop, 0);
-        if (cr != CUDA_SUCCESS) {
-            last_error_ = "cuMemCreate(" + std::to_string(delta) + " B) failed (CUresult=" +
-                          std::to_string(static_cast<int>(cr)) + ")";
-            return false;
-        }
-
-        const CUdeviceptr map_va = va_base_ + static_cast<CUdeviceptr>(seg_offset);
-        cr = api.p_cuMemMap(map_va, delta, 0, handle, 0);
-        if (cr != CUDA_SUCCESS) {
-            (void)api.p_cuMemRelease(handle);
-            last_error_ = "cuMemMap failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
-            return false;
-        }
-
         CUmemAccessDesc access{};
         access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         access.location.id   = device_;
         access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        cr = api.p_cuMemSetAccess(map_va, delta, &access, 1);
-        if (cr != CUDA_SUCCESS) {
-            (void)api.p_cuMemUnmap(map_va, delta);
-            (void)api.p_cuMemRelease(handle);
-            last_error_ = "cuMemSetAccess failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
-            return false;
+
+        auto rollback_new_segments = [&]() noexcept {
+            while (segments_.size() > orig_seg_count) {
+                const Segment seg = segments_.back();
+                segments_.pop_back();
+                (void)api.p_cuMemUnmap(va_base_ + static_cast<CUdeviceptr>(seg.offset), seg.size);
+                (void)api.p_cuMemRelease(seg.handle);
+            }
+            committed_bytes_ = orig_committed;
+        };
+
+        while (committed_bytes_ < target) {
+            const size_t remaining  = target - committed_bytes_;
+            const size_t delta      = (std::min)(remaining, seg_cap);
+            const size_t seg_offset = committed_bytes_;
+
+            CUmemGenericAllocationHandle handle = 0;
+            CUresult cr = api.p_cuMemCreate(&handle, delta, &prop, 0);
+            if (cr != CUDA_SUCCESS) {
+                rollback_new_segments();
+                last_error_ = "cuMemCreate(" + std::to_string(delta) + " B) failed (CUresult=" +
+                              std::to_string(static_cast<int>(cr)) + ")";
+                return false;
+            }
+
+            const CUdeviceptr map_va = va_base_ + static_cast<CUdeviceptr>(seg_offset);
+            cr = api.p_cuMemMap(map_va, delta, 0, handle, 0);
+            if (cr != CUDA_SUCCESS) {
+                (void)api.p_cuMemRelease(handle);
+                rollback_new_segments();
+                last_error_ = "cuMemMap failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+                return false;
+            }
+
+            cr = api.p_cuMemSetAccess(map_va, delta, &access, 1);
+            if (cr != CUDA_SUCCESS) {
+                (void)api.p_cuMemUnmap(map_va, delta);
+                (void)api.p_cuMemRelease(handle);
+                rollback_new_segments();
+                last_error_ = "cuMemSetAccess failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+                return false;
+            }
+
+            segments_.push_back(Segment{seg_offset, delta, handle});
+            committed_bytes_ += delta;
         }
 
-        segments_.push_back(Segment{seg_offset, delta, handle});
-        committed_bytes_ = target;
+        if (yield_events_ > 0) {
+            total_recommitted_bytes_ += total_delta;
+        }
         return true;
+    }
+
+    // Optional upper cap on each newly created physical VMM segment (0 = unbounded, default).
+    // Setting e.g. 2 MiB..8 MiB allows fine-grained partial trailing yields even after a large commit.
+    void set_max_segment_bytes(size_t bytes) noexcept {
+        max_segment_bytes_ = bytes;
+    }
+
+    size_t max_segment_bytes() const noexcept {
+        return max_segment_bytes_;
+    }
+
+    // Exact physical bytes in whole trailing segments strictly above `keep_bytes`.
+    size_t reclaimable_bytes(size_t keep_bytes) const noexcept {
+        if (!is_valid() || !using_vmm_ || segments_.empty()) return 0;
+        const size_t aligned_keep = align_up(keep_bytes, granularity_);
+        size_t total = 0;
+        for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+            if (it->offset < aligned_keep) break;
+            total += it->size;
+        }
+        return total;
     }
 
     // Returns true iff `trim_to(keep_bytes)` would unmap at least one trailing physical segment.
@@ -328,19 +379,39 @@ public:
         return segments_.back().offset >= aligned_keep;
     }
 
-    // Optional shrink helper: unmaps & releases whole trailing physical segments strictly above `keep_bytes`.
-    // Caller must synchronize GPU streams touching trimmed memory before calling `trim_to`.
-    bool trim_to(size_t keep_bytes) {
-        if (!is_valid() || !using_vmm_) return true;
+    // Unmaps & releases whole trailing physical segments strictly above `keep_bytes`, stopping
+    // early once `reclaimed >= target_reclaim_bytes`. Returns exact physical bytes reclaimed.
+    // Caller must synchronize GPU streams touching trimmed memory before calling.
+    size_t yield_to_reclaimed_bytes(
+        size_t keep_bytes,
+        size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)()
+    ) noexcept {
+        if (!is_valid() || !using_vmm_ || target_reclaim_bytes == 0) return 0;
         const auto& api = detail::VmmDriverApi::instance();
         const size_t aligned_keep = align_up(keep_bytes, granularity_);
-        while (!segments_.empty() && segments_.back().offset >= aligned_keep) {
+        size_t reclaimed = 0;
+        while (!segments_.empty() &&
+               segments_.back().offset >= aligned_keep &&
+               reclaimed < target_reclaim_bytes) {
             const Segment seg = segments_.back();
             segments_.pop_back();
             (void)api.p_cuMemUnmap(va_base_ + static_cast<CUdeviceptr>(seg.offset), seg.size);
             (void)api.p_cuMemRelease(seg.handle);
             committed_bytes_ = seg.offset;
+            reclaimed += seg.size;
         }
+        if (reclaimed > 0) {
+            ++yield_events_;
+            total_reclaimed_bytes_ += reclaimed;
+        }
+        return reclaimed;
+    }
+
+    // Optional shrink helper: unmaps & releases whole trailing physical segments strictly above `keep_bytes`.
+    // Caller must synchronize GPU streams touching trimmed memory before calling `trim_to`.
+    bool trim_to(size_t keep_bytes) {
+        if (!is_valid() || !using_vmm_) return true;
+        (void)yield_to_reclaimed_bytes(keep_bytes);
         return true;
     }
 
@@ -362,12 +433,16 @@ public:
             fallback_ptr_ = nullptr;
         }
         segments_.clear();
-        reserved_bytes_  = 0;
-        committed_bytes_ = 0;
-        granularity_     = 0;
-        hw_granularity_  = 0;
-        using_vmm_       = false;
-        device_          = -1;
+        reserved_bytes_          = 0;
+        committed_bytes_         = 0;
+        granularity_             = 0;
+        hw_granularity_          = 0;
+        max_segment_bytes_       = 0;
+        yield_events_            = 0;
+        total_reclaimed_bytes_   = 0;
+        total_recommitted_bytes_ = 0;
+        using_vmm_               = false;
+        device_                  = -1;
     }
 
     void* data() const noexcept {
@@ -380,15 +455,18 @@ public:
         return reinterpret_cast<T*>(data());
     }
 
-    size_t committed_bytes() const noexcept   { return committed_bytes_; }
-    size_t reserved_bytes() const noexcept    { return reserved_bytes_; }
-    size_t granularity_bytes() const noexcept { return granularity_; }
-    size_t hw_granularity_bytes() const noexcept { return hw_granularity_; }
-    size_t segment_count() const noexcept     { return segments_.size(); }
-    int    device() const noexcept            { return device_; }
-    bool   is_vmm_active() const noexcept     { return using_vmm_; }
-    bool   is_valid() const noexcept          { return using_vmm_ ? (va_base_ != 0) : (fallback_ptr_ != nullptr); }
-    const std::string& last_error() const noexcept { return last_error_; }
+    size_t committed_bytes() const noexcept         { return committed_bytes_; }
+    size_t reserved_bytes() const noexcept          { return reserved_bytes_; }
+    size_t granularity_bytes() const noexcept       { return granularity_; }
+    size_t hw_granularity_bytes() const noexcept    { return hw_granularity_; }
+    size_t segment_count() const noexcept           { return segments_.size(); }
+    uint64_t yield_events() const noexcept          { return yield_events_; }
+    size_t total_reclaimed_bytes() const noexcept   { return total_reclaimed_bytes_; }
+    size_t total_recommitted_bytes() const noexcept { return total_recommitted_bytes_; }
+    int    device() const noexcept                  { return device_; }
+    bool   is_vmm_active() const noexcept           { return using_vmm_; }
+    bool   is_valid() const noexcept                { return using_vmm_ ? (va_base_ != 0) : (fallback_ptr_ != nullptr); }
+    const std::string& last_error() const noexcept  { return last_error_; }
 
     static bool driver_vmm_symbols_loaded() noexcept {
         return detail::VmmDriverApi::instance().loaded;
@@ -412,36 +490,48 @@ private:
     }
 
     void move_from(VmmLazyKvArena&& other) noexcept {
-        va_base_         = other.va_base_;
-        fallback_ptr_    = other.fallback_ptr_;
-        reserved_bytes_  = other.reserved_bytes_;
-        committed_bytes_ = other.committed_bytes_;
-        granularity_     = other.granularity_;
-        hw_granularity_  = other.hw_granularity_;
-        device_          = other.device_;
-        using_vmm_       = other.using_vmm_;
-        segments_        = std::move(other.segments_);
-        last_error_      = std::move(other.last_error_);
+        va_base_                 = other.va_base_;
+        fallback_ptr_            = other.fallback_ptr_;
+        reserved_bytes_          = other.reserved_bytes_;
+        committed_bytes_         = other.committed_bytes_;
+        granularity_             = other.granularity_;
+        hw_granularity_          = other.hw_granularity_;
+        max_segment_bytes_       = other.max_segment_bytes_;
+        yield_events_            = other.yield_events_;
+        total_reclaimed_bytes_   = other.total_reclaimed_bytes_;
+        total_recommitted_bytes_ = other.total_recommitted_bytes_;
+        device_                  = other.device_;
+        using_vmm_               = other.using_vmm_;
+        segments_                = std::move(other.segments_);
+        last_error_              = std::move(other.last_error_);
 
-        other.va_base_         = 0;
-        other.fallback_ptr_    = nullptr;
-        other.reserved_bytes_  = 0;
-        other.committed_bytes_ = 0;
-        other.granularity_     = 0;
-        other.hw_granularity_  = 0;
-        other.device_          = -1;
-        other.using_vmm_       = false;
+        other.va_base_                 = 0;
+        other.fallback_ptr_            = nullptr;
+        other.reserved_bytes_          = 0;
+        other.committed_bytes_         = 0;
+        other.granularity_             = 0;
+        other.hw_granularity_          = 0;
+        other.max_segment_bytes_       = 0;
+        other.yield_events_            = 0;
+        other.total_reclaimed_bytes_   = 0;
+        other.total_recommitted_bytes_ = 0;
+        other.device_                  = -1;
+        other.using_vmm_               = false;
         other.segments_.clear();
     }
 
-    CUdeviceptr va_base_         = 0;
-    void*       fallback_ptr_    = nullptr;
-    size_t      reserved_bytes_  = 0;
-    size_t      committed_bytes_ = 0;
-    size_t      granularity_     = 0;
-    size_t      hw_granularity_  = 0;
-    int         device_          = -1;
-    bool        using_vmm_       = false;
+    CUdeviceptr va_base_                 = 0;
+    void*       fallback_ptr_            = nullptr;
+    size_t      reserved_bytes_          = 0;
+    size_t      committed_bytes_         = 0;
+    size_t      granularity_             = 0;
+    size_t      hw_granularity_          = 0;
+    size_t      max_segment_bytes_       = 0;
+    uint64_t    yield_events_            = 0;
+    size_t      total_reclaimed_bytes_   = 0;
+    size_t      total_recommitted_bytes_ = 0;
+    int         device_                  = -1;
+    bool        using_vmm_               = false;
     std::vector<Segment> segments_;
     std::string last_error_;
 };

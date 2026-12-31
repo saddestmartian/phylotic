@@ -927,6 +927,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_d_deepselect_v2 tests/test_track_d_deepselect_v2.cu inner core)
         phylotic_add_cuda_test(test_disk_kv_dma tests/test_disk_kv_dma.cu inner core)
         phylotic_add_cuda_test(test_cold_kv_tier3 tests/test_cold_kv_tier3.cu inner core)
+        set_source_files_properties(tests/test_quick_m6de_vram_coldkv.cpp PROPERTIES LANGUAGE CUDA)
+        phylotic_add_cuda_test(test_quick_m6de_vram_coldkv tests/test_quick_m6de_vram_coldkv.cpp inner core)
+        target_link_libraries(test_quick_m6de_vram_coldkv PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+        )
         phylotic_add_cuda_test(test_d5_gpu_top_logprobs tests/test_d5_gpu_top_logprobs.cu inner core)
         phylotic_add_cuda_test(test_vision_vit_ops tests/test_vision_vit_ops.cu inner core)
         target_sources(test_vision_vit_ops PRIVATE src/vision/vision_encoder.cu)
