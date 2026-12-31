@@ -193,6 +193,9 @@ static void test_suite1_hot_table_parity_and_boundaries(const std::filesystem::p
     PleZipfHotTable tbl;
     tbl.load_file(hot_path, &params, rb, /*expected_euclid=*/1, src_id);
     CHECK(tbl.enabled());
+#ifdef _WIN32
+    CHECK(tbl.loaded_via_iocp());
+#endif
     CHECK(tbl.num_hot_rows() == hot_ids.size());
     CHECK(tbl.allocated_bytes() == probed_bytes);
 
@@ -615,6 +618,9 @@ static void verify_real_ng3_pair(const std::string& ple_path, const std::string&
     hot_store.load_zipf_hot_tier(hot_path);
     const auto zs = hot_store.zipf_hot_stats();
     CHECK(zs.active && zs.hot_rows > 0);
+#ifdef _WIN32
+    CHECK(hot_store.zipf_hot_tier().loaded_via_iocp());
+#endif
 
     const PleHashParams& hp = hot_store.params();
     constexpr int T = 256;
@@ -631,9 +637,10 @@ static void verify_real_ng3_pair(const std::string& ple_path, const std::string&
     CHECK(std::memcmp(ref_buf.data(), hot_buf.data(), ref_buf.size()) == 0);
     const auto ns = hot_store.nvme_cache_stats();
     std::printf(
-        "[PASS] Real NG3 C++ <-> Python OPZHv001 parity: rows=%zu (%.1f MiB) loaded in %.1f ms | "
+        "[PASS] Real NG3 C++ <-> Python OPZHv001 parity: rows=%zu (%.1f MiB) loaded in %.1f ms (iocp=%d) | "
         "4096 rows 0-byte mismatch (hot_hits=%llu, nvme_ops=%llu)\n",
         zs.hot_rows, static_cast<double>(zs.allocated_bytes) / 1048576.0, zs.load_ms,
+        hot_store.zipf_hot_tier().loaded_via_iocp() ? 1 : 0,
         static_cast<unsigned long long>(ns.hot_tier_hits),
         static_cast<unsigned long long>(ns.nvme_read_ops));
 }
@@ -648,6 +655,9 @@ static void verify_real_df11_pair(const std::string& df11_path, const std::strin
     hot_store.enable_host_zipf_cache(64ULL << 20, /*try_mlock=*/false);
     const auto zs = hot_store.zipf_hot_stats();
     CHECK(zs.active && zs.hot_rows > 0);
+#ifdef _WIN32
+    CHECK(hot_store.zipf_hot_tier().loaded_via_iocp());
+#endif
 
     const PleHashParams& hp = hot_store.params();
     constexpr int T = 256;
@@ -662,9 +672,10 @@ static void verify_real_df11_pair(const std::string& df11_path, const std::strin
     CHECK(std::memcmp(ref_buf.data(), hot_buf.data(), ref_buf.size()) == 0);
     const auto zs_after = hot_store.zipf_hot_stats();
     std::printf(
-        "[PASS] Real DF11 C++ <-> Python OPZHv001 parity: rows=%zu (%.1f MiB) loaded in %.1f ms | "
+        "[PASS] Real DF11 C++ <-> Python OPZHv001 parity: rows=%zu (%.1f MiB) loaded in %.1f ms (iocp=%d) | "
         "4096 rows 0-byte mismatch (hot_hits=%llu, hot_misses=%llu)\n",
         zs_after.hot_rows, static_cast<double>(zs_after.allocated_bytes) / 1048576.0, zs_after.load_ms,
+        hot_store.zipf_hot_tier().loaded_via_iocp() ? 1 : 0,
         static_cast<unsigned long long>(zs_after.hits),
         static_cast<unsigned long long>(zs_after.misses));
 }

@@ -1690,11 +1690,21 @@ public:
         };
         const char* low_ram_env_pre = std::getenv("OPTC_PLE_LOW_RAM");
         const bool env_low_ram_set_pre = (low_ram_env_pre != nullptr && *low_ram_env_pre != '\0');
+        size_t env_cache_mb_pre = 0;
+        if (const char* cm = std::getenv("OPTC_PLE_CACHE_MB")) {
+            if (*cm) {
+                const long long parsed = std::strtoll(cm, nullptr, 10);
+                if (parsed >= 16) env_cache_mb_pre = static_cast<size_t>(parsed);
+            }
+        }
+        const size_t req_cache_mb_pre = (cfg_.ple_cache_mb > 0) ? cfg_.ple_cache_mb : env_cache_mb_pre;
         const uint64_t host_phys_ram_pre = q4::detect_host_total_ram_bytes();
         const bool auto_low_ram_pre = (host_phys_ram_pre > 0ULL) && (host_phys_ram_pre <= (28ULL << 30));
         const bool low_ram_pre = cfg_.ple_low_ram_explicit
             ? cfg_.ple_low_ram
-            : (env_low_ram_set_pre ? parse_env_bool_ple_hot(low_ram_env_pre, false) : auto_low_ram_pre);
+            : (env_low_ram_set_pre
+                ? parse_env_bool_ple_hot(low_ram_env_pre, false)
+                : (auto_low_ram_pre || (req_cache_mb_pre > 0 && req_cache_mb_pre <= 128)));
 
         std::string ple_hot_path;
         if (!cfg_.ple_hot_disabled) {

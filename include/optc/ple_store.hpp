@@ -607,8 +607,8 @@ public:
             throw std::runtime_error("PleZipfHotTable::load_file: aligned allocation failed");
         }
 
+        bool iocp_ok = false;
         try {
-            bool iocp_ok = false;
 #ifdef _WIN32
             const bool sec_4k = ((hdr.buckets_offset & 4095ULL) == 0ULL) &&
                                 ((hdr.rows_offset & 4095ULL) == 0ULL);
@@ -661,6 +661,7 @@ public:
         total_table_rows_= hdr.total_table_rows;
         allocated_bytes_ = total_alloc;
         load_ms_         = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        loaded_via_iocp_ = iocp_ok;
         enabled_         = true;
     }
 
@@ -746,6 +747,7 @@ public:
         total_table_rows_= total_table_rows;
         allocated_bytes_ = total_alloc;
         load_ms_         = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        loaded_via_iocp_ = false;
         enabled_         = true;
     }
 
@@ -768,9 +770,11 @@ public:
         total_table_rows_ = 0;
         allocated_bytes_  = 0;
         load_ms_          = 0.0;
+        loaded_via_iocp_  = false;
     }
 
     bool   enabled() const noexcept { return enabled_; }
+    bool   loaded_via_iocp() const noexcept { return loaded_via_iocp_; }
     size_t num_hot_rows() const noexcept { return num_hot_rows_; }
     size_t ht_cap() const noexcept { return ht_cap_; }
     size_t row_bytes() const noexcept { return row_bytes_; }
@@ -804,8 +808,8 @@ public:
         return true;
     }
 
-private:
-    static bool read_header_unbuffered(const std::string& path, OpZipfHotHeader& out_hdr, uint64_t& out_fsz) {
+    // Unbuffered 512-byte header read (FILE_FLAG_NO_BUFFERING on Windows so NTFS never attaches CcCache!)
+    static bool read_raw_512_unbuffered(const std::string& path, uint8_t out_512[512], uint64_t* out_fsz = nullptr) {
 #ifdef _WIN32
         int wn = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
         std::wstring wpath;
@@ -821,13 +825,13 @@ private:
         if (h == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER li{};
         bool ok = false;
-        if (GetFileSizeEx(h, &li) && li.QuadPart >= static_cast<LONGLONG>(sizeof(OpZipfHotHeader))) {
-            out_fsz = static_cast<uint64_t>(li.QuadPart);
+        if (GetFileSizeEx(h, &li) && li.QuadPart >= 512LL) {
+            if (out_fsz != nullptr) *out_fsz = static_cast<uint64_t>(li.QuadPart);
             void* abuf = _aligned_malloc(4096, 4096);
             if (abuf != nullptr) {
                 DWORD got = 0;
-                if (ReadFile(h, abuf, 4096, &got, nullptr) && got >= sizeof(OpZipfHotHeader)) {
-                    std::memcpy(&out_hdr, abuf, sizeof(OpZipfHotHeader));
+                if (ReadFile(h, abuf, 4096, &got, nullptr) && got >= 512u) {
+                    std::memcpy(out_512, abuf, 512);
                     ok = true;
                 }
                 _aligned_free(abuf);
@@ -836,9 +840,17 @@ private:
         CloseHandle(h);
         return ok;
 #else
-        (void)path; (void)out_hdr; (void)out_fsz;
+        (void)path; (void)out_512; (void)out_fsz;
         return false;
 #endif
+    }
+
+private:
+    static bool read_header_unbuffered(const std::string& path, OpZipfHotHeader& out_hdr, uint64_t& out_fsz) {
+        uint8_t raw[512];
+        if (!read_raw_512_unbuffered(path, raw, &out_fsz)) return false;
+        std::memcpy(&out_hdr, raw, sizeof(OpZipfHotHeader));
+        return true;
     }
 
 #ifdef _WIN32
@@ -958,8 +970,11 @@ private:
             struct ThreadJoinGuard {
                 std::vector<std::thread>& threads;
                 std::atomic<bool>& stop_flag;
+                bool completed = false;
                 ~ThreadJoinGuard() noexcept {
-                    stop_flag.store(true, std::memory_order_release);
+                    if (!completed) {
+                        stop_flag.store(true, std::memory_order_release);
+                    }
                     for (auto& th : threads) {
                         if (th.joinable()) th.join();
                     }
@@ -967,6 +982,7 @@ private:
             } join_guard{ws, failed};
             for (size_t t = 0; t < n_threads; ++t) ws.emplace_back(worker);
             for (auto& w : ws) w.join();
+            join_guard.completed = true;
         }
         return !failed.load(std::memory_order_acquire);
     }
@@ -997,6 +1013,7 @@ private:
     uint64_t      total_table_rows_ = 0;
     size_t        allocated_bytes_  = 0;
     double        load_ms_          = 0.0;
+    bool          loaded_via_iocp_  = false;
     bool          enabled_          = false;
 };
 

@@ -4034,37 +4034,47 @@ bool ple_store_open_ng3(
     bool use_hot_file = (ple_hot_path != nullptr && ple_hot_path[0] != '\0');
     if (use_hot_file) {
         try {
-            // Read backing NG3 header to pre-validate params/row_bytes/euclid BEFORE shrinking dyn_cache_bytes!
+            // Read backing NG3 header unbuffered (zero NTFS CcCache!) & verify CRC before shrinking dyn_cache_bytes!
             PleHashParams backing_p{};
             bool have_backing_p = false;
             {
-                std::ifstream bf(ple_path, std::ios::binary);
                 uint8_t rh[512] = {};
-                if (bf && bf.read(reinterpret_cast<char*>(rh), sizeof(rh))) {
+                bool got_hdr = PleZipfHotTable::read_raw_512_unbuffered(std::string(ple_path), rh, nullptr);
+                if (!got_hdr) {
+                    std::ifstream bf(ple_path, std::ios::binary);
+                    got_hdr = static_cast<bool>(bf && bf.read(reinterpret_cast<char*>(rh), sizeof(rh)));
+                }
+                if (got_hdr) {
                     if (std::memcmp(rh, kOpNg3Magic, 8) == 0) {
                         OpNg3Header nh{};
                         std::memcpy(&nh, rh, sizeof(nh));
-                        backing_p.eos = nh.eos_token_id;
-                        backing_p.total_rows = nh.total_rows;
-                        for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
-                        for (int k = 0; k < kPleNgramHeads; ++k) {
-                            backing_p.head_sizes[k] = nh.head_sizes[k];
-                            backing_p.head_offsets[k] = nh.head_offsets[k];
+                        const uint64_t crc = ple_fnv1a_64(&nh, offsetof(OpNg3Header, header_crc_fnv1a));
+                        if (nh.version == kOpNg3Version && nh.header_crc_fnv1a == crc) {
+                            backing_p.eos = nh.eos_token_id;
+                            backing_p.total_rows = nh.total_rows;
+                            for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
+                            for (int k = 0; k < kPleNgramHeads; ++k) {
+                                backing_p.head_sizes[k] = nh.head_sizes[k];
+                                backing_p.head_offsets[k] = nh.head_offsets[k];
+                            }
+                            backing_p.valid = true;
+                            have_backing_p = true;
                         }
-                        backing_p.valid = true;
-                        have_backing_p = true;
                     } else if (std::memcmp(rh, kOpPleNg3MagicV1, 8) == 0) {
                         OpPleNg3HeaderV1 nh{};
                         std::memcpy(&nh, rh, sizeof(nh));
-                        backing_p.eos = nh.eos_token_id;
-                        backing_p.total_rows = nh.total_rows;
-                        for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
-                        for (int k = 0; k < kPleNgramHeads; ++k) {
-                            backing_p.head_sizes[k] = nh.head_sizes[k];
-                            backing_p.head_offsets[k] = nh.head_offsets[k];
+                        const uint64_t crc = ple_fnv1a_64(&nh, offsetof(OpPleNg3HeaderV1, header_crc_fnv1a));
+                        if (nh.version == kOpNg3Version && nh.header_crc_fnv1a == crc) {
+                            backing_p.eos = nh.eos_token_id;
+                            backing_p.total_rows = nh.total_rows;
+                            for (int i = 0; i < 3; ++i) backing_p.multipliers[i] = nh.multipliers[i];
+                            for (int k = 0; k < kPleNgramHeads; ++k) {
+                                backing_p.head_sizes[k] = nh.head_sizes[k];
+                                backing_p.head_offsets[k] = nh.head_offsets[k];
+                            }
+                            backing_p.valid = true;
+                            have_backing_p = true;
                         }
-                        backing_p.valid = true;
-                        have_backing_p = true;
                     }
                 }
             }
