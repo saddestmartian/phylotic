@@ -4947,7 +4947,8 @@ private:
         int B, float temperature, uint64_t seed,
         const float* d_temp_override, const uint64_t* d_seed_override,
         cudaStream_t stream,
-        bool is_greedy = false
+        bool is_greedy = false,
+        bool force_linear = false
     ) {
         const int H_d    = dflash_cfg_.H;
         const int I_d    = dflash_cfg_.I;
@@ -5026,7 +5027,7 @@ private:
         const int  V_eff  = use_dh ? dflash_cfg_.draft_head_vocab_size : V_;
         const int32_t* vocab_ids = use_dh ? dflash_draft_head_vocab_ids_ : nullptr;
 
-        if (use_tree_dflash_) {
+        if (use_tree_dflash_ && !force_linear) {
             const int S_head = fn_launch::dflash2_tree_effective_steps(S, dflash_tree_verify_size_, dflash_tree_max_depth_);
             const auto dedc_params = build_dflash_tree_dedc_params(dflash_tree_verify_size_, is_greedy);
             fn_launch::dflash2_bf16_linear_b16(
@@ -7724,6 +7725,183 @@ private:
         return n_commit;
     }
 
+    int draft_dflash2_linear_to_host_locked(
+        int32_t anchor,
+        int pos,
+        int32_t* out_drafts,
+        int max_k,
+        std::vector<int32_t>& out_cand_ids,
+        int& out_top_k
+    ) {
+        out_cand_ids.clear();
+        out_top_k = 0;
+        if (!drafter_enabled_ || dflash_cfg_.block_size < 2 || max_k <= 0) return 0;
+        const int B_draft = dflash_cfg_.block_size;
+        const int S = B_draft - 1;
+        const int k_out = (std::min)(S, max_k);
+        const int K_sel = dflash_cfg_.selector_top_k;
+        OPTC_CK(cudaMemcpyAsync(d_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_anchor_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        dflash2_run_draft_block(
+            B_draft, 0.0f, 0ULL, nullptr, nullptr, st_main_, /*is_greedy=*/true, /*force_linear=*/true);
+        std::vector<int32_t> tmp_toks(static_cast<size_t>(B_draft), 0);
+        OPTC_CK(cudaMemcpyAsync(
+            tmp_toks.data(), d_draft_out_tok_, static_cast<size_t>(B_draft) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, st_main_));
+        if (d_sel_cand_ids_ != nullptr && K_sel > 0) {
+            out_cand_ids.resize(static_cast<size_t>(S) * static_cast<size_t>(K_sel), 0);
+            OPTC_CK(cudaMemcpyAsync(
+                out_cand_ids.data(), d_sel_cand_ids_,
+                out_cand_ids.size() * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            out_top_k = K_sel;
+        }
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        fn_wddm_safe_wait(ev_done_);
+        for (int i = 0; i < k_out; ++i) {
+            int32_t dt = tmp_toks[static_cast<size_t>(1 + i)];
+            if (dt < 0 || dt >= V_) dt = 0;
+            out_drafts[i] = dt;
+        }
+        return k_out;
+    }
+
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact for greedy & sampled!)
+    int sam_verify_burst_masked_locked(
+        int32_t anchor,
+        const int32_t* draft_cands,
+        int K,
+        const fn_launch::SampleParamsDevice& sp,
+        bool greedy,
+        const JsonSchemaFsm& solo_fsm,
+        const std::vector<JsonFsmSnapshot>& row_states,
+        int32_t* out_emitted, // [K + 1]
+        int& out_accepted,
+        int logprobs_top_k = -1,
+        GpuTokenLogprobPod* out_logprobs = nullptr
+    ) {
+        const int T = K + 1;
+        int32_t toks[fn_launch::kMaxSpecCap];
+        int32_t poss[fn_launch::kMaxSpecCap];
+        toks[0] = anchor;
+        for (int i = 0; i < K; ++i) toks[1 + i] = draft_cands[i];
+        for (int i = 0; i < T; ++i) poss[i] = cur_pos_ + i;
+
+        const int32_t zpen = 0;
+        bool ran_graphed = false;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        const int bucket = fn_sam_graphs_enabled() ? choose_sam_bucket(T) : -1;
+        if (bucket >= 0) {
+            const int T_b = sam_bucket_size(bucket);
+            if (cur_pos_ + T_b <= max_ctx_) {
+                ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T_b);
+                for (int i = T; i < T_b; ++i) {
+                    toks[i] = toks[T - 1];
+                    poss[i] = cur_pos_ + i;
+                }
+                bool direct_ple = false;
+                if (fn_ple_early_publish_enabled()) {
+                    direct_ple = submit_async_ple_direct_locked(toks, T, ple_hist_, st_main_, T_b);
+                }
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
+                if (!fn_ple_early_publish_enabled()) {
+                    direct_ple = submit_async_ple_direct_locked(toks, T, ple_hist_, st_main_, T_b);
+                }
+                if (!direct_ple) {
+                    prefetch_ple_host_tokens(toks, T, ple_hist_, st_main_, T_b);
+                }
+                OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T_b) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(T_b) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
+                OPTC_CK(cudaGraphLaunch(exec, st_main_));
+                ran_graphed = true;
+            }
+        }
+#endif
+        if (!ran_graphed) {
+            OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
+            ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T);
+            prefetch_ple_host_tokens(toks, T, ple_hist_, st_main_);
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            forward_target(T, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
+                           /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
+                           /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/false);
+        }
+        // Flush WDDM so target forward starts immediately on GPU while CPU computes FSM masks!
+        (void)cudaStreamQuery(st_main_);
+
+        const auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(solo_fsm, row_states, V_, st_main_);
+        if (fsm_up.n_active_rows > 0) {
+            fn_launch::apply_token_bitmask_batch(
+                d_logits_, fsm_up.d_masks, T, V_,
+                static_cast<size_t>(V_), fsm_up.mask_row_stride, fsm_up.d_active, st_main_);
+        }
+        fn_launch::sample_logits(
+            d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
+            d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
+            T, V_, greedy, st_main_);
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        fn_wddm_safe_wait(ev_done_);
+
+        int accepted = 0;
+        bool hit_eos_sam = false;
+        for (int i = 0; i < K; ++i) {
+            const int32_t pt = h_mapped_io_->out_tok[i];
+            out_emitted[i] = pt;
+            if (is_eos_token(pt)) {
+                hit_eos_sam = true;
+                break;
+            }
+            if (pt == draft_cands[i]) {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        const int n_commit = accepted + 1;
+        if (!hit_eos_sam) {
+            out_emitted[accepted] = h_mapped_io_->out_tok[accepted];
+        }
+        out_accepted = accepted;
+
+        const bool want_lp = (logprobs_top_k >= 0 && out_logprobs != nullptr && d_logits_ != nullptr);
+        if (want_lp) {
+            ensure_gpu_logprobs_scratch_locked();
+            const int eff_k = (std::max)(0, (std::min)(logprobs_top_k, kMaxTopLogprobs));
+            fn_launch::gpu_top_logprobs(
+                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                n_commit, V_, static_cast<size_t>(V_), eff_k, st_main_);
+            OPTC_CK(cudaMemcpyAsync(
+                h_lp_out_pinned_, d_lp_out_,
+                static_cast<size_t>(n_commit) * sizeof(GpuTokenLogprobPod),
+                cudaMemcpyDeviceToHost, st_main_));
+        }
+
+        if (drafter_enabled_) {
+            dflash2_ingest_ctx_kv(n_commit, d_pos_ids_, st_main_);
+        }
+        if (hydra_enabled_) {
+            hydra_.invalidate_h0();
+        }
+        launch_spec_commit_linear(nullptr, n_commit, nullptr, cur_pos_ + n_commit, st_main_);
+        if (want_lp) {
+            OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+            fn_wddm_safe_wait(ev_done_);
+            std::memcpy(out_logprobs, h_lp_out_pinned_, static_cast<size_t>(n_commit) * sizeof(GpuTokenLogprobPod));
+        }
+        if (static_cast<int>(vram_append_tokens_.size()) == cur_pos_) {
+            vram_append_tokens_.insert(vram_append_tokens_.end(), toks, toks + n_commit);
+        } else {
+            vram_append_tokens_.clear();
+        }
+        for (int c = 0; c < n_commit; ++c) advance_ple_hist(ple_hist_, toks[c]);
+        cur_pos_ += n_commit;
+        return n_commit;
+    }
+
 public:
     // ========================================================================
     // Section 4h: Public `generate()` (Warm LCP + SAM K=63 + DFlash-2 + WHILE)
@@ -8794,6 +8972,89 @@ public:
                 continue;
             }
 #endif
+
+            // Path G: Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact!)
+            if (has_fsm && use_pen == 0 && !solo_fsm->is_dead() && !solo_fsm->is_finished() &&
+                chunk_cap >= 2 && cur_pos_ + 4 <= max_ctx_) {
+                const int max_k_cap = (std::min)({
+                    static_cast<int>(fn_launch::kMaxSpecCap) - 1,
+                    31,
+                    chunk_cap - 1,
+                    max_ctx_ - cur_pos_ - 3
+                });
+                if (max_k_cap >= 1) {
+                    GrammarSpecPlan gplan;
+                    bool used_pure_bridge = false;
+                    if (!solo_fsm->in_thinking_prefix()) {
+                        GrammarSpecPlan bplan = solo_fsm->build_spec_plan(
+                            nullptr, 0, max_k_cap, nullptr,
+                            /*allow_bridge_stitch=*/true,
+                            /*allow_schema_key_order=*/!drafter_enabled_);
+                        const int nb = static_cast<int>(bplan.draft_tokens.size());
+                        if ((!drafter_enabled_ && nb >= 1) || nb >= 4 || (nb >= 1 && bplan.reaches_eos)) {
+                            gplan = std::move(bplan);
+                            used_pure_bridge = true;
+                        }
+                    }
+                    if (!used_pure_bridge && drafter_enabled_) {
+                        int32_t d_raw[fn_launch::kMaxSpecCap];
+                        std::vector<int32_t> cand_ids;
+                        int cand_k = 0;
+                        const int n_dr = draft_dflash2_linear_to_host_locked(
+                            next_tok, cur_pos_, d_raw, max_k_cap, cand_ids, cand_k);
+                        std::vector<GrammarSpecCandidateList> c_lists;
+                        if (n_dr > 0 && cand_k > 0 &&
+                            cand_ids.size() >= static_cast<size_t>(n_dr) * static_cast<size_t>(cand_k)) {
+                            c_lists.resize(static_cast<size_t>(n_dr));
+                            for (int i = 0; i < n_dr; ++i) {
+                                c_lists[static_cast<size_t>(i)] = GrammarSpecCandidateList{
+                                    cand_ids.data() + static_cast<size_t>(i) * static_cast<size_t>(cand_k),
+                                    nullptr, cand_k
+                                };
+                            }
+                        }
+                        gplan = solo_fsm->build_spec_plan(
+                            (n_dr > 0) ? d_raw : nullptr, n_dr, max_k_cap,
+                            c_lists.empty() ? nullptr : c_lists.data(),
+                            /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+                    }
+
+                    const int K_run = static_cast<int>(gplan.draft_tokens.size());
+                    if (K_run >= 1) {
+                        int32_t g_emitted[fn_launch::kMaxSpecCap];
+                        GpuTokenLogprobPod g_lps[fn_launch::kMaxSpecCap];
+                        int g_acc = 0;
+                        const int n_commit = sam_verify_burst_masked_locked(
+                            next_tok, gplan.draft_tokens.data(), K_run, sp, greedy,
+                            *solo_fsm, gplan.row_states, g_emitted, g_acc,
+                            req.logprobs ? req.top_logprobs : -1,
+                            req.logprobs ? g_lps : nullptr);
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += K_run;
+                        st.spec_accepted += g_acc;
+                        st.spec_emitted  += n_commit;
+                        if (live_valid_) {
+                            live_tokens_.push_back(next_tok);
+                            for (int k = 0; k < g_acc; ++k) {
+                                live_tokens_.push_back(gplan.draft_tokens[static_cast<size_t>(k)]);
+                            }
+                            if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
+                        }
+                        for (int k = 0; k < n_commit; ++k) {
+                            next_tok = g_emitted[k];
+                            if (!emit_token(next_tok, req.logprobs ? &g_lps[k] : nullptr)) break;
+                            if (st.completion_tokens >= max_gen) break;
+                        }
+                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                            st.completion_tokens + wrap_cost + 1 < max_gen) {
+                            hit_eos = false;
+                            next_tok = inject_think_wrap(-1);
+                            if (client_ok && st.completion_tokens < max_gen) (void)emit_token(next_tok);
+                        }
+                        continue;
+                    }
+                }
+            }
 
             // Path C: Single-step T=1 CUDA Graph fallback (or eager FSM-masked step when response_format is active!)
             const int32_t fed = next_tok;

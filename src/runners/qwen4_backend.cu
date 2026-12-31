@@ -1269,6 +1269,15 @@ std::vector<int32_t> EngineProxy::forward_tokens_spec_verify(const std::vector<i
 const TargetTopKDist* EngineProxy::forward_tokens_spec_verify_sampled(const std::vector<int32_t>& tokens) {
     return reinterpret_cast<const TargetTopKDist*>(raw->forward_tokens_spec_verify_sampled(tokens));
 }
+void EngineProxy::enqueue_spec_verify_logits_only(const std::vector<int32_t>& tokens) {
+    raw->enqueue_spec_verify_logits_only(tokens);
+}
+std::vector<int32_t> EngineProxy::finish_spec_verify_masked_greedy(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride) {
+    return raw->finish_spec_verify_masked_greedy(T_active, d_masks, d_active, mask_stride);
+}
+const TargetTopKDist* EngineProxy::finish_spec_verify_masked_sampled(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride) {
+    return reinterpret_cast<const TargetTopKDist*>(raw->finish_spec_verify_masked_sampled(T_active, d_masks, d_active, mask_stride));
+}
 void EngineProxy::commit_spec_state_prefix(int n_commit, int T_verify, const int32_t* batch_tokens, cudaStream_t commit_st, bool fork_already_recorded) {
     raw->commit_spec_state_prefix(n_commit, T_verify, batch_tokens, commit_st, fork_already_recorded);
 }

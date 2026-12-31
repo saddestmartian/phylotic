@@ -16016,6 +16016,186 @@ public:
         return h_topk_dist_fallback.data();
     }
 
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verify (Phase 1):
+    // Enqueues full CUDA-graphed `spec_verify_graphs[T]` (or eager verify when fused-topk conflicts / graph missing)
+    // to materialize `rt.scratch.logits[0..T-1, 0..V-1]` on `st_main` WITHOUT synchronizing.
+    // Caller immediately overlaps CPU FSM mask computation + async H2D while the GPU runs all 40 layers,
+    // then calls `finish_spec_verify_masked_greedy(...)` or `finish_spec_verify_masked_sampled(...)`.
+    void enqueue_spec_verify_logits_only(const std::vector<int32_t>& tokens) {
+        wait_pending_commit_on(st_main);
+        const int T = static_cast<int>(tokens.size());
+        check_token_bounds(T, "enqueue_spec_verify_logits_only", std::min(spec_T_cap, 64));
+        note_kv_high_water(cur_pos + T);
+        ensure_fixed_origin_gdn();
+        struct SuppressFusedTopkGuard {
+            bool& flag;
+            bool prev;
+            explicit SuppressFusedTopkGuard(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+            ~SuppressFusedTopkGuard() noexcept { flag = prev; }
+        } fused_topk_guard(suppress_fused_topk_logits_);
+
+        auto git = spec_verify_graphs.find(T);
+        const auto oit_z5 = (git != spec_verify_graphs.end())
+            ? spec_verify_graph_l0_overlap_ple.find(T)
+            : spec_verify_graph_l0_overlap_ple.end();
+        const bool graph_l0_overlap_ple = (oit_z5 != spec_verify_graph_l0_overlap_ple.end() && oit_z5->second);
+        const bool packed_h2d = use_packed_h2d && !canonical_prefix_invariant &&
+                                h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
+        const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_z5_spec_l0_overlap_ple(T);
+        const bool fused_topk_conflict = (use_lmhead_fused_topk256 || use_lmhead_fused_topk680)
+                                      && can_use_lmhead_tc(T) && (T <= 16);
+        const bool use_graph = (!fused_topk_conflict && !cold_kv_blocks_graph() &&
+                                git != spec_verify_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
+        bool do_l0_overlap_ple = false;
+        uint64_t l0_overlap_seq = 0ULL;
+
+        if (packed_h2d) {
+            sync_pending_prefill_ple_io();
+            fill_sample_params_struct(*reinterpret_cast<kernels::SampleParamsDevice*>(h_io_packed + io_off_sp), /*apply_batch_pen=*/T > 1);
+            auto* h_tok = reinterpret_cast<int32_t*>(h_io_packed + io_off_tok);
+            auto* h_pos = reinterpret_cast<int32_t*>(h_io_packed + io_off_pos);
+            for (int t = 0; t < T; ++t) {
+                h_tok[t] = tokens[static_cast<size_t>(t)];
+                h_pos[t] = cur_pos + t;
+            }
+            size_t copy_end = io_off_pos + static_cast<size_t>(T) * sizeof(int32_t);
+            const auto mit_z3 = (use_graph && use_z3_mapped_in)
+                ? spec_verify_graph_mapped_in_bytes.find(T)
+                : spec_verify_graph_mapped_in_bytes.end();
+            const size_t captured_map_b = (mit_z3 != spec_verify_graph_mapped_in_bytes.end()) ? mit_z3->second : 0;
+            if (use_graph && l0_overlap_valid && captured_map_b == (copy_end - io_off_sp) && captured_map_b > 0) {
+                l0_overlap_seq = ++ple_ready_seq_counter_;
+                *reinterpret_cast<uint64_t*>(h_io_packed + io_off_ple_seq) = l0_overlap_seq;
+                std::atomic_thread_fence(std::memory_order_release);
+                do_l0_overlap_ple = true;
+            } else if (use_ple_vram_cache_for(T)) {
+                if (captured_map_b == (copy_end - io_off_sp) && captured_map_b > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
+                upload_host_ple_vram_cache_seq(tokens.data(), T, /*advance_history=*/false, /*allow_anchor_prefetch=*/true);
+            } else {
+                if (host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
+                    gather_host_ple_raw_with_anchor_prefetch(tokens.data(), T, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
+                    copy_end = io_off_ple + static_cast<size_t>(T) * host_ple->token_bytes();
+                }
+                if (captured_map_b == (copy_end - io_off_sp) && captured_map_b > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
+            }
+        } else {
+            if (T <= 64 && h_io_pinned != nullptr) {
+                for (int t = 0; t < T; ++t) {
+                    h_io_pinned->tok[t] = tokens[static_cast<size_t>(t)];
+                    h_io_pinned->pos[t] = cur_pos + t;
+                }
+                OPTC_CK(cudaMemcpyAsync(dTokIn,  h_io_pinned->tok, T * 4, cudaMemcpyHostToDevice, st_main));
+                OPTC_CK(cudaMemcpyAsync(dPosIds, h_io_pinned->pos, T * 4, cudaMemcpyHostToDevice, st_main));
+            } else {
+                std::vector<int32_t> pos(static_cast<size_t>(T));
+                for (int t = 0; t < T; ++t) pos[static_cast<size_t>(t)] = cur_pos + t;
+                OPTC_CK(cudaMemcpyAsync(dTokIn, tokens.data(), T * 4, cudaMemcpyHostToDevice, st_main));
+                OPTC_CK(cudaMemcpyAsync(dPosIds, pos.data(), T * 4, cudaMemcpyHostToDevice, st_main));
+            }
+            prepare_host_ple_step(tokens.data(), T, /*advance_history=*/false, /*allow_anchor_prefetch=*/true);
+            upload_sample_params(/*apply_batch_pen=*/T > 1);
+        }
+
+        if (use_graph) {
+            OPTC_CK(cudaGraphLaunch(git->second, st_main));
+            if (do_l0_overlap_ple) {
+                (void)cudaStreamQuery(st_main);
+                std::exception_ptr ple_ex = nullptr;
+                try {
+                    gather_host_ple_raw_with_anchor_prefetch(tokens.data(), T, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
+                } catch (...) {
+                    ple_ex = std::current_exception();
+                }
+                store_release_u64_host(h_ple_ready_seq, l0_overlap_seq);
+                if (ple_ex) {
+                    (void)cudaStreamSynchronize(st_main);
+                    std::rethrow_exception(ple_ex);
+                }
+            } else {
+                // Flush WDDM queue so GPU starts the 40L forward immediately while CPU computes FSM masks!
+                (void)cudaStreamQuery(st_main);
+            }
+        } else {
+            enqueue_forward_body(T, false, /*spec_read_only=*/true, /*logits_last_only=*/false, /*use_dev_sampler=*/false, /*argmax_only=*/false);
+            (void)cudaStreamQuery(st_main);
+        }
+    }
+
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verify (Phase 2 — Greedy):
+    // Applies batched FSM bitmasks onto `rt.scratch.logits[0..T_active-1, 0..V-1]`, runs argmax,
+    // and synchronizes ONCE.
+    std::vector<int32_t> finish_spec_verify_masked_greedy(
+        int T_active,
+        const uint32_t* d_masks,
+        const uint8_t* d_active,
+        size_t mask_stride)
+    {
+        std::vector<int32_t> preds(static_cast<size_t>(std::max(0, T_active)), 0);
+        if (T_active <= 0) return preds;
+        const int V = rt.shape.vocab_size;
+        if (d_masks != nullptr) {
+            kernels::launch_apply_token_bitmask_batch(
+                rt.scratch.logits, d_masks, T_active, V,
+                static_cast<size_t>(V), mask_stride, d_active, st_main);
+        }
+        kernels::launch_argmax_248k(
+            rt.scratch.logits, rt.scratch.argmax_blk_val, rt.scratch.argmax_blk_idx,
+            rt.scratch.out_tokens, T_active, V, st_main);
+        if (T_active <= 64 && h_io_pinned != nullptr) {
+            OPTC_CK(cudaMemcpyAsync(h_io_pinned->out, rt.scratch.out_tokens, static_cast<size_t>(T_active) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_main));
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            std::memcpy(preds.data(), h_io_pinned->out, static_cast<size_t>(T_active) * sizeof(int32_t));
+        } else {
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            OPTC_CK(cudaMemcpy(preds.data(), rt.scratch.out_tokens, static_cast<size_t>(T_active) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        return preds;
+    }
+
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verify (Phase 2 — Sampled TVD=0):
+    // Applies batched FSM bitmasks onto `rt.scratch.logits[0..T_active-1, 0..V-1]`, extracts
+    // exact FSM-masked `TargetTopKDist[0..T_active-1]`, and synchronizes ONCE.
+    const kernels::TargetTopKDist* finish_spec_verify_masked_sampled(
+        int T_active,
+        const uint32_t* d_masks,
+        const uint8_t* d_active,
+        size_t mask_stride)
+    {
+        const int V = rt.shape.vocab_size;
+        if (d_masks != nullptr && T_active > 0) {
+            kernels::launch_apply_token_bitmask_batch(
+                rt.scratch.logits, d_masks, T_active, V,
+                static_cast<size_t>(V), mask_stride, d_active, st_main);
+        }
+        kernels::TargetTopKDist* dist_dst = (d_topk_dist_mapped != nullptr) ? d_topk_dist_mapped : d_topk_dist_fallback;
+        if (T_active > 0 && dist_dst != nullptr) {
+            kernels::launch_sample_top20_extract_dist_248k_dev(
+                rt.scratch.logits, rt.scratch.argmax_blk_val, rt.scratch.argmax_blk_idx,
+                dist_dst, T_active, V, dSampleParams, dTokenCounts, dTokIn, st_main);
+        }
+        if (d_topk_dist_mapped != nullptr) {
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return h_topk_dist_mapped;
+        }
+        if (T_active > 0 && d_topk_dist_fallback != nullptr) {
+            OPTC_CK(cudaMemcpyAsync(
+                h_topk_dist_fallback.data(), d_topk_dist_fallback,
+                static_cast<size_t>(T_active) * sizeof(kernels::TargetTopKDist),
+                cudaMemcpyDeviceToHost, st_main));
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main));
+        return h_topk_dist_fallback.data();
+    }
+
     // Zero-Replay Bit-Exact Prefix State Commit (~0.15 ms for ALL 40 layers vs ~4.5 ms full replay!):
     // Commits ONLY `n_commit = 1 + n_acc` tokens into untouched live gdn_S, gdn_conv, dPleConvState, ple_history, QSA boundary block, dTapBuf, and cur_pos!
     void commit_spec_state_prefix(int n_commit, int T_verify, const int32_t* batch_tokens, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false) {

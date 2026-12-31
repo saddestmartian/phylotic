@@ -4397,6 +4397,102 @@ public:
                             break;
                         }
                     }
+                } else if (has_fsm && !use_pen && max_steps > 0 &&
+                           swa_ring_cap_ >= shape_.swa_window + dense_sampler::kMaxSamTokens) {
+                    hydra_.invalidate_h0();
+                    int32_t cur_tok = next_tok;
+                    while (emitted < max_gen && cur_pos < max_ctx_ - 1 &&
+                           !solo_fsm->is_dead() && !solo_fsm->is_finished()) {
+                        const int rem = max_gen - emitted;
+                        const int max_k_cap = std::min({
+                            static_cast<int>(dense_sampler::kMaxSamTokens) - 1,
+                            31,
+                            rem - 1,
+                            (max_ctx_ - 1) - cur_pos
+                        });
+                        if (max_k_cap >= 1 && cur_pos + 2 < max_ctx_) {
+                            GrammarSpecPlan gplan;
+                            bool used_pure_bridge = false;
+                            if (!solo_fsm->in_thinking_prefix()) {
+                                GrammarSpecPlan bplan = solo_fsm->build_spec_plan(
+                                    nullptr, 0, max_k_cap, nullptr,
+                                    /*allow_bridge_stitch=*/true,
+                                    /*allow_schema_key_order=*/!has_drafter_);
+                                const int nb = static_cast<int>(bplan.draft_tokens.size());
+                                if ((!has_drafter_ && nb >= 1) || nb >= 4 || (nb >= 1 && bplan.reaches_eos)) {
+                                    gplan = std::move(bplan);
+                                    used_pure_bridge = true;
+                                }
+                            }
+                            if (!used_pure_bridge && has_drafter_) {
+                                int32_t d_raw[dense_sampler::kMaxSamTokens];
+                                std::vector<int32_t> cand_ids;
+                                int cand_k = 0;
+                                const int n_dr = draft_dflash2_linear_to_host_locked(
+                                    cur_tok, cur_pos, d_raw, max_k_cap, cand_ids, cand_k);
+                                std::vector<GrammarSpecCandidateList> c_lists;
+                                if (n_dr > 0 && cand_k > 0 &&
+                                    cand_ids.size() >= static_cast<size_t>(n_dr) * static_cast<size_t>(cand_k)) {
+                                    c_lists.resize(static_cast<size_t>(n_dr));
+                                    for (int i = 0; i < n_dr; ++i) {
+                                        c_lists[static_cast<size_t>(i)] = GrammarSpecCandidateList{
+                                            cand_ids.data() + static_cast<size_t>(i) * static_cast<size_t>(cand_k),
+                                            nullptr, cand_k
+                                        };
+                                    }
+                                }
+                                gplan = solo_fsm->build_spec_plan(
+                                    (n_dr > 0) ? d_raw : nullptr, n_dr, max_k_cap,
+                                    c_lists.empty() ? nullptr : c_lists.data(),
+                                    /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+                            }
+
+                            const int K_run = static_cast<int>(gplan.draft_tokens.size());
+                            if (K_run >= 1) {
+                                int32_t g_pred[dense_sampler::kMaxSamTokens];
+                                int n_commit = 0, bucket_t = 0;
+                                sam_verify_burst_masked_locked(
+                                    cur_tok, cur_pos, gplan.draft_tokens.data(), K_run, greedy_req,
+                                    *solo_fsm, gplan.row_states, g_pred, n_commit, bucket_t);
+                                const int acc = n_commit - 1;
+                                st.spec_rounds   += 1;
+                                st.spec_drafted  += K_run;
+                                st.spec_accepted += acc;
+                                live_tokens_.push_back(cur_tok);
+                                for (int j = 0; j < acc; ++j) {
+                                    live_tokens_.push_back(gplan.draft_tokens[static_cast<size_t>(j)]);
+                                }
+                                live_swa_max_written_ = std::max(live_swa_max_written_, cur_pos + bucket_t);
+                                live_logits_valid_    = false;
+                                live_logits_pos_      = -1;
+                                if (req.logprobs && n_commit > 0) {
+                                    extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                                }
+                                bool keep_going = true;
+                                for (int j = 0; j < n_commit; ++j) {
+                                    if (emitted >= max_gen) { keep_going = false; break; }
+                                    st.spec_emitted += 1;
+                                    if (!emit_token(g_pred[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                cur_pos += n_commit;
+                                cur_tok  = g_pred[acc];
+                                if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
+                                continue;
+                            }
+                        }
+
+                        const int32_t fed_tok = cur_tok;
+                        cur_tok = run_t1_masked_step(fed_tok, cur_pos, *solo_fsm, use_pen);
+                        live_tokens_.push_back(fed_tok);
+                        live_swa_max_written_ = std::max(live_swa_max_written_, static_cast<int>(live_tokens_.size()));
+                        live_logits_valid_    = false;
+                        live_logits_pos_      = cur_pos;
+                        ++cur_pos;
+                        if (!emit_token(cur_tok)) break;
+                    }
                 } else {
                     for (int step = 0; step < max_steps; ++step) {
                         if (can_promote_now(cur_pos, emitted, max_gen)) {
@@ -9731,6 +9827,126 @@ private:
             } else {
                 hydra_.invalidate_h0();
             }
+        }
+    }
+
+    int draft_dflash2_linear_to_host_locked(
+        int32_t anchor,
+        int pos,
+        int32_t* out_drafts,
+        int max_k,
+        std::vector<int32_t>& out_cand_ids,
+        int& out_top_k
+    ) {
+        out_cand_ids.clear();
+        out_top_k = 0;
+        if (!has_drafter_ || dflash2_cfg_.block_size < 2 || max_k <= 0) return 0;
+        const int B_draft = dflash2_cfg_.block_size;
+        const int S = B_draft - 1;
+        const int k_out = std::min(S, max_k);
+        const int K_sel = dflash2_cfg_.selector_top_k;
+        OPTC_CK(cudaMemcpyAsync(d_draft_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_draft_anchor_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        run_dflash2_draft_block_device(
+            B_draft, 0.0f, 0ULL, nullptr, nullptr, /*build_tree=*/false, st_main_);
+        std::vector<int32_t> tmp_toks(static_cast<size_t>(B_draft), 0);
+        OPTC_CK(cudaMemcpyAsync(
+            tmp_toks.data(), d_draft_block_toks_, static_cast<size_t>(B_draft) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, st_main_));
+        if (d_draft_cand_ids_ != nullptr && K_sel > 0) {
+            out_cand_ids.resize(static_cast<size_t>(S) * static_cast<size_t>(K_sel), 0);
+            OPTC_CK(cudaMemcpyAsync(
+                out_cand_ids.data(), d_draft_cand_ids_,
+                out_cand_ids.size() * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            out_top_k = K_sel;
+        }
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+        for (int i = 0; i < k_out; ++i) {
+            int32_t dt = tmp_toks[static_cast<size_t>(1 + i)];
+            if (dt < 0 || dt >= shape_.vocab_size) dt = 0;
+            out_drafts[i] = dt;
+        }
+        return k_out;
+    }
+
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact for greedy & sampled!)
+    void sam_verify_burst_masked_locked(
+        int32_t anchor, int pos_0,
+        const int32_t* draft_toks, int k_draft,
+        bool greedy,
+        const JsonSchemaFsm& solo_fsm,
+        const std::vector<JsonFsmSnapshot>& row_states,
+        int32_t* out_preds, int& out_n_commit, int& out_bucket_t
+    ) {
+        const int n_verify = k_draft + 1;
+        int bucket = choose_sam_bucket(n_verify);
+        int T_b = (bucket >= 0) ? sam_bucket_size(bucket) : n_verify;
+        const bool can_graph = use_sam_graphs_ && mapped_io_ready_ && (bucket >= 0) &&
+                               (pos_0 + T_b <= max_ctx_) &&
+                               (swa_ring_cap_ >= shape_.swa_window + dense_sampler::kMaxSamTokens);
+        if (!can_graph) T_b = n_verify;
+        out_bucket_t = T_b;
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, pos_0 + T_b));
+
+        int32_t tok_pad[dense_sampler::kMaxSamTokens];
+        int32_t pos_pad[dense_sampler::kMaxSamTokens];
+        tok_pad[0] = anchor;
+        pos_pad[0] = pos_0;
+        for (int k = 0; k < k_draft; ++k) {
+            tok_pad[k + 1] = draft_toks[k];
+            pos_pad[k + 1] = pos_0 + k + 1;
+        }
+        for (int k = n_verify; k < T_b; ++k) {
+            tok_pad[k] = tok_pad[n_verify - 1];
+            pos_pad[k] = pos_0 + k;
+        }
+
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, tok_pad, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_pad, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st_main_));
+
+        if (can_graph) {
+            drain_sam_padded_out_if_needed();
+            cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
+            OPTC_CK(cudaGraphLaunch(exec, st_main_));
+        } else {
+            forward_tokens(T_b, /*head_last_only=*/false, /*capture_taps=*/has_drafter_,
+                           /*async_stage_ctx_kv=*/false, /*is_tree_verify=*/false, st_main_);
+        }
+        // Flush WDDM so Muse target forward runs on GPU while CPU computes FSM masks!
+        (void)cudaStreamQuery(st_main_);
+
+        const auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(solo_fsm, row_states, shape_.vocab_size, st_main_);
+        if (fsm_up.n_active_rows > 0) {
+            dense_launch::launch_dense_apply_token_bitmask_batch(
+                d_logits_, fsm_up.d_masks, n_verify, shape_.vocab_size,
+                static_cast<size_t>(shape_.vocab_size), fsm_up.mask_row_stride, fsm_up.d_active, st_main_);
+        }
+        dense_sampler::launch_sample_logits(
+            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_,
+            d_out_tok_, nullptr,
+            n_verify, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
+            greedy, st_main_);
+        OPTC_CK(cudaMemcpyAsync(out_preds, d_out_tok_, static_cast<size_t>(n_verify) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st_main_));
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+
+        int acc = 0;
+        while (acc < k_draft && out_preds[acc] == draft_toks[acc]) {
+            if (is_eos_token(out_preds[acc])) break;
+            ++acc;
+        }
+        out_n_commit = acc + 1;
+
+        if (has_drafter_) {
+            update_dflash2_ctx_kv(out_n_commit, st_main_);
+        }
+        if (has_hydra_) {
+            hydra_.invalidate_h0();
         }
     }
 

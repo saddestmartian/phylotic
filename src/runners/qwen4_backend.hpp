@@ -840,6 +840,9 @@ struct EngineProxy {
     void sync_pending_prefill_ple_io();
     std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens, bool need_logits = false);
     const TargetTopKDist* forward_tokens_spec_verify_sampled(const std::vector<int32_t>& tokens);
+    void enqueue_spec_verify_logits_only(const std::vector<int32_t>& tokens);
+    std::vector<int32_t> finish_spec_verify_masked_greedy(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride);
+    const TargetTopKDist* finish_spec_verify_masked_sampled(int T_active, const uint32_t* d_masks, const uint8_t* d_active, size_t mask_stride);
     void commit_spec_state_prefix(int n_commit, int T_verify, const int32_t* batch_tokens, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false);
     void capture_tree_verify_graph(int T_g);
     std::vector<int32_t> forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager = false, std::vector<float>* out_logits = nullptr, bool need_logits = false);

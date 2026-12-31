@@ -5876,7 +5876,8 @@ private:
         int B, float temperature, uint64_t seed,
         const float* d_temp_override, const uint64_t* d_seed_override,
         cudaStream_t stream,
-        bool is_greedy = false
+        bool is_greedy = false,
+        bool force_linear = false
     ) {
         const int H_d    = dflash_cfg_.H;
         const int I_d    = dflash_cfg_.I;
@@ -5982,7 +5983,7 @@ private:
         const int  V_draft_eff = use_dh48k ? dflash_cfg_.draft_head_vocab_size : V_;
         const int32_t* draft_vocab_ids = use_dh48k ? dflash_draft_head_vocab_ids_ : nullptr;
 
-        if (use_tree_dflash_) {
+        if (use_tree_dflash_ && !force_linear) {
             const int S_head = nemo_launch::dflash2_tree_effective_steps(
                 S, dflash_tree_verify_size_, dflash_tree_max_depth_);
             const auto dedc_params = optc_nemo_dflash_tree_dedc_params(dflash_tree_verify_size_, is_greedy);
@@ -6983,6 +6984,157 @@ private:
         SamVerifyInFlight inflight{};
         sam_verify_launch_locked(anchor, draft_cands, K, sp, greedy, inflight);
         return sam_verify_finish_locked(inflight, out_emitted, out_accepted);
+    }
+
+    // Linear DFlash-2 draft chain + top-K candidate readout for grammar-collapsed speculation.
+    int draft_dflash2_linear_to_host_locked(
+        int32_t anchor,
+        int pos,
+        int32_t* out_drafts,
+        int max_k,
+        std::vector<int32_t>& out_cand_ids,
+        int& out_top_k
+    ) {
+        out_cand_ids.clear();
+        out_top_k = 0;
+        if (!drafter_enabled_ || dflash_cfg_.block_size < 2 || max_k <= 0) return 0;
+        const int B_draft = dflash_cfg_.block_size;
+        const int S = B_draft - 1;
+        const int k_out = std::min(S, max_k);
+        const int K_sel = dflash_cfg_.selector_top_k;
+        OPTC_CK(cudaMemcpyAsync(d_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_anchor_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        dflash2_run_draft_block(
+            B_draft, 0.0f, 0ULL, nullptr, nullptr, st_main_, /*is_greedy=*/true, /*force_linear=*/true);
+        std::vector<int32_t> tmp_toks(static_cast<size_t>(B_draft), 0);
+        OPTC_CK(cudaMemcpyAsync(
+            tmp_toks.data(), d_draft_out_tok_, static_cast<size_t>(B_draft) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, st_main_));
+        if (d_sel_cand_ids_ != nullptr && K_sel > 0) {
+            out_cand_ids.resize(static_cast<size_t>(S) * static_cast<size_t>(K_sel), 0);
+            OPTC_CK(cudaMemcpyAsync(
+                out_cand_ids.data(), d_sel_cand_ids_,
+                out_cand_ids.size() * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            out_top_k = K_sel;
+        }
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        wddm_safe_wait_event(ev_done_);
+        for (int i = 0; i < k_out; ++i) {
+            int32_t dt = tmp_toks[static_cast<size_t>(1 + i)];
+            if (dt < 0 || dt >= V_) dt = 0;
+            out_drafts[i] = dt;
+        }
+        return k_out;
+    }
+
+    // Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact for greedy & sampled!):
+    // Launches full CUDA-graphed `ensure_sam_graph(bucket, greedy)` (or eager `forward_target`),
+    // overlaps CPU FSM bitmask computation + async H2D while GPU runs 48L Nano, then applies
+    // batched FSM bitmask onto `d_logits_` and re-samples on GPU in ONE sync!
+    int sam_verify_burst_masked_locked(
+        int32_t anchor,
+        const int32_t* draft_cands,
+        int K,
+        const nemo_launch::SampleParamsDevice& sp,
+        bool greedy,
+        const JsonSchemaFsm& solo_fsm,
+        const std::vector<JsonFsmSnapshot>& row_states,
+        int32_t* out_emitted, // [K + 1]
+        int& out_accepted
+    ) {
+        SamVerifyInFlight st_in{};
+        sync_hydra_h0_to_main_locked();
+        st_in.K        = K;
+        st_in.n_verify = K + 1;
+        st_in.sp       = sp;
+        st_in.zpen     = 0;
+        st_in.toks[0]  = anchor;
+        for (int i = 0; i < K; ++i) {
+            st_in.draft_cands[i] = draft_cands[i];
+            st_in.toks[1 + i]    = draft_cands[i];
+        }
+        for (int i = 0; i < st_in.n_verify; ++i) {
+            st_in.poss[i] = cur_pos_ + i;
+        }
+
+        const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(st_in.n_verify) : -1;
+        const int sam_commit_slots = cur_pos_ + std::max(
+            st_in.n_verify,
+            (bucket >= 0 && cur_pos_ + sam_bucket_size(bucket) <= max_ctx_)
+                ? sam_bucket_size(bucket) : st_in.n_verify);
+        ensure_qsa_kv_committed_locked(sam_commit_slots);
+
+        cudaGraphExec_t exec = nullptr;
+        int T_b = st_in.n_verify;
+        if (bucket >= 0) {
+            const int cand_tb = sam_bucket_size(bucket);
+            if (cur_pos_ + cand_tb <= max_ctx_) {
+                exec = ensure_sam_graph(bucket, greedy);
+                if (exec != nullptr) T_b = cand_tb;
+            }
+        }
+
+        const bool use_n5_stage = optc_nemo_n5_outgraph() && (h_sam_stage_ != nullptr);
+        if (exec != nullptr) {
+            for (int i = st_in.n_verify; i < T_b; ++i) {
+                st_in.toks[i] = st_in.toks[st_in.n_verify - 1];
+                st_in.poss[i] = cur_pos_ + i;
+            }
+            if (use_n5_stage) {
+                std::memcpy(h_sam_stage_->toks, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t));
+                std::memcpy(h_sam_stage_->poss, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t));
+                std::atomic_thread_fence(std::memory_order_release);
+                nemo_launch::launch_unpack_sam_inputs(
+                    d_sam_stage_->toks, d_sam_stage_->poss,
+                    d_tok_in_, d_pos_ids_, d_sp_, d_use_pen_,
+                    st_in.sp, st_in.zpen, T_b, st_main_);
+            } else {
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+            }
+            OPTC_CK(cudaGraphLaunch(exec, st_main_));
+        } else {
+            if (use_n5_stage) {
+                std::memcpy(h_sam_stage_->toks, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t));
+                std::memcpy(h_sam_stage_->poss, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t));
+                std::atomic_thread_fence(std::memory_order_release);
+                nemo_launch::launch_unpack_sam_inputs(
+                    d_sam_stage_->toks, d_sam_stage_->poss,
+                    d_tok_in_, d_pos_ids_, d_sp_, d_use_pen_,
+                    st_in.sp, st_in.zpen, st_in.n_verify, st_main_);
+            } else {
+                OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main_));
+            }
+            forward_target(st_in.n_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
+                           /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
+                           /*compute_logits=*/true, /*is_tree_verify=*/false,
+                           nullptr, nullptr, /*is_sam_verify=*/true);
+        }
+        // Flush WDDM so 48L target forward starts on GPU IMMEDIATELY while CPU computes FSM masks!
+        (void)cudaStreamQuery(st_main_);
+
+        const auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(solo_fsm, row_states, V_, st_main_);
+        if (fsm_up.n_active_rows > 0) {
+            nemo_launch::launch_nemo_apply_token_bitmask_batch(
+                d_logits_, fsm_up.d_masks, st_in.n_verify, V_,
+                static_cast<size_t>(V_), fsm_up.mask_row_stride, fsm_up.d_active, st_main_);
+        }
+        nemo_launch::launch_sample_logits(
+            d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
+            d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
+            st_in.n_verify, V_, greedy, st_main_);
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        return sam_verify_finish_locked(st_in, out_emitted, out_accepted);
     }
 
     // ========================================================================
@@ -10309,6 +10461,98 @@ public:
                 continue;
             }
 #endif
+
+            // Path G: Zero-Sync Parallel Grammar-Collapsed Speculative Verification (`TVD = 0` exact!)
+            // Combines 0-us strictly-forced FSM bridge jumps + DFlash-2 linear drafting + top-K rescue
+            // + forced-bridge tail stitching, verified in ONE graphed target pass with overlapped FSM masking.
+            if (has_fsm && !use_solo_rep_pen && use_pen == 0 && !cold_kv_tier3_active() &&
+                !solo_fsm->is_dead() && !solo_fsm->is_finished() &&
+                chunk_token_cap >= 2 && cur_pos_ + 4 <= max_ctx_) {
+                const int max_k_cap = std::min({
+                    static_cast<int>(nemo_launch::kMaxSamTokens) - 1,
+                    31,
+                    chunk_token_cap - 1,
+                    max_ctx_ - cur_pos_ - 3
+                });
+                if (max_k_cap >= 1) {
+                    GrammarSpecPlan gplan;
+                    bool used_pure_bridge = false;
+                    if (!solo_fsm->in_thinking_prefix()) {
+                        GrammarSpecPlan bplan = solo_fsm->build_spec_plan(
+                            nullptr, 0, max_k_cap, nullptr,
+                            /*allow_bridge_stitch=*/true,
+                            /*allow_schema_key_order=*/!drafter_enabled_);
+                        const int nb = static_cast<int>(bplan.draft_tokens.size());
+                        if ((!drafter_enabled_ && nb >= 1) || nb >= 4 || (nb >= 1 && bplan.reaches_eos)) {
+                            gplan = std::move(bplan);
+                            used_pure_bridge = true;
+                        }
+                    }
+                    if (!used_pure_bridge && drafter_enabled_) {
+                        int32_t d_raw[nemo_launch::kMaxSamTokens];
+                        std::vector<int32_t> cand_ids;
+                        int cand_k = 0;
+                        const int n_dr = draft_dflash2_linear_to_host_locked(
+                            next_tok, cur_pos_, d_raw, max_k_cap, cand_ids, cand_k);
+                        std::vector<GrammarSpecCandidateList> c_lists;
+                        if (n_dr > 0 && cand_k > 0 &&
+                            cand_ids.size() >= static_cast<size_t>(n_dr) * static_cast<size_t>(cand_k)) {
+                            c_lists.resize(static_cast<size_t>(n_dr));
+                            for (int i = 0; i < n_dr; ++i) {
+                                c_lists[static_cast<size_t>(i)] = GrammarSpecCandidateList{
+                                    cand_ids.data() + static_cast<size_t>(i) * static_cast<size_t>(cand_k),
+                                    nullptr, cand_k
+                                };
+                            }
+                        }
+                        gplan = solo_fsm->build_spec_plan(
+                            (n_dr > 0) ? d_raw : nullptr, n_dr, max_k_cap,
+                            c_lists.empty() ? nullptr : c_lists.data(),
+                            /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+                    }
+
+                    const int K_run = static_cast<int>(gplan.draft_tokens.size());
+                    if (K_run >= 1) {
+                        int32_t g_emitted[nemo_launch::kMaxSamTokens];
+                        int g_acc = 0;
+                        const int n_commit = sam_verify_burst_masked_locked(
+                            next_tok, gplan.draft_tokens.data(), K_run, sp, greedy,
+                            *solo_fsm, gplan.row_states, g_emitted, g_acc);
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += K_run;
+                        st.spec_accepted += g_acc;
+                        st.spec_emitted  += n_commit;
+
+                        if (req.logprobs && n_commit > 0) {
+                            const int lp_n = std::min(n_commit, kLogprobsMaxRows);
+                            nemo_launch::launch_nemo_gpu_top_logprobs(
+                                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                                lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
+                            OPTC_CK(cudaMemcpyAsync(
+                                h_lp_out_pinned_, d_lp_out_,
+                                static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
+                                cudaMemcpyDeviceToHost, st_main_));
+                            OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                            wddm_safe_wait_event(ev_done_);
+                        }
+
+                        for (int k = 0; k < n_commit; ++k) {
+                            next_tok = g_emitted[k];
+                            if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
+                            if (st.completion_tokens >= max_gen) break;
+                        }
+                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
+                            hit_eos = false;
+                            next_tok = inject_think_wrap(/*pending_anchor=*/-1);
+                            if (client_ok && st.completion_tokens < max_gen) {
+                                (void)emit_token(next_tok);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
 
             // Path D: Single-step T=1 CUDA Graph (or eager CSR-penalty / FSM-masked step)
             const int32_t fed_tok = next_tok;
