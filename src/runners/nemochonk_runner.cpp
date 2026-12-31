@@ -7001,7 +7001,7 @@ private:
         const int B_draft = dflash_cfg_.block_size;
         const int S = B_draft - 1;
         const int k_out = std::min(S, max_k);
-        const int K_sel = dflash_cfg_.selector_top_k;
+        const int K_sel = std::min(dflash_cfg_.selector_top_k, 32);
         OPTC_CK(cudaMemcpyAsync(d_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_anchor_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         dflash2_run_draft_block(
@@ -7123,7 +7123,14 @@ private:
         // Flush WDDM so 48L target forward starts on GPU IMMEDIATELY while CPU computes FSM masks!
         (void)cudaStreamQuery(st_main_);
 
-        const auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(solo_fsm, row_states, V_, st_main_);
+        FsmGpuMaskBuffer::BatchUpload fsm_up{};
+        try {
+            fsm_up = fsm_mask_buf_.upload_spec_snapshots(
+                solo_fsm, row_states, V_, st_main_, static_cast<size_t>(st_in.n_verify));
+        } catch (...) {
+            (void)cudaStreamSynchronize(st_main_);
+            throw;
+        }
         if (fsm_up.n_active_rows > 0) {
             nemo_launch::launch_nemo_apply_token_bitmask_batch(
                 d_logits_, fsm_up.d_masks, st_in.n_verify, V_,

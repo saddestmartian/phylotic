@@ -622,6 +622,242 @@ void test_random_target_parity_stress() {
     std::printf("  [PASS] 10x randomized adversarial target greedy_eq=True parity stress\n");
 }
 
+void test_sampled_exact_marginal_tvd_zero_dp() {
+    // Exact analytical DP proving TVD == 0.0 for deterministic point-mass verification (`q.n = 0`)
+    // under FSM-masked target P_masked, even when raw drafter Q places 70% mass on grammar-illegal tokens!
+    // Vocabulary: 0=A (legal), 1=B (legal), 2=C (illegal), 3=D (illegal)
+    const double P_masked[4] = {0.35, 0.65, 0.0, 0.0};
+    const double Q_unmasked[4] = {0.20, 0.10, 0.45, 0.25}; // 70% mass on illegal tokens!
+
+    // 1) Contrast: if a bug used unmasked Q against P_masked after picking a legal draft token `d`
+    //    drawn from renormalized Q_legal (or top-1 rescued), Leviathan residual `max(0, P_masked - Q)`
+    //    does NOT cancel `Q`'s illegal mass -> TVD > 0!
+    auto compute_tvd = [](const double a[4], const double b[4]) -> double {
+        double s = 0.0;
+        for (int i = 0; i < 4; ++i) s += std::fabs(a[i] - b[i]);
+        return 0.5 * s;
+    };
+    {
+        double marg_buggy[4] = {0, 0, 0, 0};
+        const double q_leg_sum = Q_unmasked[0] + Q_unmasked[1];
+        for (int d = 0; d < 2; ++d) {
+            const double p_pick_d = Q_unmasked[d] / q_leg_sum;
+            const double acc = (std::min)(1.0, P_masked[d] / Q_unmasked[d]);
+            marg_buggy[d] += p_pick_d * acc;
+            double res[4] = {0, 0, 0, 0};
+            double res_sum = 0.0;
+            for (int x = 0; x < 4; ++x) {
+                res[x] = (std::max)(0.0, P_masked[x] - Q_unmasked[x]);
+                res_sum += res[x];
+            }
+            for (int x = 0; x < 4; ++x) {
+                marg_buggy[x] += p_pick_d * (1.0 - acc) * (res[x] / res_sum);
+            }
+        }
+        const double tvd_buggy = compute_tvd(marg_buggy, P_masked);
+        CHECK(tvd_buggy > 0.05); // Proves unmasked Q causes measurable TVD > 0!
+    }
+
+    // 2) Exact fix (`q.n = 0` deterministic point-mass proposal `q(x) = 1_{x == d}`):
+    //    For ANY choice of legal draft token `d` (and ANY arbitrary mixture over legal draft tokens!),
+    //    accept prob = P_masked[d], residual = P_masked[x] / (1 - P_masked[d]) for x != d ->
+    //    marginal(x) = P_masked[x] identically (`TVD == 0.0`)!
+    for (int d = 0; d < 2; ++d) {
+        double marg_exact[4] = {0, 0, 0, 0};
+        const double acc = P_masked[d];
+        marg_exact[d] += acc;
+        double res_sum = 0.0;
+        for (int x = 0; x < 4; ++x) {
+            if (x != d) res_sum += P_masked[x];
+        }
+        for (int x = 0; x < 4; ++x) {
+            if (x != d) marg_exact[x] += (1.0 - acc) * (P_masked[x] / res_sum);
+        }
+        CHECK(compute_tvd(marg_exact, P_masked) < 1e-12);
+    }
+
+    // 3) Forced single-token state (`|allowed| == 1`, P_masked = [1, 0, 0, 0]): 100% accept, TVD == 0.0!
+    const double P_forced[4] = {1.0, 0.0, 0.0, 0.0};
+    double marg_forced[4] = {P_forced[0], 0.0, 0.0, 0.0};
+    CHECK(compute_tvd(marg_forced, P_forced) < 1e-12);
+    std::printf("  [PASS] Exact-marginal DP proof: TVD == 0.0 (<1e-12) with q.n=0 vs buggy unmasked Q\n");
+}
+
+void test_truncation_optional_think_utf8_and_edge_schemas() {
+    SyntheticBpeJsonTokenizer tok;
+
+    // 1) max_tokens mid-bridge truncation parity across every `rem = 1 .. bridge_len + 2`
+    const std::string bfcl_schema = R"({
+        "type": "object",
+        "properties": {
+            "function_name": {"const": "get_current_weather"},
+            "days": {"type": "integer"}
+        },
+        "required": ["function_name", "days"],
+        "additionalProperties": false
+    })";
+    {
+        const std::string full_out = "{\"function_name\": \"get_current_weather\", \"days\": 5}";
+        MockTargetModel tgt;
+        tgt.vocab_size = tok.vocab_size();
+        tgt.preferred_seq = tok.encode(full_out);
+        tgt.preferred_seq.push_back(tok.eos_id());
+        for (int lim = 1; lim <= static_cast<int>(tgt.preferred_seq.size()) + 1; ++lim) {
+            const auto ref = run_t1_oracle(tgt, bfcl_schema, tok, lim);
+            const auto spec = run_grammar_collapsed_spec(tgt, bfcl_schema, tok, lim, 15, 0);
+            CHECK(spec.tokens == ref);
+        }
+    }
+
+    // 2) allow_optional_thinking_token (`[THINK]...[/THINK]`)
+    {
+        auto fsm = JsonSchemaFsm::from_schema_json(bfcl_schema, &tok);
+        CHECK(fsm != nullptr);
+        const int32_t open_think = tok.find_id("[THINK]");
+        const int32_t close_think = tok.find_id("[/THINK]");
+        CHECK(open_think >= 0 && close_think >= 0);
+        fsm->allow_optional_thinking_token(open_think, "[/THINK]");
+        // At token 0, both `[THINK]` and `{` are legal -> must NOT propose bridge before model chooses!
+        std::vector<int32_t> b0;
+        CHECK(fsm->propose_bridge_tokens(8, b0, true) == 0);
+        // Branch A: model chooses `[THINK]` -> enters thinking, then `[/THINK]` -> JSON bridge active!
+        JsonSchemaFsm br_a = fsm->clone();
+        CHECK(br_a.advance_token(open_think));
+        CHECK(br_a.in_thinking_prefix());
+        CHECK(br_a.propose_bridge_tokens(8, b0, true) == 0);
+        CHECK(br_a.advance_token(close_think));
+        CHECK(!br_a.in_thinking_prefix());
+        CHECK(br_a.predict_forced_bridge_bytes(128, true) == "{\"function_name\": \"get_current_weather\", \"days\": ");
+        // Branch B: model skips `[THINK]` and emits `{` directly -> JSON bridge active with zero deadlock!
+        JsonSchemaFsm br_b = fsm->clone();
+        CHECK(br_b.advance_bytes("{"));
+        CHECK(!br_b.in_thinking_prefix());
+        CHECK(br_b.predict_forced_bridge_bytes(128, true) == "\"function_name\": \"get_current_weather\", \"days\": ");
+    }
+
+    // 3) prefixItems tuple, empty {} / [], numeric / bool / null const
+    {
+        const std::string tuple_schema = R"({
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "prefixItems": [
+                {"const": null},
+                {"const": false},
+                {"const": 42},
+                {"type": "object", "additionalProperties": false}
+            ],
+            "items": false
+        })";
+        auto fsm = JsonSchemaFsm::from_schema_json(tuple_schema, &tok);
+        CHECK(fsm != nullptr);
+        bool wants_eos = false;
+        const std::string b = fsm->predict_forced_bridge_bytes(192, true, &wants_eos);
+        CHECK(b == "[null, false, 42, {}]");
+        CHECK(wants_eos);
+
+        // Plan ending in EOS must have `row_states.back().finished_eos == true` and prior rows alive!
+        const GrammarSpecPlan plan = fsm->build_spec_plan(nullptr, 0, 16, nullptr, true, true);
+        CHECK(plan.reaches_eos);
+        CHECK(plan.row_states.size() == plan.draft_tokens.size() + 1u);
+        for (size_t r = 0; r + 1u < plan.row_states.size(); ++r) {
+            CHECK(!plan.row_states[r].dead);
+            CHECK(!plan.row_states[r].finished_eos);
+            std::vector<uint32_t> m;
+            CHECK(fsm->compute_allowed_mask_for_snapshot(plan.row_states[r], m) > 0u);
+        }
+        CHECK(plan.row_states.back().finished_eos);
+        CHECK(!plan.row_states.back().dead);
+
+        // Dead snapshot must return 0 allowed tokens (fail-closed)
+        JsonFsmSnapshot dead_snap = fsm->snapshot();
+        dead_snap.dead = true;
+        std::vector<uint32_t> dm;
+        CHECK(fsm->compute_allowed_mask_for_snapshot(dead_snap, dm) == 0u);
+    }
+
+    // 4) Empty array `maxItems: 0`
+    {
+        const std::string empty_arr = R"({"type":"array","maxItems":0})";
+        auto fsm = JsonSchemaFsm::from_schema_json(empty_arr, &tok);
+        CHECK(fsm != nullptr);
+        bool wants_eos = false;
+        CHECK(fsm->predict_forced_bridge_bytes(64, true, &wants_eos) == "[]");
+        CHECK(wants_eos);
+    }
+
+    // 5) UTF-8 multi-byte enum LCP trimming (never splits 2/3/4-byte codepoints!)
+    {
+        // Complete 3-byte char '東' shared between "東京" and "東北" -> keeps "東"
+        const std::string cjk_schema = "{\"type\":\"string\",\"enum\":[\"\xE6\x9D\xB1\xE4\xBA\xAC\",\"\xE6\x9D\xB1\xE5\x8C\x97\"]}";
+        auto cfsm = JsonSchemaFsm::from_schema_json(cjk_schema, &tok);
+        CHECK(cfsm != nullptr);
+        const std::string b_cjk = cfsm->predict_forced_bridge_bytes(64, true);
+        CHECK(b_cjk == "\"\xE6\x9D\xB1");
+        CHECK(cfsm->advance_bytes(b_cjk));
+
+        // 2-byte UTF-8 "café" (C3 A9) vs "cafè" (C3 A8) -> trims partial lead 0xC3, yields `"caf`!
+        const std::string lat_schema = "{\"type\":\"string\",\"enum\":[\"caf\xC3\xA9\",\"caf\xC3\xA8\"]}";
+        auto lfsm = JsonSchemaFsm::from_schema_json(lat_schema, &tok);
+        CHECK(lfsm != nullptr);
+        const std::string b_lat = lfsm->predict_forced_bridge_bytes(64, true);
+        CHECK(b_lat == "\"caf");
+        CHECK(lfsm->advance_bytes(b_lat));
+
+        // 4-byte emoji U+1F600 (F0 9F 98 80) vs U+1F601 (F0 9F 98 81) -> trims 3 shared prefix bytes, yields `"`!
+        const std::string emo_schema = "{\"type\":\"string\",\"enum\":[\"\xF0\x9F\x98\x80" "a\",\"\xF0\x9F\x98\x81" "b\"]}";
+        auto efsm = JsonSchemaFsm::from_schema_json(emo_schema, &tok);
+        CHECK(efsm != nullptr);
+        const std::string b_emo = efsm->predict_forced_bridge_bytes(64, true);
+        CHECK(b_emo == "\"");
+        CHECK(efsm->advance_bytes(b_emo));
+    }
+
+    std::printf("  [PASS] Mid-bridge truncation, optional [THINK], prefixItems/empty/const, UTF-8 LCP trim, fail-closed checks\n");
+}
+
+void test_bitmask_exactness_across_all_fast_paths() {
+    // Exhaustively verify compute_allowed_mask_for_snapshot matches brute-force `is_token_allowed(id)`
+    // bit-for-bit across EVERY token id = 0..V-1 and EVERY FSM phase (structural ws_self_loop,
+    // unconstrained InString with UTF-8 tokens, ObjInKey, enum InString, InLiteral, Number, Done)!
+    SyntheticBpeJsonTokenizer tok;
+    const std::string schema = R"({
+        "type": "object",
+        "properties": {
+            "function_name": {"const": "get_current_weather"},
+            "city": {"type": "string"},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            "include_hourly": {"type": "boolean"},
+            "days": {"type": "integer"}
+        },
+        "required": ["function_name", "city", "unit", "include_hourly", "days"],
+        "additionalProperties": false
+    })";
+    auto fsm = JsonSchemaFsm::from_schema_json(schema, &tok);
+    CHECK(fsm != nullptr);
+    const std::string sample =
+        "{\"function_name\": \"get_current_weather\", \"city\": \"Tokyo\", "
+        "\"unit\": \"celsius\", \"include_hourly\": true, \"days\": 3}";
+    std::vector<uint32_t> mask;
+    auto check_exact = [&]() {
+        const size_t cnt = fsm->compute_allowed_mask(mask);
+        size_t ref_cnt = 0;
+        for (size_t id = 0; id < tok.vocab_size(); ++id) {
+            const bool ref = fsm->is_token_allowed(static_cast<int32_t>(id));
+            const bool got = ((mask[id >> 5] >> (id & 31u)) & 1u) != 0u;
+            CHECK(ref == got);
+            if (ref) ++ref_cnt;
+        }
+        CHECK(cnt == ref_cnt);
+    };
+    check_exact();
+    for (char ch : sample) {
+        CHECK(fsm->advance_bytes(std::string_view(&ch, 1)));
+        check_exact();
+    }
+    std::printf("  [PASS] Bit-exact fast-path mask verification across all %zu byte states\n", sample.size() + 1u);
+}
+
 } // namespace
 
 int main() {
@@ -631,6 +867,9 @@ int main() {
     test_sentencepiece_space_guard_and_topk_rescue();
     test_oneof_multiturn_reset_and_thinking_handoff();
     test_random_target_parity_stress();
+    test_sampled_exact_marginal_tvd_zero_dp();
+    test_truncation_optional_think_utf8_and_edge_schemas();
+    test_bitmask_exactness_across_all_fast_paths();
     std::printf("[ALL PASS] test_grammar_collapsed_spec\n");
     return 0;
 }

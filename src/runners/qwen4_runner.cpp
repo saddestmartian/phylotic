@@ -4724,12 +4724,10 @@ public:
                                 need_wrap = true;
                                 wrap_from_eos = true;
                             } else {
-                                if (solo_fsm) (void)solo_fsm->advance_token(tid);
                                 hit_eos = true;
                             }
                             return true;
                         }
-                        if (solo_fsm) (void)solo_fsm->advance_token(tid);
                         phase_ids.push_back(tid);
                         solo_emitted_ids.push_back(tid);
                         ++st.completion_tokens;
@@ -5275,12 +5273,10 @@ public:
                                 need_wrap = true;
                                 wrap_from_eos = true;
                             } else {
-                                if (solo_fsm) (void)solo_fsm->advance_token(tid);
                                 hit_eos = true;
                             }
                             return true;
                         }
-                        if (solo_fsm) (void)solo_fsm->advance_token(tid);
                         phase_ids.push_back(tid);
                         solo_emitted_ids.push_back(tid);
                         ++st.completion_tokens;
@@ -6511,7 +6507,14 @@ public:
                                     dmtp_st.drafted += nb;
 
                                     engine->enqueue_spec_verify_logits_only(sam_ver);
-                                    auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(*solo_fsm, bplan.row_states, V, engine->st_main);
+                                    FsmGpuMaskBuffer::BatchUpload fsm_up{};
+                                    try {
+                                        fsm_up = fsm_mask_buf_.upload_spec_snapshots(
+                                            *solo_fsm, bplan.row_states, V, engine->st_main, static_cast<size_t>(T_raw));
+                                    } catch (...) {
+                                        (void)cudaStreamSynchronize(engine->st_main);
+                                        throw;
+                                    }
                                     int n_acc = 0;
                                     int32_t bonus_tok = 0;
                                     if (is_sampled_req) {
@@ -6641,12 +6644,19 @@ public:
                             const int pos0 = engine->cur_pos;
                             const int rel_pos0 = pos0 - dmtp_pos_base;
                             const int32_t prev_anchor = anchor;
+                            int32_t t1_tok = 0;
                             if (has_fsm) {
                                 engine->set_solo_token_bitmask(fsm_mask_buf_.upload_single(*solo_fsm, V, engine->st_main));
-                            }
-                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor}, /*need_logits=*/req.logprobs)[0];
-                            if (has_fsm) {
+                                try {
+                                    // `need_logits=true` preserves masked stochastic sampling (`sample_temperature > 0`) as well as greedy.
+                                    t1_tok = engine->forward_tokens_all_argmax({anchor}, /*need_logits=*/true)[0];
+                                } catch (...) {
+                                    engine->set_solo_token_bitmask(nullptr);
+                                    throw;
+                                }
                                 engine->set_solo_token_bitmask(nullptr);
+                            } else {
+                                t1_tok = engine->forward_tokens_all_argmax({anchor}, /*need_logits=*/req.logprobs)[0];
                             }
                             ++dmtp_st.rounds;
                             ++dmtp_st.t1_tail_rounds;
@@ -7409,15 +7419,20 @@ public:
                         if (has_fsm) {
                             const int T_active = 1 + k_total;
                             engine->enqueue_spec_verify_logits_only(verify_batch);
-                            auto fsm_up = fsm_mask_buf_.upload_spec_snapshots(*solo_fsm, fsm_dmtp_plan.row_states, V, engine->st_main);
+                            FsmGpuMaskBuffer::BatchUpload fsm_up{};
+                            try {
+                                fsm_up = fsm_mask_buf_.upload_spec_snapshots(
+                                    *solo_fsm, fsm_dmtp_plan.row_states, V, engine->st_main, static_cast<size_t>(T_active));
+                            } catch (...) {
+                                (void)cudaStreamSynchronize(engine->st_main);
+                                throw;
+                            }
                             if (is_sampled_req) {
+                                // Unconditionally exact TVD=0: set deterministic point-mass proposal (`q.n = 0`)
+                                // on every slot so unmasked drafter mass on grammar-illegal tokens can never skew
+                                // Leviathan's residual distribution `max(0, P_masked - Q)`.
                                 for (int k = 0; k < k_total; ++k) {
-                                    if (fsm_dmtp_plan.from_forced_bridge[static_cast<size_t>(k)] == 0u &&
-                                        k < k_use && dmtp_io.h_dists_out != nullptr) {
-                                        ext_q_dists[k] = dmtp_io.h_dists_out[k];
-                                    } else {
-                                        ext_q_dists[k].n = 0; // exact deterministic point-mass proposal (TVD=0)
-                                    }
+                                    ext_q_dists[k].n = 0;
                                 }
                                 const TargetTopKDist* dists = engine->finish_spec_verify_masked_sampled(
                                     T_active, fsm_up.d_masks, fsm_up.d_active, fsm_up.mask_row_stride);
@@ -7500,8 +7515,17 @@ public:
                             }
                             if (accept_one_fast(bonus_tok)) { stop_round = true; }
                         }
-                        const int round_dmtp_acc = std::min(round_acc, k_use);
-                        const int round_ext_acc  = std::max(0, round_acc - k_use);
+                        int round_dmtp_acc = std::min(round_acc, k_use);
+                        int round_ext_acc  = std::max(0, round_acc - k_use);
+                        if (has_fsm) {
+                            round_dmtp_acc = 0;
+                            for (int i = 0; i < round_acc && i < static_cast<int>(fsm_dmtp_plan.from_forced_bridge.size()); ++i) {
+                                if (fsm_dmtp_plan.from_forced_bridge[static_cast<size_t>(i)] == 0u) {
+                                    ++round_dmtp_acc;
+                                }
+                            }
+                            round_ext_acc = std::max(0, round_acc - round_dmtp_acc);
+                        }
                         dmtp_st.accepted              += round_acc;
                         dmtp_st.dmtp_accepted         += round_dmtp_acc;
                         dmtp_st.sam_tail_ext_accepted += round_ext_acc;

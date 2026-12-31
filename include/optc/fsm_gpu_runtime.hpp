@@ -237,18 +237,26 @@ public:
     }
 
     // Computes and uploads batched bitmasks for speculative verification FSM snapshots
-    // `[S_0, S_1, ..., S_{T-1}]` on `stream`. Rows that are `finished_eos` or `dead`
-    // (for example, the row immediately following a speculated EOS token) are cleanly
-    // marked inactive (`d_active[r] = 0`); row 0 must be alive and non-empty.
+    // `[S_0, S_1, ..., S_{T-1}]` on `stream`. Fails closed (throws `std::runtime_error`)
+    // if `row_states.size() != expected_rows` (when `expected_rows > 0`), if row 0 is
+    // finished/dead, or if any non-finished row is dead or has 0 allowed tokens.
+    // Only rows with `r > 0 && st.finished_eos` (immediately following a speculated EOS)
+    // are marked inactive (`d_active[r] = 0`).
     // Reuses `base_fsm`'s shared VocabIndex and O(1) MaskLruCache without mutating `base_fsm`.
     BatchUpload upload_spec_snapshots(
         const JsonSchemaFsm& base_fsm,
         const std::vector<JsonFsmSnapshot>& row_states,
         int vocab_size,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        size_t expected_rows = 0u)
     {
         BatchUpload res;
-        if (row_states.empty() || vocab_size <= 0) return res;
+        if (expected_rows > 0u && row_states.size() != expected_rows) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row_states size mismatch");
+        }
+        if (row_states.empty() || vocab_size <= 0) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: empty row_states or invalid vocab_size");
+        }
         const size_t n_rows = row_states.size();
         const size_t n_words = (static_cast<size_t>(vocab_size) + 31u) / 32u;
         if (row_states[0].dead || row_states[0].finished_eos) {
@@ -261,17 +269,19 @@ public:
         int actual_active = 0;
         for (size_t r = 0; r < n_rows; ++r) {
             const JsonFsmSnapshot& st = row_states[r];
-            if (st.dead || st.finished_eos) {
+            if (st.dead) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: speculative row FSM is dead");
+            }
+            if (st.finished_eos) {
+                if (r == 0u) {
+                    throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row 0 FSM already finished");
+                }
                 h_active_[r] = 0u;
                 continue;
             }
             const size_t allowed = base_fsm.compute_allowed_mask_for_snapshot(st, tmp_mask_);
             if (allowed == 0u || tmp_mask_.empty()) {
-                if (r == 0u) {
-                    throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: row 0 has 0 allowed tokens");
-                }
-                h_active_[r] = 0u;
-                continue;
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_spec_snapshots: active speculative row has 0 allowed tokens");
             }
             uint32_t* dst = h_mask_ + r * n_words;
             const size_t copy_words = (std::min)(n_words, tmp_mask_.size());
