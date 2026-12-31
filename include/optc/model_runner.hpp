@@ -228,6 +228,8 @@ struct ServerConfig {
     float solospec_supertree_alpha = 0.65f;
     std::string ple_path;
     std::string ple_df11_path;
+    std::string ple_hot_path;      // Optional contiguous Zipf-Hot PLE tier (`OPZHv001`, Qwen4 & Flash-Next)
+    bool ple_hot_disabled = false; // Disable automatic `<ple_file>.hot` sidecar discovery
     bool ple_int4 = true;
     size_t ple_vram_cache_mb = 0;
     size_t ple_cache_mb = 0;       // Direct NVMe CLOCK / low-RAM host Zipf cache budget in MiB (0 = auto)

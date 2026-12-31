@@ -985,6 +985,8 @@ static void print_cli_usage(const char* prog) {
         "  --drafter <path.jane>          Speculative drafter container (DMTP / Tree-DFlash2)\n"
         "  --ple-file <path.ple>          Direct NVMe PLE table (Flash-Next)\n"
         "  --ple-df11 <path.bin>          DF11 compressed PLE table (Qwen4)\n"
+        "  --ple-hot-file <path.hot>      Contiguous Zipf-tiered hot PLE pack (OPZHv001, Qwen4 & Flash-Next)\n"
+        "  --no-ple-hot                   Disable automatic <ple_file>.hot sidecar discovery\n"
         "  --ple-cache-mb <MiB>           Host PLE cache budget in MiB (Flash-Next CLOCK / Qwen4 low-RAM Zipf)\n"
         "  --ple-low-ram                  Enable <128 MB Zipf-pinned low-RAM PLE mode (auto on <=28 GB RAM)\n"
         "  --no-ple-low-ram               Disable automatic low-RAM PLE mode\n"
@@ -1161,6 +1163,8 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--v3-greedy-only") == 0 && i + 1 < argc) cfg.v3_greedy_only = (std::atoi(argv[++i]) != 0);
         else if ((std::strcmp(argv[i], "--ple-file") == 0 || std::strcmp(argv[i], "--ple-path") == 0) && i + 1 < argc) cfg.ple_path = argv[++i];
         else if (std::strcmp(argv[i], "--ple-df11") == 0 && i + 1 < argc) cfg.ple_df11_path = argv[++i];
+        else if (std::strcmp(argv[i], "--ple-hot-file") == 0 && i + 1 < argc) cfg.ple_hot_path = argv[++i];
+        else if (std::strcmp(argv[i], "--no-ple-hot") == 0) cfg.ple_hot_disabled = true;
         else if (std::strcmp(argv[i], "--ple-vram-cache-mb") == 0 && i + 1 < argc) {
             cfg.ple_vram_cache_mb = static_cast<size_t>((std::max)(0, std::atoi(argv[++i])));
         }
@@ -2500,6 +2504,8 @@ private:
         next_cfg.ple_low_ram_explicit = base_cfg.ple_low_ram_explicit;
         next_cfg.ple_cache_mb = base_cfg.ple_cache_mb;
         next_cfg.ple_vram_cache_mb = base_cfg.ple_vram_cache_mb;
+        next_cfg.ple_hot_path = base_cfg.ple_hot_path;
+        next_cfg.ple_hot_disabled = base_cfg.ple_hot_disabled;
         next_cfg.lsa_indexer_enabled = base_cfg.lsa_indexer_enabled;
         next_cfg.cold_kv_enabled = base_cfg.cold_kv_enabled;
         next_cfg.cold_kv_prefetch = base_cfg.cold_kv_prefetch;

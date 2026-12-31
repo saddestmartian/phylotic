@@ -1681,7 +1681,27 @@ public:
         bool fast_loader_streaming = false;
 #endif
 
-        // Launch HostPleStore::load_df11 immediately (default mmap finishes in <1 ms, zero NVMe contention!)
+        // Resolve optional contiguous Zipf-Hot PLE tier (`OPZHv001`) sidecar
+        std::string ple_hot_path;
+        if (!cfg_.ple_hot_disabled) {
+            if (!cfg_.ple_hot_path.empty()) {
+                ple_hot_path = cfg_.ple_hot_path;
+            } else if (const char* eh = std::getenv("OPTC_PLE_HOT_FILE"); eh && *eh) {
+                ple_hot_path = eh;
+            } else {
+                const char* ea = std::getenv("OPTC_PLE_HOT_AUTO");
+                const bool auto_on = (!ea || !*ea) || !(ea[0] == '0' || ea[0] == 'f' || ea[0] == 'F' || ea[0] == 'n' || ea[0] == 'N');
+                if (auto_on && !ple_df11_path.empty()) {
+                    const std::string auto_cand = ple_df11_path + ".hot";
+                    std::error_code ec;
+                    if (std::filesystem::exists(auto_cand, ec) && std::filesystem::is_regular_file(auto_cand, ec)) {
+                        ple_hot_path = auto_cand;
+                    }
+                }
+            }
+        }
+
+        // Launch HostPleStore::load_df11 (+ optional contiguous Zipf-Hot tier) in background
         std::unique_ptr<HostPleStore> preloaded_ple_df11;
         std::exception_ptr preloaded_ple_err = nullptr;
         double ple_bg_load_s = 0.0;
@@ -1692,6 +1712,14 @@ public:
                 try {
                     auto tp0 = std::chrono::steady_clock::now();
                     preloaded_ple_df11->load_df11(ple_df11_path);
+                    if (!ple_hot_path.empty()) {
+                        try {
+                            preloaded_ple_df11->load_zipf_hot_tier(ple_hot_path);
+                        } catch (const std::exception& ex) {
+                            fprintf(stderr, "[OPTC-SERVER] Warning: ignoring PLE hot tier '%s': %s\n",
+                                    ple_hot_path.c_str(), ex.what());
+                        }
+                    }
                     auto tp1 = std::chrono::steady_clock::now();
                     ple_bg_load_s = std::chrono::duration<double>(tp1 - tp0).count();
                 } catch (...) {
@@ -2243,11 +2271,15 @@ public:
             auto t_ple0 = std::chrono::steady_clock::now();
             join_ple_preload();
             if (preloaded_ple_err) std::rethrow_exception(preloaded_ple_err);
-            // In low-RAM mode, suppress full 16 GiB mmap warming and pin top Zipf rows in <128 MB host cache!
-            if (low_ram_ple) defer_ple_bg_warm = false;
+            const bool has_hot_tier = preloaded_ple_df11 && preloaded_ple_df11->has_zipf_hot_tier();
+            // Suppress full 16 GiB mmap warming in low-RAM OR Zipf-Hot tiered mode (avoids 16 GiB OS page-cache bloat!)
+            if (low_ram_ple || has_hot_tier) defer_ple_bg_warm = false;
             engine->attach_preloaded_host_ple_df11(
-                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/(!low_ram_ple && !defer_ple_bg_warm));
-            if (low_ram_ple) {
+                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/(!low_ram_ple && !has_hot_tier && !defer_ple_bg_warm));
+            if (has_hot_tier) {
+                const size_t dyn_mb = low_ram_ple ? low_ram_budget_mb : ((req_cache_mb > 0) ? req_cache_mb : 256ULL);
+                engine->host_ple->enable_host_zipf_cache(dyn_mb << 20, /*try_mlock=*/low_ram_ple);
+            } else if (low_ram_ple) {
                 engine->host_ple->enable_host_zipf_cache(low_ram_budget_mb << 20, /*try_mlock=*/true);
             }
             auto t_ple1 = std::chrono::steady_clock::now();
@@ -2255,11 +2287,19 @@ public:
             const double ple_ram_gib = static_cast<double>(engine->host_ple->df11_resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
             printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, ram=%.2f GiB, wait=%.3fs, bg_open=%.3fs, scale=%.6f, anchor_prefetch=%d)\n",
                    ple_df11_path.c_str(),
-                   (low_ram_ple && engine->host_ple->is_df11_mmap()) ? "DF11-FP8-lowram-zipf"
+                   has_hot_tier ? "DF11-FP8-zipf-hot-tiered"
+                       : ((low_ram_ple && engine->host_ple->is_df11_mmap()) ? "DF11-FP8-lowram-zipf"
                        : (engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm"
-                       : (low_ram_ple ? "DF11-FP8-resident+zipf" : "DF11-FP8-lossless")),
+                       : (low_ram_ple ? "DF11-FP8-resident+zipf" : "DF11-FP8-lossless"))),
                    ple_ram_gib, ple_wait_s, ple_bg_load_s, engine->host_ple->params().weight_scale,
                    engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_zipf_hot_tier()) {
+                printf("[OPTC-SERVER] Loaded Zipf-Hot PLE Tier '%s': %zu rows (%.1f MiB) in %.1f ms (0-ULP lossless)\n",
+                       ple_hot_path.c_str(),
+                       engine->host_ple->zipf_hot_rows(),
+                       static_cast<double>(engine->host_ple->zipf_hot_allocated_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->zipf_hot_load_ms());
+            }
             if (engine->host_ple->has_host_zipf_cache()) {
                 printf("[OPTC-SERVER] Enabled Low-RAM PLE Zipf-Pinned Host Cache: %.1f MiB (%zu rows, mlock=%d)\n",
                        static_cast<double>(engine->host_ple->host_zipf_allocated_bytes()) / (1024.0 * 1024.0),
@@ -2359,8 +2399,9 @@ public:
                     dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
                     dmtp_bg_load_ms = dmtp_wait_ms;
                 }
-                // Start DF11 mmap background warming now (suppressed in Low-RAM mode so we never fault 16 GiB!)
-                if (!low_ram_ple && defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
+                // Start DF11 mmap background warming now (suppressed in Low-RAM or Zipf-Hot tiered mode so we never fault 16 GiB!)
+                if (!low_ram_ple && defer_ple_bg_warm && engine->host_ple &&
+                    engine->host_ple->is_df11_mmap() && !engine->host_ple->has_zipf_hot_tier()) {
                     engine->host_ple->start_background_df11_warm();
                     defer_ple_bg_warm = false;
                 }
@@ -2718,7 +2759,7 @@ public:
         }
         // Track A A9: Seed Low-RAM Host Zipf cache (background) & VRAM Zipf cache after `tok_` is joined (zero boot race!)
         if (engine->host_ple && engine->host_ple->is_loaded()) {
-            if (engine->host_ple->has_host_zipf_cache()) {
+            if (engine->host_ple->has_host_zipf_cache() && !engine->host_ple->has_zipf_hot_tier()) {
                 auto [ht, hp] = build_qwen4_zipf_seed();
                 engine->host_ple->start_background_warm_host_zipf_vocab(std::move(ht), std::move(hp), /*pin_rows=*/true);
             }
@@ -2854,6 +2895,15 @@ public:
                     pcfg.topp, pcfg.min_rel_w, pcfg.min_k, pcfg.min_t);
                 health_extra_json_ += pb;
             }
+            if (engine->host_ple && engine->host_ple->has_zipf_hot_tier()) {
+                char zhb[256];
+                std::snprintf(zhb, sizeof(zhb),
+                    ",\"ple_hot_tier\":true,\"ple_hot_rows\":%zu,\"ple_hot_mib\":%.1f,\"ple_hot_load_ms\":%.1f",
+                    engine->host_ple->zipf_hot_rows(),
+                    static_cast<double>(engine->host_ple->zipf_hot_allocated_bytes()) / (1024.0 * 1024.0),
+                    engine->host_ple->zipf_hot_load_ms());
+                health_extra_json_ += zhb;
+            }
         }
     }
 
@@ -2934,6 +2984,19 @@ public:
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             !cfg_.kv_cache_dir.empty() ? "true" : "false");
         std::string out(tb);
+        if (engine && engine->host_ple && engine->host_ple->has_zipf_hot_tier()) {
+            char ztb[320];
+            std::snprintf(ztb, sizeof(ztb),
+                ",\"ple_hot_tier\":true,\"ple_hot_rows\":%zu,\"ple_hot_mib\":%.1f,"
+                "\"ple_hot_load_ms\":%.1f,\"ple_hot_hit_rate\":%.4f,\"ple_hot_hits\":%llu,\"ple_hot_misses\":%llu",
+                engine->host_ple->zipf_hot_rows(),
+                static_cast<double>(engine->host_ple->zipf_hot_allocated_bytes()) / (1024.0 * 1024.0),
+                engine->host_ple->zipf_hot_load_ms(),
+                engine->host_ple->zipf_hot_hit_rate(),
+                static_cast<unsigned long long>(engine->host_ple->zipf_hot_hits()),
+                static_cast<unsigned long long>(engine->host_ple->zipf_hot_misses()));
+            out += ztb;
+        }
         if (engine && engine->sticky_router_telemetry_active()) {
             q4::StickyRouterTelemetrySummary rtel{};
             {

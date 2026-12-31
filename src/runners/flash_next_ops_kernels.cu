@@ -3952,12 +3952,25 @@ static inline void ple_hot_fetch_rows(
     uint64_t miss_rids[kMaxSpecCap * 16];
     int      miss_pos[kMaxSpecCap * 16];
     int      n_miss = 0;
+    const bool has_zipf_tier = h->store.nvme_store().has_zipf_hot_tier();
+    const auto& zipf_tier    = h->store.nvme_store().zipf_hot_tier();
+    uint64_t zipf_hits = 0;
     for (int i = 0; i < n_rows; ++i) {
-        if (!h->hot_cache.lookup(row_ids[i], dst_bytes + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+        uint8_t* dst_i = dst_bytes + static_cast<size_t>(i) * kOpNg3RowBytes;
+        if (has_zipf_tier && zipf_tier.lookup_and_copy(row_ids[i], dst_i)) {
+            ++zipf_hits;
+            continue;
+        }
+        if (!h->hot_cache.lookup(row_ids[i], dst_i)) {
             miss_rids[n_miss] = row_ids[i];
             miss_pos[n_miss]  = i;
             ++n_miss;
         }
+    }
+    if (has_zipf_tier) {
+        if (zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
+        const uint64_t zipf_misses = static_cast<uint64_t>(n_rows) - zipf_hits;
+        if (zipf_misses > 0) h->store.nvme_store().note_hot_tier_misses(zipf_misses);
     }
     if (n_miss == 0) return;
 
@@ -4010,10 +4023,30 @@ void ple_store_destroy(PleStoreHandle* h) noexcept {
 
 bool ple_store_open_ng3(
     PleStoreHandle* h, const char* ple_path, size_t max_cache_bytes,
-    size_t staging_max_rows, bool start_async_prefetcher
+    size_t staging_max_rows, bool start_async_prefetcher,
+    const char* ple_hot_path
 ) {
+    size_t probed_hot_bytes = 0;
+    const bool has_hot_file = (ple_hot_path != nullptr && ple_hot_path[0] != '\0');
+    if (has_hot_file) {
+        try {
+            (void)PleZipfHotTable::probe_header(std::string(ple_hot_path), &probed_hot_bytes);
+        } catch (...) {
+            probed_hot_bytes = 0;
+        }
+    }
+
+    // Reserve RAM for the contiguous Zipf-Hot Tier inside max_cache_bytes (keeping >= 64 MiB for dynamic CLOCK)
+    size_t dyn_cache_bytes = max_cache_bytes;
+    if (probed_hot_bytes > 0 && max_cache_bytes < (19500ULL << 20)) {
+        const size_t min_dyn = std::min<size_t>(max_cache_bytes, 64ULL << 20);
+        dyn_cache_bytes = (max_cache_bytes > probed_hot_bytes + min_dyn)
+            ? (max_cache_bytes - probed_hot_bytes)
+            : min_dyn;
+    }
+
     DirectNvmeCacheConfig dcfg{};
-    dcfg.max_cache_bytes        = max_cache_bytes;
+    dcfg.max_cache_bytes        = dyn_cache_bytes;
     dcfg.row_bytes              = kOpNg3RowBytes; // 62 B/row
     dcfg.io_queue_depth         = 128;
     dcfg.io_submit_threads      = 6;
@@ -4025,6 +4058,13 @@ bool ple_store_open_ng3(
     dcfg.strict_direct_io       = false;
 
     h->store.open_ng3_direct_nvme(std::string(ple_path), dcfg, nullptr);
+    if (has_hot_file && !h->store.is_ram_resident()) {
+        try {
+            h->store.load_zipf_hot_tier(std::string(ple_hot_path));
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[FlashNext] Warning: ignoring PLE hot tier '%s': %s\n", ple_hot_path, ex.what());
+        }
+    }
     if (start_async_prefetcher) {
         DirectNvmeAsyncPrefetcher::Config pcfg{};
         pcfg.spin_us          = 2000;
@@ -4038,10 +4078,10 @@ bool ple_store_open_ng3(
     if (fn_ops_ple_hot_cache_enabled() && !h->store.is_ram_resident()) {
         const size_t cfg_bytes = static_cast<size_t>(fn_ops_ple_hot_cache_mb()) << 20;
         size_t budget = cfg_bytes;
-        if (max_cache_bytes > 0 && max_cache_bytes < (32ULL << 20)) {
+        if (dyn_cache_bytes > 0 && dyn_cache_bytes < (32ULL << 20)) {
             budget = 0ULL;
-        } else if (max_cache_bytes > 0 && budget > max_cache_bytes) {
-            budget = max_cache_bytes;
+        } else if (dyn_cache_bytes > 0 && budget > dyn_cache_bytes) {
+            budget = dyn_cache_bytes;
         }
         if (budget >= (16ULL << 20)) {
             h->hot_cache.init(budget);
@@ -4052,6 +4092,10 @@ bool ple_store_open_ng3(
     h->pending_root_dst  = nullptr;
     h->row_ids_host.resize(staging_max_rows);
     return h->prefetcher_running;
+}
+
+bool ple_store_has_hot_tier(const PleStoreHandle* h) noexcept {
+    return h != nullptr && h->store.nvme_store().has_zipf_hot_tier();
 }
 
 void ple_store_stop(PleStoreHandle* h) noexcept {
@@ -4079,7 +4123,15 @@ PleCacheStatsPod ple_store_stats(const PleStoreHandle* h) noexcept {
     if (!h) return out;
     const auto st = h->store.nvme_cache_stats();
     out.hit_rate              = st.hit_rate();
-    out.cache_allocated_bytes = st.cache_allocated_bytes;
+    out.cache_allocated_bytes = st.cache_allocated_bytes + st.hot_tier_bytes;
+    out.hot_tier_active       = st.hot_tier_active;
+    out.hot_tier_rows         = st.hot_tier_rows;
+    out.hot_tier_bytes        = st.hot_tier_bytes;
+    out.hot_tier_load_ms      = st.hot_tier_load_ms;
+    out.hot_tier_hit_rate     = st.hot_tier_hit_rate();
+    out.nvme_read_ops         = st.nvme_read_ops;
+    out.nvme_bytes_read       = st.nvme_bytes_read;
+    out.lookups               = st.lookups;
     return out;
 }
 
@@ -4106,26 +4158,35 @@ uint64_t ple_store_submit_ng3_root(
     PleStoreHandle* h, int32_t root_tok, PleNgramHistoryPod hist, uint16_t* dst_u16
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    if (h && h->hot_cache.enabled() && dst_u16 != nullptr) {
+    const bool has_zipf_tier = (h != nullptr) && h->store.nvme_store().has_zipf_hot_tier();
+    if (h && (has_zipf_tier || h->hot_cache.enabled()) && dst_u16 != nullptr) {
         ple_hot_drain_and_warm_pending(h);
         uint64_t rids[16];
         ple_ngram_row_ids_euclid(h->store.params(), &root_tok, 1, ph, rids);
         uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst_u16);
+        const auto& zipf_tier = h->store.nvme_store().zipf_hot_tier();
         bool all_hit = true;
+        uint64_t zipf_hits = 0;
         for (int i = 0; i < 16; ++i) {
-            if (!h->hot_cache.lookup(rids[i], dst_b + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+            uint8_t* dst_i = dst_b + static_cast<size_t>(i) * kOpNg3RowBytes;
+            if (has_zipf_tier && zipf_tier.lookup_and_copy(rids[i], dst_i)) {
+                ++zipf_hits;
+                continue;
+            }
+            if (!h->hot_cache.enabled() || !h->hot_cache.lookup(rids[i], dst_i)) {
                 all_hit = false;
                 break;
             }
         }
         if (all_hit) {
+            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
             h->has_pending_root = false;
             h->pending_root_dst = nullptr;
             return 0ULL;
         }
         const uint64_t tk = h->prefetcher.submit_ng3_root(root_tok, ph, dst_u16, nullptr, 0u, nullptr);
         h->last_async_ticket = tk;
-        h->has_pending_root  = true;
+        h->has_pending_root  = h->hot_cache.enabled();
         std::memcpy(h->pending_root_rids, rids, sizeof(rids));
         h->pending_root_dst  = dst_u16;
         return tk;
@@ -4199,7 +4260,8 @@ void ple_store_submit_ng3_tree_tokens(
     PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr &&
+    const bool has_zipf_tier = (h != nullptr) && h->store.nvme_store().has_zipf_hot_tier();
+    if (h && (has_zipf_tier || h->hot_cache.enabled()) && toks != nullptr && dst_u16 != nullptr &&
         T > 0 && T <= kMaxSpecCap && start_idx >= 0 && start_idx < T) {
         if (start_idx == 0) {
             ple_hot_drain_and_warm_pending(h);
@@ -4208,14 +4270,22 @@ void ple_store_submit_ng3_tree_tokens(
         const int out_r = ple_build_tree_row_ids(h->store.params(), toks, parent_idx, T, start_idx, ph, row_ids);
         uint8_t* dst_off = reinterpret_cast<uint8_t*>(dst_u16) +
             static_cast<size_t>(start_idx) * 16ULL * kOpNg3RowBytes;
+        const auto& zipf_tier = h->store.nvme_store().zipf_hot_tier();
         bool all_hit = true;
+        uint64_t zipf_hits = 0;
         for (int i = 0; i < out_r; ++i) {
-            if (!h->hot_cache.lookup(row_ids[i], dst_off + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+            uint8_t* dst_i = dst_off + static_cast<size_t>(i) * kOpNg3RowBytes;
+            if (has_zipf_tier && zipf_tier.lookup_and_copy(row_ids[i], dst_i)) {
+                ++zipf_hits;
+                continue;
+            }
+            if (!h->hot_cache.enabled() || !h->hot_cache.lookup(row_ids[i], dst_i)) {
                 all_hit = false;
                 break;
             }
         }
         if (all_hit) {
+            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
             ple_hot_drain_and_warm_pending(h);
             if (ack_ptr != nullptr) {
                 std::atomic_thread_fence(std::memory_order_release);
@@ -4238,19 +4308,28 @@ void ple_store_submit_ng3_tokens(
     uint16_t* dst_u16, uint32_t seq, volatile uint32_t* ack_ptr
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
-    if (h && h->hot_cache.enabled() && toks != nullptr && dst_u16 != nullptr && T > 0 && T <= kMaxSpecCap) {
+    const bool has_zipf_tier = (h != nullptr) && h->store.nvme_store().has_zipf_hot_tier();
+    if (h && (has_zipf_tier || h->hot_cache.enabled()) && toks != nullptr && dst_u16 != nullptr && T > 0 && T <= kMaxSpecCap) {
         ple_hot_drain_and_warm_pending(h);
         uint64_t row_ids[kMaxSpecCap * 16];
         ple_ngram_row_ids_euclid(h->store.params(), toks, T, ph, row_ids);
         uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst_u16);
+        const auto& zipf_tier = h->store.nvme_store().zipf_hot_tier();
         bool all_hit = true;
+        uint64_t zipf_hits = 0;
         for (int i = 0; i < T * 16; ++i) {
-            if (!h->hot_cache.lookup(row_ids[i], dst_b + static_cast<size_t>(i) * kOpNg3RowBytes)) {
+            uint8_t* dst_i = dst_b + static_cast<size_t>(i) * kOpNg3RowBytes;
+            if (has_zipf_tier && zipf_tier.lookup_and_copy(row_ids[i], dst_i)) {
+                ++zipf_hits;
+                continue;
+            }
+            if (!h->hot_cache.enabled() || !h->hot_cache.lookup(row_ids[i], dst_i)) {
                 all_hit = false;
                 break;
             }
         }
         if (all_hit) {
+            if (has_zipf_tier && zipf_hits > 0) h->store.nvme_store().note_hot_tier_hits(zipf_hits);
             if (ack_ptr != nullptr) {
                 std::atomic_thread_fence(std::memory_order_release);
                 *ack_ptr = seq;

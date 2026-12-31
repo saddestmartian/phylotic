@@ -805,6 +805,28 @@ PleVramCacheView HostPleStoreBox::vram_cache() const noexcept {
     return PleVramCacheView{vc.vram_bytes(), vc.total_slots(), vc.num_sets()};
 }
 void HostPleStoreBox::start_background_df11_warm() { if (raw) raw->start_background_df11_warm(); }
+void HostPleStoreBox::load_zipf_hot_tier(const std::string& hot_path) {
+    if (raw) raw->load_zipf_hot_tier(hot_path);
+}
+bool HostPleStoreBox::has_zipf_hot_tier() const noexcept { return raw && raw->has_zipf_hot_tier(); }
+size_t HostPleStoreBox::zipf_hot_allocated_bytes() const noexcept {
+    return raw ? raw->zipf_hot_stats().allocated_bytes : 0ULL;
+}
+size_t HostPleStoreBox::zipf_hot_rows() const noexcept {
+    return raw ? raw->zipf_hot_stats().hot_rows : 0ULL;
+}
+double HostPleStoreBox::zipf_hot_load_ms() const noexcept {
+    return raw ? raw->zipf_hot_stats().load_ms : 0.0;
+}
+double HostPleStoreBox::zipf_hot_hit_rate() const noexcept {
+    return raw ? raw->zipf_hot_stats().hit_rate() : 0.0;
+}
+uint64_t HostPleStoreBox::zipf_hot_hits() const noexcept {
+    return raw ? raw->zipf_hot_stats().hits : 0ULL;
+}
+uint64_t HostPleStoreBox::zipf_hot_misses() const noexcept {
+    return raw ? raw->zipf_hot_stats().misses : 0ULL;
+}
 void HostPleStoreBox::enable_host_zipf_cache(size_t budget_bytes, bool try_mlock) {
     if (raw) raw->enable_host_zipf_cache(budget_bytes, try_mlock);
 }
