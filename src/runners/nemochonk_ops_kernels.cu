@@ -2826,8 +2826,9 @@ struct ColdKvV2Handle {
     int  max_topk      = 2048;
     int  io_depth      = 256;
     int  stride_s      = 1;
-    int  max_scatter_T = 64;
-    int  raw_miss_cap  = 0;
+    int  max_scatter_T        = 64;
+    int  raw_miss_cap         = 0;
+    int  prefix_mirror_blocks = 0; // Solo-only GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
     kernels::deepselect::ColdKvCodecSpec codec{};
 
     std::vector<LayerBufs> layers;
@@ -3431,6 +3432,7 @@ struct ColdKvV2Handle {
         ev_reqs_ready.clear();
         ev_io_done.clear();
         if (st_io) { cudaStreamDestroy(st_io); st_io = nullptr; }
+        prefix_mirror_blocks = 0;
     }
 
     kernels::deepselect::DeepSelectV2LayerDesc make_desc(int qi) const noexcept {
@@ -3448,7 +3450,8 @@ struct ColdKvV2Handle {
             max_blocks, hot_cap, codec.Hkv, raw_miss_cap,
             codec.kv_blk_bytes, codec.sc_floats, codec.blk_shift, codec.tok_shift, codec.page_shift,
             qi, io_depth, stride_s,
-            ls.d_blk_to_ram_slot
+            ls.d_blk_to_ram_slot,
+            (max_bs <= 1) ? prefix_mirror_blocks : 0
         };
     }
 };
@@ -3474,8 +3477,10 @@ ColdKvV2Handle* create_cold_kv_v2(
         h->max_topk      = std::max(1, max_topk);
         h->io_depth      = std::max(2, io_depth);
         h->stride_s      = std::max(1, stride_s);
-        h->max_scatter_T = std::max(64, max_scatter_T);
-        h->raw_miss_cap  = std::max(h->hot_cap, h->max_bs * h->max_topk);
+        h->max_scatter_T        = std::max(64, max_scatter_T);
+        h->raw_miss_cap         = std::max(h->hot_cap, h->max_bs * h->max_topk);
+        h->prefix_mirror_blocks = resolve_prefix_mirror_blocks_from_env(
+            h->max_bs, h->hot_cap, h->max_blocks, h->codec.tok_shift);
 
         const size_t blk_kv_b       = static_cast<size_t>(h->codec.kv_blk_bytes);
         const size_t blk_sc_f       = static_cast<size_t>(h->codec.sc_floats);

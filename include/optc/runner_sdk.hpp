@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -421,12 +422,14 @@ private:
 };
 
 // ============================================================================
-// Quick Hit M6e: Elastic Desktop VRAM Yielding (`--auto-vram-yield`, `--vram-reserve-mb`)
+// Elastic Desktop VRAM Yielding (`--auto-vram-yield`, `--vram-reserve-mb`)
 // Pure C++20 — ZERO CUDA headers! Hardware VRAM probing is injected via `VramInfoFn`.
 //
 // Invariants:
 //   - Opt-in (`enabled == false` by default -> single atomic load, 0% hot-path overhead).
 //   - Strictly suppressed while `active_requests > 0` (zero interference with active decode).
+//   - Zero TOCTOU race: `begin_active_request()` waits if a yield is mid-flight, and
+//     `evaluate_and_yield_if_idle()` releases `mu_` before invoking external callbacks.
 //   - Reserve-threshold hysteresis (`[reserve, reserve + hysteresis)`) prevents yield thrashing.
 //   - Priority-ordered reclamation: IdleScratch -> IdleVmmSlabs -> UnpinnedPrefixCache.
 //     Active slots and pinned prefixes are NEVER evicted.
@@ -576,16 +579,29 @@ public:
             targets_.end());
     }
 
-    // Hot-path active decode/prefill guard: single atomic increment (0% hot-path overhead!).
+    // Hot-path active decode/prefill guard: single atomic increment + fast atomic check.
+    // If an idle yield is mid-flight, waits cleanly for it to finish so GPU/VMM is never touched
+    // concurrently by an incoming request and a between-request yield callback (0 TOCTOU race!).
     void begin_active_request() noexcept {
         active_requests_.fetch_add(1, std::memory_order_acq_rel);
+        if (yield_in_progress_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> ylk(yield_exec_mu_);
+            yield_done_cv_.wait(ylk, [this]() noexcept {
+                return !yield_in_progress_.load(std::memory_order_acquire);
+            });
+        }
+    }
+
+    // Decrements `active_requests_` and returns true iff this caller transitioned `1 -> 0` (now idle).
+    bool end_active_request_only() noexcept {
+        const int32_t prev = active_requests_.fetch_sub(1, std::memory_order_acq_rel);
+        return (prev <= 1);
     }
 
     // Called at request boundary; triggers idle VRAM pressure evaluation ONLY when transitioning 1 -> 0
     // and `--auto-vram-yield` is enabled.
     size_t end_active_request() {
-        const int32_t prev = active_requests_.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev <= 1 && enabled_fast_.load(std::memory_order_acquire)) {
+        if (end_active_request_only() && enabled_fast_.load(std::memory_order_acquire)) {
             return evaluate_and_yield_if_idle();
         }
         return 0ULL;
@@ -603,43 +619,72 @@ public:
 
     // Evaluates current VRAM headroom against `[reserve, reserve + hysteresis)` and reclaims
     // unpinned idle memory in priority order when `active_requests == 0` and `free < reserve`.
+    // Releases `mu_` before invoking `vram_info_fn_` or target callbacks so callbacks may safely
+    // query `stats()`, call `note_recommit()`, or unregister targets without deadlock.
     size_t evaluate_and_yield_if_idle() {
         if (!enabled_fast_.load(std::memory_order_acquire)) {
             return 0ULL;
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!cfg_.enabled) {
-            return 0ULL;
-        }
-        ++checks_;
-        if (active_requests_.load(std::memory_order_acquire) > 0) {
-            ++yield_skipped_active_;
-            return 0ULL;
-        }
-        if (!vram_info_fn_) {
-            return 0ULL;
+        std::unique_lock<std::mutex> exec_lk(yield_exec_mu_);
+        yield_in_progress_.store(true, std::memory_order_release);
+        struct YieldFlightGuard {
+            std::atomic<bool>&       flag;
+            std::condition_variable& cv;
+            std::unique_lock<std::mutex>& lk;
+            ~YieldFlightGuard() {
+                flag.store(false, std::memory_order_release);
+                if (lk.owns_lock()) lk.unlock();
+                cv.notify_all();
+            }
+        } flight_guard{yield_in_progress_, yield_done_cv_, exec_lk};
+
+        ElasticVramYieldConfig   cfg_snap{};
+        ElasticVramYieldState    cur_state = ElasticVramYieldState::kDisabled;
+        VramInfoFn               vram_fn;
+        std::vector<TargetEntry> targets_snap;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cfg_.enabled) {
+                return 0ULL;
+            }
+            ++checks_;
+            if (active_requests_.load(std::memory_order_acquire) > 0) {
+                ++yield_skipped_active_;
+                return 0ULL;
+            }
+            if (!vram_info_fn_) {
+                return 0ULL;
+            }
+            cfg_snap     = cfg_;
+            cur_state    = state_;
+            vram_fn      = vram_info_fn_;
+            targets_snap = targets_;
         }
 
         size_t free_b = 0ULL;
         size_t total_b = 0ULL;
-        if (!vram_info_fn_(free_b, total_b)) {
+        if (!vram_fn(free_b, total_b)) {
             return 0ULL;
         }
-        last_free_bytes_  = free_b;
-        last_total_bytes_ = total_b;
 
-        const size_t low_wm  = cfg_.reserve_bytes();
-        const size_t high_wm = cfg_.high_watermark_bytes();
+        const size_t low_wm  = cfg_snap.reserve_bytes();
+        const size_t high_wm = cfg_snap.high_watermark_bytes();
 
         if (free_b >= high_wm) {
-            state_ = ElasticVramYieldState::kNormal;
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_      = free_b;
+            last_total_bytes_     = total_b;
+            state_                = ElasticVramYieldState::kNormal;
             last_reclaimed_bytes_ = 0ULL;
             return 0ULL;
         }
 
         if (free_b >= low_wm) {
             // Inside hysteresis deadband `[low_wm, high_wm)`: hold state without thrashing.
-            if (state_ == ElasticVramYieldState::kYielded || state_ == ElasticVramYieldState::kPressured) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_ = free_b;
+            last_total_bytes_ = total_b;
+            if (cur_state == ElasticVramYieldState::kYielded || cur_state == ElasticVramYieldState::kPressured) {
                 ++yield_skipped_hysteresis_;
             }
             last_reclaimed_bytes_ = 0ULL;
@@ -648,33 +693,49 @@ public:
 
         // Below low-watermark (`free_b < low_wm`): reclaim enough to restore above `high_wm`.
         const size_t deficit = high_wm - free_b;
-        state_ = ElasticVramYieldState::kPressured;
-        ++yield_triggers_;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_  = free_b;
+            last_total_bytes_ = total_b;
+            state_            = ElasticVramYieldState::kPressured;
+            ++yield_triggers_;
+        }
 
         size_t reclaimed = 0ULL;
-        for (const auto& t : targets_) {
+        bool aborted_active = false;
+        for (const auto& t : targets_snap) {
             if (reclaimed >= deficit) break;
             if (!t.fn) continue;
-            // Re-verify no request entered active decode before touching each target.
             if (active_requests_.load(std::memory_order_acquire) > 0) {
-                ++yield_skipped_active_;
+                aborted_active = true;
                 break;
             }
             const size_t got = t.fn(deficit - reclaimed);
             reclaimed += got;
         }
 
-        last_reclaimed_bytes_ = reclaimed;
-        total_reclaimed_bytes_ += reclaimed;
+        size_t post_free = free_b;
+        size_t post_total = total_b;
+        bool have_post = false;
         if (reclaimed > 0ULL) {
-            state_ = ElasticVramYieldState::kYielded;
-            // Refresh free VRAM observation if provider reflects the release.
-            size_t post_free = 0ULL, post_total = 0ULL;
-            if (vram_info_fn_(post_free, post_total)) {
-                last_free_bytes_  = post_free;
-                last_total_bytes_ = post_total;
-                if (post_free >= high_wm) {
-                    state_ = ElasticVramYieldState::kNormal;
+            have_post = vram_fn(post_free, post_total);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (aborted_active) {
+                ++yield_skipped_active_;
+            }
+            last_reclaimed_bytes_  = reclaimed;
+            total_reclaimed_bytes_ += reclaimed;
+            if (reclaimed > 0ULL) {
+                state_ = ElasticVramYieldState::kYielded;
+                if (have_post) {
+                    last_free_bytes_  = post_free;
+                    last_total_bytes_ = post_total;
+                    if (post_free >= high_wm) {
+                        state_ = ElasticVramYieldState::kNormal;
+                    }
                 }
             }
         }
@@ -710,7 +771,10 @@ private:
     };
 
     mutable std::mutex       mu_;
+    std::mutex               yield_exec_mu_;
+    std::condition_variable  yield_done_cv_;
     std::atomic<bool>        enabled_fast_{false};
+    std::atomic<bool>        yield_in_progress_{false};
     std::atomic<int32_t>     active_requests_{0};
     ElasticVramYieldConfig   cfg_{};
     ElasticVramYieldState    state_                   = ElasticVramYieldState::kDisabled;
@@ -747,11 +811,15 @@ public:
 
     ~IdleVramGuard() {
         try {
-            if (on_scope_exit_) {
+            bool became_idle = true;
+            if (yield_ctrl_) {
+                became_idle = yield_ctrl_->end_active_request_only();
+            }
+            if (became_idle && on_scope_exit_) {
                 on_scope_exit_();
             }
-            if (yield_ctrl_) {
-                (void)yield_ctrl_->end_active_request();
+            if (became_idle && yield_ctrl_ && yield_ctrl_->enabled()) {
+                (void)yield_ctrl_->evaluate_and_yield_if_idle();
             }
         } catch (...) {
         }
@@ -955,7 +1023,7 @@ public:
                 cfg_.kv_cache_dir, cfg_.kv_cache_max_gb, fp, kv_mode_name(active_kv_mode_));
         }
 
-        // Configure opt-in Elastic Desktop VRAM Yielding (`M6e`).
+        // Configure opt-in Elastic Desktop VRAM Yielding (`--auto-vram-yield`).
         vram_yield_ctrl_.configure(ElasticVramYieldConfig::from_env_and_sections(cfg_.sections));
         vram_yield_ctrl_.register_target(
             "runner_idle_vmm_slabs",

@@ -138,26 +138,10 @@ struct ColdKvTier3Stats {
     }
 };
 
-// Quick Hit M6d: Opt-in BasinKV `--horizon` Selective Prefill Config & Telemetry
-// Strictly opt-in (`enabled == false` by default -> 0 B extra RAM/VRAM, 0 hot-path overhead!).
-struct ColdKvHorizonConfig {
-    bool  enabled              = false; // `--cold-kv-horizon` / `OPTC_COLD_KV_HORIZON=1`
-    int   recent_window_blocks = 1024;  // Recent window protected from archive skip (4,096 tok @ 4-tok/blk)
-    float salience_threshold   = 0.5f;  // Sealed middle blocks with salience < threshold skip host archive
-};
-
-struct ColdKvHorizonStats {
-    uint64_t skipped_evicts    = 0;
-    uint64_t skipped_loads     = 0;
-    uint64_t preserved_salient = 0;
-    uint64_t preserved_window  = 0;
-    void reset() { skipped_evicts = skipped_loads = preserved_salient = preserved_window = 0; }
-};
-
 class ColdKvStore {
 public:
     static constexpr int kPackThreads               = 8;
-    static constexpr int kDefaultPrefixMirrorTokens = 2048; // 512 blks @ 4 tok/blk = 20 MiB across 10 QSA layers!
+    static constexpr int kDefaultPrefixMirrorTokens = kernels::deepselect::kDefaultPrefixMirrorTokens;
 
     struct LayerState {
         uint8_t* h_kv = nullptr; // [max_blocks, Hkv * 2048] aligned or pinned UVA host RAM
@@ -194,12 +178,6 @@ public:
         std::vector<uint64_t> ram_clean_hash_hi;           // [ram_blocks] -> 128-bit clean fingerprint (hi)
         int32_t               ram_clock_hand  = 0;
         uint32_t              ram_cur_pin_gen = 1;
-        // Quick Hit M6d: Opt-in BasinKV `--horizon` per-layer metadata (nullptr/empty when disabled -> 0 B!)
-        float*                d_blk_salience       = nullptr; // [max_blocks]
-        uint8_t*              d_blk_horizon_pruned = nullptr; // [max_blocks]
-        int32_t*              d_horizon_stats      = nullptr; // [4]
-        std::vector<float>    h_blk_salience;                 // CPU fallback mirror
-        std::vector<uint8_t>  h_blk_horizon_pruned;           // CPU fallback mirror
     };
 
     bool graphed_mode = true; // Track A A7: CUDA-Graphed DeepSelect Cold-KV (OPTC_COLD_KV_GRAPH=0 for legacy CPU LRU)
@@ -211,12 +189,9 @@ public:
     int io_max_T   = 64;
     size_t blk_kv_bytes = 0; // Hkv * 2048 (4096 B for Hkv=2)
     size_t blk_sc_floats = 0; // Hkv * 8 (16 floats for Hkv=2)
-    // Quick Hit M6d: Pinned GPU Prefix Mirror + Opt-In BasinKV `--horizon` Selective Prefill
-    bool                prefix_mirror_enabled_ = false;
-    int                 prefix_mirror_blocks_  = 0;
-    ColdKvHorizonConfig horizon_cfg_{};
-    ColdKvHorizonStats  horizon_cpu_stats_{};
-    int32_t             horizon_cpu_head_blk_  = 0;
+    // Solo-only pinned GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
+    bool prefix_mirror_enabled_ = false;
+    int  prefix_mirror_blocks_  = 0;
 
     std::vector<LayerState> layers;
     ColdKvStats stats{};
@@ -564,7 +539,7 @@ public:
         tmp_evict_blks.reserve(stage_cap);
         tmp_miss_slots.reserve(stage_cap);
         tmp_miss_blks.reserve(stage_cap);
-        configure_m6d_from_env_(/*tok_shift=*/2);
+        configure_prefix_mirror_from_env_(/*max_bs=*/1, /*tok_shift=*/2);
         start_workers();
     }
 
@@ -777,69 +752,24 @@ public:
                 throw std::runtime_error("ColdKvStore::init_v2: cudaEventCreateWithFlags failed");
             }
         }
-        configure_m6d_from_env_(v2_tok_shift);
+        configure_prefix_mirror_from_env_(v2_max_bs, v2_tok_shift);
         reset();
         return true;
     }
 
     // ========================================================================
-    // Quick Hit M6d: 20 MiB GPU Prefix Mirror + Opt-In BasinKV `--horizon` API
+    // Solo-Only 20 MiB GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
     // ========================================================================
-    static inline int parse_env_tribool_(const char* name) noexcept {
-        const char* v = std::getenv(name);
-        if (!v || *v == '\0') return -1;
-        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
-        if (*v == '\0') return -1;
-        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
-            (v[0] == 'o' && (v[1] == 'f' || v[1] == 'F')) ||
-            (v[0] == 'O' && (v[1] == 'f' || v[1] == 'F'))) {
-            return 0;
-        }
-        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
-            (v[0] == 'o' && (v[1] == 'n' || v[1] == 'N')) ||
-            (v[0] == 'O' && (v[1] == 'n' || v[1] == 'N'))) {
-            return 1;
-        }
-        return -1;
-    }
-
-    void configure_m6d_from_env_(int tok_shift) {
-        const int pm_env = parse_env_tribool_("OPTC_COLD_KV_PREFIX_MIRROR");
-        if (pm_env == 0) {
-            set_prefix_mirror_blocks(0);
-        } else if (pm_env == 1) {
-            set_prefix_mirror_tokens(kDefaultPrefixMirrorTokens, tok_shift);
-        } else {
-            // Auto-enable 2,048-token GPU Prefix Mirror (~20 MiB @ 10 QSA layers) on real long-context
-            // Cold-KV pools (hot_cap >= 2048 && max_blocks >= 8192); keep 0 on tiny unit-test pools.
-            if (hot_cap >= 2048 && max_blocks >= 8192) {
-                set_prefix_mirror_tokens(kDefaultPrefixMirrorTokens, tok_shift);
-            } else {
-                set_prefix_mirror_blocks(0);
-            }
-        }
-
-        // BasinKV `--horizon` selective prefill is STRICTLY OPT-IN (default OFF)!
-        const int hz_env = parse_env_tribool_("OPTC_COLD_KV_HORIZON");
-        if (hz_env == 1) {
-            ColdKvHorizonConfig hc{};
-            hc.enabled = true;
-            if (const char* w = std::getenv("OPTC_COLD_KV_HORIZON_WINDOW_BLOCKS"); w && *w) {
-                const int parsed = std::atoi(w);
-                if (parsed > 0) hc.recent_window_blocks = parsed;
-            }
-            if (const char* th = std::getenv("OPTC_COLD_KV_HORIZON_THRESH"); th && *th) {
-                hc.salience_threshold = static_cast<float>(std::atof(th));
-            }
-            (void)configure_horizon(hc);
-        } else {
-            free_horizon_buffers_();
-            horizon_cfg_ = ColdKvHorizonConfig{};
-        }
+    void configure_prefix_mirror_from_env_(int max_bs, int tok_shift) noexcept {
+        const int blks = kernels::deepselect::resolve_prefix_mirror_blocks_from_env(
+            max_bs, hot_cap, max_blocks, tok_shift);
+        prefix_mirror_blocks_  = blks;
+        prefix_mirror_enabled_ = (blks > 0);
     }
 
     void set_prefix_mirror_blocks(int blocks) noexcept {
-        if (blocks <= 0 || hot_cap <= 1 || max_blocks <= 0) {
+        // Strictly solo-only: never pin slot-0 range in a multi-request shared Cold-KV pool!
+        if ((v2_enabled && v2_max_bs > 1) || blocks <= 0 || hot_cap <= 1 || max_blocks <= 0) {
             prefix_mirror_enabled_ = false;
             prefix_mirror_blocks_  = 0;
             return;
@@ -863,116 +793,6 @@ public:
         if (!prefix_mirror_enabled_ || prefix_mirror_blocks_ <= 0 || n_qsa <= 0) return 0ULL;
         const size_t per_blk = blk_kv_bytes + blk_sc_floats * sizeof(float);
         return static_cast<size_t>(n_qsa) * static_cast<size_t>(prefix_mirror_blocks_) * per_blk;
-    }
-
-    void free_horizon_buffers_() noexcept {
-        for (auto& ls : layers) {
-            if (ls.d_blk_salience)       { cudaFree(ls.d_blk_salience);       ls.d_blk_salience       = nullptr; }
-            if (ls.d_blk_horizon_pruned) { cudaFree(ls.d_blk_horizon_pruned); ls.d_blk_horizon_pruned = nullptr; }
-            if (ls.d_horizon_stats)      { cudaFree(ls.d_horizon_stats);      ls.d_horizon_stats      = nullptr; }
-            ls.h_blk_salience.clear();
-            ls.h_blk_horizon_pruned.clear();
-        }
-        horizon_cpu_stats_.reset();
-        horizon_cpu_head_blk_ = 0;
-    }
-
-    bool configure_horizon(const ColdKvHorizonConfig& cfg) {
-        free_horizon_buffers_();
-        horizon_cfg_ = cfg;
-        if (!cfg.enabled || layers.empty() || max_blocks <= 0) {
-            horizon_cfg_.enabled = false;
-            return true;
-        }
-        if (horizon_cfg_.recent_window_blocks <= 0) {
-            horizon_cfg_.recent_window_blocks = 1;
-        }
-        for (auto& ls : layers) {
-            ls.h_blk_salience.assign(static_cast<size_t>(max_blocks), 1e30f);
-            ls.h_blk_horizon_pruned.assign(static_cast<size_t>(max_blocks), 0);
-            if (graphed_mode) {
-                if (cudaMalloc(&ls.d_blk_salience, static_cast<size_t>(max_blocks) * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&ls.d_blk_horizon_pruned, static_cast<size_t>(max_blocks) * sizeof(uint8_t)) != cudaSuccess ||
-                    cudaMalloc(&ls.d_horizon_stats, 4 * sizeof(int32_t)) != cudaSuccess) {
-                    free_horizon_buffers_();
-                    horizon_cfg_.enabled = false;
-                    return false;
-                }
-                if (cudaMemcpy(ls.d_blk_salience, ls.h_blk_salience.data(),
-                               static_cast<size_t>(max_blocks) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-                    cudaMemset(ls.d_blk_horizon_pruned, 0, static_cast<size_t>(max_blocks) * sizeof(uint8_t)) != cudaSuccess ||
-                    cudaMemset(ls.d_horizon_stats, 0, 4 * sizeof(int32_t)) != cudaSuccess) {
-                    free_horizon_buffers_();
-                    horizon_cfg_.enabled = false;
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    bool horizon_enabled() const noexcept { return horizon_cfg_.enabled; }
-    const ColdKvHorizonConfig& horizon_config() const noexcept { return horizon_cfg_; }
-
-    // Upload host block salience scores `[start_blk .. start_blk + count - 1]` for layer `qi`.
-    bool set_block_salience_host(
-        int qi, const float* salience, int count, int start_blk = 0, cudaStream_t st = nullptr
-    ) {
-        if (!horizon_cfg_.enabled || qi < 0 || qi >= static_cast<int>(layers.size()) ||
-            salience == nullptr || count <= 0 || start_blk < 0 || start_blk >= max_blocks) {
-            return false;
-        }
-        const int n = std::min(count, max_blocks - start_blk);
-        auto& ls = layers[qi];
-        if (ls.h_blk_salience.size() == static_cast<size_t>(max_blocks)) {
-            std::memcpy(ls.h_blk_salience.data() + start_blk, salience, static_cast<size_t>(n) * sizeof(float));
-        }
-        if (graphed_mode && ls.d_blk_salience != nullptr) {
-            const cudaError_t ce = (st == nullptr)
-                ? cudaMemcpy(ls.d_blk_salience + start_blk, salience, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice)
-                : cudaMemcpyAsync(ls.d_blk_salience + start_blk, salience, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, st);
-            return (ce == cudaSuccess);
-        }
-        return true;
-    }
-
-    void update_horizon_salience_gpu(
-        int qi, const float* d_scores, int count, int start_blk = 0,
-        bool keep_max = true, cudaStream_t st = nullptr
-    ) {
-        if (!horizon_cfg_.enabled || !graphed_mode || qi < 0 || qi >= static_cast<int>(layers.size())) return;
-        kernels::deepselect::launch_deepselect_horizon_update_salience(
-            layers[qi].d_blk_salience, d_scores, start_blk, count, max_blocks, keep_max, st);
-    }
-
-    void mask_horizon_pruned_logits_gpu(
-        int qi, float* d_logits, const int32_t* d_req_bases, const int32_t* d_row_lens,
-        int bs, int n_cols, int score_stride, cudaStream_t st = nullptr
-    ) const {
-        if (!horizon_cfg_.enabled || !graphed_mode || qi < 0 || qi >= static_cast<int>(layers.size())) return;
-        const int bshift = v2_enabled ? v2_blk_shift : 0;
-        kernels::deepselect::launch_deepselect_horizon_mask_pruned_logits(
-            d_logits, layers[qi].d_blk_horizon_pruned, d_req_bases, d_row_lens,
-            bs, n_cols, score_stride, max_blocks, bshift, st);
-    }
-
-    ColdKvHorizonStats query_horizon_stats(int qi = -1) const {
-        ColdKvHorizonStats out{};
-        if (!horizon_cfg_.enabled) return out;
-        if (!graphed_mode) return horizon_cpu_stats_;
-        const int beg = (qi >= 0) ? qi : 0;
-        const int end = (qi >= 0) ? std::min(qi + 1, static_cast<int>(layers.size())) : static_cast<int>(layers.size());
-        for (int q = beg; q < end; ++q) {
-            if (layers[q].d_horizon_stats == nullptr) continue;
-            int32_t h[4] = {0, 0, 0, 0};
-            if (cudaMemcpy(h, layers[q].d_horizon_stats, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess) {
-                out.skipped_evicts    += static_cast<uint64_t>(std::max(0, h[0]));
-                out.skipped_loads     += static_cast<uint64_t>(std::max(0, h[1]));
-                out.preserved_salient += static_cast<uint64_t>(std::max(0, h[2]));
-                out.preserved_window  += static_cast<uint64_t>(std::max(0, h[3]));
-            }
-        }
-        return out;
     }
 
     static void reset_layer_lru(LayerState& ls) {
@@ -999,12 +819,7 @@ public:
             d_ds_evict_slot, d_ds_evict_blk, d_ds_miss_slot, d_ds_miss_blk,
             d_ds_raw_miss_idx, d_ds_raw_miss_blk, d_ds_xfer_counts,
             max_blocks, hot_cap, Hkv, ds_raw_miss_cap,
-            prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0,
-            horizon_cfg_.enabled ? horizon_cfg_.recent_window_blocks : 0,
-            horizon_cfg_.salience_threshold,
-            horizon_cfg_.enabled ? ls.d_blk_salience : nullptr,
-            horizon_cfg_.enabled ? ls.d_blk_horizon_pruned : nullptr,
-            horizon_cfg_.enabled ? ls.d_horizon_stats : nullptr
+            prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0
         };
     }
 
@@ -1024,12 +839,7 @@ public:
             v2_kv_blk_bytes, v2_sc_floats, v2_blk_shift, v2_tok_shift, v2_page_shift,
             qi, v2_io_depth, v2_stride_s,
             ls.d_blk_to_ram_slot,
-            prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0,
-            horizon_cfg_.enabled ? horizon_cfg_.recent_window_blocks : 0,
-            horizon_cfg_.salience_threshold,
-            horizon_cfg_.enabled ? ls.d_blk_salience : nullptr,
-            horizon_cfg_.enabled ? ls.d_blk_horizon_pruned : nullptr,
-            horizon_cfg_.enabled ? ls.d_horizon_stats : nullptr
+            (prefix_mirror_enabled_ && v2_max_bs <= 1) ? prefix_mirror_blocks_ : 0
         };
     }
 
@@ -1075,23 +885,15 @@ public:
                     cudaMemset(ls.d_blk_to_ram_slot, 0xFF, static_cast<size_t>(max_blocks) * sizeof(int32_t));
                 }
             }
-            if (horizon_cfg_.enabled) {
-                std::fill(ls.h_blk_salience.begin(), ls.h_blk_salience.end(), 1e30f);
-                std::fill(ls.h_blk_horizon_pruned.begin(), ls.h_blk_horizon_pruned.end(), 0);
-            }
         }
         if (graphed_mode) cudaDeviceSynchronize();
         stats.reset();
         tier3_stats_.reset();
-        horizon_cpu_stats_.reset();
-        horizon_cpu_head_blk_ = 0;
     }
 
     void destroy() {
-        free_horizon_buffers_();
         prefix_mirror_enabled_ = false;
         prefix_mirror_blocks_  = 0;
-        horizon_cfg_           = ColdKvHorizonConfig{};
         if (!workers.empty()) {
             stop_workers.store(true, std::memory_order_release);
             job_gen.fetch_add(1, std::memory_order_release);
@@ -1188,12 +990,6 @@ public:
 
     // Reserve a VRAM slot for `blk_id` (if missing, allocates LRU victim, recording dirty eviction + miss!).
     inline int32_t acquire_slot(LayerState& ls, int32_t blk_id, bool for_write, bool need_load_if_miss) {
-        if (for_write && horizon_cfg_.enabled) {
-            if (blk_id > horizon_cpu_head_blk_) horizon_cpu_head_blk_ = blk_id;
-            if (blk_id >= 0 && blk_id < static_cast<int32_t>(ls.h_blk_horizon_pruned.size())) {
-                ls.h_blk_horizon_pruned[blk_id] = 0;
-            }
-        }
         int32_t slot = ls.blk_to_slot[blk_id];
         if (slot >= 0) {
             touch_mru(ls, slot);
@@ -1201,12 +997,6 @@ public:
             if (for_write) ls.slot_dirty[slot] = 1;
             if (!for_write) { ++stats.lookups; ++stats.hits; }
             return slot;
-        }
-        if (!for_write && horizon_cfg_.enabled &&
-            blk_id >= 0 && blk_id < static_cast<int32_t>(ls.h_blk_horizon_pruned.size()) &&
-            ls.h_blk_horizon_pruned[blk_id] != 0) {
-            ++horizon_cpu_stats_.skipped_loads;
-            return 0;
         }
         // Pick LRU unpinned victim from tail (skipping pinned GPU Prefix Mirror sink blocks!)
         const int pm_blks = prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0;
@@ -1225,24 +1015,8 @@ public:
         const int32_t old_blk = ls.slot_to_blk[vic];
         if (old_blk >= 0) {
             if (ls.slot_dirty[vic]) {
-                bool skip_wb = false;
-                if (for_write && horizon_cfg_.enabled &&
-                    old_blk >= pm_blks &&
-                    old_blk < static_cast<int32_t>(ls.h_blk_salience.size())) {
-                    if (horizon_cpu_head_blk_ - old_blk <= horizon_cfg_.recent_window_blocks) {
-                        ++horizon_cpu_stats_.preserved_window;
-                    } else if (ls.h_blk_salience[old_blk] >= horizon_cfg_.salience_threshold) {
-                        ++horizon_cpu_stats_.preserved_salient;
-                    } else {
-                        ls.h_blk_horizon_pruned[old_blk] = 1;
-                        ++horizon_cpu_stats_.skipped_evicts;
-                        skip_wb = true;
-                    }
-                }
-                if (!skip_wb) {
-                    tmp_evict_slots.push_back(vic);
-                    tmp_evict_blks.push_back(old_blk);
-                }
+                tmp_evict_slots.push_back(vic);
+                tmp_evict_blks.push_back(old_blk);
                 ls.slot_dirty[vic] = 0;
             }
             ls.blk_to_slot[old_blk] = -1;

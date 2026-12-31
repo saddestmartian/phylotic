@@ -220,6 +220,12 @@ public:
                 const size_t wanted_chunk = (std::max)(min_chunk_bytes, min_gran);
                 const size_t chunk = align_up(wanted_chunk, min_gran);
                 const size_t aligned_reserve = align_up(reserve_bytes, chunk);
+                if (chunk == (std::numeric_limits<size_t>::max)() ||
+                    aligned_reserve == (std::numeric_limits<size_t>::max)() ||
+                    aligned_reserve < reserve_bytes) {
+                    last_error_ = "reserve_bytes alignment overflow";
+                    return false;
+                }
 
                 CUdeviceptr va = 0;
                 cr = api.p_cuMemAddressReserve(&va, aligned_reserve, chunk, 0, 0);
@@ -283,10 +289,17 @@ public:
 
         const size_t total_delta = target - committed_bytes_;
         const size_t seg_cap = (max_segment_bytes_ > 0)
-            ? align_up(max_segment_bytes_, granularity_)
+            ? (std::min)(total_delta, align_up(max_segment_bytes_, granularity_))
             : total_delta;
         const size_t orig_committed = committed_bytes_;
         const size_t orig_seg_count = segments_.size();
+        const size_t needed_segs    = (seg_cap > 0) ? ((total_delta - 1ULL) / seg_cap + 1ULL) : 1ULL;
+        try {
+            segments_.reserve(orig_seg_count + needed_segs);
+        } catch (const std::bad_alloc&) {
+            last_error_ = "ensure_committed: host OOM reserving segment metadata";
+            return false;
+        }
 
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -486,7 +499,12 @@ private:
     static inline size_t align_up(size_t value, size_t alignment) noexcept {
         if (alignment <= 1) return value;
         const size_t rem = value % alignment;
-        return rem == 0 ? value : (value + (alignment - rem));
+        if (rem == 0) return value;
+        const size_t add = alignment - rem;
+        if (value > (std::numeric_limits<size_t>::max)() - add) {
+            return (std::numeric_limits<size_t>::max)();
+        }
+        return value + add;
     }
 
     void move_from(VmmLazyKvArena&& other) noexcept {

@@ -196,9 +196,13 @@ public:
     // Reserve contiguous VA for all layers packed per physical page (0 VRAM committed at init!).
     // Allocates `d_block_tables` (`max_slots * max_pages_per_slot * sizeof(int32_t)`).
     bool init(const PagedKvPoolConfig& cfg) {
-        std::lock_guard<std::mutex> lk(mu_);
-        reset_locked();
-        last_error_.clear();
+        // Strict lock-order invariant: ALWAYS unregister/register outside `mu_` (registry::mu_ -> pool::mu_).
+        VmmIdleYieldRegistry::instance().unregister_pool(this);
+        bool init_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            reset_locked();
+            last_error_.clear();
 
         if (cfg.max_slots < 1 || cfg.max_slots > kPagedKvMaxSlots) {
             last_error_ = "VmmPagedBlockPool: max_slots must be in [1..64]";
@@ -384,12 +388,19 @@ public:
             view_.sub_bytes[s]   = sub_bytes[static_cast<size_t>(s)];
         }
 
-        valid_.store(true, std::memory_order_release);
-        VmmIdleYieldRegistry::instance().register_pool(this);
-        return true;
+            valid_.store(true, std::memory_order_release);
+            init_ok = true;
+        }
+        if (init_ok) {
+            VmmIdleYieldRegistry::instance().register_pool(this);
+        }
+        return init_ok;
     }
 
     void reset() noexcept {
+        // Unregister BEFORE acquiring `mu_` so `registry::mu_` is never nested inside `mu_`
+        // and any in-flight `yield_all_idle()` finishes before this pool tears down.
+        VmmIdleYieldRegistry::instance().unregister_pool(this);
         std::lock_guard<std::mutex> lk(mu_);
         reset_locked();
     }
@@ -994,7 +1005,7 @@ public:
         return arena_.reclaimable_bytes(keep_bytes);
     }
 
-    // Elastic desktop VRAM yield (`M6e`): safely releases trailing free VMM segments and (if needed
+    // Elastic desktop VRAM yield: safely releases trailing free VMM segments and (if needed
     // to meet `target_reclaim_bytes`) unpinned `kEvictable` prefix pages strictly above the highest
     // active or pinned prefix page. Active slots & pinned prefixes stay 100% intact.
     // Caller MUST synchronize GPU streams touching this pool before calling!
@@ -1389,7 +1400,6 @@ private:
     }
 
     void reset_locked() noexcept {
-        VmmIdleYieldRegistry::instance().unregister_pool(this);
         valid_.store(false, std::memory_order_release);
         if (d_block_tables_ != nullptr) {
             (void)cudaFree(d_block_tables_);
@@ -1500,9 +1510,13 @@ public:
     // Reserves VA for dynamic slots (0 physical VRAM committed at boot!).
     // Allocates `d_slot_ptrs_` (`max_slots * sizeof(void*)`, 512 B for 64 slots).
     bool init(const SlotStateSlabConfig& cfg) {
-        std::lock_guard<std::mutex> lk(mu_);
-        reset_locked();
-        last_error_.clear();
+        // Strict lock-order invariant: ALWAYS unregister/register outside `mu_` (registry::mu_ -> slab::mu_).
+        VmmIdleYieldRegistry::instance().unregister_slab(this);
+        bool init_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            reset_locked();
+            last_error_.clear();
 
         if (cfg.max_slots < 1 || cfg.max_slots > kPagedKvMaxSlots) {
             last_error_ = "LazySlotStateSlab: max_slots must be in [1..64]";
@@ -1624,12 +1638,19 @@ public:
         yield_events_          = 0;
         yield_reclaimed_bytes_ = 0;
 
-        valid_.store(true, std::memory_order_release);
-        VmmIdleYieldRegistry::instance().register_slab(this);
-        return true;
+            valid_.store(true, std::memory_order_release);
+            init_ok = true;
+        }
+        if (init_ok) {
+            VmmIdleYieldRegistry::instance().register_slab(this);
+        }
+        return init_ok;
     }
 
     void reset() noexcept {
+        // Unregister BEFORE acquiring `mu_` so `registry::mu_` is never nested inside `mu_`
+        // and any in-flight `yield_all_idle()` finishes before this slab tears down.
+        VmmIdleYieldRegistry::instance().unregister_slab(this);
         std::lock_guard<std::mutex> lk(mu_);
         reset_locked();
     }
@@ -1825,7 +1846,7 @@ public:
         return arena_.reclaimable_bytes(keep_bytes);
     }
 
-    // Elastic desktop VRAM yield (`M6e`): releases trailing unused dynamic VMM segments up to
+    // Elastic desktop VRAM yield: releases trailing unused dynamic VMM segments up to
     // `target_reclaim_bytes`, leaving all active slots 100% intact. Caller must sync GPU streams first!
     size_t yield_idle_vram(
         size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)(),
@@ -1920,7 +1941,6 @@ private:
     using MinHeap = std::priority_queue<int, std::vector<int>, std::greater<int>>;
 
     void reset_locked() noexcept {
-        VmmIdleYieldRegistry::instance().unregister_slab(this);
         valid_.store(false, std::memory_order_release);
         if (d_slot_ptrs_ != nullptr) {
             (void)cudaFree(d_slot_ptrs_);
