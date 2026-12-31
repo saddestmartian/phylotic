@@ -42,12 +42,20 @@ class TestPhaseECliPresets(unittest.TestCase):
 
         spec_f, var_f, _ = cli.resolve_model_preset("flash-next", "default")
         self.assertEqual(spec_f.key, "flash-next")
-        self.assertEqual(var_f.repo_id, "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN")
+        self.assertEqual(var_f.repo_id, "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored")
+        self.assertEqual(var_f.model_file, "flash-next-125b-exl3-uncensored.jane")
         self.assertEqual(var_f.ple_kind, "ng3")
         self.assertTrue(var_f.ple_file.endswith(".ple"))
 
-        with self.assertRaises(ValueError):
-            cli.resolve_model_preset("flash-next", "uncensored")
+        spec_fu, var_fu, _ = cli.resolve_model_preset("flash-next", "uncensored")
+        self.assertEqual(spec_fu.key, "flash-next")
+        self.assertEqual(var_fu.repo_id, "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored")
+
+        spec_fs, var_fs, _ = cli.resolve_model_preset("flash-next", "stock")
+        self.assertEqual(spec_fs.key, "flash-next")
+        self.assertEqual(var_fs.repo_id, "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN")
+        self.assertEqual(var_fs.model_file, "flash-next-125b-exl3.jane")
+
         with self.assertRaises(ValueError):
             cli.resolve_model_preset("flash-next", "h2-uncensored")
         with self.assertRaises(ValueError):
@@ -78,13 +86,21 @@ class TestPhaseECliPresets(unittest.TestCase):
             self.assertIn("tokenizer.json", p1["downloads"][0]["allow_patterns"])
             self.assertIn("mistral5-nano-95b-dflash2.jane", p1["downloads"][0]["allow_patterns"])
 
-            # `phylotic pull flash-next --no-drafter --no-ple`
+            # `phylotic pull flash-next --no-drafter --no-ple` (default -> Uncensored; --variant stock -> Stock)
             a2 = ap.parse_args(["pull", "flash-next", "--dir", td, "--no-drafter", "--no-ple"])
             a2.model_explicit = True
             p2 = cli.build_pull_plan(a2)
+            self.assertEqual(p2["downloads"][0]["repo_id"], "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored")
             pats = p2["downloads"][0]["allow_patterns"]
+            self.assertIn("flash-next-125b-exl3-uncensored.jane", pats)
             self.assertNotIn("flash-next-125b-dflash2.jane", pats)
             self.assertNotIn("flash-next-125b-ng3.ple", pats)
+
+            a2s = ap.parse_args(["pull", "flash-next", "--variant", "stock", "--dir", td, "--no-drafter", "--no-ple"])
+            a2s.model_explicit = True
+            p2s = cli.build_pull_plan(a2s)
+            self.assertEqual(p2s["downloads"][0]["repo_id"], "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN")
+            self.assertIn("flash-next-125b-exl3.jane", p2s["downloads"][0]["allow_patterns"])
 
     def test_run_command_auto_pairs_and_24gb_preset(self) -> None:
         ap = cli.build_arg_parser()
@@ -112,10 +128,11 @@ class TestPhaseECliPresets(unittest.TestCase):
             self.assertIn("--models-dir", cmd)
             self.assertIn("--tokenizer", cmd)
 
-            # Create mock Flash-Next directory with .jane + ng3 .ple + dflash2 + tokenizer
+            # Create mock Flash-Next directory with BOTH Stock & Uncensored .jane + ng3 .ple + dflash2 + tokenizer
             fn_dir = root / "flash-next"
             fn_dir.mkdir()
             (fn_dir / "flash-next-125b-exl3.jane").write_bytes(b"JANE")
+            (fn_dir / "flash-next-125b-exl3-uncensored.jane").write_bytes(b"JANE")
             (fn_dir / "flash-next-125b-ng3.ple").write_bytes(b"PLE")
             (fn_dir / "flash-next-125b-dflash2.jane").write_bytes(b"JANE")
             (fn_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
@@ -123,9 +140,14 @@ class TestPhaseECliPresets(unittest.TestCase):
             a_fn = ap.parse_args(["run", "--model-preset", "flash-next", "--dir", str(root), "--dry-run"])
             cmd_fn, spec_fn, _ = cli.build_run_command(a_fn, Path("phylotic-server"))
             self.assertEqual(spec_fn.key, "flash-next")
+            self.assertIn(str(fn_dir / "flash-next-125b-exl3-uncensored.jane"), cmd_fn)
             self.assertIn("--ple-file", cmd_fn)
             self.assertIn("--drafter", cmd_fn)
             self.assertIn("131072", cmd_fn)
+
+            a_fn_stock = ap.parse_args(["run", "--model-preset", "flash-next", "--variant", "stock", "--dir", str(root), "--dry-run"])
+            cmd_fn_s, _, _ = cli.build_run_command(a_fn_stock, Path("phylotic-server"))
+            self.assertIn(str(fn_dir / "flash-next-125b-exl3.jane"), cmd_fn_s)
 
             # Verify --preset 2m, --kv-mode, --max-slots, --cold-kv, --loop-gate, and --kv-cache-dir
             q4_dir = root / "qwen4"

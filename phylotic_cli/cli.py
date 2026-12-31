@@ -163,6 +163,22 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         aliases=("flash-next", "flash_next", "flash-next-125b", "qwen3.8-flash-next"),
         variants={
             "default": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored",
+                model_file="flash-next-125b-exl3-uncensored.jane",
+                drafter_file="flash-next-125b-dflash2.jane",
+                ple_file="flash-next-125b-ng3.ple",
+                ple_kind="ng3",
+                tokenizer_file="tokenizer.json",
+            ),
+            "uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored",
+                model_file="flash-next-125b-exl3-uncensored.jane",
+                drafter_file="flash-next-125b-dflash2.jane",
+                ple_file="flash-next-125b-ng3.ple",
+                ple_kind="ng3",
+                tokenizer_file="tokenizer.json",
+            ),
+            "stock": ModelVariantSpec(
                 repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN",
                 model_file="flash-next-125b-exl3.jane",
                 drafter_file="flash-next-125b-dflash2.jane",
@@ -244,21 +260,35 @@ def resolve_local_artifacts(
     # 1. Target .jane
     model_p = find_exact(var.model_file)
     if model_p is None:
+        want_unc = ("uncensored" in var.model_file.lower() or "abliterated" in var.model_file.lower())
+        want_stock = (var.repo_id.endswith("-BEAN") or var.repo_id.endswith("-VAL"))
         for d in search_dirs:
             if not d.is_dir():
                 continue
+            cands: list[Path] = []
             for cand in sorted(d.glob("*.jane")):
                 if _is_drafter_name(cand.name):
                     continue
                 low = cand.name.lower()
                 if spec.key == "qwen4" and "qwen4" in low:
-                    model_p = cand; break
-                if spec.key == "muse-glimmer" and "muse" in low:
-                    model_p = cand; break
-                if spec.key == "mistral5-nano" and ("mistral" in low or "nemo" in low):
-                    model_p = cand; break
-                if spec.key == "flash-next" and "flash" in low:
-                    model_p = cand; break
+                    cands.append(cand)
+                elif spec.key == "muse-glimmer" and "muse" in low:
+                    cands.append(cand)
+                elif spec.key == "mistral5-nano" and ("mistral" in low or "nemo" in low):
+                    cands.append(cand)
+                elif spec.key == "flash-next" and "flash" in low:
+                    cands.append(cand)
+            if cands:
+                # Prefer variant-matching filename (uncensored vs stock) when multiple local .jane files coexist
+                for cand in cands:
+                    low = cand.name.lower()
+                    cand_unc = ("uncensored" in low or "abliterated" in low)
+                    if want_unc and cand_unc:
+                        model_p = cand; break
+                    if want_stock and not cand_unc:
+                        model_p = cand; break
+                if model_p is None and not (want_stock and all(("uncensored" in c.name.lower() or "abliterated" in c.name.lower()) for c in cands)):
+                    model_p = cands[0]
             if model_p is not None:
                 break
 
@@ -416,9 +446,10 @@ def cmd_pull(args: argparse.Namespace) -> int:
             kwargs["allow_patterns"] = dl["allow_patterns"]
         snapshot_download(**kwargs)
 
+    var_flag = f" --variant {plan['variant']}" if plan["variant"] != "default" else ""
     print(
         f"[phylotic] Ready! Start server + live cockpit with:\n"
-        f"  phylotic run --model-preset {plan['preset']} --dir \"{plan['models_root']}\" --open-ui"
+        f"  phylotic run --model-preset {plan['preset']}{var_flag} --dir \"{plan['models_root']}\" --open-ui"
     )
     return 0
 
@@ -774,7 +805,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Model preset to pull: qwen4 | muse-glimmer | mistral5-nano | flash-next (default: qwen4)",
     )
-    p_pull.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, h2-uncensored)")
+    p_pull.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, stock, h2-uncensored)")
     p_pull.add_argument("--model-repo", default="", help="Optional override Hugging Face repo ID for target weights")
     p_pull.add_argument("--drafter-repo", default="", help="Optional override Hugging Face repo ID for drafter weights")
     p_pull.add_argument("--dir", default=str(DEFAULT_CACHE), help="Target models root directory")
@@ -790,7 +821,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="qwen4",
         help="Model preset: qwen4 | muse-glimmer | mistral5-nano | flash-next (auto-resolves .jane, drafter, PLE, tokenizer)",
     )
-    p_run.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, h2-uncensored)")
+    p_run.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, stock, h2-uncensored)")
     p_run.add_argument("--preset", choices=["32gb", "1m", "2m", "24gb"], default="32gb", help="Memory/context tier preset")
     p_run.add_argument("--24gb", dest="preset_24gb", action="store_true", help="24 GB laptop preset (K4V4 KV + 4096 prefill chunk + 256K ctx for Muse/Qwen4)")
     p_run.add_argument("--dir", default=str(DEFAULT_CACHE), help="Models root directory (also passed as --models-dir for cockpit switcher)")

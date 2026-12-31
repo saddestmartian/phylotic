@@ -10379,20 +10379,38 @@ public:
     {
         TapExtractResult res;
         std::lock_guard<std::mutex> lk(mu_);
-        if (!drafter_enabled_ || d_tap_buf_ == nullptr || dflash_cfg_.target_layer_ids.empty()) {
-            res.error = "FlashNextRunner: d_tap_buf_ requires --drafter + --enable-tap-extract";
+        const bool use_custom_layers = !tap_layers_override.empty() &&
+            (!drafter_enabled_ || tap_layers_override != dflash_cfg_.target_layer_ids);
+        if (!use_custom_layers && (!drafter_enabled_ || d_tap_buf_ == nullptr || dflash_cfg_.target_layer_ids.empty())) {
+            res.error = "FlashNextRunner: d_tap_buf_ requires --drafter + --enable-tap-extract (or explicit tap_layers)";
             return res;
         }
-        if (!tap_layers_override.empty() && tap_layers_override != dflash_cfg_.target_layer_ids) {
-            res.error = "FlashNextRunner: tap_layers_override does not match configured drafter target_layer_ids";
+        // When tap_mode_override == "hc_mean_lm_in_f16", `anchor_hidden_bf16` carries raw IEEE-754 FP16
+        // bits copied directly from `d_h_in_` after `run_hc_final_collapse` (bit-exact pre-`lm_head` input).
+        const bool want_lm_in_f16 = (tap_mode_override == "hc_mean_lm_in_f16");
+        if (!tap_mode_override.empty() && tap_mode_override != "hc_mean" && !want_lm_in_f16) {
+            res.error = "FlashNextRunner: only tap_mode='hc_mean' or 'hc_mean_lm_in_f16' is supported";
             return res;
         }
-        if (!tap_mode_override.empty() && tap_mode_override != "hc_mean") {
-            res.error = "FlashNextRunner: only tap_mode='hc_mean' is supported";
+        const std::vector<int> eff_layers = use_custom_layers ? tap_layers_override : dflash_cfg_.target_layer_ids;
+        if (eff_layers.empty() || static_cast<int>(eff_layers.size()) > n_layers_) {
+            res.error = "FlashNextRunner: invalid tap_layers size";
             return res;
+        }
+        std::vector<uint8_t> seen_layers(static_cast<size_t>(n_layers_), 0u);
+        for (int lid : eff_layers) {
+            if (lid < 0 || lid >= n_layers_) {
+                res.error = "FlashNextRunner: tap layer id out of [0, n_layers-1]";
+                return res;
+            }
+            if (seen_layers[static_cast<size_t>(lid)]) {
+                res.error = "FlashNextRunner: duplicate layer id in tap_layers_override";
+                return res;
+            }
+            seen_layers[static_cast<size_t>(lid)] = 1u;
         }
         const int T = static_cast<int>(token_ids.size());
-        const int n_taps = static_cast<int>(dflash_cfg_.target_layer_ids.size());
+        const int n_taps = static_cast<int>(eff_layers.size());
         if (T <= 0 || T > max_ctx_) {
             res.error = "FlashNextRunner: token_ids length out of [1, max_ctx]";
             return res;
@@ -10405,29 +10423,80 @@ public:
         }
 
         const int n_anchors = static_cast<int>(anchor_positions.size());
+        const size_t taps_elems = static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_);
+        const size_t hid_elems  = static_cast<size_t>(n_anchors) * static_cast<size_t>(H_);
+        if ((taps_elems + hid_elems) * sizeof(uint16_t) > 512ULL * 1024ULL * 1024ULL) {
+            res.error = "FlashNextRunner: tap extraction payload exceeds 512 MiB cap";
+            return res;
+        }
         res.n_anchors = n_anchors;
         res.n_taps = n_taps;
         res.hidden_size = H_;
-        res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_));
-        res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H_));
+        res.anchor_taps_bf16.resize(taps_elems);
+        res.anchor_hidden_bf16.resize(hid_elems);
+
+        const int eff_chunk = use_custom_layers
+            ? (std::max)(1, (std::min)(prefill_chunk_, 256))
+            : (std::max)(1, prefill_chunk_);
 
         struct FnTapGuard {
-            FlashNextRunner* self;
-            ~FnTapGuard() {
-                if (self) {
-                    cudaStreamSynchronize(self->st_main_);
+            FlashNextRunner* self = nullptr;
+            bool             dirty = false;
+            bool             swapped = false;
+            bool             saved_drafter_enabled = false;
+            __nv_bfloat16*   saved_d_tap_buf = nullptr;
+            __nv_bfloat16*   tmp_d_tap_buf = nullptr;
+            std::vector<int> saved_target_layers;
+            std::vector<int> saved_tap_slot;
+            ~FnTapGuard() noexcept {
+                if (!self) return;
+                (void)cudaStreamSynchronize(self->st_main_);
+                if (swapped) {
+                    self->drafter_enabled_ = saved_drafter_enabled;
+                    self->d_tap_buf_ = saved_d_tap_buf;
+                    self->dflash_cfg_.target_layer_ids = std::move(saved_target_layers);
+                    self->tap_slot_for_layer_ = std::move(saved_tap_slot);
+                }
+                if (tmp_d_tap_buf) (void)cudaFree(tmp_d_tap_buf);
+                if (dirty) {
                     self->invalidate_solo_live_state_locked();
-                    self->reset_live_state_locked();
+                    try {
+                        self->reset_live_state_locked();
+                    } catch (...) {
+                        // Best-effort cleanup during stack unwinding; never std::terminate()
+                    }
                 }
             }
-        } guard{this};
+        } guard;
+        guard.self = this;
 
+        if (use_custom_layers) {
+            const size_t tmp_bytes = static_cast<size_t>(eff_chunk) * static_cast<size_t>(n_taps)
+                                     * static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&guard.tmp_d_tap_buf, tmp_bytes) != cudaSuccess) {
+                res.error = "FlashNextRunner: cudaMalloc failed for temporary custom tap buffer";
+                return res;
+            }
+            guard.saved_drafter_enabled = drafter_enabled_;
+            guard.saved_d_tap_buf = d_tap_buf_;
+            guard.saved_target_layers = dflash_cfg_.target_layer_ids;
+            guard.saved_tap_slot = tap_slot_for_layer_;
+            guard.swapped = true;
+
+            drafter_enabled_ = true;
+            d_tap_buf_ = guard.tmp_d_tap_buf;
+            dflash_cfg_.target_layer_ids = eff_layers;
+            tap_slot_for_layer_.assign(static_cast<size_t>(n_layers_), -1);
+            for (int s = 0; s < n_taps; ++s) {
+                tap_slot_for_layer_[static_cast<size_t>(eff_layers[static_cast<size_t>(s)])] = s;
+            }
+        }
+
+        guard.dirty = true;
         invalidate_solo_live_state_locked();
         reset_live_state_locked();
         ensure_vmm_kv_committed_for_len_locked(T);
-        const int eff_chunk = (std::max)(1, prefill_chunk_);
         std::vector<int32_t> pos_buf(static_cast<size_t>(eff_chunk));
-        std::vector<uint16_t> hc4_row(4ULL * static_cast<size_t>(H_));
 
         auto bf16_to_f32 = [](uint16_t u) noexcept -> float {
             uint32_t bits = static_cast<uint32_t>(u) << 16;
@@ -10465,34 +10534,53 @@ public:
                 if (ap >= off && ap < off + len) chunk_anchors.push_back(ai);
             }
             if (!chunk_anchors.empty()) {
-                std::vector<uint16_t> hc4_chunk(chunk_anchors.size() * 4ULL * static_cast<size_t>(H_));
-                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
-                    const int ai = chunk_anchors[ci];
-                    const int r = anchor_positions[static_cast<size_t>(ai)] - off;
-                    OPTC_CK(cudaMemcpyAsync(
-                        res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
-                        d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
-                        static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
-                        cudaMemcpyDeviceToHost, st_main_));
-                    OPTC_CK(cudaMemcpyAsync(
-                        hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_),
-                        d_x_hc4_ + static_cast<size_t>(r) * 4ULL * static_cast<size_t>(H_),
-                        4ULL * static_cast<size_t>(H_) * sizeof(uint16_t),
-                        cudaMemcpyDeviceToHost, st_main_));
-                }
-                OPTC_CK(cudaStreamSynchronize(st_main_));
-                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
-                    const int ai = chunk_anchors[ci];
-                    const uint16_t* hc4_row_ptr = hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_);
-                    uint16_t* dst_h = res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_);
-                    for (int h = 0; h < H_; ++h) {
-                        const float m = 0.25f * (
-                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row_ptr[2ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
-                            bf16_to_f32(hc4_row_ptr[3ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)])
-                        );
-                        dst_h[h] = f32_to_bf16(m);
+                if (want_lm_in_f16) {
+                    run_hc_final_collapse(d_x_hc4_, d_h_in_, len, st_main_);
+                    for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                        const int ai = chunk_anchors[ci];
+                        const int r = anchor_positions[static_cast<size_t>(ai)] - off;
+                        OPTC_CK(cudaMemcpyAsync(
+                            res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                            d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                            static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, st_main_));
+                        OPTC_CK(cudaMemcpyAsync(
+                            res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_),
+                            d_h_in_ + static_cast<size_t>(r) * static_cast<size_t>(H_),
+                            static_cast<size_t>(H_) * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                } else {
+                    std::vector<uint16_t> hc4_chunk(chunk_anchors.size() * 4ULL * static_cast<size_t>(H_));
+                    for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                        const int ai = chunk_anchors[ci];
+                        const int r = anchor_positions[static_cast<size_t>(ai)] - off;
+                        OPTC_CK(cudaMemcpyAsync(
+                            res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                            d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                            static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, st_main_));
+                        OPTC_CK(cudaMemcpyAsync(
+                            hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_),
+                            d_x_hc4_ + static_cast<size_t>(r) * 4ULL * static_cast<size_t>(H_),
+                            4ULL * static_cast<size_t>(H_) * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                    for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                        const int ai = chunk_anchors[ci];
+                        const uint16_t* hc4_row_ptr = hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_);
+                        uint16_t* dst_h = res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_);
+                        for (int h = 0; h < H_; ++h) {
+                            const float m = 0.25f * (
+                                bf16_to_f32(hc4_row_ptr[static_cast<size_t>(h)]) +
+                                bf16_to_f32(hc4_row_ptr[static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                                bf16_to_f32(hc4_row_ptr[2ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                                bf16_to_f32(hc4_row_ptr[3ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)])
+                            );
+                            dst_h[h] = f32_to_bf16(m);
+                        }
                     }
                 }
             }

@@ -17,6 +17,8 @@ tags:
 
 **`Qwen3.8-Flash-Next-125B-EXL3-BEAN`** is a zero-repack Blackwell (`sm_120a`) single-GPU `.jane` runtime bundle for **[Phylotic](https://github.com/saddestmartian/phylotic)** — packing `125B` `512E` MoE (`36 GDN / 12 QSA`) **EXL3 `mul1` `1.66 bpw`** weights (`25.81 GiB`), streaming NVMe **`ng3` PLE** (`1.5 GiB` host RAM footprint), **`256K K4V4 + Rolling FP16 Tail`** VRAM-resident context and **`1M` `DeepSelect v2` Cold-KV** with Row-Major `layer_prefill` (**`13.0K pp/s`**, `23.2×` faster), continuous batching with default-ON batch-isolated FP16 recurrent state (**`14/64` resident slots, `1,117.8 t/s` Steady @ `c=12`, `1,321.0 t/s` Steady @ `c=64`**), Online Bayesian on-policy fine-tuned **`5L Tree-DFlash2 B=8`** speculation, and **`SAM K=63`** exact code-edit drafting (`TVD=0`).
 
+For our default **Uncensored** release (`0/68` refusals, `+0.73%` full-vocab PPL, `256K` & `1M` needles PASS), see [`saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored) (`phylotic pull flash-next`).
+
 > **License & Attribution (`Copyright (c) 2026 Qwen`):** Distributed under the **Qwen Community License 1.0** (see verbatim [`LICENSE`](LICENSE) included in this repository). Derived from **`Qwen/Qwen3.8-Flash-Next`** with EXL3 `1.66bpw_h4_ng3` quantization (`turboderp/Qwen3.8-Flash-Next-exl3`) and our on-policy fine-tuned `5L` DFlash2 drafter (derived from `incoai/Qwen3.8-Flash-Next-DFlash2`, Apache-2.0). Use is subject to Qwen Community License 1.0 terms including commercial service and MAU/revenue display clauses.
 
 ## Quickstart
@@ -26,17 +28,17 @@ git clone https://github.com/saddestmartian/phylotic.git
 cd phylotic
 pip install -e ".[hf]"
 
-# Pull EXL3 1.66 bpw pack + ng3 NVMe PLE + fine-tuned Tree-DFlash2 drafter + tokenizer
-phylotic pull flash-next
+# Pull Stock EXL3 1.66 bpw pack + ng3 NVMe PLE + fine-tuned Tree-DFlash2 drafter + tokenizer
+phylotic pull flash-next --variant stock
 
 # Launch server + live localhost cockpit at http://127.0.0.1:8099/
-phylotic run --model-preset flash-next --open-ui
+phylotic run --model-preset flash-next --variant stock --open-ui
 
 # 256K GPU-resident context (K4V4 + Rolling FP16 Tail, 1.5 GiB Host RAM)
-phylotic run --model-preset flash-next --max-ctx 262144 --kv-mode k4v4 --open-ui
+phylotic run --model-preset flash-next --variant stock --max-ctx 262144 --kv-mode k4v4 --open-ui
 
 # 1M DeepSelect v2 Cold-KV context on 1x RTX 5090 32 GB (13.0K pp/s Row-Major prefill!)
-phylotic run --model-preset flash-next --preset 1m --cold-kv-prefetch --open-ui
+phylotic run --model-preset flash-next --variant stock --preset 1m --cold-kv-prefetch --open-ui
 ```
 
 ## Included Files

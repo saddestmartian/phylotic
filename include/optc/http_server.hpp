@@ -2895,7 +2895,7 @@ private:
             }
             std::vector<int> tap_layers;
             if (const JsonVal* tl_v = root.get("tap_layers")) {
-                if (tl_v->kind != JsonVal::JArr || tl_v->arr.size() > 16) {
+                if (tl_v->kind != JsonVal::JArr || tl_v->arr.size() > 128) {
                     send_json(s, 400, "Bad Request", "{\"error\":\"Invalid 'tap_layers' array\"}");
                     return;
                 }
