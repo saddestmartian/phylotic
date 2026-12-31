@@ -13,6 +13,7 @@
 #include "optc/paged_kv_pool.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
+#include "optc/thinkingless.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
 
@@ -211,6 +212,8 @@ struct Qwen4BatchSlotState {
     int32_t                               hashed_blocks      = 0;
     int32_t                               registered_blocks  = 0;
     uint64_t                              last_block_hash    = 0;
+    float                                 tl_scale           = 0.0f;
+    uint64_t                              steering_salt      = 0ULL;
     q4_batch::Qwen4BatchSampleParamsDevice sample_params{};
     bool                                  use_pen            = false;
     std::vector<int32_t>                  prompt_tokens;
@@ -253,6 +256,8 @@ struct Qwen4BatchSlotState {
         hashed_blocks      = 0;
         registered_blocks  = 0;
         last_block_hash    = 0;
+        tl_scale           = 0.0f;
+        steering_salt      = 0ULL;
         sample_params      = q4_batch::Qwen4BatchSampleParamsDevice{};
         use_pen            = false;
         prompt_tokens.clear();
@@ -2052,6 +2057,13 @@ public:
                 printf("[OPTC-SERVER] Disk KV Cache: dir=%s max_gb=%zu fp=%s mode=%s\n",
                        cfg_.kv_cache_dir.c_str(), cfg_.kv_cache_max_gb, disk_model_fp_.c_str(), disk_kv_mode_.c_str());
             }
+            if (!cfg_.thinkingless_path.empty()) {
+                std::string tl_err;
+                if (!engine->load_thinkingless_adapter(
+                        cfg_.thinkingless_path, cfg_.thinkingless_scale, cfg_.thinkingless_effort_gate, tl_err)) {
+                    throw std::runtime_error("Qwen4Runner: failed to load Thinkingless adapter: " + tl_err);
+                }
+            }
         };
         // Wave H (#2a): Automatic VRAM-safe cascade 8192 -> 4096 -> 2048 when --prefill-chunk is not explicitly forced
         try {
@@ -3173,13 +3185,24 @@ public:
         GenerateStats st;
         std::string prompt = req.use_raw_prompt
             ? req.raw_prompt
-            : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+            : chat_tmpl_->format_prompt_with_options(
+                  req.messages, req.enable_thinking, req.tools_json, req.reasoning_effort, req.preserve_thinking);
         auto prompt_ids = tok.encode(prompt);
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
 
         std::lock_guard<std::mutex> lk(eng_mu);
             solo_promoted_pending_ = false;
             spec_ctrl_.begin_new_request();
+            if (!engine->thinkingless_loaded() && req.has_thinkingless_scale &&
+                canonicalize_thinkingless_scale(req.thinkingless_scale) != 0.0f) {
+                throw std::invalid_argument(
+                    "Per-request thinkingless_scale requires starting the server with --thinkingless <adapter.safetensors>");
+            }
+            const float req_tl_scale = engine->resolve_thinkingless_request_scale(
+                req.has_thinkingless_scale, req.thinkingless_scale,
+                req.enable_thinking, req.reasoning_effort, cfg_.reasoning_effort);
+            const uint64_t req_steering_salt = thinkingless_prefix_salt(req_tl_scale, engine->thinkingless_fingerprint());
+            engine->set_solo_thinkingless_state(req_tl_scale, req_steering_salt);
             if (engine && engine->sticky_router_telemetry_active() && engine->sticky_router_telemetry_per_req()) {
                 engine->reset_router_telemetry();
             }
@@ -3553,7 +3576,7 @@ public:
                     if (!engine_l2_handled) {
                         engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
                     }
-                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
+                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids, req_steering_salt);
                     auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
                     if (lit != dmtp_prefix_lru.end()) dmtp_prefix_lru.erase(lit);
                     while (dmtp_prefix_cache.find(pkey) == dmtp_prefix_cache.end() &&
@@ -3654,7 +3677,7 @@ public:
                 }
                 // 2) Fallback: Short-context host LRU DMTP prefix cache (L <= 4096 multi-prompt switching)
                 if (!prefill_handled) {
-                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
+                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids, req_steering_salt);
                     auto dit = dmtp_prefix_cache.find(pkey);
                     if (dit != dmtp_prefix_cache.end() && dit->second != nullptr && dit->second->token_ids == safe_ids) {
                         if (engine->try_restore_prefix(safe_ids)) {
@@ -8291,7 +8314,8 @@ public:
         try {
             const std::string prompt = req.use_raw_prompt
                 ? req.raw_prompt
-                : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+                : chat_tmpl_->format_prompt_with_options(
+                      req.messages, req.enable_thinking, req.tools_json, req.reasoning_effort, req.preserve_thinking);
             auto raw_ids = tok_->encode(prompt);
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
@@ -8364,6 +8388,15 @@ public:
                       ") exceeds max_context (" + std::to_string(engine->max_seq_cap) + ")";
             return false;
         }
+        if (!engine->thinkingless_loaded() && init.has_thinkingless_scale &&
+            canonicalize_thinkingless_scale(init.thinkingless_scale) != 0.0f) {
+            err_out = "Per-request thinkingless_scale requires starting the server with --thinkingless <adapter.safetensors>";
+            return false;
+        }
+        const float slot_tl_scale = engine->resolve_thinkingless_request_scale(
+            init.has_thinkingless_scale, init.thinkingless_scale,
+            init.enable_thinking, init.reasoning_effort, cfg_.reasoning_effort);
+        const uint64_t slot_steering_salt = thinkingless_prefix_salt(slot_tl_scale, engine->thinkingless_fingerprint());
 
         engine->init_batch_engine_scratch();
         const int sid = init.slot_id;
@@ -8428,7 +8461,7 @@ public:
         std::vector<uint64_t> block_hashes;
         if (slab_info_.n_qsa_layers > 0 && max_cow_blocks > 0 && qsa_kv_pool_.is_valid()) {
             block_hashes.resize(static_cast<size_t>(max_cow_blocks));
-            uint64_t h = 0ULL;
+            uint64_t h = slot_steering_salt;
             for (int32_t b = 0; b < max_cow_blocks; ++b) {
                 h = hash_kv_prefix_block(
                     h,
@@ -8606,7 +8639,9 @@ public:
         sl.lease_materialized = 0;
         sl.hashed_blocks      = cow_blocks_hit;
         sl.registered_blocks  = cow_blocks_hit;
-        sl.last_block_hash    = last_hit_hash;
+        sl.last_block_hash    = (cow_blocks_hit > 0) ? last_hit_hash : slot_steering_salt;
+        sl.tl_scale           = slot_tl_scale;
+        sl.steering_salt      = slot_steering_salt;
         if (init.response_format.active()) {
             std::string fsm_err;
             sl.fsm = create_configured_fsm(
@@ -9165,6 +9200,14 @@ public:
                 pack_sparse_penalties_to_host(meta.row_to_slot, row_cur, pen_entries, pen_row_offsets, pen_use_pen);
             }
 
+            if (engine->thinkingless_loaded()) {
+                std::array<float, kMaxSpecVerifyRows> row_scales{};
+                for (int r = 0; r < row_cur; ++r) {
+                    const int32_t rsid = meta.row_to_slot[r];
+                    row_scales[static_cast<size_t>(r)] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+                }
+                engine->upload_batch_thinkingless_scales(row_scales.data(), row_cur);
+            }
             std::array<int32_t, kMaxSpecVerifyRows> verify_out{};
             engine->run_batched_spec_verify_step(
                 row_cur, n_dec, max_pos_in_step,
@@ -9540,6 +9583,14 @@ public:
                 }
                 dec_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, engine->st_main);
             }
+            if (engine->thinkingless_loaded()) {
+                std::array<float, q4_batch::kQwen4BatchMaxSlots> row_scales{};
+                for (int r = 0; r < B; ++r) {
+                    const int32_t rsid = meta.row_to_slot[r];
+                    row_scales[static_cast<size_t>(r)] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+                }
+                engine->upload_batch_thinkingless_scales(row_scales.data(), B);
+            }
             engine->run_batched_decode_step(
                 B, flat_toks.data(), meta, sp_rows.data(),
                 pen_entries.data(), pen_entries.size(),
@@ -9665,6 +9716,14 @@ public:
                     }
                     varlen_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, engine->st_main);
                 }
+            }
+            if (engine->thinkingless_loaded()) {
+                std::vector<float> row_scales(static_cast<size_t>(row_cursor), 0.0f);
+                for (int r = 0; r < row_cursor; ++r) {
+                    const int32_t rsid = meta.row_to_slot[r];
+                    row_scales[static_cast<size_t>(r)] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+                }
+                engine->upload_batch_thinkingless_scales(row_scales.data(), row_cursor);
             }
             engine->run_batched_varlen_step(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
@@ -10034,6 +10093,9 @@ public:
         sl.lease_materialized = n_pages;
         sl.hashed_blocks      = 0;
         sl.registered_blocks  = 0;
+        sl.last_block_hash    = engine->active_steering_salt();
+        sl.tl_scale           = engine->solo_thinkingless_scale();
+        sl.steering_salt      = engine->active_steering_salt();
         sl.sample_params      = pending_solo_sp_;
         sl.use_pen            = pending_solo_use_pen_;
         sl.pen_counts         = std::move(pending_solo_pen_counts_);
@@ -10150,6 +10212,29 @@ public:
         }
         for (int32_t ap : anchor_positions) {
             if (ap < 0 || ap >= T) { res.error = "Qwen4Runner: anchor_position out of [0, T-1]"; return res; }
+        }
+
+        const bool use_custom_all_layer =
+            (!tap_layers_override.empty() && tap_layers_override.size() != 5) ||
+            (!tap_mode_override.empty() && tap_mode_override != "attn_gr");
+        if (use_custom_all_layer) {
+            std::vector<int> eff_vec = tap_layers_override;
+            if (eff_vec.empty()) {
+                eff_vec = {19, 24, 29, 34, 39};
+            }
+            if (drafter_dmtp) {
+                drafter_dmtp->sync_ckpt_host();
+            }
+            res.n_anchors   = static_cast<int>(anchor_positions.size());
+            res.n_taps      = static_cast<int>(eff_vec.size());
+            res.hidden_size = H;
+            if (!engine->extract_custom_taps_bf16(
+                    token_ids, anchor_positions, eff_vec, tap_mode_override,
+                    res.anchor_taps_bf16, res.anchor_hidden_bf16, res.error)) {
+                res.anchor_taps_bf16.clear();
+                res.anchor_hidden_bf16.clear();
+            }
+            return res;
         }
 
         std::array<int, 5> eff_layers = {19, 24, 29, 34, 39};

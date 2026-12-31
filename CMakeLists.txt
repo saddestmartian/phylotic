@@ -584,6 +584,15 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(py_check_thinking_length_selftest PROPERTIES LABELS "inner;core;cpu")
 
+        # Zero-Tax Inline Rank-1 Thinkingless Steering (L0 CPU + Python Extractor + L1 CUDA kernel)
+        phylotic_add_cpu_test(test_thinkingless tests/test_thinkingless.cpp inner core)
+        add_test(NAME py_extract_thinkingless_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/extract_thinkingless_rank1.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_extract_thinkingless_selftest PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_rank1_steering tests/test_rank1_steering.cu inner core)
+
         add_test(NAME py_convert_auto_ud35
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_convert_auto_ud35.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

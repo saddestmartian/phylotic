@@ -1287,6 +1287,21 @@ private:
         } else {
             init.has_seed = (req.seed != 0);
         }
+        if constexpr (requires(const ReqT& r) { r.reasoning_effort; }) {
+            init.reasoning_effort = req.reasoning_effort;
+        } else {
+            init.reasoning_effort.clear();
+        }
+        if constexpr (requires(const ReqT& r) { r.has_thinkingless_scale; }) {
+            init.has_thinkingless_scale = req.has_thinkingless_scale;
+        } else {
+            init.has_thinkingless_scale = false;
+        }
+        if constexpr (requires(const ReqT& r) { r.thinkingless_scale; }) {
+            init.thinkingless_scale = req.thinkingless_scale;
+        } else {
+            init.thinkingless_scale = 0.0f;
+        }
     }
 
     int sum_active_leased_pages() const noexcept {

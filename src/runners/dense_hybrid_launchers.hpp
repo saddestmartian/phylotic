@@ -1062,4 +1062,24 @@ void launch_dense_apply_token_bitmask_batch(
     const uint8_t* d_row_active,
     cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Group F: Zero-Tax Inline Rank-1 Steering (`kernels/rank1_steering.cuh`)
+//          (`src/runners/dense_hybrid_gemm_kernels.cu`, sm_120a, -rdc=false)
+// ============================================================================
+void launch_dense_rank1_add_bf16_inplace(
+    const __nv_bfloat16* x_in,
+    __nv_bfloat16*       out_io,
+    const float*         a_vec,
+    const float*         b_vec,
+    const float*         d_row_scales,
+    const float*         d_scalar_scale,
+    float                host_scale,
+    int                  num_tokens,
+    int                  K,
+    int                  N,
+    int64_t              x_row_stride,
+    int64_t              out_row_stride,
+    int64_t              out_col_offset,
+    cudaStream_t         stream = nullptr);
+
 } // namespace optc::dense_launch

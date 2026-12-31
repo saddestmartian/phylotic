@@ -18,6 +18,7 @@
 #include "optc/radix_prefix_pool.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
+#include "optc/thinkingless.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
@@ -154,6 +155,8 @@ struct BatchSlotState {
     int32_t                          hashed_blocks      = 0;
     int32_t                          registered_blocks  = 0;
     uint64_t                         last_block_hash    = 0;
+    float                            tl_scale           = 0.0f;
+    uint64_t                         steering_salt      = 0;
     dense_launch::SampleParamsDevice sample_params{};
     bool                             use_pen            = false;
     bool                             draft_kv_valid     = false;
@@ -178,6 +181,8 @@ struct BatchSlotState {
         hashed_blocks      = 0;
         registered_blocks  = 0;
         last_block_hash    = 0;
+        tl_scale           = 0.0f;
+        steering_salt      = 0;
         sample_params      = dense_launch::SampleParamsDevice{};
         use_pen            = false;
         draft_kv_valid     = false;
@@ -1185,6 +1190,17 @@ struct DenseLayerWeights {
     int  swa_idx = -1;
     int  global_idx = -1;
     int  tap_slot = -1;                   // Phase 1B DFlash-2 tap index (0..tap_layers.size()-1, or -1)
+    const float* tl_o_a    = nullptr;     // Optional Rank-1 o_proj read vector [C_q]
+    const float* tl_o_b    = nullptr;     // Optional Rank-1 o_proj write vector [H]
+    const float* tl_gate_a = nullptr;     // Optional Rank-1 gate_proj read vector [H]
+    const float* tl_gate_b = nullptr;     // Optional Rank-1 gate_proj write vector [C_q]
+    const float* tl_res_a  = nullptr;     // Optional Rank-1 residual read vector [H]
+    const float* tl_res_b  = nullptr;     // Optional Rank-1 residual write vector [H]
+
+    bool has_tl_o()    const noexcept { return tl_o_a != nullptr && tl_o_b != nullptr; }
+    bool has_tl_gate() const noexcept { return tl_gate_a != nullptr && tl_gate_b != nullptr; }
+    bool has_tl_res()  const noexcept { return tl_res_a != nullptr && tl_res_b != nullptr; }
+    bool has_any_tl()  const noexcept { return has_tl_o() || has_tl_gate() || has_tl_res(); }
 };
 
 struct DFlash2Config {
@@ -1343,6 +1359,7 @@ struct LiveSwaCheckpoint {
     int       seq_len             = 0;
     int       swa_max_written     = 0; // max target SWA position written at capture time (preserves rejected-spec headroom!)
     int       draft_max_written   = 0; // max draft SWA position written at capture time
+    uint64_t  steering_salt       = 0; // KV prefix isolation salt (0 = unsteered)
     uint64_t  lru_tick            = 0;
     bool      enabled             = false;
     bool      valid               = false;
@@ -1363,6 +1380,7 @@ struct LiveSwaCheckpoint {
           seq_len(o.seq_len),
           swa_max_written(o.swa_max_written),
           draft_max_written(o.draft_max_written),
+          steering_salt(o.steering_salt),
           lru_tick(o.lru_tick),
           enabled(o.enabled),
           valid(o.valid),
@@ -1880,6 +1898,11 @@ public:
         spec_ctrl_.set_config(make_bayesian_spec_cfg());
         spec_ctrl_.reset();
 
+        // Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering adapter (0 B when --thinkingless not set)
+        if (!cfg_.thinkingless_path.empty()) {
+            load_thinkingless_adapter_locked();
+        }
+
         const double arena_used_mb = arena_->used_bytes() / (1024.0 * 1024.0);
         const double arena_cap_mb  = arena_->capacity_bytes() / (1024.0 * 1024.0);
         const double vmm_comm_mb   = vmm_kv_committed_bytes() / (1024.0 * 1024.0);
@@ -1947,6 +1970,10 @@ public:
         if (h_lp_out_pinned_)            cudaFreeHost(h_lp_out_pinned_);
         if (d_lp_top_ks_)                cudaFree(d_lp_top_ks_);
         if (d_lp_out_)                   cudaFree(d_lp_out_);
+        if (h_tl_batch_row_scales_pinned_) cudaFreeHost(h_tl_batch_row_scales_pinned_);
+        if (d_tl_batch_row_scales_)      cudaFree(d_tl_batch_row_scales_);
+        if (d_tl_solo_scale_)            cudaFree(d_tl_solo_scale_);
+        if (d_tl_weights_buf_)           cudaFree(d_tl_weights_buf_);
         vmm_glob_a_.clear();
         vmm_glob_b_.clear();
         if (supertree_draft_exec_) cudaGraphExecDestroy(supertree_draft_exec_);
@@ -3469,10 +3496,27 @@ public:
         // 1. Format chat prompt and tokenize (no double-BOS: chat template emits BOS if needed)
         std::string prompt_text = req.use_raw_prompt
             ? req.raw_prompt
-            : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+            : chat_tmpl_->format_prompt_with_options(
+                  req.messages, req.enable_thinking, req.tools_json, req.reasoning_effort, req.preserve_thinking);
         if (req.response_format.active() && !req.use_raw_prompt && !req.enable_thinking &&
             tok_->token_to_id("<|message|>") >= 0) {
             prompt_text += " to=user<|message|>";
+        }
+        if (!tl_loaded_ && req.has_thinkingless_scale &&
+            canonicalize_thinkingless_scale(req.thinkingless_scale) != 0.0f) {
+            throw std::invalid_argument(
+                "Per-request thinkingless_scale requires starting the server with --thinkingless <adapter.safetensors>");
+        }
+        const ReasoningEffortLevel muse_prompt_eff = detect_muse_prompt_effort_from_text(prompt_text);
+        const float req_tl_scale = resolve_thinkingless_scale(
+            tl_loaded_, tl_default_scale_, tl_gate_,
+            req.has_thinkingless_scale, req.thinkingless_scale,
+            req.enable_thinking, req.reasoning_effort, cfg_.reasoning_effort,
+            muse_prompt_eff, /*treat_default_thinking_as_high=*/true);
+        const uint64_t req_steering_salt = thinkingless_prefix_salt(req_tl_scale, tl_fingerprint_);
+        if (tl_loaded_) {
+            solo_tl_scale_ = req_tl_scale;
+            OPTC_CK(cudaMemcpyAsync(d_tl_solo_scale_, &solo_tl_scale_, sizeof(float), cudaMemcpyHostToDevice, st_main_));
         }
         std::vector<int32_t> prompt_ids = tok_->encode(prompt_text);
         if (prompt_ids.empty()) {
@@ -3595,12 +3639,14 @@ public:
             token_counts_dirty_ = true;
         }
 
-        // Compute LCP with currently live VRAM sequence (`live_tokens_`)
+        // Compute LCP with currently live VRAM sequence (`live_tokens_`), strictly gated on matching steering salt!
         int live_lcp = 0;
-        const int live_len = static_cast<int>(live_tokens_.size());
-        const int max_cmp  = std::min(live_len, prompt_n);
-        while (live_lcp < max_cmp && live_tokens_[live_lcp] == prompt_ids[live_lcp]) {
-            ++live_lcp;
+        if (live_steering_salt_ == req_steering_salt) {
+            const int live_len = static_cast<int>(live_tokens_.size());
+            const int max_cmp  = std::min(live_len, prompt_n);
+            while (live_lcp < max_cmp && live_tokens_[live_lcp] == prompt_ids[live_lcp]) {
+                ++live_lcp;
+            }
         }
 
         // Helper: check whether live VRAM Target (+ Draft) SWA rings are 100% uncorrupted to resume at `reuse_n`
@@ -3652,7 +3698,7 @@ public:
         bool tier2_has_exact_logits = false;
         for (int s = 0; s < static_cast<int>(live_swa_ckpts_.size()); ++s) {
             const auto& ck = live_swa_ckpts_[static_cast<size_t>(s)];
-            if (!ck.valid || ck.seq_len <= 0 || ck.seq_len > live_lcp) continue;
+            if (!ck.valid || ck.seq_len <= 0 || ck.seq_len > live_lcp || ck.steering_salt != req_steering_salt) continue;
             if (ck.seq_len == prompt_n && !ck.has_logits) continue;
             if (has_drafter_ && !ck.has_draft_ctx && (prompt_n - ck.seq_len) < dflash2_cfg_.swa_window) continue;
             if (ck.seq_len > tier2_reuse_n ||
@@ -3665,7 +3711,7 @@ public:
 
         // Evaluate Tier 3 (O(L) Multi-Branch Radix Prefix Pool bounded by cfg_.prefix_ram_mb)
         const auto radix_match = prefix_pool_.match_longest(
-            std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()));
+            std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()), req_steering_salt);
         const auto best_snap_node = radix_match.deepest_with_payload_node;
         const int best_snap_lcp =
             (best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode)
@@ -3679,7 +3725,7 @@ public:
         const int best_in_ram_lcp = std::max(tier1_reuse_n, std::max(tier2_reuse_n, best_snap_lcp));
         if (disk_kv_cache_ != nullptr &&
             (best_in_ram_lcp < prompt_n || (!tier1_has_exact_logits && !tier2_has_exact_logits && best_snap_lcp < prompt_n))) {
-            if (find_best_disk_kv_entry_locked(prompt_ids, best_in_ram_lcp, disk_hit_hash, disk_hit_meta)) {
+            if (find_best_disk_kv_entry_locked(prompt_ids, best_in_ram_lcp, disk_hit_hash, disk_hit_meta, req_steering_salt)) {
                 disk_snap_lcp = static_cast<int>(disk_hit_meta.token_count);
             }
         }
@@ -3698,7 +3744,7 @@ public:
             if (m9_async_snap) {
                 fence_swa_ckpt_on_main();
             }
-            if (restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)) {
+            if (restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids, req_steering_salt)) {
                 disk_exact_restored = true;
             } else {
                 // Corrupt/unreadable NVMe entry -> clear disk candidate so valid Tier 1/2/3 hits still apply!
@@ -3842,7 +3888,7 @@ public:
         } else if (disk_exact_restored ||
                    (disk_snap_lcp > 0 &&
                     ((m9_async_snap ? (fence_swa_ckpt_on_main(), true) : true) &&
-                     restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)))) {
+                     restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids, req_steering_salt)))) {
             // Tier 4: D3a-1 Async IOCP/DMA Direct NVMe -> GPU Restore (PHYLKV02 / PHYLKV01)
             cache_n = disk_snap_lcp;
             ++disk_kv_hits_;
@@ -3883,6 +3929,7 @@ public:
             }
         }
 
+        live_steering_salt_ = req_steering_salt;
         live_logits_valid_ = true;
         live_logits_pos_   = prompt_n - 1;
 
@@ -3910,7 +3957,7 @@ public:
                                     (!exact_disk_hit) && ((prompt_n - cache_n) >= disk_kv_min_tokens_);
         if (want_ram_snap) {
             DensePrefixSnapshot snap = capture_snapshot(prompt_ids, prompt_n);
-            store_snapshot(std::move(snap));
+            store_snapshot(std::move(snap), req_steering_salt);
         }
 
         // 4. Upload per-request sampling params & sample first generated token (no redundant stream sync!)
@@ -5393,24 +5440,25 @@ public:
         // Runs BEFORE end-of-decode SWA ckpt capture so the prompt-boundary Pinned SWA Checkpoint is guaranteed intact!
         if (want_disk_snap) {
             const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
-            if (disk_persisted_hashes_.find(ph) == disk_persisted_hashes_.end()) {
+            const std::string disk_key = (req_steering_salt == 0ULL) ? ph : (thinkingless_salt_hex_tag(req_steering_salt) + ":" + ph);
+            if (disk_persisted_hashes_.find(disk_key) == disk_persisted_hashes_.end()) {
                 bool persisted = false;
                 const auto dm = prefix_pool_.match_longest(
-                    std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()));
+                    std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()), req_steering_salt);
                 if (dm.deepest_with_payload_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
                     dm.matched_payload_tokens == static_cast<size_t>(prompt_n)) {
                     if (const auto* sp_snap = prefix_pool_.get_payload(dm.deepest_with_payload_node)) {
-                        (void)persist_snapshot_to_disk_locked(*sp_snap, ph);
+                        (void)persist_snapshot_to_disk_locked(*sp_snap, ph, req_steering_salt);
                         persisted = true;
                     }
                 }
                 if (!persisted) {
                     DensePrefixSnapshot disk_snap_out;
                     if (capture_snapshot_from_swa_ckpt_and_gpu(prompt_ids, prompt_n, disk_snap_out)) {
-                        (void)persist_snapshot_to_disk_locked(disk_snap_out, ph);
+                        (void)persist_snapshot_to_disk_locked(disk_snap_out, ph, req_steering_salt);
                         persisted = true;
                     } else if (deferred_fallback_disk_snap.seq_len == prompt_n) {
-                        (void)persist_snapshot_to_disk_locked(deferred_fallback_disk_snap, ph);
+                        (void)persist_snapshot_to_disk_locked(deferred_fallback_disk_snap, ph, req_steering_salt);
                         persisted = true;
                     }
                 }
@@ -5456,7 +5504,8 @@ public:
         try {
             std::string prompt_text = req.use_raw_prompt
                 ? req.raw_prompt
-                : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+                : chat_tmpl_->format_prompt_with_options(
+                      req.messages, req.enable_thinking, req.tools_json, req.reasoning_effort, req.preserve_thinking);
             if (req.response_format.active() && !req.use_raw_prompt && !req.enable_thinking &&
                 tok_->token_to_id("<|message|>") >= 0) {
                 prompt_text += " to=user<|message|>";
@@ -5517,6 +5566,19 @@ public:
                       ") exceeds max_context (" + std::to_string(max_ctx_) + ")";
             return false;
         }
+        if (!tl_loaded_ && init.has_thinkingless_scale &&
+            canonicalize_thinkingless_scale(init.thinkingless_scale) != 0.0f) {
+            err_out = "Per-request thinkingless_scale requires starting the server with --thinkingless <adapter.safetensors>";
+            return false;
+        }
+        const ReasoningEffortLevel batch_prompt_eff = detect_muse_prompt_effort_from_tokens(
+            std::span<const int32_t>(init.prompt_tokens.data(), init.prompt_tokens.size()));
+        const float slot_tl_scale = resolve_thinkingless_scale(
+            tl_loaded_, tl_default_scale_, tl_gate_,
+            init.has_thinkingless_scale, init.thinkingless_scale,
+            init.enable_thinking, init.reasoning_effort, cfg_.reasoning_effort,
+            batch_prompt_eff, /*treat_default_thinking_as_high=*/true);
+        const uint64_t slot_steering_salt = thinkingless_prefix_salt(slot_tl_scale, tl_fingerprint_);
 
         sync_swa_ckpt_if_pending();
         const int sid = init.slot_id;
@@ -5580,7 +5642,7 @@ public:
         std::vector<uint64_t> block_hashes;
         if (n_global_ > 0 && max_cow_blocks > 0 && global_kv_pool_.is_valid()) {
             block_hashes.resize(static_cast<size_t>(max_cow_blocks));
-            uint64_t h = 0ULL;
+            uint64_t h = slot_steering_salt;
             for (int32_t b = 0; b < max_cow_blocks; ++b) {
                 h = hash_kv_prefix_block(
                     h,
@@ -5748,7 +5810,9 @@ public:
         sl.lease_materialized = 0;
         sl.hashed_blocks      = cow_blocks_hit;
         sl.registered_blocks  = cow_blocks_hit;
-        sl.last_block_hash    = last_hit_hash;
+        sl.last_block_hash    = (cow_blocks_hit > 0) ? last_hit_hash : slot_steering_salt;
+        sl.tl_scale           = slot_tl_scale;
+        sl.steering_salt      = slot_steering_salt;
         sl.sample_params      = sp;
         sl.use_pen            = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
                                  (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f));
@@ -6074,6 +6138,14 @@ public:
             OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(meta), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, h_batch_tok_in_pinned_, static_cast<size_t>(B) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
+            if (tl_loaded_) {
+                for (int r = 0; r < B; ++r) {
+                    const int32_t rsid = meta.row_to_slot[r];
+                    h_tl_batch_row_scales_pinned_[r] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+                }
+                OPTC_CK(cudaMemcpyAsync(d_tl_batch_row_scales_, h_tl_batch_row_scales_pinned_,
+                                        static_cast<size_t>(B) * sizeof(float), cudaMemcpyHostToDevice, st_main_));
+            }
             if (dec_bucket_idx >= 0 && !packed_pen.used_overflow && !dec_has_fsm) {
                 OPTC_CK(cudaGraphLaunch(batch_decode_graph_exec_[dec_bucket_idx], st_main_));
             } else {
@@ -6192,6 +6264,14 @@ public:
             OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(meta), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, h_batch_tok_in_pinned_, static_cast<size_t>(row_cursor) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
+            if (tl_loaded_) {
+                for (int r = 0; r < row_cursor; ++r) {
+                    const int32_t rsid = meta.row_to_slot[r];
+                    h_tl_batch_row_scales_pinned_[r] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+                }
+                OPTC_CK(cudaMemcpyAsync(d_tl_batch_row_scales_, h_tl_batch_row_scales_pinned_,
+                                        static_cast<size_t>(row_cursor) * sizeof(float), cudaMemcpyHostToDevice, st_main_));
+            }
 
             const bool emit_already_gathered = forward_layers_batched_varlen(
                 row_cursor, seq_cursor, emit_cursor, /*apply_final_norm=*/(emit_cursor > 0), st_main_);
@@ -6483,6 +6563,9 @@ public:
         sl.lease_materialized = n_pages;
         sl.hashed_blocks      = 0;
         sl.registered_blocks  = 0;
+        sl.last_block_hash    = live_steering_salt_;
+        sl.tl_scale           = solo_tl_scale_;
+        sl.steering_salt      = live_steering_salt_;
         sl.sample_params      = pending_solo_sp_;
         sl.use_pen            = pending_solo_use_pen_;
         sl.pen_counts         = std::move(pending_solo_pen_counts_);
@@ -7949,6 +8032,12 @@ private:
                     const int32_t* d_pos_last = d_pos_ids_ + (T - 1);
 
                     run_linear(d_x_last, L.qkv_gate, d_qkvg_, 1, false, st);
+                    if (tl_loaded_ && L.has_tl_gate() && shape_.attn_output_gate) {
+                        dense_launch::launch_dense_rank1_add_bf16_inplace(
+                            d_x_last, d_qkvg_, L.tl_gate_a, L.tl_gate_b,
+                            nullptr, d_tl_solo_scale_, 0.0f,
+                            1, H, C_q_g, H, row_str_g, gate_off_g, st);
+                    }
                     dense_launch::launch_dense_global_nope_attn(
                         d_qkvg_, d_q_scratch_,
                         d_glob_k_bf16_[L.global_idx], d_glob_v_bf16_[L.global_idx],
@@ -7960,6 +8049,18 @@ private:
                         st, nullptr, nullptr,
                         global_m3_scratch_, global_m3_scratch_bytes_, 170);
                     run_linear(d_attn_out_, L.o_proj, d_sub_out_, 1, false, st);
+                    if (tl_loaded_ && L.has_tl_o()) {
+                        dense_launch::launch_dense_rank1_add_bf16_inplace(
+                            d_attn_out_, d_sub_out_, L.tl_o_a, L.tl_o_b,
+                            nullptr, d_tl_solo_scale_, 0.0f,
+                            1, C_q_g, H, C_q_g, H, 0, st);
+                    }
+                    if (tl_loaded_ && L.has_tl_res()) {
+                        dense_launch::launch_dense_rank1_add_bf16_inplace(
+                            d_x_last, d_sub_out_, L.tl_res_a, L.tl_res_b,
+                            nullptr, d_tl_solo_scale_, 0.0f,
+                            1, H, H, H, H, 0, st);
+                    }
                     dense_launch::launch_post_norm_res_pre_norm_f32w(
                         d_h_last, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_last,
                         1, H, post_norm_eps_, rms_norm_eps_, st);
@@ -7976,6 +8077,12 @@ private:
             const bool qkv_is_1t = m8_attn_1t && L.qkv_gate.is_nvfp4();
             run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready, st, /*is_mlp_1term=*/qkv_is_1t, /*force_t16_m2=*/tree_force_m2);
             x_prequant_ready = false;
+            if (tl_loaded_ && L.has_tl_gate() && shape_.attn_output_gate) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_qkvg_, L.tl_gate_a, L.tl_gate_b,
+                    nullptr, d_tl_solo_scale_, 0.0f,
+                    T, H, C_q_g, H, row_str_g, gate_off_g, st);
+            }
 
             if (L.is_swa) {
                 if (is_tree_verify) {
@@ -8028,6 +8135,18 @@ private:
 
             const bool o_is_1t = m8_attn_1t && L.o_proj.is_nvfp4();
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st, /*is_mlp_1term=*/o_is_1t, /*force_t16_m2=*/tree_force_m2);
+            if (tl_loaded_ && L.has_tl_o()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_attn_out_, d_sub_out_, L.tl_o_a, L.tl_o_b,
+                    nullptr, d_tl_solo_scale_, 0.0f,
+                    T, C_q_g, H, C_q_g, H, 0, st);
+            }
+            if (tl_loaded_ && L.has_tl_res()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_sub_out_, L.tl_res_a, L.tl_res_b,
+                    nullptr, d_tl_solo_scale_, 0.0f,
+                    T, H, H, H, H, 0, st);
+            }
 
             // Fused post_attention_layernorm + residual add + pre_feedforward_layernorm (+ M6-1 1T or M4-1b 2T prequant)
             bool gu_pq = false;
@@ -8078,7 +8197,8 @@ private:
                                                     T > 1 && !NL.is_swa && (!capture_taps || NL.tap_slot < 0);
                 const bool next_dead_l51_split  = next_dead_l51_eligible && apply_final_norm && head_last_only;
                 const bool next_dead_l51_kvonly = next_dead_l51_eligible && !apply_final_norm;
-                if (!next_dead_l51_split) {
+                const bool next_needs_bf16_x = tl_loaded_ && (NL.has_tl_gate() || NL.has_tl_res());
+                if (!next_dead_l51_split && !next_needs_bf16_x) {
                     const DenseLinearView& next_w = next_dead_l51_kvonly ? NL.kv_slice : NL.qkv_gate;
                     if (m8_attn_1t && can_use_fused_pq_m6_1t(next_w, H)) {
                         fuse_next_pq_1t = true;
@@ -10913,16 +11033,29 @@ private:
         return true;
     }
 
-    bool persist_snapshot_to_disk_locked(const DensePrefixSnapshot& snap, const std::string& prefix_hash_hex) {
+    std::string disk_kv_fp_for_salt(uint64_t steering_salt) const {
+        if (steering_salt == 0ULL) return disk_kv_model_fp_;
+        return disk_kv_model_fp_ + "_" + thinkingless_salt_hex_tag(steering_salt);
+    }
+
+    bool persist_snapshot_to_disk_locked(
+        const DensePrefixSnapshot& snap,
+        const std::string& prefix_hash_hex,
+        uint64_t steering_salt = 0ULL)
+    {
         if (!disk_kv_cache_ || snap.seq_len <= 0) return false;
         std::vector<uint8_t> payload;
         if (!serialize_snapshot(snap, payload)) return false;
+        const std::string fp = disk_kv_fp_for_salt(steering_salt);
         // D3a-1: Always persist as PHYLKV02 (4 KiB-aligned payload + parallel SHA-NI Merkle leaf table)
         const DiskKvStatus st = disk_kv_cache_->put_parallel_hash(
-            disk_kv_model_fp_, prefix_hash_hex, disk_kv_mode_str(),
+            fp, prefix_hash_hex, disk_kv_mode_str(),
             static_cast<uint64_t>(snap.seq_len), payload.data(), payload.size());
         if (st == DiskKvStatus::kOk) {
-            disk_persisted_hashes_.insert(prefix_hash_hex);
+            const std::string disk_key = (steering_salt == 0ULL)
+                ? prefix_hash_hex
+                : (thinkingless_salt_hex_tag(steering_salt) + ":" + prefix_hash_hex);
+            disk_persisted_hashes_.insert(disk_key);
             ++disk_kv_writes_;
             return true;
         }
@@ -10934,11 +11067,13 @@ private:
         const std::vector<int32_t>& prompt_ids,
         int min_beat_lcp,
         std::string& out_hash,
-        DiskKvEntryMeta& out_meta
+        DiskKvEntryMeta& out_meta,
+        uint64_t steering_salt = 0ULL
     ) const {
         out_hash.clear();
         out_meta = DiskKvEntryMeta{};
         if (!disk_kv_cache_ || prompt_ids.empty()) return false;
+        const std::string fp     = disk_kv_fp_for_salt(steering_salt);
         const std::string mode_s = disk_kv_mode_str();
         const int prompt_n = static_cast<int>(prompt_ids.size());
 
@@ -10946,9 +11081,9 @@ private:
         const std::string exact_hash = DiskKvCache::hash_tokens_hex(prompt_ids);
         {
             DiskKvEntryMeta exact_meta;
-            const auto ep = disk_kv_cache_->entry_path(disk_kv_model_fp_, exact_hash);
+            const auto ep = disk_kv_cache_->entry_path(fp, exact_hash);
             if (disk_kv_cache_->read_entry_meta(ep, exact_meta) &&
-                exact_meta.model_fingerprint == disk_kv_model_fp_ &&
+                exact_meta.model_fingerprint == fp &&
                 exact_meta.kv_mode == mode_s &&
                 exact_meta.token_count == static_cast<uint64_t>(prompt_n) &&
                 exact_meta.payload_bytes == expected_disk_payload_bytes(prompt_n)) {
@@ -10959,7 +11094,7 @@ private:
         }
 
         // 2. Prefix lookup via lightweight header scan (finds longest cached prefix > min_beat_lcp!)
-        const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
+        const auto entries = disk_kv_cache_->list_entries(fp);
         int best_len = min_beat_lcp;
         for (const auto& meta : entries) {
             if (meta.kv_mode != mode_s) continue;
@@ -10984,7 +11119,8 @@ private:
     bool restore_disk_kv_via_dma_locked(
         const std::string& prefix_hash_hex,
         const DiskKvEntryMeta& meta,
-        const std::vector<int32_t>& prompt_ids
+        const std::vector<int32_t>& prompt_ids,
+        uint64_t steering_salt = 0ULL
     ) {
         if (!disk_kv_cache_ || prefix_hash_hex.empty()) return false;
         const int seq_len = static_cast<int>(meta.token_count);
@@ -11071,8 +11207,9 @@ private:
         dma_opts.hash_threads = 4;
         dma_opts.sync_stream  = true;
         DiskKvDmaStats dma_stats;
+        const std::string fp = disk_kv_fp_for_salt(steering_salt);
         const DiskKvStatus st = disk_kv_dma_ring_.restore_spans_async(
-            *disk_kv_cache_, disk_kv_model_fp_, prefix_hash_hex, disk_kv_mode_str(),
+            *disk_kv_cache_, fp, prefix_hash_hex, disk_kv_mode_str(),
             spans, st_main_, &restored_meta, dma_opts, &dma_stats);
 
         const bool hdr_ok = (st == DiskKvStatus::kOk) &&
@@ -11084,7 +11221,10 @@ private:
             return false;
         }
 
-        disk_persisted_hashes_.insert(prefix_hash_hex);
+        const std::string disk_key = (steering_salt == 0ULL)
+            ? prefix_hash_hex
+            : (thinkingless_salt_hex_tag(steering_salt) + ":" + prefix_hash_hex);
+        disk_persisted_hashes_.insert(disk_key);
         ++disk_kv_dma_restores_;
         return true;
     }
@@ -11268,7 +11408,7 @@ private:
 
     bool has_valid_swa_ckpt_at(int seq_len, bool need_logits, bool need_draft) const noexcept {
         for (const auto& ck : live_swa_ckpts_) {
-            if (!ck.valid || ck.seq_len != seq_len) continue;
+            if (!ck.valid || ck.seq_len != seq_len || ck.steering_salt != live_steering_salt_) continue;
             if (need_logits && !ck.has_logits) continue;
             if (need_draft && !ck.has_draft_ctx) continue;
             return true;
@@ -11519,6 +11659,7 @@ private:
         ck.swa_max_written     = std::max(seq_len, live_swa_max_written_);
         ck.draft_max_written   = (has_drafter_ && has_draft_ctx)
             ? std::max(seq_len, live_draft_max_written_) : 0;
+        ck.steering_salt       = live_steering_salt_;
         ck.has_logits          = capture_logits && (ck.pinned_last_logits != nullptr);
         ck.has_draft_ctx       = has_drafter_ ? (has_draft_ctx && (ck.pinned_draft_swa_kv != nullptr)) : true;
         ck.partial_valid_slice = use_valid_slice;
@@ -11639,7 +11780,7 @@ private:
         return n;
     }
 
-    void store_snapshot(DensePrefixSnapshot&& snap) {
+    void store_snapshot(DensePrefixSnapshot&& snap, uint64_t steering_salt = 0ULL) {
         if (max_prefix_snap_bytes_ == 0 || snap.seq_len <= 0 || snap.tokens.empty() ||
             snap.host_bytes > max_prefix_snap_bytes_) {
             return;
@@ -11656,7 +11797,8 @@ private:
             ram_bytes,
             /*vram_bytes=*/0ULL,
             /*kv_page_id=*/-1,
-            std::move(disk_hash));
+            std::move(disk_hash),
+            steering_salt);
         if (nid != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode) {
             prefix_pool_.pin(nid);
             prefix_pool_.evict_to_budget(max_prefix_snap_bytes_, /*max_vram_bytes=*/0ULL);
@@ -12477,11 +12619,22 @@ private:
                 : dense_launch::DenseBatchGlobalKvDesc{};
         const int g_max_splits = batch_global_max_splits(B);
 
+        const int C_q_b      = Hq * dense_launch::kDenseAttnHeadDim;
+        const int C_kv_b     = Hkv * dense_launch::kDenseAttnHeadDim;
+        const int row_str_b  = shape_.attn_output_gate ? (2 * C_q_b + 2 * C_kv_b) : (C_q_b + 2 * C_kv_b);
+        const int gate_off_b = C_q_b + 2 * C_kv_b;
+
         bool x_prequant_ready = false;
         for (int i = 0; i < shape_.n_layers; ++i) {
             const auto& L = layers_[static_cast<size_t>(i)];
             run_linear(d_x_, L.qkv_gate, d_qkvg_, B, x_prequant_ready, st);
             x_prequant_ready = false;
+            if (tl_loaded_ && L.has_tl_gate() && shape_.attn_output_gate) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_qkvg_, L.tl_gate_a, L.tl_gate_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    B, H, C_q_b, H, row_str_b, gate_off_b, st);
+            }
 
             if (L.is_swa) {
                 dense_launch::launch_dense_batch_swa_decode(
@@ -12508,6 +12661,18 @@ private:
             }
 
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, B, false, st);
+            if (tl_loaded_ && L.has_tl_o()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_attn_out_, d_sub_out_, L.tl_o_a, L.tl_o_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    B, C_q_b, H, C_q_b, H, 0, st);
+            }
+            if (tl_loaded_ && L.has_tl_res()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_sub_out_, L.tl_res_a, L.tl_res_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    B, H, H, H, H, 0, st);
+            }
 
             bool gu_pq = false;
             if (can_use_fused_pq(L.gate_up, H)) {
@@ -12537,7 +12702,10 @@ private:
                 : final_norm_w_;
             bool fuse_next_pq = false;
             if (i + 1 < shape_.n_layers && next_pre_w != nullptr) {
-                fuse_next_pq = can_use_fused_pq(layers_[static_cast<size_t>(i + 1)].qkv_gate, H);
+                const auto& NL = layers_[static_cast<size_t>(i + 1)];
+                if (!(tl_loaded_ && (NL.has_tl_gate() || NL.has_tl_res()))) {
+                    fuse_next_pq = can_use_fused_pq(NL.qkv_gate, H);
+                }
             }
             if (fuse_next_pq) {
                 x_prequant_ready = dense_launch::launch_post_norm_res_pre_norm_prequant_m4(
@@ -12631,8 +12799,14 @@ private:
         const bool dead_l51_eligible = (!capture_taps) && use_skip_dead_l51_ && (n_rows > 1) && (last_l >= 0) &&
                                        !layers_[static_cast<size_t>(last_l)].is_swa;
         const bool dead_l51_kvonly   = dead_l51_eligible && !apply_final_norm;
-        const bool dead_l51_split    = dead_l51_eligible && apply_final_norm && (final_norm_w_ != nullptr) &&
+        const bool dead_l51_tl_block = tl_loaded_ && (last_l >= 0) && layers_[static_cast<size_t>(last_l)].has_any_tl();
+        const bool dead_l51_split    = dead_l51_eligible && !dead_l51_tl_block && apply_final_norm && (final_norm_w_ != nullptr) &&
                                        (n_emit > 0) && (n_emit < n_rows);
+
+        const int C_q_v      = Hq * dense_launch::kDenseAttnHeadDim;
+        const int C_kv_v     = Hkv * dense_launch::kDenseAttnHeadDim;
+        const int row_str_v  = shape_.attn_output_gate ? (2 * C_q_v + 2 * C_kv_v) : (C_q_v + 2 * C_kv_v);
+        const int gate_off_v = C_q_v + 2 * C_kv_v;
 
         bool x_prequant_ready = false;
         for (int i = 0; i < shape_.n_layers; ++i) {
@@ -12685,6 +12859,12 @@ private:
 
             run_linear(d_x_, L.qkv_gate, d_qkvg_, n_rows, x_prequant_ready, st, false, spec_force_m2);
             x_prequant_ready = false;
+            if (tl_loaded_ && L.has_tl_gate() && shape_.attn_output_gate) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_qkvg_, L.tl_gate_a, L.tl_gate_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    n_rows, H, C_q_v, H, row_str_v, gate_off_v, st);
+            }
 
             if (L.is_swa) {
                 dense_launch::launch_dense_batch_swa_varlen(
@@ -12719,6 +12899,18 @@ private:
             }
 
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, n_rows, false, st, false, spec_force_m2);
+            if (tl_loaded_ && L.has_tl_o()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_attn_out_, d_sub_out_, L.tl_o_a, L.tl_o_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    n_rows, C_q_v, H, C_q_v, H, 0, st);
+            }
+            if (tl_loaded_ && L.has_tl_res()) {
+                dense_launch::launch_dense_rank1_add_bf16_inplace(
+                    d_x_, d_sub_out_, L.tl_res_a, L.tl_res_b,
+                    d_tl_batch_row_scales_, nullptr, 0.0f,
+                    n_rows, H, H, H, H, 0, st);
+            }
 
             bool gu_pq = false;
             const bool gu_is_1t = m6_1t_base && L.gate_up.is_nvfp4();
@@ -12759,9 +12951,11 @@ private:
                 : (apply_final_norm ? final_norm_w_ : nullptr);
             bool fuse_next_pq = false;
             if (i + 1 < shape_.n_layers && next_pre_w != nullptr) {
+                const auto& NL = layers_[static_cast<size_t>(i + 1)];
                 const bool next_is_dead_l51_split = (i + 1 == last_l) && dead_l51_split;
-                if (!next_is_dead_l51_split) {
-                    fuse_next_pq = can_use_fused_pq(layers_[static_cast<size_t>(i + 1)].qkv_gate, H);
+                const bool next_needs_bf16_x = tl_loaded_ && (NL.has_tl_gate() || NL.has_tl_res());
+                if (!next_is_dead_l51_split && !next_needs_bf16_x) {
+                    fuse_next_pq = can_use_fused_pq(NL.qkv_gate, H);
                 }
             }
             const bool do_tap = capture_taps && (tap_buf != nullptr) && (L.tap_slot >= 0);
@@ -13357,6 +13551,15 @@ private:
 
         OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(meta),
                                 cudaMemcpyHostToDevice, st_main_));
+        if (tl_loaded_) {
+            for (int r = 0; r < T_verify; ++r) {
+                const int32_t rsid = meta.row_to_slot[r];
+                h_tl_batch_row_scales_pinned_[r] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+            }
+            OPTC_CK(cudaMemcpyAsync(d_tl_batch_row_scales_, h_tl_batch_row_scales_pinned_,
+                                    static_cast<size_t>(T_verify) * sizeof(float),
+                                    cudaMemcpyHostToDevice, st_main_));
+        }
 
         (void)forward_layers_batched_varlen(
             T_verify, n_valid_seqs, T_verify, /*apply_final_norm=*/true, st_main_,
@@ -13879,6 +14082,104 @@ private:
     __nv_bfloat16** d_draft_swa_k_ptrs_  = nullptr;
     __nv_bfloat16** d_draft_swa_v_ptrs_  = nullptr;
 
+    void load_thinkingless_adapter_locked() {
+        ThinkinglessEffortGate parsed_gate = ThinkinglessEffortGate::High;
+        if (!parse_thinkingless_effort_gate(cfg_.thinkingless_effort_gate, parsed_gate)) {
+            throw std::runtime_error(
+                "DenseHybridRunner: invalid --thinkingless-effort-gate '" + cfg_.thinkingless_effort_gate + "'");
+        }
+        const int H   = shape_.hidden_size;
+        const int C_q = shape_.qsa_q_heads * dense_launch::kDenseAttnHeadDim;
+        ThinkinglessAdapter adapter;
+        std::string load_err;
+        auto dim_resolver = [&](int /*layer_id*/, ThinkinglessTargetKind target, int& in_dim, int& out_dim) -> bool {
+            switch (target) {
+                case ThinkinglessTargetKind::AttnOProj:
+                    in_dim  = C_q;
+                    out_dim = H;
+                    return true;
+                case ThinkinglessTargetKind::AttnGateProj:
+                    if (!shape_.attn_output_gate) return false;
+                    in_dim  = H;
+                    out_dim = C_q;
+                    return true;
+                case ThinkinglessTargetKind::AttnResidual:
+                    in_dim  = H;
+                    out_dim = H;
+                    return true;
+            }
+            return false;
+        };
+        if (!load_thinkingless_adapter_safetensors(cfg_.thinkingless_path, shape_.n_layers, dim_resolver, adapter, load_err)) {
+            throw std::runtime_error("DenseHybridRunner: failed to load Thinkingless adapter: " + load_err);
+        }
+
+        auto align16_f = [](size_t n) noexcept -> size_t { return (n + 15ULL) & ~15ULL; };
+        size_t total_floats = 0;
+        for (const auto& e : adapter.entries) {
+            total_floats += align16_f(e.a_vec.size()) + align16_f(e.b_vec.size());
+        }
+        std::vector<float> host_pack(total_floats, 0.0f);
+        size_t cursor = 0;
+        struct BindSpec {
+            int layer_id;
+            ThinkinglessTargetKind target;
+            size_t a_off;
+            size_t b_off;
+        };
+        std::vector<BindSpec> binds;
+        binds.reserve(adapter.entries.size());
+        int n_o = 0, n_g = 0, n_r = 0;
+        for (const auto& e : adapter.entries) {
+            const size_t a_off = cursor;
+            std::memcpy(host_pack.data() + a_off, e.a_vec.data(), e.a_vec.size() * sizeof(float));
+            cursor += align16_f(e.a_vec.size());
+            const size_t b_off = cursor;
+            std::memcpy(host_pack.data() + b_off, e.b_vec.data(), e.b_vec.size() * sizeof(float));
+            cursor += align16_f(e.b_vec.size());
+            binds.push_back(BindSpec{e.layer_id, e.target, a_off, b_off});
+            if (e.target == ThinkinglessTargetKind::AttnOProj) ++n_o;
+            else if (e.target == ThinkinglessTargetKind::AttnGateProj) ++n_g;
+            else ++n_r;
+        }
+
+        OPTC_CK(cudaMalloc(&d_tl_weights_buf_, total_floats * sizeof(float)));
+        OPTC_CK(cudaMemcpy(d_tl_weights_buf_, host_pack.data(), total_floats * sizeof(float), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMalloc(&d_tl_solo_scale_, sizeof(float)));
+        const float zero_f = 0.0f;
+        OPTC_CK(cudaMemcpy(d_tl_solo_scale_, &zero_f, sizeof(float), cudaMemcpyHostToDevice));
+        tl_batch_row_cap_ = std::max(max_prefill_chunk_, dense_launch::kDenseBatchMaxTokBudget);
+        OPTC_CK(cudaMalloc(&d_tl_batch_row_scales_, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
+        OPTC_CK(cudaMemset(d_tl_batch_row_scales_, 0, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
+        OPTC_CK(cudaMallocHost(&h_tl_batch_row_scales_pinned_, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
+        std::memset(h_tl_batch_row_scales_pinned_, 0, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float));
+
+        for (const auto& b : binds) {
+            auto& L = layers_[static_cast<size_t>(b.layer_id)];
+            const float* pa = d_tl_weights_buf_ + b.a_off;
+            const float* pb = d_tl_weights_buf_ + b.b_off;
+            if (b.target == ThinkinglessTargetKind::AttnOProj) {
+                L.tl_o_a = pa; L.tl_o_b = pb;
+            } else if (b.target == ThinkinglessTargetKind::AttnGateProj) {
+                L.tl_gate_a = pa; L.tl_gate_b = pb;
+            } else {
+                L.tl_res_a = pa; L.tl_res_b = pb;
+            }
+        }
+
+        tl_gate_          = parsed_gate;
+        tl_default_scale_ = canonicalize_thinkingless_scale(cfg_.thinkingless_scale);
+        tl_fingerprint_   = adapter.fingerprint;
+        tl_loaded_        = true;
+        printf("[DENSE-HYBRID] Thinkingless Rank-1 steering active: %zu sites (o_proj=%d gate_proj=%d residual=%d) | "
+               "scale=%.3f gate=%s | vram=%.1f KiB | fp=%016llx\n",
+               adapter.size(), n_o, n_g, n_r,
+               static_cast<double>(tl_default_scale_), thinkingless_effort_gate_name(tl_gate_),
+               static_cast<double>(total_floats * sizeof(float)) / 1024.0,
+               static_cast<unsigned long long>(tl_fingerprint_));
+        fflush(stdout);
+    }
+
     // Live VRAM prefix state + multi-slot Pinned SWA Checkpoint pool + RAM-capped host snapshot cache
     std::vector<int32_t>            live_tokens_;
     int                             live_swa_max_written_   = 0;
@@ -13886,6 +14187,18 @@ private:
     int                             live_draft_max_written_ = 0;
     bool                            live_logits_valid_      = false;
     int                             live_logits_pos_        = -1;
+    uint64_t                        live_steering_salt_     = 0ULL;
+    // Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering state (0 B when !tl_loaded_)
+    bool                            tl_loaded_              = false;
+    ThinkinglessEffortGate          tl_gate_                = ThinkinglessEffortGate::High;
+    float                           tl_default_scale_       = 1.0f;
+    uint64_t                        tl_fingerprint_         = 0ULL;
+    float                           solo_tl_scale_          = 0.0f;
+    float*                          d_tl_weights_buf_       = nullptr;
+    float*                          d_tl_solo_scale_        = nullptr;
+    float*                          d_tl_batch_row_scales_  = nullptr;
+    float*                          h_tl_batch_row_scales_pinned_ = nullptr;
+    int                             tl_batch_row_cap_       = 0;
     std::vector<LiveSwaCheckpoint>  live_swa_ckpts_;
     size_t                                 max_prefix_snap_bytes_     = 256ULL << 20;
     RadixPrefixPool<DensePrefixSnapshot>   prefix_pool_{1};

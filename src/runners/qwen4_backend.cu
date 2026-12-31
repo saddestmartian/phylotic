@@ -1169,7 +1169,35 @@ bool EngineProxy::use_ple_vram_cache_for(int T) const noexcept { return raw->use
 bool EngineProxy::can_run_decode_chain_t1() const noexcept { return raw->can_run_decode_chain_t1(); }
 bool EngineProxy::should_draft_first(int n_commit) const noexcept { return raw->should_draft_first(n_commit); }
 void EngineProxy::attach_host_ple(const std::string& ple_safetensors_path, bool use_int4) { raw->attach_host_ple(ple_safetensors_path, use_int4); }
-uint64_t EngineProxy::hash_prefix(const std::vector<int32_t>& ids) { return OptcEngine::hash_prefix(ids); }
+uint64_t EngineProxy::hash_prefix(const std::vector<int32_t>& ids, uint64_t steering_salt) { return OptcEngine::hash_prefix(ids, steering_salt); }
+bool EngineProxy::load_thinkingless_adapter(const std::string& path, float default_scale, const std::string& effort_gate_str, std::string& err_out) {
+    return raw->load_thinkingless_adapter(path, default_scale, effort_gate_str, err_out);
+}
+bool EngineProxy::thinkingless_loaded() const noexcept { return raw->thinkingless_loaded(); }
+uint64_t EngineProxy::thinkingless_fingerprint() const noexcept { return raw->thinkingless_fingerprint(); }
+float EngineProxy::solo_thinkingless_scale() const noexcept { return raw->solo_thinkingless_scale(); }
+uint64_t EngineProxy::active_steering_salt() const noexcept { return raw->active_steering_salt(); }
+float EngineProxy::resolve_thinkingless_request_scale(
+    bool has_req_scale, float req_scale, bool enable_thinking,
+    const std::string& req_effort, const std::string& server_effort) const noexcept {
+    return raw->resolve_thinkingless_request_scale(has_req_scale, req_scale, enable_thinking, req_effort, server_effort);
+}
+void EngineProxy::set_solo_thinkingless_state(float scale, uint64_t steering_salt) {
+    raw->set_solo_thinkingless_state(scale, steering_salt);
+}
+void EngineProxy::upload_batch_thinkingless_scales(const float* host_row_scales, int n_rows) {
+    raw->upload_batch_thinkingless_scales(host_row_scales, n_rows);
+}
+bool EngineProxy::extract_custom_taps_bf16(
+    const std::vector<int32_t>& token_ids,
+    const std::vector<int32_t>& anchor_positions,
+    const std::vector<int>& tap_layers_vec,
+    const std::string& tap_mode,
+    std::vector<uint16_t>& out_taps_bf16,
+    std::vector<uint16_t>& out_hidden_bf16,
+    std::string& err_out) {
+    return raw->extract_custom_taps_bf16(token_ids, anchor_positions, tap_layers_vec, tap_mode, out_taps_bf16, out_hidden_bf16, err_out);
+}
 void EngineProxy::store_release_u64_host(uint64_t* p, uint64_t v) noexcept { OptcEngine::store_release_u64_host(p, v); }
 void EngineProxy::invalidate_inplace_prefix() noexcept { raw->invalidate_inplace_prefix(); }
 void EngineProxy::abort_pending_prefix_checkpoint_z1() noexcept { raw->abort_pending_prefix_checkpoint_z1(); }

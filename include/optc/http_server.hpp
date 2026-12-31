@@ -102,6 +102,9 @@ struct GenerateRequest {
     bool has_repetition_penalty = false;
     bool enable_thinking = true;
     bool preserve_thinking = true; // UD3.5 default: preserve multi-turn assistant thinking
+    std::string reasoning_effort;  // Optional per-request reasoning_effort ("off"|"none"|"low"|"medium"|"high"|"xhigh")
+    bool has_thinkingless_scale = false;
+    float thinkingless_scale = 0.0f; // Optional per-request Rank-1 steering scale override
     bool stream = false;
     std::vector<std::string> stop;
     std::string model = "Qwen4-35B-A3B-MDD";
@@ -1475,13 +1478,43 @@ public:
                 req.preserve_thinking = pt->b;
             }
             if (const auto* re = ctk->get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
-                if (re->str == "off" || re->str == "none") req.enable_thinking = false;
-                else if (re->str == "high" || re->str == "medium" || re->str == "low") req.enable_thinking = true;
+                if (re->str == "off" || re->str == "none") {
+                    req.enable_thinking = false;
+                    req.reasoning_effort = re->str;
+                } else if (re->str == "xhigh" || re->str == "high" || re->str == "medium" || re->str == "low") {
+                    req.enable_thinking = true;
+                    req.reasoning_effort = re->str;
+                }
+            }
+            if (const auto* tls = ctk->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
+                req.has_thinkingless_scale = true;
+                req.thinkingless_scale = static_cast<float>(tls->num);
             }
         }
         if (const auto* re = root.get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
-            if (re->str == "off" || re->str == "none") req.enable_thinking = false;
-            else if (re->str == "high" || re->str == "medium" || re->str == "low") req.enable_thinking = true;
+            if (re->str == "off" || re->str == "none") {
+                req.enable_thinking = false;
+                req.reasoning_effort = re->str;
+            } else if (re->str == "xhigh" || re->str == "high" || re->str == "medium" || re->str == "low") {
+                req.enable_thinking = true;
+                req.reasoning_effort = re->str;
+            }
+        }
+        if (const auto* vx = root.get("vllm_xargs"); vx && vx->kind == JsonVal::JObj) {
+            if (const auto* tls = vx->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
+                req.has_thinkingless_scale = true;
+                req.thinkingless_scale = static_cast<float>(tls->num);
+            }
+        }
+        if (const auto* eb = root.get("extra_body"); eb && eb->kind == JsonVal::JObj) {
+            if (const auto* tls = eb->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
+                req.has_thinkingless_scale = true;
+                req.thinkingless_scale = static_cast<float>(tls->num);
+            }
+        }
+        if (const auto* tls = root.get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
+            req.has_thinkingless_scale = true;
+            req.thinkingless_scale = static_cast<float>(tls->num);
         }
         if (const auto* th = root.get("thinking"); th && th->kind == JsonVal::JObj) {
             if (const auto* tp = th->get("type"); tp && tp->kind == JsonVal::JStr) {
