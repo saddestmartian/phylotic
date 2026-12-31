@@ -4766,8 +4766,9 @@ struct ColdKvV2Handle {
     int sc_floats       = 8;
     int blk_shift       = 0;
     int tok_shift       = 2;
-    int page_shift      = 7;
-    int raw_miss_cap    = 0;
+    int page_shift           = 7;
+    int raw_miss_cap         = 0;
+    int prefix_mirror_blocks = 0; // Solo-only GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
 
     // Track D3a-3 opt-in Tier-3 NVMe Spill state (0 B overhead when disabled)
     bool                  tier3_enabled        = false;
@@ -4840,6 +4841,7 @@ struct ColdKvV2Handle {
         ev_io_done.clear();
         if (st_io) { cudaStreamDestroy(st_io); st_io = nullptr; }
         n_layers = 0;
+        prefix_mirror_blocks = 0;
     }
 
     kernels::deepselect::DeepSelectV2LayerDesc make_desc(int qi, uint8_t* d_hot_kv, float* d_hot_sc) const noexcept {
@@ -4881,8 +4883,9 @@ struct ColdKvV2Handle {
         desc.page_shift        = page_shift;
         desc.layer_q           = qi;
         desc.io_depth          = io_depth;
-        desc.stride_s          = stride_s;
-        desc.d_blk_to_ram_slot = tier3_enabled ? ld.d_blk_to_ram_slot : nullptr;
+        desc.stride_s             = stride_s;
+        desc.d_blk_to_ram_slot    = tier3_enabled ? ld.d_blk_to_ram_slot : nullptr;
+        desc.prefix_mirror_blocks = (max_bs <= 1) ? prefix_mirror_blocks : 0;
         return desc;
     }
 
@@ -5124,8 +5127,10 @@ void cold_kv_v2_init_k4v4(
     h->sc_floats    = spec.sc_floats;
     h->blk_shift    = spec.blk_shift;
     h->tok_shift    = spec.tok_shift;
-    h->page_shift   = spec.page_shift;
-    h->raw_miss_cap = (std::max)(h->hot_cap, h->max_bs * h->max_topk);
+    h->page_shift           = spec.page_shift;
+    h->raw_miss_cap         = (std::max)(h->hot_cap, h->max_bs * h->max_topk);
+    h->prefix_mirror_blocks = kernels::deepselect::resolve_prefix_mirror_blocks_from_env(
+        h->max_bs, h->hot_cap, h->max_blocks, h->tok_shift);
 
     const size_t blk_kv_b = static_cast<size_t>(Hkv) * static_cast<size_t>(h->kv_blk_bytes);
     const size_t blk_sc_f = static_cast<size_t>(Hkv) * static_cast<size_t>(h->sc_floats);

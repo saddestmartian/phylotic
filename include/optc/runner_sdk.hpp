@@ -24,11 +24,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -227,6 +231,27 @@ public:
         return pool_.release_all_vram_handles(std::forward<ReleaseFn>(on_release));
     }
 
+    // Evicts ONLY unpinned prefix nodes (`pin_count == 0`) to reclaim up to `target_reclaim_bytes`
+    // of VRAM while keeping all pinned prefixes 100% intact. Returns exact VRAM bytes reclaimed.
+    template <typename EvictFn>
+    size_t evict_unpinned_vram(size_t target_reclaim_bytes, EvictFn&& on_evict) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (target_reclaim_bytes == 0ULL) return 0ULL;
+        const size_t before = pool_.total_vram_bytes();
+        if (before == 0ULL) return 0ULL;
+        const size_t max_vram = (before > target_reclaim_bytes) ? (before - target_reclaim_bytes) : 0ULL;
+        (void)pool_.evict_to_budget(
+            (std::numeric_limits<size_t>::max)(),
+            max_vram,
+            std::forward<EvictFn>(on_evict));
+        const size_t after = pool_.total_vram_bytes();
+        return (before >= after) ? (before - after) : 0ULL;
+    }
+
+    size_t evict_unpinned_vram(size_t target_reclaim_bytes) {
+        return evict_unpinned_vram(target_reclaim_bytes, [](const typename Pool::Node&) {});
+    }
+
     size_t clear() {
         std::lock_guard<std::mutex> lk(mu_);
         return pool_.clear();
@@ -394,6 +419,415 @@ private:
     std::unique_ptr<DiskKvCache> disk_;
     std::string                  model_fingerprint_;
     std::string                  kv_mode_tag_;
+};
+
+// ============================================================================
+// Elastic Desktop VRAM Yielding (`--auto-vram-yield`, `--vram-reserve-mb`)
+// Pure C++20 — ZERO CUDA headers! Hardware VRAM probing is injected via `VramInfoFn`.
+//
+// Invariants:
+//   - Opt-in (`enabled == false` by default -> single atomic load, 0% hot-path overhead).
+//   - Strictly suppressed while `active_requests > 0` (zero interference with active decode).
+//   - Zero TOCTOU race: `begin_active_request()` waits if a yield is mid-flight, and
+//     `evaluate_and_yield_if_idle()` releases `mu_` before invoking external callbacks.
+//   - Reserve-threshold hysteresis (`[reserve, reserve + hysteresis)`) prevents yield thrashing.
+//   - Priority-ordered reclamation: IdleScratch -> IdleVmmSlabs -> UnpinnedPrefixCache.
+//     Active slots and pinned prefixes are NEVER evicted.
+// ============================================================================
+enum class VramYieldPriority : int {
+    kIdleScratch         = 10,
+    kIdleVmmSlabs        = 20,
+    kUnpinnedPrefixCache = 30,
+};
+
+enum class ElasticVramYieldState : uint8_t {
+    kDisabled  = 0,
+    kNormal    = 1,
+    kPressured = 2,
+    kYielded   = 3,
+};
+
+inline const char* elastic_vram_yield_state_name(ElasticVramYieldState st) noexcept {
+    switch (st) {
+        case ElasticVramYieldState::kDisabled:  return "disabled";
+        case ElasticVramYieldState::kNormal:    return "normal";
+        case ElasticVramYieldState::kPressured: return "pressured";
+        case ElasticVramYieldState::kYielded:   return "yielded";
+    }
+    return "unknown";
+}
+
+struct ElasticVramYieldConfig {
+    static constexpr size_t kDefaultReserveMiB = 1024;
+
+    bool   enabled                 = false; // Opt-in (`--auto-vram-yield` / `OPTC_AUTO_VRAM_YIELD=1`)
+    size_t reserve_mb              = kDefaultReserveMiB; // `--vram-reserve-mb` / `OPTC_VRAM_RESERVE_MB`
+    size_t hysteresis_mb           = 0;     // 0 = auto band (min(max(reserve/4, 64), 256) MiB)
+    bool   evict_unpinned_prefixes = true;
+
+    size_t reserve_bytes() const noexcept {
+        return detail::mb_to_bytes_clamped(reserve_mb);
+    }
+
+    size_t effective_hysteresis_mb() const noexcept {
+        if (hysteresis_mb > 0) return hysteresis_mb;
+        if (reserve_mb == 0) return 0;
+        if (reserve_mb >= 64) {
+            return (std::min)(static_cast<size_t>(256), (std::max)(static_cast<size_t>(64), reserve_mb / 4));
+        }
+        return (std::max)(static_cast<size_t>(1), reserve_mb / 4);
+    }
+
+    size_t hysteresis_bytes() const noexcept {
+        return detail::mb_to_bytes_clamped(effective_hysteresis_mb());
+    }
+
+    size_t high_watermark_bytes() const noexcept {
+        const size_t r = reserve_bytes();
+        const size_t h = hysteresis_bytes();
+        constexpr size_t kMax = (std::numeric_limits<size_t>::max)();
+        return (r > kMax - h) ? kMax : (r + h);
+    }
+
+    static ElasticVramYieldConfig from_env_and_sections(
+        const std::unordered_map<std::string, std::string>& sections) noexcept
+    {
+        ElasticVramYieldConfig cfg;
+        cfg.enabled = optc_env_bool_flag("OPTC_AUTO_VRAM_YIELD", false);
+        const int32_t env_res = detail::batch_spec_parse_nonneg_env_int("OPTC_VRAM_RESERVE_MB");
+        if (env_res >= 0) {
+            cfg.reserve_mb = static_cast<size_t>(env_res);
+        }
+        if (auto it = sections.find("auto_vram_yield"); it != sections.end()) {
+            const std::string& v = it->second;
+            if (v == "1" || v == "true" || v == "on" || v == "yes") cfg.enabled = true;
+            else if (v == "0" || v == "false" || v == "off" || v == "no") cfg.enabled = false;
+        }
+        if (auto it = sections.find("vram_reserve_mb"); it != sections.end() && !it->second.empty()) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(it->second.c_str(), &end, 10);
+            if (end != it->second.c_str() && *end == '\0') {
+                cfg.reserve_mb = static_cast<size_t>(parsed);
+            }
+        }
+        return cfg;
+    }
+};
+
+struct ElasticVramYieldStats {
+    ElasticVramYieldState state                    = ElasticVramYieldState::kDisabled;
+    bool                  enabled                  = false;
+    size_t                reserve_bytes            = 0;
+    size_t                hysteresis_bytes         = 0;
+    int32_t               active_requests          = 0;
+    uint64_t              checks                   = 0;
+    uint64_t              yield_triggers           = 0;
+    uint64_t              yield_skipped_active     = 0;
+    uint64_t              yield_skipped_hysteresis = 0;
+    size_t                last_free_bytes          = 0;
+    size_t                last_total_bytes         = 0;
+    size_t                last_reclaimed_bytes     = 0;
+    size_t                total_reclaimed_bytes    = 0;
+    size_t                total_recommitted_bytes  = 0;
+};
+
+class ElasticVramYieldController {
+public:
+    using VramInfoFn    = std::function<bool(size_t& free_bytes, size_t& total_bytes)>;
+    using YieldTargetFn = std::function<size_t(size_t target_reclaim_bytes)>;
+
+    explicit ElasticVramYieldController(ElasticVramYieldConfig cfg = {}) {
+        configure(cfg);
+    }
+
+    void configure(const ElasticVramYieldConfig& cfg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_ = cfg;
+        enabled_fast_.store(cfg.enabled, std::memory_order_release);
+        state_ = cfg.enabled ? ElasticVramYieldState::kNormal : ElasticVramYieldState::kDisabled;
+    }
+
+    ElasticVramYieldConfig config() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cfg_;
+    }
+
+    bool enabled() const noexcept {
+        return enabled_fast_.load(std::memory_order_acquire);
+    }
+
+    void set_vram_info_provider(VramInfoFn fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        vram_info_fn_ = std::move(fn);
+    }
+
+    uint64_t register_target(std::string name, VramYieldPriority priority, YieldTargetFn fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t id = next_target_id_++;
+        targets_.push_back(TargetEntry{id, std::move(name), static_cast<int>(priority), std::move(fn)});
+        std::stable_sort(targets_.begin(), targets_.end(), [](const TargetEntry& a, const TargetEntry& b) {
+            return a.priority < b.priority;
+        });
+        return id;
+    }
+
+    void unregister_target(uint64_t id) {
+        if (id == 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        targets_.erase(
+            std::remove_if(targets_.begin(), targets_.end(), [id](const TargetEntry& t) { return t.id == id; }),
+            targets_.end());
+    }
+
+    // Hot-path active decode/prefill guard: single atomic increment + fast atomic check.
+    // If an idle yield is mid-flight, waits cleanly for it to finish so GPU/VMM is never touched
+    // concurrently by an incoming request and a between-request yield callback (0 TOCTOU race!).
+    void begin_active_request() noexcept {
+        active_requests_.fetch_add(1, std::memory_order_acq_rel);
+        if (yield_in_progress_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> ylk(yield_exec_mu_);
+            yield_done_cv_.wait(ylk, [this]() noexcept {
+                return !yield_in_progress_.load(std::memory_order_acquire);
+            });
+        }
+    }
+
+    // Decrements `active_requests_` and returns true iff this caller transitioned `1 -> 0` (now idle).
+    bool end_active_request_only() noexcept {
+        const int32_t prev = active_requests_.fetch_sub(1, std::memory_order_acq_rel);
+        return (prev <= 1);
+    }
+
+    // Called at request boundary; triggers idle VRAM pressure evaluation ONLY when transitioning 1 -> 0
+    // and `--auto-vram-yield` is enabled.
+    size_t end_active_request() {
+        if (end_active_request_only() && enabled_fast_.load(std::memory_order_acquire)) {
+            return evaluate_and_yield_if_idle();
+        }
+        return 0ULL;
+    }
+
+    int32_t active_requests() const noexcept {
+        return active_requests_.load(std::memory_order_acquire);
+    }
+
+    void note_recommit(size_t bytes) noexcept {
+        if (bytes == 0ULL) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        total_recommitted_bytes_ += bytes;
+    }
+
+    // Evaluates current VRAM headroom against `[reserve, reserve + hysteresis)` and reclaims
+    // unpinned idle memory in priority order when `active_requests == 0` and `free < reserve`.
+    // Releases `mu_` before invoking `vram_info_fn_` or target callbacks so callbacks may safely
+    // query `stats()`, call `note_recommit()`, or unregister targets without deadlock.
+    size_t evaluate_and_yield_if_idle() {
+        if (!enabled_fast_.load(std::memory_order_acquire)) {
+            return 0ULL;
+        }
+        std::unique_lock<std::mutex> exec_lk(yield_exec_mu_);
+        yield_in_progress_.store(true, std::memory_order_release);
+        struct YieldFlightGuard {
+            std::atomic<bool>&       flag;
+            std::condition_variable& cv;
+            std::unique_lock<std::mutex>& lk;
+            ~YieldFlightGuard() {
+                flag.store(false, std::memory_order_release);
+                if (lk.owns_lock()) lk.unlock();
+                cv.notify_all();
+            }
+        } flight_guard{yield_in_progress_, yield_done_cv_, exec_lk};
+
+        ElasticVramYieldConfig   cfg_snap{};
+        ElasticVramYieldState    cur_state = ElasticVramYieldState::kDisabled;
+        VramInfoFn               vram_fn;
+        std::vector<TargetEntry> targets_snap;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cfg_.enabled) {
+                return 0ULL;
+            }
+            ++checks_;
+            if (active_requests_.load(std::memory_order_acquire) > 0) {
+                ++yield_skipped_active_;
+                return 0ULL;
+            }
+            if (!vram_info_fn_) {
+                return 0ULL;
+            }
+            cfg_snap     = cfg_;
+            cur_state    = state_;
+            vram_fn      = vram_info_fn_;
+            targets_snap = targets_;
+        }
+
+        size_t free_b = 0ULL;
+        size_t total_b = 0ULL;
+        if (!vram_fn(free_b, total_b)) {
+            return 0ULL;
+        }
+
+        const size_t low_wm  = cfg_snap.reserve_bytes();
+        const size_t high_wm = cfg_snap.high_watermark_bytes();
+
+        if (free_b >= high_wm) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_      = free_b;
+            last_total_bytes_     = total_b;
+            state_                = ElasticVramYieldState::kNormal;
+            last_reclaimed_bytes_ = 0ULL;
+            return 0ULL;
+        }
+
+        if (free_b >= low_wm) {
+            // Inside hysteresis deadband `[low_wm, high_wm)`: hold state without thrashing.
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_ = free_b;
+            last_total_bytes_ = total_b;
+            if (cur_state == ElasticVramYieldState::kYielded || cur_state == ElasticVramYieldState::kPressured) {
+                ++yield_skipped_hysteresis_;
+            }
+            last_reclaimed_bytes_ = 0ULL;
+            return 0ULL;
+        }
+
+        // Below low-watermark (`free_b < low_wm`): reclaim enough to restore above `high_wm`.
+        const size_t deficit = high_wm - free_b;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_free_bytes_  = free_b;
+            last_total_bytes_ = total_b;
+            state_            = ElasticVramYieldState::kPressured;
+            ++yield_triggers_;
+        }
+
+        size_t reclaimed = 0ULL;
+        bool aborted_active = false;
+        for (const auto& t : targets_snap) {
+            if (reclaimed >= deficit) break;
+            if (!t.fn) continue;
+            if (active_requests_.load(std::memory_order_acquire) > 0) {
+                aborted_active = true;
+                break;
+            }
+            const size_t got = t.fn(deficit - reclaimed);
+            reclaimed += got;
+        }
+
+        size_t post_free = free_b;
+        size_t post_total = total_b;
+        bool have_post = false;
+        if (reclaimed > 0ULL) {
+            have_post = vram_fn(post_free, post_total);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (aborted_active) {
+                ++yield_skipped_active_;
+            }
+            last_reclaimed_bytes_  = reclaimed;
+            total_reclaimed_bytes_ += reclaimed;
+            if (reclaimed > 0ULL) {
+                state_ = ElasticVramYieldState::kYielded;
+                if (have_post) {
+                    last_free_bytes_  = post_free;
+                    last_total_bytes_ = post_total;
+                    if (post_free >= high_wm) {
+                        state_ = ElasticVramYieldState::kNormal;
+                    }
+                }
+            }
+        }
+        return reclaimed;
+    }
+
+    ElasticVramYieldStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        ElasticVramYieldStats s;
+        s.state                    = state_;
+        s.enabled                  = cfg_.enabled;
+        s.reserve_bytes            = cfg_.reserve_bytes();
+        s.hysteresis_bytes         = cfg_.hysteresis_bytes();
+        s.active_requests          = active_requests_.load(std::memory_order_acquire);
+        s.checks                   = checks_;
+        s.yield_triggers           = yield_triggers_;
+        s.yield_skipped_active     = yield_skipped_active_;
+        s.yield_skipped_hysteresis = yield_skipped_hysteresis_;
+        s.last_free_bytes          = last_free_bytes_;
+        s.last_total_bytes         = last_total_bytes_;
+        s.last_reclaimed_bytes     = last_reclaimed_bytes_;
+        s.total_reclaimed_bytes    = total_reclaimed_bytes_;
+        s.total_recommitted_bytes  = total_recommitted_bytes_;
+        return s;
+    }
+
+private:
+    struct TargetEntry {
+        uint64_t      id = 0;
+        std::string   name;
+        int           priority = 0;
+        YieldTargetFn fn;
+    };
+
+    mutable std::mutex       mu_;
+    std::mutex               yield_exec_mu_;
+    std::condition_variable  yield_done_cv_;
+    std::atomic<bool>        enabled_fast_{false};
+    std::atomic<bool>        yield_in_progress_{false};
+    std::atomic<int32_t>     active_requests_{0};
+    ElasticVramYieldConfig   cfg_{};
+    ElasticVramYieldState    state_                   = ElasticVramYieldState::kDisabled;
+    VramInfoFn               vram_info_fn_;
+    std::vector<TargetEntry> targets_;
+    uint64_t                 next_target_id_          = 1ULL;
+    uint64_t                 checks_                  = 0;
+    uint64_t                 yield_triggers_          = 0;
+    uint64_t                 yield_skipped_active_    = 0;
+    uint64_t                 yield_skipped_hysteresis_= 0;
+    size_t                   last_free_bytes_         = 0;
+    size_t                   last_total_bytes_        = 0;
+    size_t                   last_reclaimed_bytes_    = 0;
+    size_t                   total_reclaimed_bytes_   = 0;
+    size_t                   total_recommitted_bytes_ = 0;
+};
+
+// Reusable RAII scope guard enforcing idle VRAM release and between-request elastic VRAM yielding
+// even if generation throws an exception.
+class IdleVramGuard {
+public:
+    explicit IdleVramGuard(
+        ElasticVramYieldController* yield_ctrl,
+        std::function<void()> on_scope_exit = {}) noexcept
+        : yield_ctrl_(yield_ctrl), on_scope_exit_(std::move(on_scope_exit))
+    {
+        if (yield_ctrl_) {
+            yield_ctrl_->begin_active_request();
+        }
+    }
+
+    IdleVramGuard(const IdleVramGuard&) = delete;
+    IdleVramGuard& operator=(const IdleVramGuard&) = delete;
+
+    ~IdleVramGuard() {
+        try {
+            bool became_idle = true;
+            if (yield_ctrl_) {
+                became_idle = yield_ctrl_->end_active_request_only();
+            }
+            if (became_idle && on_scope_exit_) {
+                on_scope_exit_();
+            }
+            if (became_idle && yield_ctrl_ && yield_ctrl_->enabled()) {
+                (void)yield_ctrl_->evaluate_and_yield_if_idle();
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    ElasticVramYieldController* yield_ctrl_ = nullptr;
+    std::function<void()>       on_scope_exit_;
 };
 
 // Shared service utilities usable both by `RunnerBase` subclasses and standalone custom runners.
@@ -588,6 +1022,23 @@ public:
             prefix_kit_.configure_disk(
                 cfg_.kv_cache_dir, cfg_.kv_cache_max_gb, fp, kv_mode_name(active_kv_mode_));
         }
+
+        // Configure opt-in Elastic Desktop VRAM Yielding (`--auto-vram-yield`).
+        vram_yield_ctrl_.configure(ElasticVramYieldConfig::from_env_and_sections(cfg_.sections));
+        vram_yield_ctrl_.register_target(
+            "runner_idle_vmm_slabs",
+            VramYieldPriority::kIdleVmmSlabs,
+            [this](size_t deficit) { return on_elastic_vram_yield(deficit); });
+        vram_yield_ctrl_.register_target(
+            "runner_unpinned_prefix_vram",
+            VramYieldPriority::kUnpinnedPrefixCache,
+            [this](size_t deficit) {
+                return prefix_kit_.evict_unpinned_vram(
+                    deficit,
+                    [this](const RadixPrefixPool<std::vector<uint8_t>>::Node& node) {
+                        on_release_vram_node(node);
+                    });
+            });
     }
 
     ~RunnerBase() override = default;
@@ -616,20 +1067,15 @@ public:
             ctx.vision_encoder = vision_encoder_;
         }
 
-        // Enforce `0 B` idle VRAM guarantee on scope exit even if `on_generate` throws.
-        struct IdleVramGuard {
-            RunnerBase* self;
-            ~IdleVramGuard() {
-                try {
-                    self->prefix_kit_.release_idle_vram(
-                        [this](const RadixPrefixPool<std::vector<uint8_t>>::Node& node) {
-                            self->on_release_vram_node(node);
-                        });
-                    self->on_idle_vram_release();
-                } catch (...) {
-                }
-            }
-        } idle_guard{this};
+        // Enforce `0 B` idle VRAM guarantee & between-request elastic VRAM yield on scope exit
+        // even if `on_generate` throws.
+        IdleVramGuard idle_guard(&vram_yield_ctrl_, [this]() {
+            prefix_kit_.release_idle_vram(
+                [this](const RadixPrefixPool<std::vector<uint8_t>>::Node& node) {
+                    on_release_vram_node(node);
+                });
+            on_idle_vram_release();
+        });
 
         return on_generate(ctx);
     }
@@ -790,6 +1236,7 @@ public:
             supports_vis = info_.supports_vision;
             vis_arch     = info_.vision_arch;
         }
+        const ElasticVramYieldStats ys = vram_yield_ctrl_.stats();
         std::ostringstream oss;
         oss << "\"runner_sdk\":\"e10_v1\""
             << ",\"arch_family\":\"" << json_escape(info_.arch_family) << "\""
@@ -799,7 +1246,9 @@ public:
             << ",\"prefix_radix_nodes\":" << ps.node_count
             << ",\"prefix_ram_bytes\":" << ps.total_ram_bytes
             << ",\"prefix_vram_bytes\":" << ps.total_vram_bytes
-            << ",\"disk_kv_enabled\":" << (prefix_kit_.disk_enabled() ? "true" : "false");
+            << ",\"disk_kv_enabled\":" << (prefix_kit_.disk_enabled() ? "true" : "false")
+            << ",\"auto_vram_yield\":" << (ys.enabled ? "true" : "false")
+            << ",\"vram_reserve_mb\":" << (ys.reserve_bytes / detail::kRunnerSdkBytesPerMiB);
         const std::string extra = on_health_extra_json();
         if (!extra.empty()) {
             oss << "," << extra;
@@ -858,6 +1307,13 @@ public:
     RequestedKvMode active_kv_mode() const noexcept { return active_kv_mode_; }
     const RunnerPrefixKit<std::vector<uint8_t>>& prefix_kit() const noexcept { return prefix_kit_; }
     RunnerPrefixKit<std::vector<uint8_t>>& prefix_kit() noexcept { return prefix_kit_; }
+    ElasticVramYieldController& vram_yield_controller() noexcept { return vram_yield_ctrl_; }
+    const ElasticVramYieldController& vram_yield_controller() const noexcept { return vram_yield_ctrl_; }
+
+    // Direct between-request elastic yield hook for external controllers (e.g. `phylotic-server`).
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) {
+        return on_elastic_vram_yield(target_reclaim_bytes);
+    }
 
 protected:
     // --- Mandatory Override Point for Runner #5+ ---
@@ -878,6 +1334,7 @@ protected:
     virtual void on_vision_encoder_changed() {}
     virtual void on_release_vram_node(const RadixPrefixPool<std::vector<uint8_t>>::Node& /*node*/) {}
     virtual void on_idle_vram_release() {}
+    virtual size_t on_elastic_vram_yield(size_t /*target_reclaim_bytes*/) { return 0; }
     virtual std::string on_health_extra_json() const { return ""; }
     virtual std::string on_telemetry_extra_json() const { return ""; }
     virtual void on_start_background_warmup() {}
@@ -897,6 +1354,7 @@ protected:
     mutable std::mutex                    vision_mu_;
     std::shared_ptr<IVisionEncoder>       vision_encoder_;
     RunnerPrefixKit<std::vector<uint8_t>> prefix_kit_;
+    ElasticVramYieldController            vram_yield_ctrl_;
 };
 
 } // namespace optc

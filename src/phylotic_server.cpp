@@ -20,6 +20,7 @@
 #include "optc/model_runner.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/runner_registry.hpp"
+#include "optc/runner_sdk.hpp"
 #include "optc/template_runner_ref.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vision_encoder.hpp"
@@ -28,6 +29,10 @@
 #if __has_include(<cuda_runtime.h>)
 #define PHYLOTIC_HAS_CUDA_RUNTIME_H 1
 #include <cuda_runtime.h>
+#if __has_include(<cuda.h>)
+#define PHYLOTIC_HAS_VMM_YIELD_REGISTRY 1
+#include "optc/paged_kv_pool.hpp"
+#endif
 #endif
 #endif
 
@@ -414,6 +419,11 @@ struct ServerCliOptions {
     bool explicit_kv_mode = false;
     bool explicit_sam = false;
     bool show_help = false;
+    // Elastic Desktop VRAM Yielding (`--auto-vram-yield`, `--vram-reserve-mb`)
+    bool   auto_vram_yield          = false;
+    size_t vram_reserve_mb          = ElasticVramYieldConfig::kDefaultReserveMiB;
+    bool   explicit_auto_vram_yield = false;
+    bool   explicit_vram_reserve_mb = false;
 };
 
 struct CatalogEntry {
@@ -873,6 +883,14 @@ static std::string get_env_str(const char* name) {
 #endif
 }
 
+static void set_proc_env_str(const char* name, const std::string& val) {
+#ifdef _WIN32
+    (void)_putenv_s(name, val.c_str());
+#else
+    (void)setenv(name, val.c_str(), 1);
+#endif
+}
+
 static void init_env_defaults(ServerConfig& cfg) {
     if (const std::string env_ov = get_env_str("OPTC_V3_OVERLAP_INGEST"); !env_ov.empty()) {
         cfg.v3_overlap_ingest = (std::atoi(env_ov.c_str()) != 0);
@@ -979,6 +997,8 @@ static void print_cli_usage(const char* prog) {
         "  --cold-kv                      Enable K8V8 Cold-KV paging (Qwen4/Nano)\n"
         "  --cold-kv-blocks <N>           Hot-LRU GPU block budget per QSA layer for Cold-KV (default: 4096 Qwen4/FN, 16384 Nano)\n"
         "  --cold-kv-prefetch             Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident (Qwen4 K8V8/K4V4/DEFECT, Nano K8V8/K4V4, Flash-Next K4V4)\n"
+        "  --auto-vram-yield              Opt-in elastic between-request desktop VRAM yielding when free VRAM drops below --vram-reserve-mb (env: OPTC_AUTO_VRAM_YIELD=1|0)\n"
+        "  --vram-reserve-mb <MiB>        Free VRAM headroom threshold in MiB for --auto-vram-yield (default: 1024; env: OPTC_VRAM_RESERVE_MB)\n"
         "  --cold-kv-spill-dir <dir>      Opt-in Tier-3 NVMe spill directory for DeepSelect v2 Cold-KV (D3a)\n"
         "  --cold-kv-ram-gb <GB>          Tier-2 pinned host RAM budget in GiB for DeepSelect v2 Cold-KV (0 = auto)\n"
         "  --cold-kv-nvme-gb <GB>         Tier-3 NVMe spill file byte cap in GiB for DeepSelect v2 Cold-KV (0 = auto)\n"
@@ -1001,6 +1021,13 @@ static void print_cli_usage(const char* prog) {
 
 static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
     init_env_defaults(cfg);
+    opts.auto_vram_yield = optc_env_bool_flag("OPTC_AUTO_VRAM_YIELD", false);
+    if (const std::string env_res = get_env_str("OPTC_VRAM_RESERVE_MB"); !env_res.empty()) {
+        size_t parsed_mb = 0;
+        if (parse_strict_size_t(env_res.c_str(), parsed_mb)) {
+            opts.vram_reserve_mb = parsed_mb;
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
@@ -1408,6 +1435,27 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
         else if (std::strcmp(argv[i], "--enable-tap-extract") == 0) cfg.enable_tap_extract = true;
         else if (std::strcmp(argv[i], "--cold-kv-prefetch") == 0) { cfg.cold_kv_enabled = true; cfg.cold_kv_prefetch = true; }
+        else if (std::strcmp(argv[i], "--auto-vram-yield") == 0) {
+            opts.auto_vram_yield = true;
+            opts.explicit_auto_vram_yield = true;
+        }
+        else if (std::strcmp(argv[i], "--no-auto-vram-yield") == 0) {
+            opts.auto_vram_yield = false;
+            opts.explicit_auto_vram_yield = true;
+        }
+        else if (std::strcmp(argv[i], "--vram-reserve-mb") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --vram-reserve-mb requires a non-negative integer (MiB)\n");
+                return false;
+            }
+            size_t v = 0;
+            if (!parse_strict_size_t(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --vram-reserve-mb '%s' (expected non-negative integer MiB)\n", argv[i]);
+                return false;
+            }
+            opts.vram_reserve_mb = v;
+            opts.explicit_vram_reserve_mb = true;
+        }
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--cold-kv-spill-dir") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -1654,6 +1702,17 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         cfg.loop_depth = 1;
     }
 
+    // Propagate elastic VRAM yield (`--auto-vram-yield`, `--vram-reserve-mb`) into `cfg.sections`
+    // and process environment (when explicitly passed via CLI) across initial load and live model switches.
+    cfg.sections["auto_vram_yield"] = opts.auto_vram_yield ? "1" : "0";
+    cfg.sections["vram_reserve_mb"] = std::to_string(opts.vram_reserve_mb);
+    if (opts.explicit_auto_vram_yield) {
+        set_proc_env_str("OPTC_AUTO_VRAM_YIELD", opts.auto_vram_yield ? "1" : "0");
+    }
+    if (opts.explicit_vram_reserve_mb) {
+        set_proc_env_str("OPTC_VRAM_RESERVE_MB", std::to_string(opts.vram_reserve_mb));
+    }
+
     return true;
 }
 
@@ -1850,13 +1909,57 @@ public:
         scheduler_ = std::make_unique<BatchScheduler>(
             bundle_.runner.get(),
             BatchSchedulerConfig::from_server_config(bundle_.cfg));
-        scheduler_->start();
         if (bundle_.runner && bundle_.cfg.kv_floor_mode != "off" &&
             !bundle_.runner->supports_continuous_batching()) {
             fprintf(stderr,
                     "[OPTC-SERVER] WARN: --kv-floor=%s is not enforced by active solo-only runner (%s)\n",
                     bundle_.cfg.kv_floor_mode.c_str(),
                     bundle_.rinfo.arch_family.c_str());
+        }
+
+        // Elastic Desktop VRAM Yielding (opt-in; 0% active-decode overhead).
+        // Configured BEFORE starting `scheduler_` so `on_idle_cb_` fires whenever live HTTP traffic
+        // (both solo and continuous batching) returns `BatchScheduler` to IDLE!
+        ElasticVramYieldConfig ycfg;
+        ycfg.enabled    = opts_.auto_vram_yield;
+        ycfg.reserve_mb = opts_.vram_reserve_mb;
+        vram_yield_ctrl_.configure(ycfg);
+        vram_yield_ctrl_.set_vram_info_provider([](size_t& free_b, size_t& total_b) -> bool {
+            size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) == 0 && t > 0) {
+                free_b  = f;
+                total_b = t;
+                return true;
+            }
+            return false;
+        });
+        vram_yield_ctrl_.register_target(
+            "server_idle_vmm_pools_and_slabs",
+            VramYieldPriority::kIdleVmmSlabs,
+            [this](size_t deficit_bytes) -> size_t {
+                size_t reclaimed = 0ULL;
+#if defined(PHYLOTIC_HAS_VMM_YIELD_REGISTRY)
+                if (VmmIdleYieldRegistry::instance().total_reclaimable_idle_bytes(/*include_unpinned_cow_prefixes=*/true) > 0ULL) {
+                    (void)cudaDeviceSynchronize();
+                    reclaimed += VmmIdleYieldRegistry::instance().yield_all_idle(
+                        deficit_bytes, /*evict_unpinned_cow_prefixes=*/true);
+                }
+#endif
+                if (reclaimed < deficit_bytes && bundle_.runner) {
+                    if (auto* rb = dynamic_cast<RunnerBase*>(bundle_.runner.get())) {
+                        reclaimed += rb->yield_idle_vram_for_pressure(deficit_bytes - reclaimed);
+                    }
+                }
+                return reclaimed;
+            });
+        scheduler_->set_on_idle_callback([this]() {
+            (void)vram_yield_ctrl_.evaluate_and_yield_if_idle();
+        });
+        scheduler_->start();
+        if (opts_.auto_vram_yield) {
+            fprintf(stdout,
+                    "[PHYLOTIC] Elastic Desktop VRAM Yielding ACTIVE (--auto-vram-yield, reserve=%zu MiB, hysteresis=%zu MiB)\n",
+                    ycfg.reserve_mb, ycfg.effective_hysteresis_mb());
         }
     }
 
@@ -1893,6 +1996,7 @@ public:
         if (!bundle_.runner) {
             throw std::runtime_error("No active model loaded (previous switch failed); switch to a valid model");
         }
+        IdleVramGuard yield_guard(&vram_yield_ctrl_);
         return bundle_.runner->generate(req, std::move(cb));
     }
 
@@ -1991,8 +2095,9 @@ private:
     };
 
     LoadedModelBundle bundle_;
-    std::unique_ptr<BatchScheduler> scheduler_;
     ServerCliOptions opts_;
+    ElasticVramYieldController vram_yield_ctrl_;
+    std::unique_ptr<BatchScheduler> scheduler_;
     OptcHttpServer* srv_ = nullptr;
     mutable std::mutex state_mu_;
     SwitchStatus status_;
@@ -2003,6 +2108,17 @@ private:
     void hook_active_runner_to_server() {
         if (!srv_ || !bundle_.runner) return;
         IModelRunner* raw = bundle_.runner.get();
+        if (auto* rb = dynamic_cast<RunnerBase*>(raw)) {
+            rb->vram_yield_controller().set_vram_info_provider([](size_t& free_b, size_t& total_b) -> bool {
+                size_t f = 0, t = 0;
+                if (cudaMemGetInfo(&f, &t) == 0 && t > 0) {
+                    free_b  = f;
+                    total_b = t;
+                    return true;
+                }
+                return false;
+            });
+        }
         raw->set_live_telemetry_hooks(LiveTelemetryHooks{
             this,
             [](void* ctx, int prompt_n, int cache_n) {

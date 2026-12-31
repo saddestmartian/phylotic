@@ -101,6 +101,7 @@ struct GenerateRequest {
     bool has_frequency_penalty = false;
     bool has_repetition_penalty = false;
     bool enable_thinking = true;
+    bool preserve_thinking = true; // UD3.5 default: preserve multi-turn assistant thinking
     bool stream = false;
     std::vector<std::string> stop;
     std::string model = "Qwen4-35B-A3B-MDD";
@@ -1463,9 +1464,15 @@ public:
         if (const auto* et = root.get("enable_thinking"); et && et->kind == JsonVal::JBool) {
             req.enable_thinking = et->b;
         }
+        if (const auto* pt = root.get("preserve_thinking"); pt && pt->kind == JsonVal::JBool) {
+            req.preserve_thinking = pt->b;
+        }
         if (const auto* ctk = root.get("chat_template_kwargs"); ctk && ctk->kind == JsonVal::JObj) {
             if (const auto* et = ctk->get("enable_thinking"); et && et->kind == JsonVal::JBool) {
                 req.enable_thinking = et->b;
+            }
+            if (const auto* pt = ctk->get("preserve_thinking"); pt && pt->kind == JsonVal::JBool) {
+                req.preserve_thinking = pt->b;
             }
             if (const auto* re = ctk->get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
                 if (re->str == "off" || re->str == "none") req.enable_thinking = false;
@@ -1714,6 +1721,9 @@ public:
                 }
                 push_message_with_images(std::move(cm));
             }
+        }
+        if (!req.preserve_thinking) {
+            strip_historical_thinking(req.messages);
         }
         return true;
     }
@@ -2960,7 +2970,8 @@ private:
                               "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"" + json_escape(err_msg) + "\"}}");
                     return;
                 }
-                text_to_tok = tmpl ? tmpl->format_prompt(tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json)
+                text_to_tok = tmpl ? tmpl->format_prompt_with_options(
+                                         tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json, {}, tmp_req.preserve_thinking)
                                    : std::string{};
             } else {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Expected 'content' (string), 'prompt' (string), or 'messages' (array)\"}");

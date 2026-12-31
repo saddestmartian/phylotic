@@ -18,10 +18,42 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace optc::kernels::deepselect {
 
 static constexpr int kUvaCopyCtas = 32;
+static constexpr int kDefaultPrefixMirrorTokens = 2048; // 512 blks @ 4 tok/blk = 20 MiB across 10 QSA layers
+
+// Shared solo-only GPU Prefix Mirror resolver (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`).
+// Pins the first `2,048` sink/system tokens in GPU Hot-LRU so they are never evicted during
+// 512K-2M Cold-KV inference (strictly TVD=0).
+// Strictly SOLO-ONLY (`max_bs <= 1`): NEVER enabled on shared batched Cold-KV pools where
+// pinning `[0, N)` would pin slot 0's region and starve slots `1..N`!
+inline int resolve_prefix_mirror_blocks_from_env(
+    int max_bs, int hot_cap, int max_blocks, int tok_shift
+) noexcept {
+    if (max_bs > 1 || hot_cap <= 1 || max_blocks <= 0) return 0;
+    const char* v = std::getenv("OPTC_COLD_KV_PREFIX_MIRROR");
+    int mode = -1; // -1 = unset (auto), 0 = force off, 1 = force on
+    if (v && *v != '\0') {
+        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+        if (*v == '0' || *v == 'f' || *v == 'F' || *v == 'n' || *v == 'N' ||
+            ((*v == 'o' || *v == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
+            mode = 0;
+        } else if (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y' ||
+                   ((*v == 'o' || *v == 'O') && (v[1] == 'n' || v[1] == 'N'))) {
+            mode = 1;
+        }
+    }
+    if (mode == 0) return 0;
+    // Auto-enable on long-context solo Cold-KV pools (`hot_cap >= 2048 && max_blocks >= 8192`);
+    // keep 0 on tiny unit-test pools unless explicitly requested via `OPTC_COLD_KV_PREFIX_MIRROR=1`.
+    if (mode < 0 && !(hot_cap >= 2048 && max_blocks >= 8192)) return 0;
+    const int raw_blks = (kDefaultPrefixMirrorTokens + ((1 << tok_shift) - 1)) >> tok_shift;
+    const int cap = (hot_cap / 2 < max_blocks) ? (hot_cap / 2) : max_blocks;
+    return (raw_blks < cap) ? raw_blks : cap;
+}
 
 // Per-layer GPU-resident CLOCK Hot-Cache directory + shared scratch + UVA pointers (POD, passed by value)
 struct DeepSelectLayerDesc {
@@ -44,10 +76,11 @@ struct DeepSelectLayerDesc {
     int32_t*  d_raw_miss_idx  = nullptr; // [raw_miss_cap]
     int32_t*  d_raw_miss_blk  = nullptr; // [raw_miss_cap]
     int32_t*  d_xfer_counts   = nullptr; // [3]: {n_evict, n_load, overflow_flag}
-    int       max_blocks      = 0;
-    int       hot_cap         = 0;
-    int       Hkv             = 2;
-    int       raw_miss_cap    = 0;
+    int       max_blocks           = 0;
+    int       hot_cap              = 0;
+    int       Hkv                  = 2;
+    int       raw_miss_cap         = 0;
+    int       prefix_mirror_blocks = 0; // Solo-only GPU Prefix Mirror: first N sink blocks never evicted from Hot-LRU
 };
 
 // Cooperative 128-thread 128-bit UVA transfer helpers (1 uint4/thread = 2048 B exact!)
@@ -88,11 +121,14 @@ __device__ __forceinline__ void uva_copy_host_to_hot_blk(
 }
 
 // Single-threaded CLOCK second-chance victim selection skipping currently pinned slots
+// and pinned GPU Prefix Mirror blocks (`[0, prefix_mirror_blocks)`).
 __device__ __forceinline__ int32_t clock_pick_victim(
     const uint32_t* __restrict__ d_slot_pin_gen,
     uint8_t* __restrict__ d_slot_ref,
     int32_t* __restrict__ d_clock_hand,
-    int hot_cap, uint32_t pin_gen
+    int hot_cap, uint32_t pin_gen,
+    const int32_t* __restrict__ d_slot_to_blk = nullptr,
+    int prefix_mirror_blocks = 0
 ) {
     int hand = *d_clock_hand;
     if (hand < 0 || hand >= hot_cap) hand = 0;
@@ -101,6 +137,10 @@ __device__ __forceinline__ int32_t clock_pick_victim(
             const int s = hand;
             hand = (hand + 1 < hot_cap) ? (hand + 1) : 0;
             if (d_slot_pin_gen[s] == pin_gen) continue;
+            if (prefix_mirror_blocks > 0 && d_slot_to_blk != nullptr) {
+                const int32_t cur_blk = d_slot_to_blk[s];
+                if (cur_blk >= 0 && cur_blk < prefix_mirror_blocks) continue;
+            }
             if (pass == 0 && d_slot_ref[s] != 0) {
                 d_slot_ref[s] = 0;
                 continue;
@@ -183,7 +223,8 @@ void deepselect_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t]     = slot;
         } else {
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_scatter_phys_blk[t] = 0;
@@ -360,7 +401,8 @@ void deepselect_resolve_attention_plan_kernel(
                 continue;
             }
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, desc.prefix_mirror_blocks);
             if (vic < 0) {
                 overflow = 1;
                 d_sparse_hot_slots[idx] = 0;
@@ -533,41 +575,43 @@ struct DeepSelectV2LayerDesc {
     int            io_depth         = 256;     // IO queue depth for update_price budget = min(16*bs, io_depth-1)
     int            stride_s         = 1;       // StrideKV reuse stride (1 = every step, 2 = skip odd steps)
     // Track D3a-3: Optional Tier-3 NVMe Spill logical->Tier-2 RAM slot indirection (nullptr when disabled)
-    const int32_t* d_blk_to_ram_slot = nullptr; // optional [max_blocks] -> [0..ram_blocks-1] or -1
+    const int32_t* d_blk_to_ram_slot    = nullptr; // optional [max_blocks] -> [0..ram_blocks-1] or -1
+    int            prefix_mirror_blocks = 0;       // Solo-only GPU Prefix Mirror: first N sink blocks never evicted from Hot-LRU
 };
 
 inline DeepSelectV2LayerDesc make_v2_from_v1(const DeepSelectLayerDesc& v1) noexcept {
     DeepSelectV2LayerDesc v2{};
-    v2.d_hot_kv       = v1.d_hot_kv;
-    v2.d_hot_sc       = v1.d_hot_sc;
-    v2.d_host_kv_uva  = v1.d_host_kv_uva;
-    v2.d_host_sc_uva  = v1.d_host_sc_uva;
-    v2.d_blk_to_slot  = v1.d_blk_to_slot;
-    v2.d_slot_to_blk  = v1.d_slot_to_blk;
-    v2.d_slot_dirty   = v1.d_slot_dirty;
-    v2.d_slot_ref     = v1.d_slot_ref;
-    v2.d_slot_pin_gen = v1.d_slot_pin_gen;
-    v2.d_clock_hand   = v1.d_clock_hand;
-    v2.d_cur_pin_gen  = v1.d_cur_pin_gen;
-    v2.d_evict_slot   = v1.d_evict_slot;
-    v2.d_evict_blk    = v1.d_evict_blk;
-    v2.d_miss_slot    = v1.d_miss_slot;
-    v2.d_miss_blk     = v1.d_miss_blk;
-    v2.d_raw_miss_idx = v1.d_raw_miss_idx;
-    v2.d_raw_miss_blk = v1.d_raw_miss_blk;
-    v2.d_xfer_counts  = v1.d_xfer_counts;
-    v2.max_blocks     = v1.max_blocks;
-    v2.hot_cap        = v1.hot_cap;
-    v2.Hkv            = v1.Hkv;
-    v2.raw_miss_cap   = v1.raw_miss_cap;
-    v2.kv_blk_bytes   = 2048;
-    v2.sc_floats      = 8;
-    v2.blk_shift      = 0;
-    v2.tok_shift      = 2;
-    v2.page_shift     = 7;
-    v2.layer_q        = 0;
-    v2.io_depth       = 256;
-    v2.stride_s       = 1;
+    v2.d_hot_kv             = v1.d_hot_kv;
+    v2.d_hot_sc             = v1.d_hot_sc;
+    v2.d_host_kv_uva        = v1.d_host_kv_uva;
+    v2.d_host_sc_uva        = v1.d_host_sc_uva;
+    v2.d_blk_to_slot        = v1.d_blk_to_slot;
+    v2.d_slot_to_blk        = v1.d_slot_to_blk;
+    v2.d_slot_dirty         = v1.d_slot_dirty;
+    v2.d_slot_ref           = v1.d_slot_ref;
+    v2.d_slot_pin_gen       = v1.d_slot_pin_gen;
+    v2.d_clock_hand         = v1.d_clock_hand;
+    v2.d_cur_pin_gen        = v1.d_cur_pin_gen;
+    v2.d_evict_slot         = v1.d_evict_slot;
+    v2.d_evict_blk          = v1.d_evict_blk;
+    v2.d_miss_slot          = v1.d_miss_slot;
+    v2.d_miss_blk           = v1.d_miss_blk;
+    v2.d_raw_miss_idx       = v1.d_raw_miss_idx;
+    v2.d_raw_miss_blk       = v1.d_raw_miss_blk;
+    v2.d_xfer_counts        = v1.d_xfer_counts;
+    v2.max_blocks           = v1.max_blocks;
+    v2.hot_cap              = v1.hot_cap;
+    v2.Hkv                  = v1.Hkv;
+    v2.raw_miss_cap         = v1.raw_miss_cap;
+    v2.kv_blk_bytes         = 2048;
+    v2.sc_floats            = 8;
+    v2.blk_shift            = 0;
+    v2.tok_shift            = 2;
+    v2.page_shift           = 7;
+    v2.layer_q              = 0;
+    v2.io_depth             = 256;
+    v2.stride_s             = 1;
+    v2.prefix_mirror_blocks = v1.prefix_mirror_blocks;
     return v2;
 }
 
@@ -1206,8 +1250,11 @@ void deepselect_v2_prefetch_plan_kernel(
                 desc.d_slot_pin_gen[slot] = pin_gen;
                 continue;
             }
+            const int eff_mirror_blks = (bs <= 1 && d_req_bases == nullptr && d_row_req_ids == nullptr)
+                ? desc.prefix_mirror_blocks : 0;
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, eff_mirror_blks);
             if (vic < 0) {
                 overflow = 1;
                 d_hot_slots[idx] = 0;
@@ -1283,6 +1330,7 @@ void deepselect_v2_prepare_scatter_plan_kernel(
     const int tok_shift = desc.tok_shift;
     const int tok_mask  = (1 << tok_shift) - 1;
 
+    const int eff_mirror_blks = (bases_ptr == nullptr) ? desc.prefix_mirror_blocks : 0;
     for (int t = 0; t < T; ++t) {
         if (t >= eff_T) {
             d_scatter_phys_blk[t] = -1;
@@ -1315,7 +1363,8 @@ void deepselect_v2_prepare_scatter_plan_kernel(
             d_scatter_phys_blk[t]     = slot;
         } else {
             const int32_t vic = clock_pick_victim(
-                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen);
+                desc.d_slot_pin_gen, desc.d_slot_ref, desc.d_clock_hand, desc.hot_cap, pin_gen,
+                desc.d_slot_to_blk, eff_mirror_blks);
             if (vic < 0) {
                 overflow = 1;
                 d_scatter_phys_blk[t] = 0;

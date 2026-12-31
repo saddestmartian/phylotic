@@ -417,6 +417,14 @@ public:
         start_locked();
     }
 
+    // Registers an optional between-request idle hook invoked on the scheduler thread
+    // whenever a solo request or batch run finishes and the scheduler returns to IDLE
+    // (`0` active slots, empty queue, not draining/stopping). Zero overhead during active decode!
+    void set_on_idle_callback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_idle_cb_ = std::move(cb);
+    }
+
     void stop() {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2985,6 +2993,23 @@ private:
                     }
                 }
             }
+
+            // Between-request idle transition hook (runs strictly on scheduler thread with 0 active GPU work).
+            std::function<void()> idle_cb;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!stopping_ && !draining_ && !solo_running_ &&
+                    active_slots_locked_count_ == 0 && queue_.empty() &&
+                    mode_ == SchedulerMode::IDLE && on_idle_cb_) {
+                    idle_cb = on_idle_cb_;
+                }
+            }
+            if (idle_cb) {
+                try {
+                    idle_cb();
+                } catch (...) {
+                }
+            }
         }
 
         // Cleanup any residual admitted runner slots on stop().
@@ -3063,6 +3088,7 @@ private:
     int                                             prefill_rr_cursor_         = 0;
     int64_t                                         demote_eligible_since_us_  = 0;
     BatchTelemetrySnapshot                          telemetry_cache_{};
+    std::function<void()>                           on_idle_cb_;
 };
 
 } // namespace optc

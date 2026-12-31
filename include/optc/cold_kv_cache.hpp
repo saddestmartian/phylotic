@@ -140,7 +140,8 @@ struct ColdKvTier3Stats {
 
 class ColdKvStore {
 public:
-    static constexpr int kPackThreads = 8;
+    static constexpr int kPackThreads               = 8;
+    static constexpr int kDefaultPrefixMirrorTokens = kernels::deepselect::kDefaultPrefixMirrorTokens;
 
     struct LayerState {
         uint8_t* h_kv = nullptr; // [max_blocks, Hkv * 2048] aligned or pinned UVA host RAM
@@ -188,6 +189,9 @@ public:
     int io_max_T   = 64;
     size_t blk_kv_bytes = 0; // Hkv * 2048 (4096 B for Hkv=2)
     size_t blk_sc_floats = 0; // Hkv * 8 (16 floats for Hkv=2)
+    // Solo-only pinned GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
+    bool prefix_mirror_enabled_ = false;
+    int  prefix_mirror_blocks_  = 0;
 
     std::vector<LayerState> layers;
     ColdKvStats stats{};
@@ -535,6 +539,7 @@ public:
         tmp_evict_blks.reserve(stage_cap);
         tmp_miss_slots.reserve(stage_cap);
         tmp_miss_blks.reserve(stage_cap);
+        configure_prefix_mirror_from_env_(/*max_bs=*/1, /*tok_shift=*/2);
         start_workers();
     }
 
@@ -747,8 +752,47 @@ public:
                 throw std::runtime_error("ColdKvStore::init_v2: cudaEventCreateWithFlags failed");
             }
         }
+        configure_prefix_mirror_from_env_(v2_max_bs, v2_tok_shift);
         reset();
         return true;
+    }
+
+    // ========================================================================
+    // Solo-Only 20 MiB GPU Prefix Mirror (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`)
+    // ========================================================================
+    void configure_prefix_mirror_from_env_(int max_bs, int tok_shift) noexcept {
+        const int blks = kernels::deepselect::resolve_prefix_mirror_blocks_from_env(
+            max_bs, hot_cap, max_blocks, tok_shift);
+        prefix_mirror_blocks_  = blks;
+        prefix_mirror_enabled_ = (blks > 0);
+    }
+
+    void set_prefix_mirror_blocks(int blocks) noexcept {
+        // Strictly solo-only: never pin slot-0 range in a multi-request shared Cold-KV pool!
+        if ((v2_enabled && v2_max_bs > 1) || blocks <= 0 || hot_cap <= 1 || max_blocks <= 0) {
+            prefix_mirror_enabled_ = false;
+            prefix_mirror_blocks_  = 0;
+            return;
+        }
+        // Cap at <= hot_cap / 2 so at least 50% of Hot-LRU stays available for dynamic working set!
+        const int cap = std::min(max_blocks, hot_cap / 2);
+        prefix_mirror_blocks_  = std::max(0, std::min(blocks, cap));
+        prefix_mirror_enabled_ = (prefix_mirror_blocks_ > 0);
+    }
+
+    void set_prefix_mirror_tokens(int tokens, int tok_shift_override = -1) noexcept {
+        const int tshift = (tok_shift_override >= 0) ? tok_shift_override : (v2_enabled ? v2_tok_shift : 2);
+        const int blks = (tokens > 0) ? ((tokens + ((1 << tshift) - 1)) >> tshift) : 0;
+        set_prefix_mirror_blocks(blks);
+    }
+
+    bool   prefix_mirror_enabled() const noexcept { return prefix_mirror_enabled_; }
+    int    prefix_mirror_blocks() const noexcept  { return prefix_mirror_blocks_; }
+    int    prefix_mirror_tokens() const noexcept  { return prefix_mirror_blocks_ << (v2_enabled ? v2_tok_shift : 2); }
+    size_t prefix_mirror_vram_bytes() const noexcept {
+        if (!prefix_mirror_enabled_ || prefix_mirror_blocks_ <= 0 || n_qsa <= 0) return 0ULL;
+        const size_t per_blk = blk_kv_bytes + blk_sc_floats * sizeof(float);
+        return static_cast<size_t>(n_qsa) * static_cast<size_t>(prefix_mirror_blocks_) * per_blk;
     }
 
     static void reset_layer_lru(LayerState& ls) {
@@ -774,7 +818,8 @@ public:
             ls.d_slot_pin_gen, ls.d_clock_hand, ls.d_cur_pin_gen,
             d_ds_evict_slot, d_ds_evict_blk, d_ds_miss_slot, d_ds_miss_blk,
             d_ds_raw_miss_idx, d_ds_raw_miss_blk, d_ds_xfer_counts,
-            max_blocks, hot_cap, Hkv, ds_raw_miss_cap
+            max_blocks, hot_cap, Hkv, ds_raw_miss_cap,
+            prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0
         };
     }
 
@@ -793,7 +838,8 @@ public:
             max_blocks, hot_cap, Hkv, ds_raw_miss_cap,
             v2_kv_blk_bytes, v2_sc_floats, v2_blk_shift, v2_tok_shift, v2_page_shift,
             qi, v2_io_depth, v2_stride_s,
-            ls.d_blk_to_ram_slot
+            ls.d_blk_to_ram_slot,
+            (prefix_mirror_enabled_ && v2_max_bs <= 1) ? prefix_mirror_blocks_ : 0
         };
     }
 
@@ -846,6 +892,8 @@ public:
     }
 
     void destroy() {
+        prefix_mirror_enabled_ = false;
+        prefix_mirror_blocks_  = 0;
         if (!workers.empty()) {
             stop_workers.store(true, std::memory_order_release);
             job_gen.fetch_add(1, std::memory_order_release);
@@ -950,9 +998,14 @@ public:
             if (!for_write) { ++stats.lookups; ++stats.hits; }
             return slot;
         }
-        // Pick LRU unpinned victim from tail
+        // Pick LRU unpinned victim from tail (skipping pinned GPU Prefix Mirror sink blocks!)
+        const int pm_blks = prefix_mirror_enabled_ ? prefix_mirror_blocks_ : 0;
         int32_t vic = ls.lru_tail;
-        while (vic >= 0 && ls.slot_pin_gen[vic] == ls.cur_pin_gen) {
+        while (vic >= 0) {
+            const bool step_pinned = (ls.slot_pin_gen[vic] == ls.cur_pin_gen);
+            const int32_t cand_blk = ls.slot_to_blk[vic];
+            const bool mirror_pinned = (pm_blks > 0 && cand_blk >= 0 && cand_blk < pm_blks);
+            if (!step_pinned && !mirror_pinned) break;
             vic = ls.lru_prev[vic];
         }
         if (vic < 0) {
@@ -1596,6 +1649,17 @@ public:
                     if (t3_vram_slot_dirty_[s] != 0) {
                         ls.ram_dirty[rs] = 1;
                     }
+                }
+            }
+        }
+        // Also pin any resident GPU Prefix Mirror sink blocks in Tier-2 RAM so they never spill to NVMe.
+        if (prefix_mirror_enabled_ && prefix_mirror_blocks_ > 0) {
+            const int pm_lim = std::min(prefix_mirror_blocks_, max_blocks);
+            for (int32_t b = 0; b < pm_lim; ++b) {
+                const int32_t rs = ls.blk_to_ram_slot[b];
+                if (rs >= 0) {
+                    ls.ram_pin_gen[rs] = pin_gen;
+                    ls.ram_ref[rs] = 1;
                 }
             }
         }
