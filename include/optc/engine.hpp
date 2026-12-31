@@ -7501,14 +7501,28 @@ public:
         const int C_v = s.gdn_v_heads * s.gdn_head_dim;
         const int C_q = s.qsa_q_heads * s.qsa_head_dim;
         ThinkinglessAdapter adapter;
+        std::string unsupported_o_proj_msg;
         auto dim_resolver = [&](int layer_id, ThinkinglessTargetKind target, int& in_dim, int& out_dim) -> bool {
             if (layer_id < 0 || layer_id >= s.n_layers) return false;
-            const bool is_gdn = (layers[static_cast<size_t>(layer_id)].type == LayerType::GDN);
+            const auto& lw = layers[static_cast<size_t>(layer_id)];
+            const bool is_gdn = (lw.type == LayerType::GDN);
             switch (target) {
-                case ThinkinglessTargetKind::AttnOProj:
+                case ThinkinglessTargetKind::AttnOProj: {
+                    // On Qwen4, only NVFP4 and FP8 o_proj/out_proj layers guarantee unrotated BF16 `dAttnRot`.
+                    // Non-NVFP4/non-FP8 layers store WHT-64-rotated FP16 in `dAttnRot`; fail closed and direct
+                    // callers to `attn_residual` (unconditionally unrotated BF16 across every quant format).
+                    const auto& w = is_gdn ? lw.gdn_out_proj : lw.qsa_o_proj;
+                    if (!w.is_nvfp4() && !w.is_fp8()) {
+                        unsupported_o_proj_msg =
+                            "Qwen4 OptcEngine: AttnOProj steering at layer " + std::to_string(layer_id) +
+                            " requires unrotated BF16 activations (NVFP4/FP8 o_proj); non-NVFP4/non-FP8 "
+                            "layers use WHT-64-rotated FP16 dAttnRot — use 'attn_residual' adapters instead";
+                        return false;
+                    }
                     in_dim  = is_gdn ? C_v : C_q;
                     out_dim = H;
                     return true;
+                }
                 case ThinkinglessTargetKind::AttnGateProj:
                     if (is_gdn) return false;
                     in_dim  = H;
@@ -7522,6 +7536,9 @@ public:
             return false;
         };
         if (!load_thinkingless_adapter_safetensors(path, s.n_layers, dim_resolver, adapter, err_out)) {
+            if (!unsupported_o_proj_msg.empty()) {
+                err_out = unsupported_o_proj_msg;
+            }
             return false;
         }
 
@@ -7554,21 +7571,47 @@ public:
             else ++n_r;
         }
 
-        if (d_tl_weights_buf_) { cudaFree(d_tl_weights_buf_); d_tl_weights_buf_ = nullptr; }
-        if (d_tl_solo_scale_) { cudaFree(d_tl_solo_scale_); d_tl_solo_scale_ = nullptr; }
-        if (d_tl_batch_row_scales_) { cudaFree(d_tl_batch_row_scales_); d_tl_batch_row_scales_ = nullptr; }
-        if (h_tl_batch_row_scales_pinned_) { cudaFreeHost(h_tl_batch_row_scales_pinned_); h_tl_batch_row_scales_pinned_ = nullptr; }
-
-        OPTC_CK(cudaMalloc(&d_tl_weights_buf_, total_floats * sizeof(float)));
-        OPTC_CK(cudaMemcpy(d_tl_weights_buf_, host_pack.data(), total_floats * sizeof(float), cudaMemcpyHostToDevice));
-        OPTC_CK(cudaMalloc(&d_tl_solo_scale_, sizeof(float)));
+        // Allocate and populate all new GPU/pinned buffers BEFORE releasing existing ones (strong exception safety).
+        const int new_row_cap = std::max(max_batch_cap, q4_batch::kQwen4BatchMaxTokBudget);
+        float* new_weights_buf = nullptr;
+        float* new_solo_scale = nullptr;
+        float* new_batch_row_scales = nullptr;
+        float* new_batch_row_scales_pinned = nullptr;
+        auto cleanup_new = [&]() noexcept {
+            if (new_batch_row_scales_pinned) cudaFreeHost(new_batch_row_scales_pinned);
+            if (new_batch_row_scales) cudaFree(new_batch_row_scales);
+            if (new_solo_scale) cudaFree(new_solo_scale);
+            if (new_weights_buf) cudaFree(new_weights_buf);
+        };
         const float zero_f = 0.0f;
-        OPTC_CK(cudaMemcpy(d_tl_solo_scale_, &zero_f, sizeof(float), cudaMemcpyHostToDevice));
-        tl_batch_row_cap_ = std::max(max_batch_cap, q4_batch::kQwen4BatchMaxTokBudget);
-        OPTC_CK(cudaMalloc(&d_tl_batch_row_scales_, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
-        OPTC_CK(cudaMemset(d_tl_batch_row_scales_, 0, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
-        OPTC_CK(cudaMallocHost(&h_tl_batch_row_scales_pinned_, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float)));
-        std::memset(h_tl_batch_row_scales_pinned_, 0, static_cast<size_t>(tl_batch_row_cap_) * sizeof(float));
+        if (cudaMalloc(&new_weights_buf, total_floats * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(new_weights_buf, host_pack.data(), total_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMalloc(&new_solo_scale, sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(new_solo_scale, &zero_f, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMalloc(&new_batch_row_scales, static_cast<size_t>(new_row_cap) * sizeof(float)) != cudaSuccess ||
+            cudaMemset(new_batch_row_scales, 0, static_cast<size_t>(new_row_cap) * sizeof(float)) != cudaSuccess ||
+            cudaMallocHost(&new_batch_row_scales_pinned, static_cast<size_t>(new_row_cap) * sizeof(float)) != cudaSuccess)
+        {
+            cleanup_new();
+            err_out = "Qwen4 OptcEngine: CUDA allocation/copy failed while loading Thinkingless adapter";
+            return false;
+        }
+        std::memset(new_batch_row_scales_pinned, 0, static_cast<size_t>(new_row_cap) * sizeof(float));
+
+        // Synchronize and invalidate any previously captured CUDA graphs before swapping pointers!
+        if (st_main) (void)cudaStreamSynchronize(st_main);
+        clear_ple_dependent_graphs();
+
+        if (d_tl_weights_buf_) { cudaFree(d_tl_weights_buf_); }
+        if (d_tl_solo_scale_) { cudaFree(d_tl_solo_scale_); }
+        if (d_tl_batch_row_scales_) { cudaFree(d_tl_batch_row_scales_); }
+        if (h_tl_batch_row_scales_pinned_) { cudaFreeHost(h_tl_batch_row_scales_pinned_); }
+
+        d_tl_weights_buf_             = new_weights_buf;
+        d_tl_solo_scale_              = new_solo_scale;
+        d_tl_batch_row_scales_        = new_batch_row_scales;
+        h_tl_batch_row_scales_pinned_ = new_batch_row_scales_pinned;
+        tl_batch_row_cap_             = new_row_cap;
 
         for (auto& lw : layers) {
             lw.tl_o_a = lw.tl_o_b = lw.tl_gate_a = lw.tl_gate_b = lw.tl_res_a = lw.tl_res_b = nullptr;
@@ -7715,6 +7758,8 @@ public:
             OptcEngine* self;
             __nv_bfloat16* taps;
             __nv_bfloat16* fin;
+            float saved_solo_tl_scale;
+            uint64_t saved_steering_salt;
             ~CustomTapGuard() {
                 if (self) {
                     (void)cudaStreamSynchronize(self->st_main);
@@ -7724,14 +7769,18 @@ public:
                     self->custom_tap_cap_ = 0;
                     self->custom_tap_mode_ = 0;
                     self->custom_tap_slot_of_layer_.clear();
+                    self->set_solo_thinkingless_state(saved_solo_tl_scale, saved_steering_salt);
+                    (void)cudaStreamSynchronize(self->st_main);
                     self->reset_state();
                 }
                 if (fin) cudaFree(fin);
                 if (taps) cudaFree(taps);
             }
-        } guard{this, tmp_taps, tmp_fin};
+        } guard{this, tmp_taps, tmp_fin, solo_tl_scale_, active_steering_salt_};
 
         wait_prefix_d2h_host();
+        // Force clean unsteered activations during tap extraction (never contaminate taps with active steering!)
+        set_solo_thinkingless_state(0.0f, 0ULL);
         custom_dTapBuf_           = tmp_taps;
         custom_dFinalHidden_      = tmp_fin;
         custom_n_taps_            = n_taps;
@@ -7774,7 +7823,19 @@ public:
                     }
                 }
                 OPTC_CK(cudaStreamSynchronize(st_main));
-                if (mode_id != 3) {
+                if (mode_id == 3) {
+                    // Convert final LM-head input from BF16 -> IEEE-754 FP16 to match the `hc_mean_lm_in_f16` contract!
+                    for (int ai : chunk_anchors) {
+                        uint16_t* dst_fin = out_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H);
+                        for (int h_i = 0; h_i < H; ++h_i) {
+                            const float fval = thinkingless_detail::bf16_bits_to_f32(dst_fin[h_i]);
+                            const __half hval = __float2half(fval);
+                            uint16_t hbits = 0;
+                            std::memcpy(&hbits, &hval, sizeof(uint16_t));
+                            dst_fin[h_i] = hbits;
+                        }
+                    }
+                } else {
                     for (int ai : chunk_anchors) {
                         const uint16_t* last_tap = out_taps_bf16.data() +
                             (static_cast<size_t>(ai) * static_cast<size_t>(n_taps) + static_cast<size_t>(n_taps - 1)) * static_cast<size_t>(H);
@@ -9332,7 +9393,8 @@ public:
             if (st != DiskKvStatus::kOk) continue;
             auto snap_ptr = std::make_shared<PrefixSnapshot>();
             if (!deserialize_prefix_snapshot_(payload, *snap_ptr)) continue;
-            const uint64_t key = hash_prefix(snap_ptr->token_ids);
+            snap_ptr->steering_salt = 0ULL;
+            const uint64_t key = hash_prefix(snap_ptr->token_ids, 0ULL);
             std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
             insert_prefix_snapshot_locked_(key, std::move(snap_ptr), it->prefix_hash_hex);
             ++warmed;
@@ -9648,9 +9710,10 @@ public:
         if (dst != DiskKvStatus::kOk) return false;
         auto loaded = std::make_shared<PrefixSnapshot>();
         if (!deserialize_prefix_snapshot_(payload, *loaded) || loaded->token_ids != ids) return false;
+        loaded->steering_salt = active_steering_salt_;
         {
             std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
-            insert_prefix_snapshot_locked_(hash_prefix(ids), loaded, phex);
+            insert_prefix_snapshot_locked_(hash_prefix(ids, active_steering_salt_), loaded, phex);
         }
         return restore_prefix_snapshot_to_gpu_(*loaded);
     }
@@ -12948,11 +13011,13 @@ public:
                                         && (rt.scratch.mxf4_x_s1_main != nullptr);
 
                 const bool emit_gdn_q8 = use_gdn_v2 && use_w2_prefill && !canonical_prefix_invariant
+                                      && !(tl_loaded_ && lw.has_tl_o())
                                       && !lw.gdn_out_proj.is_int8() && !lw.gdn_out_proj.is_nvfp4() && !gdn_out_fp8
                                       && (pq8_main != nullptr) && (psc_main != nullptr)
                                       && (C_v <= 4 * H)
                                       && ((lw.gdn_out_proj.N % 128) == 0) && ((lw.gdn_out_proj.K % 128) == 0);
                 const bool emit_gdn_fp8 = use_gdn_v2 && kernels::optc_gdn_prefill_direct_fp8() && !canonical_prefix_invariant
+                                       && !(tl_loaded_ && lw.has_tl_o())
                                        && gdn_out_fp8 && !kernels::optc_fp8_prefill_bf16act()
                                        && (T >= 17)
                                        && ((lw.gdn_out_proj.N % 64) == 0) && ((lw.gdn_out_proj.K % 64) == 0)
@@ -15171,6 +15236,7 @@ public:
                 // QKV dense projections ONCE on all T tokens (qsa_kv lands directly in spec_qsa_kv_in_all[qi] for 0-copy commit!)
                 const bool qsa_x_preq_fp8 = attn_in_fp8 && attn_x_is_mxf4;
                 launch_dense_main_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T, st_main, pq8_main, psc_main, qsa_x_preq_fp8, dY_in, attn_in_nvfp4 && attn_x_is_mxf4);
+                apply_thinkingless_qsa_gate_(lw, T, /*is_batch=*/false, st_main);
                 __nv_bfloat16* kv_in_ptr = (spec_qsa_kv_in_all != nullptr)
                     ? (spec_qsa_kv_in_all + static_cast<size_t>(qi) * spec_T_cap * (2 * C_kv))
                     : dTmp2;
@@ -19094,6 +19160,7 @@ public:
                     solospec_adapter->launch_qsa_qkv_stage1_overlap(li, dY_in, T_ver, T_msk_cur, st_main);
                 }
                 launch_dense_tidar_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T_cur, st_main, /*is_aux=*/false, dY_in, attn_x_is_mxf4);
+                apply_thinkingless_qsa_gate_(lw, T_cur, /*is_batch=*/false, st_main);
                 launch_dense_tidar_prerot(dAttnRot, lw.qsa_kv, dTmp2, T_cur, st_main, /*is_aux=*/false, dY_in, attn_x_is_mxf4);
                 if (fast_qsa_qkv) {
                     solospec_adapter->launch_qsa_qkv_stage2_fast(li, dTmp, dTmp2, T_ver, T_msk_cur, C_q, C_kv, st_main);
@@ -19164,6 +19231,7 @@ public:
                 }
                 prof_end(prof->dense_ms);
             }
+            apply_thinkingless_attn_out_(lw, T_cur, /*is_batch=*/false, st_main);
 
             // 3) Attn writeback + MLP HC readout ONCE on all T_cur tokens (136-CTA/128-CTA exact FP16 MMA!)
             prof_begin();
@@ -20188,6 +20256,7 @@ public:
                     }
 
                     launch_dense_main_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T_ver, st_main, nullptr, nullptr, false, dY_in, attn_x_is_mxf4);
+                    apply_thinkingless_qsa_gate_(lw, T_ver, /*is_batch=*/false, st_main);
                     launch_dense_main_prerot(dAttnRot, lw.qsa_kv, dTmp2, T_ver, st_main, nullptr, nullptr, false, dY_in, attn_x_is_mxf4);
                     kernels::launch_qsa_tree_norm_rope_transient(
                         dTmp, dTmp2, dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
@@ -20369,6 +20438,7 @@ public:
                         solospec_adapter->launch_qsa_qkv_stage1_overlap(li, dY_in, draft_start, B_d, st_main);
                     }
                     launch_dense_tidar_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T_tot, st_main, /*is_aux=*/false, dY_in, attn_x_is_mxf4);
+                    apply_thinkingless_qsa_gate_(lw, T_tot, /*is_batch=*/false, st_main);
                     launch_dense_tidar_prerot(dAttnRot, lw.qsa_kv, dTmp2, T_tot, st_main, /*is_aux=*/false, dY_in, attn_x_is_mxf4);
                     if (w9c_qsa_qkv) {
                         solospec_adapter->wait_lora_s2_done(st_main);
@@ -20502,6 +20572,7 @@ public:
                     }
                 }
             }
+            apply_thinkingless_attn_out_(lw, T_cur, /*is_batch=*/false, st_main);
 
             // 3) Attn writeback + MLP HC readout ONCE on all T_cur rows (with inline W9C LoRA writeback fusion!)
             const float* mlp_inj_ptr = dInjZero;
@@ -23213,16 +23284,19 @@ public:
                         static_cast<uint8_t*>(single_seq_slot_ptr) + slab.off_gdn_conv + static_cast<size_t>(gi) * slab.gdn_conv_layer_bytes);
 
                     const bool emit_gdn_mxf4 = use_w5a_mxf4_epilogues && !canonical_prefix_invariant
+                                            && !(tl_loaded_ && lw.has_tl_o())
                                             && lw.gdn_out_proj.is_nvfp4() && mxf4_dense_1t
                                             && (T > (mxf4_dense_decode_2t ? 64 : 32)) && ((lw.gdn_out_proj.K % 128) == 0)
                                             && (rt.scratch.mxf4_x_q4_main != nullptr)
                                             && (rt.scratch.mxf4_x_s1_main != nullptr);
                     const bool emit_gdn_q8   = use_w2_prefill && !canonical_prefix_invariant
+                                            && !(tl_loaded_ && lw.has_tl_o())
                                             && !lw.gdn_out_proj.is_int8() && !lw.gdn_out_proj.is_nvfp4() && !gdn_out_fp8
                                             && (pq8_main != nullptr) && (psc_main != nullptr)
                                             && (C_v <= 4 * H)
                                             && ((lw.gdn_out_proj.N % 128) == 0) && ((lw.gdn_out_proj.K % 128) == 0);
                     const bool emit_gdn_fp8  = kernels::optc_gdn_prefill_direct_fp8() && !canonical_prefix_invariant
+                                            && !(tl_loaded_ && lw.has_tl_o())
                                             && gdn_out_fp8 && !kernels::optc_fp8_prefill_bf16act()
                                             && (T >= 17)
                                             && ((lw.gdn_out_proj.N % 64) == 0) && ((lw.gdn_out_proj.K % 64) == 0)

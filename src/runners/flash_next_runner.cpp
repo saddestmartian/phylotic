@@ -15161,6 +15161,11 @@ std::unique_ptr<IModelRunner> create_flash_next_runner(
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta& parsed_meta
 ) {
+    if (!cfg.thinkingless_path.empty()) {
+        throw std::invalid_argument(
+            "FlashNextRunner: --thinkingless is not yet supported on Flash-Next EXL3 models "
+            "(remove --thinkingless or use a supported runner)");
+    }
     return std::make_unique<FlashNextRunner>(
         cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), parsed_meta);
 }

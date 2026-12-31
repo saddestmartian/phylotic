@@ -52,6 +52,7 @@ import numpy as np
 
 DEFAULT_MAX_ABLAT_COS = 0.02
 DEFAULT_RIDGE_LAMBDA = 1e-2
+DEFAULT_CLEAN_MEAN_WEIGHT = 0.25
 DEFAULT_TARGET_FROB = 0.65
 
 _RECHECK_CUE_RE = re.compile(
@@ -205,12 +206,16 @@ def orthogonalize_vector(
         nrm = float(np.linalg.norm(v))
         return (v / nrm if nrm > 1e-12 else v), 0.0
 
-    # Orthonormalize the matching basis first via QR/SVD for numerical stability
+    # Orthonormalize the matching basis via SVD with singular-value threshold so
+    # rank-deficient / duplicate basis vectors never corrupt the orthogonal complement.
     B = np.stack(matching, axis=1)  # [dim, k]
-    Q, _ = np.linalg.qr(B, mode="reduced")
-    # Two-pass classical Gram-Schmidt against Q for near-machine-precision orthogonality
-    for _ in range(2):
-        v = v - Q @ (Q.T @ v)
+    U, s, _ = np.linalg.svd(B, full_matrices=False)
+    if s.size > 0 and s[0] > 1e-12:
+        rank = int(np.sum(s > (1e-10 * s[0])))
+        Q = U[:, :rank]
+        # Two-pass classical Gram-Schmidt against Q for near-machine-precision orthogonality
+        for _ in range(2):
+            v = v - Q @ (Q.T @ v)
     nrm = float(np.linalg.norm(v))
     if nrm <= 1e-12:
         raise ValueError("Vector vanished after orthogonalizing against abliteration basis")
@@ -235,6 +240,7 @@ class LayerRank1Result:
     layer_id: int
     fisher_snr: float
     clean_var_v: float
+    clean_mean_ratio: float
     mean_sep: float
     max_ablat_cos: float
     frob_norm: float
@@ -249,6 +255,7 @@ def solve_oblique_ridge_lda_rank1(
     *,
     layer_id: int,
     ridge_lambda: float = DEFAULT_RIDGE_LAMBDA,
+    clean_mean_weight: float = DEFAULT_CLEAN_MEAN_WEIGHT,
     ablation_basis: Sequence[np.ndarray] = (),
     max_ablat_cos: float = DEFAULT_MAX_ABLAT_COS,
 ) -> LayerRank1Result:
@@ -272,11 +279,15 @@ def solve_oblique_ridge_lda_rank1(
 
     mu_loop = X_loop.mean(axis=0)
     mu_conc = X_conc.mean(axis=0)
+    mu_clean = X_cln.mean(axis=0)
     delta_loop = mu_loop - mu_conc  # positive on circular overthinking loops
 
-    # Clean non-reasoning covariance Sigma_clean (centered + scale-adaptive ridge regularization)
-    Xc = X_cln - X_cln.mean(axis=0, keepdims=True)
+    # Clean non-reasoning second-moment penalty: centered covariance + optional uncentered clean-mean
+    # outer product (`alpha * mu_clean mu_clean^T`) so `v^T x` stays near zero on clean non-reasoning text.
+    Xc = X_cln - mu_clean[None, :]
     cov_clean = (Xc.T @ Xc) / float(max(1, Xc.shape[0] - 1))
+    if clean_mean_weight > 0.0:
+        cov_clean = cov_clean + float(clean_mean_weight) * np.outer(mu_clean, mu_clean)
     trace_scale = float(np.trace(cov_clean)) / float(H)
     reg = float(ridge_lambda) * max(trace_scale, 1e-6)
     sigma_clean = cov_clean + reg * np.eye(H, dtype=np.float64)
@@ -304,18 +315,38 @@ def solve_oblique_ridge_lda_rank1(
 
     mean_sep = float(np.dot(v_unit, delta_loop))
     clean_var_v = float(v_unit @ (sigma_clean @ v_unit))
+    clean_mean_ratio = abs(float(np.dot(v_unit, mu_clean))) / max(abs(mean_sep), 1e-12)
     fisher_snr = (mean_sep * mean_sep) / max(clean_var_v, 1e-12)
 
     return LayerRank1Result(
         layer_id=layer_id,
         fisher_snr=fisher_snr,
         clean_var_v=clean_var_v,
+        clean_mean_ratio=clean_mean_ratio,
         mean_sep=mean_sep,
         max_ablat_cos=max(cos_v, cos_u),
         frob_norm=1.0,
         v_read=v_unit.astype(np.float32),
         u_write=u_unit.astype(np.float32),
     )
+
+
+def _max_abs_cos_against_basis(vec: np.ndarray, basis_vecs: Sequence[np.ndarray]) -> float:
+    v = np.asarray(vec, dtype=np.float64).reshape(-1)
+    vn = float(np.linalg.norm(v))
+    if vn <= 1e-12 or not basis_vecs:
+        return 0.0
+    worst = 0.0
+    for b in basis_vecs:
+        bv = np.asarray(b, dtype=np.float64).reshape(-1)
+        if bv.shape != v.shape:
+            continue
+        bn = float(np.linalg.norm(bv))
+        if bn > 1e-12:
+            c = abs(float(np.dot(v, bv) / (vn * bn)))
+            if c > worst:
+                worst = c
+    return worst
 
 
 def build_thinkingless_adapter_from_activations(
@@ -327,6 +358,7 @@ def build_thinkingless_adapter_from_activations(
     min_layer: int = 2,
     max_layer: int | None = None,
     ridge_lambda: float = DEFAULT_RIDGE_LAMBDA,
+    clean_mean_weight: float = DEFAULT_CLEAN_MEAN_WEIGHT,
     target_frob: float = DEFAULT_TARGET_FROB,
     ablation_basis_by_layer: dict[int, list[np.ndarray]] | None = None,
     max_ablat_cos: float = DEFAULT_MAX_ABLAT_COS,
@@ -357,6 +389,7 @@ def build_thinkingless_adapter_from_activations(
             clean_acts_by_layer[lid],
             layer_id=lid,
             ridge_lambda=ridge_lambda,
+            clean_mean_weight=clean_mean_weight,
             ablation_basis=ablat_map.get(lid, ()),
             max_ablat_cos=max_ablat_cos,
         )
@@ -371,6 +404,7 @@ def build_thinkingless_adapter_from_activations(
     tensors: dict[str, np.ndarray] = {}
     layer_reports: list[dict[str, Any]] = []
     worst_ablat_cos = 0.0
+    worst_ablat_cos_bf16 = 0.0
 
     for r in selected:
         rel = math.sqrt(max(r.fisher_snr, 1e-12) / max(mean_snr, 1e-12))
@@ -379,18 +413,38 @@ def build_thinkingless_adapter_from_activations(
         half_scale = math.sqrt(frob)
         a_mat = (r.v_read * half_scale).reshape(1, -1).astype(np.float32)
         b_mat = (r.u_write * half_scale).reshape(-1, 1).astype(np.float32)
+
+        # Verify post-BF16 orthogonality against abliteration basis on real exports!
+        basis_l = ablat_map.get(r.layer_id, ())
+        cos_bf16 = 0.0
+        if basis_l:
+            a_bf16 = _bf16_u16_to_f32(_f32_to_bf16_u16(a_mat))
+            b_bf16 = _bf16_u16_to_f32(_f32_to_bf16_u16(b_mat))
+            cos_bf16 = max(
+                _max_abs_cos_against_basis(a_bf16, basis_l),
+                _max_abs_cos_against_basis(b_bf16, basis_l),
+            )
+            if cos_bf16 > max_ablat_cos:
+                raise ValueError(
+                    f"Post-BF16 abliteration orthogonality failed at layer {r.layer_id}: "
+                    f"max |cos| = {cos_bf16:.6f} > {max_ablat_cos:.6f}"
+                )
+
         prefix = f"layers.{r.layer_id}.{target_module}"
         tensors[f"{prefix}.lora_A.weight"] = a_mat
         tensors[f"{prefix}.lora_B.weight"] = b_mat
         worst_ablat_cos = max(worst_ablat_cos, r.max_ablat_cos)
+        worst_ablat_cos_bf16 = max(worst_ablat_cos_bf16, cos_bf16)
         layer_reports.append(
             {
                 "layer_id": r.layer_id,
                 "fisher_snr": round(r.fisher_snr, 6),
                 "mean_sep": round(r.mean_sep, 6),
                 "clean_var_v": round(r.clean_var_v, 6),
+                "clean_mean_ratio": round(r.clean_mean_ratio, 6),
                 "frob_norm": round(frob, 6),
                 "max_ablat_cos": round(r.max_ablat_cos, 6),
+                "max_ablat_cos_bf16": round(cos_bf16, 6),
             }
         )
 
@@ -400,8 +454,10 @@ def build_thinkingless_adapter_from_activations(
         "num_selected": len(selected),
         "num_evaluated": len(results),
         "ridge_lambda": ridge_lambda,
+        "clean_mean_weight": clean_mean_weight,
         "target_frob": target_frob,
         "max_ablat_cos": round(worst_ablat_cos, 6),
+        "max_ablat_cos_bf16": round(worst_ablat_cos_bf16, 6),
         "layers": layer_reports,
     }
     return tensors, report
@@ -419,16 +475,124 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 300.0) -
         return resp.read()
 
 
+def parse_tap1_response(
+    raw: bytes,
+    expected_n_anchors: int,
+    expected_n_taps: int,
+) -> np.ndarray:
+    """Parses and strictly validates a `/v1/internal/extract-taps` `TAP1` binary payload.
+
+    Wire format (`src/phylotic_server.cpp`):
+      header:  <4sIII  magic=b"TAP1" (0x31504154u), n_anchors, n_taps, hidden_size
+      payload: [n_anchors, n_taps, hidden_size] BF16 (u16), followed by optional hidden slice.
+    """
+    if len(raw) < 16:
+        raise RuntimeError(f"Truncated extract-taps response ({len(raw)} B < 16 B header)")
+    magic, n_anc, n_taps, H = struct.unpack_from("<4sIII", raw, 0)
+    if magic != b"TAP1":
+        raise RuntimeError(f"Unexpected extract-taps header magic: {magic!r} (expected b'TAP1')")
+    if n_anc != expected_n_anchors:
+        raise RuntimeError(
+            f"extract-taps n_anchors mismatch: got {n_anc}, expected {expected_n_anchors}"
+        )
+    if n_taps != expected_n_taps:
+        raise RuntimeError(
+            f"extract-taps n_taps mismatch: got {n_taps}, expected {expected_n_taps}"
+        )
+    if H == 0:
+        raise RuntimeError("extract-taps returned hidden_size == 0")
+    expected_tap_elems = int(n_anc) * int(n_taps) * int(H)
+    needed_bytes = 16 + expected_tap_elems * 2
+    if len(raw) < needed_bytes:
+        raise RuntimeError(
+            f"Truncated extract-taps payload: got {len(raw)} B, need >= {needed_bytes} B "
+            f"(n_anchors={n_anc}, n_taps={n_taps}, H={H})"
+        )
+    tap_u16 = np.frombuffer(raw, dtype="<u2", count=expected_tap_elems, offset=16)
+    return _bf16_u16_to_f32(tap_u16).reshape(n_anc, n_taps, H)
+
+
+def pad_tap_layer_batch_distinct(
+    batch: Sequence[int],
+    target_len: int,
+    n_layers: int | None = None,
+) -> tuple[list[int], int]:
+    """Pads a short layer batch to `target_len` using distinct unused valid layer IDs (never duplicates)."""
+    out = [int(x) for x in batch]
+    if len(out) >= target_len:
+        return out, 0
+    used = set(out)
+    upper = int(n_layers) if n_layers is not None else max(max(out, default=0) + target_len + 1, target_len)
+    pad_n = 0
+    for cand in range(upper):
+        if len(out) >= target_len:
+            break
+        if cand not in used:
+            out.append(cand)
+            used.add(cand)
+            pad_n += 1
+    if len(out) < target_len:
+        raise ValueError(
+            f"Cannot pad batch of {len(batch)} layers to {target_len} distinct valid layers (n_layers={n_layers})"
+        )
+    return out, pad_n
+
+
+def format_extract_prompt_prefix(prompt: str, chat_template: str = "qwen4") -> str:
+    """Formats a user prompt up to the opening reasoning delimiter matching the target chat template."""
+    mode = chat_template.strip().lower()
+    if mode == "qwen4":
+        return f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    if mode == "muse":
+        return (
+            "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 512.<|eot|>"
+            f"<|start|>user<|message|>{prompt}<|eot|><|start|>assistant<|thought|>"
+        )
+    if mode == "raw":
+        return prompt + "\n<think>\n"
+    raise ValueError(f"Unsupported --chat-template {chat_template!r} (expected qwen4|muse|raw)")
+
+
+def load_clean_calibration_texts(path: Path | None) -> list[str]:
+    """Loads clean non-reasoning calibration texts from JSONL/JSON/plain text or returns defaults."""
+    if path is None:
+        return list(DEFAULT_CLEAN_CALIBRATION_TEXTS)
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"Clean calibration file is empty: {path}")
+    if path.suffix.lower() == ".json":
+        data = json.loads(raw)
+        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+            raise ValueError(f"Expected JSON array of strings in {path}")
+        return [x for x in data if x.strip()]
+    if path.suffix.lower() == ".jsonl":
+        out: list[str] = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            txt = obj if isinstance(obj, str) else str(obj.get("text") or obj.get("content") or "")
+            if txt.strip():
+                out.append(txt)
+        if not out:
+            raise ValueError(f"No non-empty texts found in {path}")
+        return out
+    parts = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    return parts if parts else [raw]
+
+
 def fetch_server_taps(
     server_url: str,
     token_ids: Sequence[int],
     anchor_positions: Sequence[int],
     tap_layers: Sequence[int],
     tap_mode: str = "attn_in",
+    n_layers: int | None = None,
 ) -> np.ndarray:
     """Calls `POST /v1/internal/extract-taps` and returns float32 `[n_anchors, n_taps, H]`.
 
-    Automatically falls back to 5-layer batches if the server rejects > 5 layers.
+    Automatically falls back to 5-layer distinct batches if the server rejects > 5 layers.
     """
     base = server_url.rstrip("/")
 
@@ -442,15 +606,7 @@ def fetch_server_taps(
                 "tap_mode": tap_mode,
             },
         )
-        if len(raw) < 16:
-            raise RuntimeError(f"Truncated extract-taps response ({len(raw)} B)")
-        magic, n_anc, n_taps, H = struct.unpack_from("<4sIII", raw, 0)
-        if magic != b"TAPS":
-            # Support raw headerless or JSON error check
-            raise RuntimeError(f"Unexpected extract-taps header magic: {magic!r}")
-        expected_tap_elems = n_anc * n_taps * H
-        tap_u16 = np.frombuffer(raw, dtype="<u2", count=expected_tap_elems, offset=16)
-        return _bf16_u16_to_f32(tap_u16).reshape(n_anc, n_taps, H)
+        return parse_tap1_response(raw, len(anchor_positions), len(layers_batch))
 
     try:
         return _call_once(tap_layers)
@@ -458,11 +614,9 @@ def fetch_server_taps(
         if exc.code == 400 and len(tap_layers) > 5:
             chunks: list[np.ndarray] = []
             for i in range(0, len(tap_layers), 5):
-                batch = list(tap_layers[i : i + 5])
-                pad_n = 0
-                while len(batch) < 5:
-                    batch.append(batch[-1])
-                    pad_n += 1
+                batch, pad_n = pad_tap_layer_batch_distinct(
+                    tap_layers[i : i + 5], target_len=5, n_layers=n_layers
+                )
                 arr = _call_once(batch)
                 if pad_n > 0:
                     arr = arr[:, :-pad_n, :]
@@ -603,16 +757,27 @@ def run_self_test() -> int:
     clean_acts: dict[int, np.ndarray] = {}
     ablat_map: dict[int, list[np.ndarray]] = {}
 
+    # Test rank-deficient / duplicate abliteration basis (SVD threshold safety)
     for lid in range(n_layers):
         # Layers 4 and 5 carry strong circular-overthinking signal; others carry weak noise
         snr_amp = 4.0 if lid in (4, 5) else 0.15
-        clean_base = rng.standard_normal((n_clean, 4)) @ (nuisance.T * 5.0) + 0.3 * rng.standard_normal((n_clean, H))
+        clean_shift = rng.standard_normal(H) * 0.5
+        clean_base = (
+            clean_shift[None, :]
+            + rng.standard_normal((n_clean, 4)) @ (nuisance.T * 5.0)
+            + 0.3 * rng.standard_normal((n_clean, H))
+        )
         loop_x = 0.4 * rng.standard_normal((n_loop, H)) + snr_amp * (d_true + 0.4 * ablat_dir)[None, :]
         conc_x = 0.4 * rng.standard_normal((n_conc, H)) - snr_amp * (d_true + 0.4 * ablat_dir)[None, :]
         loop_acts[lid] = loop_x.astype(np.float32)
         conc_acts[lid] = conc_x.astype(np.float32)
         clean_acts[lid] = clean_base.astype(np.float32)
-        ablat_map[lid] = [ablat_dir.astype(np.float64)]
+        # Deliberately pass duplicate + scaled collinear vectors to verify SVD rank-deficiency handling
+        ablat_map[lid] = [
+            ablat_dir.astype(np.float64),
+            (ablat_dir * 2.0).astype(np.float64),
+            np.zeros(H, dtype=np.float64),
+        ]
 
     tensors, report = build_thinkingless_adapter_from_activations(
         loop_acts,
@@ -622,6 +787,7 @@ def run_self_test() -> int:
         min_layer=0,
         max_layer=n_layers - 1,
         ridge_lambda=1e-2,
+        clean_mean_weight=DEFAULT_CLEAN_MEAN_WEIGHT,
         target_frob=0.65,
         ablation_basis_by_layer=ablat_map,
         max_ablat_cos=DEFAULT_MAX_ABLAT_COS,
@@ -630,7 +796,41 @@ def run_self_test() -> int:
 
     assert report["selected_layers"] == [4, 5], f"Expected top layers [4, 5], got {report['selected_layers']}"
     assert report["max_ablat_cos"] <= 1e-5, f"Abliteration orthogonality failed: {report['max_ablat_cos']}"
+    assert report["max_ablat_cos_bf16"] <= DEFAULT_MAX_ABLAT_COS
+    assert all("clean_mean_ratio" in lr for lr in report["layers"])
     assert len(tensors) == 4, f"Expected 4 tensors (2 layers x A/B), got {len(tensors)}"
+
+    # Verify TAP1 wire framing contract (valid parse + fail-closed on bad magic / truncation / count mismatch)
+    sample_taps = rng.standard_normal((2, 3, 8)).astype(np.float32)
+    sample_u16 = _f32_to_bf16_u16(sample_taps).astype("<u2").tobytes()
+    extra_hidden = _f32_to_bf16_u16(np.zeros((2, 8), dtype=np.float32)).astype("<u2").tobytes()
+    valid_tap1 = struct.pack("<4sIII", b"TAP1", 2, 3, 8) + sample_u16 + extra_hidden
+    parsed_taps = parse_tap1_response(valid_tap1, expected_n_anchors=2, expected_n_taps=3)
+    assert parsed_taps.shape == (2, 3, 8)
+    assert float(np.max(np.abs(parsed_taps - sample_taps))) < 2e-2
+
+    for bad_label, bad_blob, exp_a, exp_t in [
+        ("wrong_magic_TAPS", struct.pack("<4sIII", b"TAPS", 2, 3, 8) + sample_u16, 2, 3),
+        ("truncated_hdr", b"TAP1\x00\x00", 2, 3),
+        ("truncated_payload", struct.pack("<4sIII", b"TAP1", 2, 3, 8) + sample_u16[:-4], 2, 3),
+        ("anchor_mismatch", valid_tap1, 1, 3),
+        ("tap_mismatch", valid_tap1, 2, 4),
+    ]:
+        try:
+            parse_tap1_response(bad_blob, expected_n_anchors=exp_a, expected_n_taps=exp_t)
+            raise AssertionError(f"Expected TAP1 parser to reject {bad_label}")
+        except RuntimeError:
+            pass
+
+    # Verify 5-layer distinct fallback padding never introduces duplicate layer IDs
+    padded, pad_n = pad_tap_layer_batch_distinct([38, 39], target_len=5, n_layers=40)
+    assert len(padded) == 5 and pad_n == 3 and len(set(padded)) == 5 and padded[:2] == [38, 39]
+    assert all(0 <= l < 40 for l in padded)
+
+    # Verify chat-template prompt formatting
+    assert "<|im_start|>user\n" in format_extract_prompt_prefix("hi", "qwen4")
+    assert "Reasoning strength: 512." in format_extract_prompt_prefix("hi", "muse")
+    assert format_extract_prompt_prefix("hi", "raw") == "hi\n<think>\n"
 
     with tempfile.TemporaryDirectory() as td:
         out_p = Path(td) / "test_thinkingless.safetensors"
@@ -684,8 +884,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--min-layer", type=int, default=4)
     ap.add_argument("--max-layer", type=int, default=None)
     ap.add_argument("--tap-mode", type=str, default="attn_in")
+    ap.add_argument("--chat-template", choices=("qwen4", "muse", "raw"), default="qwen4")
+    ap.add_argument("--clean-texts", type=Path, default=None, help="Optional JSONL/JSON/text clean calibration corpus")
     ap.add_argument("--target-module", type=str, default="attn_residual")
     ap.add_argument("--ridge-lambda", type=float, default=DEFAULT_RIDGE_LAMBDA)
+    ap.add_argument("--clean-mean-weight", type=float, default=DEFAULT_CLEAN_MEAN_WEIGHT)
     ap.add_argument("--target-frob", type=float, default=DEFAULT_TARGET_FROB)
     ap.add_argument("--max-ablat-cos", type=float, default=DEFAULT_MAX_ABLAT_COS)
     ap.add_argument("--max-prompts", type=int, default=len(DEFAULT_REASONING_PROMPTS))
@@ -714,7 +917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     conc_by_l: dict[int, list[np.ndarray]] = {l: [] for l in layers}
     clean_by_l: dict[int, list[np.ndarray]] = {l: [] for l in layers}
 
-    # 1. Extract loop vs concise activations from traces
+    # 1. Extract loop vs concise activations from traces (using matching chat template framing)
     with args.traces_in.open("r", encoding="utf-8") as fin:
         for line in fin:
             s = line.strip()
@@ -725,14 +928,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             think = str(rec.get("reasoning_content", ""))
             if len(think.strip()) < 100:
                 continue
-            p_ids = tokenize_via_server_or_hf(prompt + "\n<think>\n", tokenizer_path=args.tokenizer)
+            prefix_txt = format_extract_prompt_prefix(prompt, args.chat_template)
+            p_ids = tokenize_via_server_or_hf(prefix_txt, tokenizer_path=args.tokenizer)
             t_ids = tokenize_via_server_or_hf(think, tokenizer_path=args.tokenizer)
             full_ids = p_ids + t_ids
             l_pos, c_pos = select_loop_and_concise_positions(think, t_ids, offset=len(p_ids))
             anchors = l_pos + c_pos
             if not anchors:
                 continue
-            taps = fetch_server_taps(args.server, full_ids, anchors, layers, tap_mode=args.tap_mode)
+            taps = fetch_server_taps(
+                args.server, full_ids, anchors, layers, tap_mode=args.tap_mode, n_layers=args.n_layers
+            )
             n_l = len(l_pos)
             for li_idx, lid in enumerate(layers):
                 if n_l > 0:
@@ -741,12 +947,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     conc_by_l[lid].append(taps[n_l:, li_idx, :])
 
     # 2. Extract clean non-reasoning calibration activations (Sigma_clean)
-    for txt in DEFAULT_CLEAN_CALIBRATION_TEXTS:
+    clean_texts = load_clean_calibration_texts(args.clean_texts)
+    for txt in clean_texts:
         ids = tokenize_via_server_or_hf(txt, tokenizer_path=args.tokenizer)
         if len(ids) < 8:
             continue
         anchors = list(range(2, len(ids), max(1, len(ids) // 24)))
-        taps = fetch_server_taps(args.server, ids, anchors, layers, tap_mode=args.tap_mode)
+        taps = fetch_server_taps(
+            args.server, ids, anchors, layers, tap_mode=args.tap_mode, n_layers=args.n_layers
+        )
         for li_idx, lid in enumerate(layers):
             clean_by_l[lid].append(taps[:, li_idx, :])
 
@@ -768,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_layer=args.min_layer,
         max_layer=args.max_layer,
         ridge_lambda=args.ridge_lambda,
+        clean_mean_weight=args.clean_mean_weight,
         target_frob=args.target_frob,
         ablation_basis_by_layer=ablat_map,
         max_ablat_cos=args.max_ablat_cos,

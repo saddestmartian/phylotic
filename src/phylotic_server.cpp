@@ -892,7 +892,7 @@ static void set_proc_env_str(const char* name, const std::string& val) {
 #endif
 }
 
-static void init_env_defaults(ServerConfig& cfg) {
+static bool init_env_defaults(ServerConfig& cfg) {
     if (const std::string env_ov = get_env_str("OPTC_V3_OVERLAP_INGEST"); !env_ov.empty()) {
         cfg.v3_overlap_ingest = (std::atoi(env_ov.c_str()) != 0);
     }
@@ -949,16 +949,23 @@ static void init_env_defaults(ServerConfig& cfg) {
     }
     if (const std::string env_tls = get_env_str("OPTC_THINKINGLESS_SCALE"); !env_tls.empty()) {
         double v = 1.0;
-        if (parse_strict_double(env_tls.c_str(), v) && std::isfinite(v)) {
-            cfg.thinkingless_scale = static_cast<float>(v);
+        if (!parse_strict_double(env_tls.c_str(), v) || !std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_THINKINGLESS_SCALE '%s' (expected finite float)\n",
+                    env_tls.c_str());
+            return false;
         }
+        cfg.thinkingless_scale = static_cast<float>(v);
     }
     if (const std::string env_tlg = get_env_str("OPTC_THINKINGLESS_EFFORT_GATE"); !env_tlg.empty()) {
         ThinkinglessEffortGate g = ThinkinglessEffortGate::High;
-        if (parse_thinkingless_effort_gate(env_tlg, g)) {
-            cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
+        if (!parse_thinkingless_effort_gate(env_tlg, g) || g == ThinkinglessEffortGate::Off) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_THINKINGLESS_EFFORT_GATE '%s' (expected high|xhigh|always)\n",
+                    env_tlg.c_str());
+            return false;
         }
+        cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
     }
+    return true;
 }
 
 static void print_cli_usage(const char* prog) {
@@ -1041,7 +1048,7 @@ static void print_cli_usage(const char* prog) {
 }
 
 static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
-    init_env_defaults(cfg);
+    if (!init_env_defaults(cfg)) return false;
     opts.auto_vram_yield = optc_env_bool_flag("OPTC_AUTO_VRAM_YIELD", false);
     if (const std::string env_res = get_env_str("OPTC_VRAM_RESERVE_MB"); !env_res.empty()) {
         size_t parsed_mb = 0;
@@ -1385,7 +1392,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
                 return false;
             }
             double v = 0.0;
-            if (!parse_strict_double(argv[++i], v) || !std::isfinite(v)) {
+            if (!parse_strict_double(argv[++i], v) || !std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --thinkingless-scale '%s' (expected finite float)\n", argv[i]);
                 return false;
             }
@@ -1862,6 +1869,15 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
             throw std::invalid_argument(
                 std::string("--defect-kv with --cold-kv/--cold-kv-prefetch is not supported on '") +
                 arch_family_name(parsed_meta.shape.arch_family) + "' (use --kv-mode k4v4 or k8v8)");
+        }
+        if (has_parsed_meta && !cfg.thinkingless_path.empty() &&
+            parsed_meta.shape.arch_family != ArchFamily::DENSE_HYBRID &&
+            parsed_meta.shape.arch_family != ArchFamily::QWEN4_EXP)
+        {
+            throw std::invalid_argument(
+                std::string("--thinkingless is not yet supported on architecture '") +
+                arch_family_name(parsed_meta.shape.arch_family) +
+                "' (currently supported on dense_hybrid and qwen4_exp)");
         }
     }
 
@@ -2493,6 +2509,11 @@ private:
         next_cfg.cold_kv_nvme_gb = base_cfg.cold_kv_nvme_gb;
         next_cfg.prefix_ram_mb = base_cfg.prefix_ram_mb;
         next_cfg.kv_retrieve_stride = base_cfg.kv_retrieve_stride;
+        next_cfg.thinkingless_path = base_cfg.thinkingless_path;
+        next_cfg.thinkingless_scale = base_cfg.thinkingless_scale;
+        next_cfg.thinkingless_scale_explicit = base_cfg.thinkingless_scale_explicit;
+        next_cfg.thinkingless_effort_gate = base_cfg.thinkingless_effort_gate;
+        next_cfg.thinkingless_effort_gate_explicit = base_cfg.thinkingless_effort_gate_explicit;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
         if (!target.ple_path.empty()) {

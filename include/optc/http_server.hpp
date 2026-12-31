@@ -1487,8 +1487,11 @@ public:
                 }
             }
             if (const auto* tls = ctk->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
-                req.has_thinkingless_scale = true;
-                req.thinkingless_scale = static_cast<float>(tls->num);
+                const float sf = static_cast<float>(tls->num);
+                if (std::isfinite(sf)) {
+                    req.has_thinkingless_scale = true;
+                    req.thinkingless_scale = sf;
+                }
             }
         }
         if (const auto* re = root.get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
@@ -1502,24 +1505,37 @@ public:
         }
         if (const auto* vx = root.get("vllm_xargs"); vx && vx->kind == JsonVal::JObj) {
             if (const auto* tls = vx->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
-                req.has_thinkingless_scale = true;
-                req.thinkingless_scale = static_cast<float>(tls->num);
+                const float sf = static_cast<float>(tls->num);
+                if (std::isfinite(sf)) {
+                    req.has_thinkingless_scale = true;
+                    req.thinkingless_scale = sf;
+                }
             }
         }
         if (const auto* eb = root.get("extra_body"); eb && eb->kind == JsonVal::JObj) {
             if (const auto* tls = eb->get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
-                req.has_thinkingless_scale = true;
-                req.thinkingless_scale = static_cast<float>(tls->num);
+                const float sf = static_cast<float>(tls->num);
+                if (std::isfinite(sf)) {
+                    req.has_thinkingless_scale = true;
+                    req.thinkingless_scale = sf;
+                }
             }
         }
         if (const auto* tls = root.get("thinkingless_scale"); tls && tls->kind == JsonVal::JNum && std::isfinite(tls->num)) {
-            req.has_thinkingless_scale = true;
-            req.thinkingless_scale = static_cast<float>(tls->num);
+            const float sf = static_cast<float>(tls->num);
+            if (std::isfinite(sf)) {
+                req.has_thinkingless_scale = true;
+                req.thinkingless_scale = sf;
+            }
         }
         if (const auto* th = root.get("thinking"); th && th->kind == JsonVal::JObj) {
             if (const auto* tp = th->get("type"); tp && tp->kind == JsonVal::JStr) {
-                if (tp->str == "disabled") req.enable_thinking = false;
-                else if (tp->str == "enabled" || tp->str == "adaptive") req.enable_thinking = true;
+                if (tp->str == "disabled") {
+                    req.enable_thinking = false;
+                    req.reasoning_effort = "off";
+                } else if (tp->str == "enabled" || tp->str == "adaptive") {
+                    req.enable_thinking = true;
+                }
             }
         }
         if (const auto* tools = root.get("tools"); tools && tools->kind == JsonVal::JArr) {

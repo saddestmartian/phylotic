@@ -16563,6 +16563,11 @@ std::unique_ptr<IModelRunner> create_nemochonk_runner(
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta& parsed_meta)
 {
+    if (!cfg.thinkingless_path.empty()) {
+        throw std::invalid_argument(
+            "NemoChonkRunner: --thinkingless is not yet supported on NemoChonk models "
+            "(remove --thinkingless or use a supported runner)");
+    }
     return std::make_unique<NemoChonkRunner>(
         cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), parsed_meta);
 }

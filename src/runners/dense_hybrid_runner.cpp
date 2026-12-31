@@ -1331,6 +1331,7 @@ inline DFlash2Config parse_dflash2_config(const OptcReader& rd, const ModelShape
 struct DensePrefixSnapshot {
     std::vector<int32_t> tokens;
     int seq_len = 0;
+    uint64_t steering_salt = 0ULL; // KV prefix namespace isolation salt (0 = unsteered)
     // SWA ring buffers (BF16): [n_swa * 2 * Hkv * swa_ring_cap * 128]
     std::vector<uint16_t> swa_kv_bf16;
     // Optional DFlash-2 draft SWA ring buffers (BF16): empty when !has_drafter_
@@ -2055,12 +2056,13 @@ public:
         if (!disk_kv_cache_) return 0;
         sync_swa_ckpt_if_pending();
         size_t flushed = 0;
-        std::unordered_set<std::string> flushed_hashes;
+        std::unordered_set<std::string> flushed_keys;
         for_each_prefix_payload([&](const DensePrefixSnapshot& snap) {
             if (snap.seq_len <= 0 || snap.tokens.empty()) return;
             const std::string ph = DiskKvCache::hash_tokens_hex(snap.tokens);
-            if (!flushed_hashes.insert(ph).second) return;
-            if (persist_snapshot_to_disk_locked(snap, ph)) {
+            const std::string disk_key = thinkingless_disk_cache_key(snap.steering_salt, ph);
+            if (!flushed_keys.insert(disk_key).second) return;
+            if (persist_snapshot_to_disk_locked(snap, ph, snap.steering_salt)) {
                 ++flushed;
             }
         });
@@ -2068,11 +2070,12 @@ public:
         if (!live_tokens_.empty() && live_logits_valid_ &&
             live_logits_pos_ == static_cast<int>(live_tokens_.size()) - 1) {
             const std::string live_ph = DiskKvCache::hash_tokens_hex(live_tokens_);
-            if (flushed_hashes.find(live_ph) == flushed_hashes.end() &&
-                disk_persisted_hashes_.find(live_ph) == disk_persisted_hashes_.end()) {
+            const std::string live_key = thinkingless_disk_cache_key(live_steering_salt_, live_ph);
+            if (flushed_keys.find(live_key) == flushed_keys.end() &&
+                disk_persisted_hashes_.find(live_key) == disk_persisted_hashes_.end()) {
                 DensePrefixSnapshot live_snap = capture_snapshot(
                     live_tokens_, static_cast<int>(live_tokens_.size()));
-                if (persist_snapshot_to_disk_locked(live_snap, live_ph)) {
+                if (persist_snapshot_to_disk_locked(live_snap, live_ph, live_steering_salt_)) {
                     ++flushed;
                 }
             }
@@ -5440,7 +5443,7 @@ public:
         // Runs BEFORE end-of-decode SWA ckpt capture so the prompt-boundary Pinned SWA Checkpoint is guaranteed intact!
         if (want_disk_snap) {
             const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
-            const std::string disk_key = (req_steering_salt == 0ULL) ? ph : (thinkingless_salt_hex_tag(req_steering_salt) + ":" + ph);
+            const std::string disk_key = thinkingless_disk_cache_key(req_steering_salt, ph);
             if (disk_persisted_hashes_.find(disk_key) == disk_persisted_hashes_.end()) {
                 bool persisted = false;
                 const auto dm = prefix_pool_.match_longest(
@@ -11052,9 +11055,7 @@ private:
             fp, prefix_hash_hex, disk_kv_mode_str(),
             static_cast<uint64_t>(snap.seq_len), payload.data(), payload.size());
         if (st == DiskKvStatus::kOk) {
-            const std::string disk_key = (steering_salt == 0ULL)
-                ? prefix_hash_hex
-                : (thinkingless_salt_hex_tag(steering_salt) + ":" + prefix_hash_hex);
+            const std::string disk_key = thinkingless_disk_cache_key(steering_salt, prefix_hash_hex);
             disk_persisted_hashes_.insert(disk_key);
             ++disk_kv_writes_;
             return true;
@@ -11221,9 +11222,7 @@ private:
             return false;
         }
 
-        const std::string disk_key = (steering_salt == 0ULL)
-            ? prefix_hash_hex
-            : (thinkingless_salt_hex_tag(steering_salt) + ":" + prefix_hash_hex);
+        const std::string disk_key = thinkingless_disk_cache_key(steering_salt, prefix_hash_hex);
         disk_persisted_hashes_.insert(disk_key);
         ++disk_kv_dma_restores_;
         return true;
@@ -11232,8 +11231,9 @@ private:
     DensePrefixSnapshot capture_snapshot(const std::vector<int32_t>& tokens, int seq_len) {
         OPTC_CK(cudaStreamSynchronize(st_main_));
         DensePrefixSnapshot snap;
-        snap.tokens  = tokens;
-        snap.seq_len = seq_len;
+        snap.tokens        = tokens;
+        snap.seq_len       = seq_len;
+        snap.steering_salt = live_steering_salt_;
 
         // SWA ring buffers
         snap.swa_kv_bf16.resize(static_cast<size_t>(n_swa_) * 2ULL * swa_ring_elems_);
@@ -11312,6 +11312,7 @@ private:
         const LiveSwaCheckpoint* ck_ptr = nullptr;
         for (const auto& ck : live_swa_ckpts_) {
             if (ck.enabled && ck.valid && !ck.partial_valid_slice && ck.seq_len == seq_len && ck.has_logits &&
+                ck.steering_salt == live_steering_salt_ &&
                 (!has_drafter_ || ck.has_draft_ctx)) {
                 ck_ptr = &ck;
                 break;
@@ -11322,8 +11323,9 @@ private:
 
         OPTC_CK(cudaStreamSynchronize(st_main_));
         snap = DensePrefixSnapshot{};
-        snap.tokens  = tokens;
-        snap.seq_len = seq_len;
+        snap.tokens        = tokens;
+        snap.seq_len       = seq_len;
+        snap.steering_salt = ck.steering_salt;
 
         // SWA rings + draft SWA rings + last logits directly from pinned checkpoint
         snap.swa_kv_bf16.resize(ck.swa_elems);
@@ -11785,6 +11787,7 @@ private:
             snap.host_bytes > max_prefix_snap_bytes_) {
             return;
         }
+        snap.steering_salt = steering_salt;
         const size_t ram_bytes = snap.host_bytes;
         std::vector<int32_t> key_tokens = snap.tokens;
         std::string disk_hash;

@@ -279,21 +279,23 @@ inline ReasoningEffortLevel detect_muse_prompt_effort_from_text(std::string_view
         return ReasoningEffortLevel::Unknown;
     }
     const std::string_view sys_body = s.substr(0, eot_pos);
+    const std::string sys_body_low = thinkingless_detail::ascii_lower(sys_body);
 
-    // Scan strictly inside `sys_body` for the LAST `Reasoning strength: <N>.` marker.
-    constexpr std::string_view kMarker = "Reasoning strength:";
+    // Scan strictly inside `sys_body` (case-insensitive) for the LAST `reasoning strength: <N>.` marker.
+    constexpr std::string_view kMarker = "reasoning strength:";
     ReasoningEffortLevel found = ReasoningEffortLevel::Unknown;
     size_t pos = 0;
-    while (pos < sys_body.size()) {
-        const size_t hit = sys_body.find(kMarker, pos);
-        if (hit == std::string_view::npos) break;
+    while (pos < sys_body_low.size()) {
+        const size_t hit = sys_body_low.find(kMarker, pos);
+        if (hit == std::string::npos) break;
         size_t i = hit + kMarker.size();
-        while (i < sys_body.size() && (sys_body[i] == ' ' || sys_body[i] == '\t')) ++i;
+        while (i < sys_body_low.size() && (sys_body_low[i] == ' ' || sys_body_low[i] == '\t')) ++i;
         const size_t num_start = i;
-        while (i < sys_body.size() && sys_body[i] >= '0' && sys_body[i] <= '9') ++i;
-        if (i > num_start && i < sys_body.size() && sys_body[i] == '.') {
+        while (i < sys_body_low.size() && sys_body_low[i] >= '0' && sys_body_low[i] <= '9') ++i;
+        if (i > num_start && i < sys_body_low.size() && sys_body_low[i] == '.') {
             int val = -1;
-            if (thinkingless_detail::parse_nonneg_int_sv(sys_body.substr(num_start, i - num_start), val)) {
+            if (thinkingless_detail::parse_nonneg_int_sv(
+                    std::string_view(sys_body_low).substr(num_start, i - num_start), val)) {
                 switch (val) {
                     case 8:   found = ReasoningEffortLevel::Low;    break;
                     case 32:  found = ReasoningEffortLevel::Medium; break;
@@ -310,8 +312,9 @@ inline ReasoningEffortLevel detect_muse_prompt_effort_from_text(std::string_view
 
 // Fast tokenizer-free Muse Glimmer 1.5 effort detector on raw prompt token IDs.
 // Inspects STRICTLY the opening `<|start|>system<|message|> ... <|eot|>` token span
-// (tokens 200022, 15651, 200023 ... 200008), ignoring everything after `<|eot|>`.
+// (optional leading BOS 200000, then tokens 200022, 15651, 200023 ... 200008), ignoring everything after `<|eot|>`.
 inline ReasoningEffortLevel detect_muse_prompt_effort_from_tokens(std::span<const int32_t> tokens) noexcept {
+    constexpr int32_t kBosId = 200000;
     constexpr std::array<int32_t, 3> kSysHdr = {200022, 15651, 200023};
     constexpr int32_t kEotId = 200008;
     constexpr std::array<int32_t, 5> kStrengthPrefix = {34956, 300, 9762, 38, 220};
@@ -322,7 +325,7 @@ inline ReasoningEffortLevel detect_muse_prompt_effort_from_tokens(std::span<cons
     size_t sys_start = 0;
     if (tokens[0] == kSysHdr[0] && tokens[1] == kSysHdr[1] && tokens[2] == kSysHdr[2]) {
         sys_start = 3;
-    } else if (tokens[1] == kSysHdr[0] && tokens[2] == kSysHdr[1] && tokens[3] == kSysHdr[2]) {
+    } else if (tokens[0] == kBosId && tokens[1] == kSysHdr[0] && tokens[2] == kSysHdr[1] && tokens[3] == kSysHdr[2]) {
         sys_start = 4;
     } else {
         return ReasoningEffortLevel::Unknown;
@@ -456,6 +459,15 @@ inline std::string thinkingless_salt_hex_tag(uint64_t salt) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "tl_%016llx", static_cast<unsigned long long>(salt));
     return std::string(buf);
+}
+
+// Canonical disk-persistence deduplication key isolating steered vs unsteered namespaces.
+inline std::string thinkingless_disk_cache_key(uint64_t steering_salt, std::string_view prefix_hash_hex) {
+    if (steering_salt == 0ULL) return std::string(prefix_hash_hex);
+    std::string out = thinkingless_salt_hex_tag(steering_salt);
+    out.push_back(':');
+    out.append(prefix_hash_hex);
+    return out;
 }
 
 struct ThinkinglessLayerEntry {
@@ -643,13 +655,20 @@ inline bool load_thinkingless_adapter_safetensors(
             return false;
         }
         if (sh_v->arr[0].kind != JsonVal::JNum || sh_v->arr[1].kind != JsonVal::JNum ||
-            off_v->arr[0].kind != JsonVal::JNum || off_v->arr[1].kind != JsonVal::JNum) {
-            err_out = "Non-numeric shape or data_offsets for tensor '" + tname + "'";
+            off_v->arr[0].kind != JsonVal::JNum || off_v->arr[1].kind != JsonVal::JNum ||
+            !sh_v->arr[0].has_u64 || !sh_v->arr[1].has_u64 ||
+            !off_v->arr[0].has_u64 || !off_v->arr[1].has_u64) {
+            err_out = "Non-integer or negative shape/data_offsets for tensor '" + tname + "'";
+            return false;
+        }
+        constexpr uint64_t kMaxI64 = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+        if (sh_v->arr[0].u64 > kMaxI64 || sh_v->arr[1].u64 > kMaxI64) {
+            err_out = "Shape dimension exceeds INT64_MAX for tensor '" + tname + "'";
             return false;
         }
 
-        const int64_t d0 = static_cast<int64_t>(sh_v->arr[0].num);
-        const int64_t d1 = static_cast<int64_t>(sh_v->arr[1].num);
+        const int64_t d0 = static_cast<int64_t>(sh_v->arr[0].u64);
+        const int64_t d1 = static_cast<int64_t>(sh_v->arr[1].u64);
         const int64_t exp_d0 = is_b ? static_cast<int64_t>(expected_out) : 1LL;
         const int64_t exp_d1 = is_b ? 1LL : static_cast<int64_t>(expected_in);
         if (d0 != exp_d0 || d1 != exp_d1) {
@@ -659,9 +678,9 @@ inline bool load_thinkingless_adapter_safetensors(
             return false;
         }
 
-        const uint64_t off0 = off_v->arr[0].has_u64 ? off_v->arr[0].u64 : static_cast<uint64_t>(off_v->arr[0].num);
-        const uint64_t off1 = off_v->arr[1].has_u64 ? off_v->arr[1].u64 : static_cast<uint64_t>(off_v->arr[1].num);
-        if (off1 < off0 || off1 > payload_len) {
+        const uint64_t off0 = off_v->arr[0].u64;
+        const uint64_t off1 = off_v->arr[1].u64;
+        if (off0 > off1 || off1 > payload_len) {
             err_out = "Out-of-bounds data_offsets [" + std::to_string(off0) + ", " +
                       std::to_string(off1) + ") for tensor '" + tname + "'";
             return false;
