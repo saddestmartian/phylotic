@@ -76,12 +76,14 @@ struct LastKvAdapterDesc {
 };
 
 // Zone boundary and consumer own-KV configuration for LastKV attention.
+// Note: `batch_start_pos` is NEVER frozen as a host value — `lastkv_attn_splitk_kernel`
+// reads `pos_ids[0]` dynamically from device memory so captured CUDA Graphs stay exact
+// across advancing decode/spec steps when `donor_after_consumer == true`.
 struct LastKvZoneConfig {
     int  chunk_size           = 2048; // 0 => pure-donor mode (0 own KV)
     int  sink_tokens          = 1024; // 0 => no sink zone
     int  prev_chunk_mode      = 1;    // 0=blend, 1=sliding_1c, 2=sliding_1c_blend_1c
     bool donor_after_consumer = true; // true for layers before donor (e.g. L3..L23 with donor L27)
-    int  batch_start_pos      = 0;    // first logical position of current forward call
     int  own_cap_pages        = 0;    // 0 => pure-donor 0-byte consumer; >0 => bounded sink+ring pages
 };
 
@@ -644,7 +646,14 @@ __global__ void __launch_bounds__(128, 3) lastkv_attn_splitk_kernel(
     const int g    = Hq / Hkv;
     const int o_kv = hq / g;
     const int q_pos = pos_ids[t];
+    // Read batch_start_pos dynamically from device memory (`pos_ids[0]`) so CUDA Graphs
+    // captured at cur_pos=0 remain 100% exact as positions advance (no host-scalar freeze!).
+    const int batch_start_pos = pos_ids[0];
     const int total_blks = (q_pos + 4) >> 2;
+    // Exact parity with upstream Qwen4 LastKV (`keep_own_indexer=true`):
+    // Qwen4's own QSA indexer scores ALL 0..q_pos 4-tok blocks (sink + distant + recent window +
+    // current chunk, always preserving the self-block) into top-K `B_budget` (512 blocks = 2048 tok),
+    // and each selected block is routed dynamically below to `own_kv` vs `donor_kv`.
     const bool use_sparse = (sparse_blocks != nullptr && B_budget > 0 && total_blks > B_budget);
     const int n_blks = use_sparse ? B_budget : total_blks;
     const int32_t* sp_row = use_sparse ? (sparse_blocks + static_cast<size_t>(t) * B_budget) : nullptr;
@@ -730,7 +739,7 @@ __global__ void __launch_bounds__(128, 3) lastkv_attn_splitk_kernel(
             bool is_cur = false;
             if (has_own_kv) {
                 is_cur = (tok_pos >= own_cut);
-                if (zone.donor_after_consumer && tok_pos >= zone.batch_start_pos) is_cur = true;
+                if (zone.donor_after_consumer && tok_pos >= batch_start_pos) is_cur = true;
                 if (zone.sink_tokens > 0 && tok_pos < zone.sink_tokens) is_cur = true;
             }
             const bool is_prev = (has_own_kv && zone.prev_chunk_mode != 1 && !is_cur && tok_pos >= prev_cut);
@@ -1160,7 +1169,8 @@ inline void launch_lastkv_consumer_attention(
 ) {
     if (T <= 0) return;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-    const int num_splits = (T <= ws.dec_T_cap && ws.splits_cap > 1) ? ws.splits_cap : 1;
+    const int max_splits = (ws.splits_cap < kLastKvMaxSplits) ? ws.splits_cap : kLastKvMaxSplits;
+    const int num_splits = (T <= ws.dec_T_cap && max_splits > 1) ? max_splits : 1;
     const dim3 attn_grid(T, (Hq + 3) / 4, num_splits);
 
     if (adapter.cross_head) {

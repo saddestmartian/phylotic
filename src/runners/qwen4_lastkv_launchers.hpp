@@ -50,7 +50,6 @@ struct LastKvZoneConfig {
     int  sink_tokens          = 1024;
     int  prev_chunk_mode      = 1;
     bool donor_after_consumer = true;
-    int  batch_start_pos      = 0;
     int  own_cap_pages        = 0;
 };
 

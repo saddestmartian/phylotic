@@ -36,7 +36,6 @@ inline kernels::qsa_lastkv::LastKvZoneConfig to_k_zone(const LastKvZoneConfig& z
     k.sink_tokens          = z.sink_tokens;
     k.prev_chunk_mode      = z.prev_chunk_mode;
     k.donor_after_consumer = z.donor_after_consumer;
-    k.batch_start_pos      = z.batch_start_pos;
     k.own_cap_pages        = z.own_cap_pages;
     return k;
 }

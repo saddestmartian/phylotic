@@ -776,66 +776,9 @@ def pack_checkpoint_dir(
     layouts loaded by `optc::OptcEngine::load_optc()`!
 
     When `hf_repo` is specified (e.g. `ZefanCai/LastKV-Qwen4-Preview`), streams shards on demand into `ckpt_dir`
-    and deletes finished shards after each layer to keep peak disk usage bounded (~25 GB instead of ~110 GB).
+    and deletes finished shards after each layer (and in a `finally:` block on any error) to keep peak disk usage
+    bounded (~25 GB instead of ~110 GB).
     """
-    from safetensors import safe_open
-    import urllib.request
-
-    assert dense_fmt in ("h64_int6", "h64_int8", "nvfp4", "mxf4_1t", "fp8_e4m3"), f"Unsupported dense_fmt: {dense_fmt}"
-    assert hc_fmt in ("bf16", "int8", "nvfp4", "fp8_e4m3", "static"), f"Unsupported hc_fmt: {hc_fmt}"
-    if hc_fmt == "static":
-        static_hc = True
-    expert_perms: dict[int, list[int]] = {}
-    if expert_perm_path is not None and expert_perm_path.exists():
-        raw_p = json.loads(expert_perm_path.read_text())
-        for k, v in raw_p.items():
-            expert_perms[int(k)] = [int(x) for x in v]
-    t0 = time.time()
-    device = torch.device(device_str if torch.cuda.is_available() else "cpu")
-
-    def _download_hf_file(filename: str) -> Path:
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        dst = ckpt_dir / filename
-        if dst.exists() and dst.stat().st_size > 0:
-            return dst
-        url = f"https://huggingface.co/{hf_repo}/resolve/main/{filename}"
-        tmp = ckpt_dir / f".{filename}.part"
-        req = urllib.request.Request(url, headers={"User-Agent": "phylotic-packer/1.0"})
-        print(f"[PACK_OPTC] Streaming HF shard {hf_repo}/{filename} ...", flush=True)
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out_f:
-            while True:
-                buf = resp.read(8 * 1024 * 1024)
-                if not buf:
-                    break
-                out_f.write(buf)
-        tmp.replace(dst)
-        return dst
-
-    if hf_repo:
-        _download_hf_file("config.json")
-        _download_hf_file("model.safetensors.index.json")
-
-    idx_file = ckpt_dir / "model.safetensors.index.json"
-    if idx_file.exists():
-        weight_map: dict[str, str] = json.loads(idx_file.read_text())["weight_map"]
-    else:
-        weight_map = {}
-        for p in sorted(ckpt_dir.glob("*.safetensors")):
-            with safe_open(str(p), framework="pt", device="cpu") as f:
-                for k in f.keys():
-                    weight_map[k] = p.name
-
-    # Also index any extra safetensors shards (e.g. model-fp8-mtp-ple.safetensors) if not in index.json
-    for p in sorted(ckpt_dir.glob("*.safetensors")):
-        if p.name == "lastkv_alphas.safetensors":
-            continue
-        if p.name not in set(weight_map.values()):
-            with safe_open(str(p), framework="pt", device="cpu") as f:
-                for k in f.keys():
-                    if k not in weight_map:
-                        weight_map[k] = p.name
-
-    # Open shard handles lazily and cache for fast per-layer streaming without blowing host RAM
     handles: dict[str, object] = {}
     streamed_shards: list[str] = []
 
@@ -853,6 +796,131 @@ def pack_checkpoint_dir(
             except OSError:
                 pass
             streamed_shards.remove(fn)
+
+    try:
+        _pack_checkpoint_dir_impl(
+            ckpt_dir=ckpt_dir,
+            out_path=out_path,
+            arch=arch,
+            device_str=device_str,
+            dense_fmt=dense_fmt,
+            top_k_uniform=top_k_uniform,
+            skip_ple_table=skip_ple_table,
+            hc_fmt=hc_fmt,
+            expert_perm_path=expert_perm_path,
+            ple_ref_path=ple_ref_path,
+            static_hc=static_hc,
+            hf_repo=hf_repo,
+            handles=handles,
+            streamed_shards=streamed_shards,
+            evict_streamed_shards=_evict_streamed_shards,
+        )
+    finally:
+        _evict_streamed_shards(set())
+
+
+def _pack_checkpoint_dir_impl(
+    ckpt_dir: Path,
+    out_path: Path,
+    arch: str,
+    device_str: str,
+    dense_fmt: str,
+    top_k_uniform: int,
+    skip_ple_table: bool,
+    hc_fmt: str,
+    expert_perm_path: Path | None,
+    ple_ref_path: Path | None,
+    static_hc: bool,
+    hf_repo: str,
+    handles: dict[str, object],
+    streamed_shards: list[str],
+    evict_streamed_shards,
+):
+    from safetensors import safe_open
+    import urllib.request
+
+    assert dense_fmt in ("h64_int6", "h64_int8", "nvfp4", "mxf4_1t", "fp8_e4m3"), f"Unsupported dense_fmt: {dense_fmt}"
+    assert hc_fmt in ("bf16", "int8", "nvfp4", "fp8_e4m3", "static"), f"Unsupported hc_fmt: {hc_fmt}"
+    if hc_fmt == "static":
+        static_hc = True
+    expert_perms: dict[int, list[int]] = {}
+    if expert_perm_path is not None and expert_perm_path.exists():
+        raw_p = json.loads(expert_perm_path.read_text())
+        for k, v in raw_p.items():
+            expert_perms[int(k)] = [int(x) for x in v]
+    t0 = time.time()
+    device = torch.device(device_str if torch.cuda.is_available() else "cpu")
+
+    def _download_hf_file(filename: str) -> Path:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        rel = Path(filename)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) == 0:
+            raise ValueError(f"Unsafe HF relative filename: {filename!r}")
+        ckpt_root = ckpt_dir.resolve()
+        dst = (ckpt_dir / rel).resolve()
+        try:
+            dst.relative_to(ckpt_root)
+        except ValueError as exc:
+            raise ValueError(f"HF filename escapes ckpt_dir: {filename!r}") from exc
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() and dst.stat().st_size > 0:
+            return dst
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{rel.as_posix()}"
+        tmp = dst.parent / f".{dst.name}.part"
+        req = urllib.request.Request(url, headers={"User-Agent": "phylotic-packer/1.0"})
+        print(f"[PACK_OPTC] Streaming HF shard {hf_repo}/{rel.as_posix()} ...", flush=True)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out_f:
+                cl_hdr = resp.headers.get("Content-Length")
+                expected_len = int(cl_hdr) if (cl_hdr is not None and cl_hdr.isdigit()) else None
+                written = 0
+                while True:
+                    buf = resp.read(8 * 1024 * 1024)
+                    if not buf:
+                        break
+                    out_f.write(buf)
+                    written += len(buf)
+                if expected_len is not None and written != expected_len:
+                    raise RuntimeError(
+                        f"Truncated HF download for {filename}: got {written} bytes, expected {expected_len}"
+                    )
+            tmp.replace(dst)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return dst
+
+    if hf_repo:
+        _download_hf_file("config.json")
+        _download_hf_file("model.safetensors.index.json")
+
+    idx_file = ckpt_dir / "model.safetensors.index.json"
+    if idx_file.exists():
+        weight_map: dict[str, str] = json.loads(idx_file.read_text())["weight_map"]
+    else:
+        weight_map = {}
+        for p in sorted(ckpt_dir.glob("*.safetensors")):
+            if p.name == "lastkv_alphas.safetensors":
+                continue
+            with safe_open(str(p), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    weight_map[k] = p.name
+
+    # Also index any extra safetensors shards (e.g. model-fp8-mtp-ple.safetensors) if not in index.json
+    for p in sorted(ckpt_dir.glob("*.safetensors")):
+        if p.name == "lastkv_alphas.safetensors":
+            continue
+        if p.name not in set(weight_map.values()):
+            with safe_open(str(p), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    if k not in weight_map:
+                        weight_map[k] = p.name
+
+    # Open shard handles lazily and cache for fast per-layer streaming without blowing host RAM
+    _evict_streamed_shards = evict_streamed_shards
 
     def get_t(key: str) -> torch.Tensor:
         fn = weight_map[key]
@@ -895,20 +963,26 @@ def pack_checkpoint_dir(
             lastkv_alpha_k_cfg = tc.get("lastkv_alpha_k", {}) or {}
             lastkv_alpha_v_cfg = tc.get("lastkv_alpha_v", {}) or {}
             alphas_rel = str(tc.get("lastkv_alphas_path", "lastkv_alphas.safetensors") or "lastkv_alphas.safetensors")
-            alphas_p = ckpt_dir / alphas_rel
+            rel_a = Path(alphas_rel)
+            if rel_a.is_absolute() or ".." in rel_a.parts:
+                raise ValueError(f"Unsafe lastkv_alphas_path in config.json: {alphas_rel!r}")
+            alphas_p = ckpt_dir / rel_a
             if not alphas_p.exists() and hf_repo:
-                alphas_p = _download_hf_file(Path(alphas_rel).name)
-            if alphas_p.exists():
-                with safe_open(str(alphas_p), framework="pt", device="cpu") as af:
-                    for ak in af.keys():
-                        lastkv_alphas[ak] = af.get_tensor(ak)
-                print(
-                    f"[PACK_OPTC] Detected LastKV checkpoint: donors={lastkv_meta['donor_layers']}, "
-                    f"consumers={len(lastkv_meta['consumer_to_donor'])}, mode={lastkv_meta['prev_chunk_mode']}, "
-                    f"xhdual={lastkv_meta['use_cross_head_dual_donor']}, dyn_rank={lastkv_meta['dyn_rank']}, "
-                    f"alpha_tensors={len(lastkv_alphas)}",
-                    flush=True,
+                alphas_p = _download_hf_file(rel_a.as_posix())
+            if not alphas_p.exists():
+                raise FileNotFoundError(
+                    f"LastKV config detected in {cfg_file}, but adapter file {alphas_p} is missing"
                 )
+            with safe_open(str(alphas_p), framework="pt", device="cpu") as af:
+                for ak in af.keys():
+                    lastkv_alphas[ak] = af.get_tensor(ak)
+            print(
+                f"[PACK_OPTC] Detected LastKV checkpoint: donors={lastkv_meta['donor_layers']}, "
+                f"consumers={len(lastkv_meta['consumer_to_donor'])}, mode={lastkv_meta['prev_chunk_mode']}, "
+                f"xhdual={lastkv_meta['use_cross_head_dual_donor']}, dyn_rank={lastkv_meta['dyn_rank']}, "
+                f"alpha_tensors={len(lastkv_alphas)}",
+                flush=True,
+            )
 
     # Stream payloads directly to disk for large models (>= 16L) to keep host RAM < 1.5 GiB!
     wr = OptcContainerWriter(stream_dir=out_path.parent if n_layers >= 16 else None)
@@ -1237,33 +1311,74 @@ def pack_checkpoint_dir(
             if lastkv_meta is not None and str(li) in lastkv_meta["consumer_to_donor"]:
                 sorted_c = sorted(int(k) for k in lastkv_meta["consumer_to_donor"].keys())
                 ci = sorted_c.index(li)
+                n_cons = len(sorted_c)
                 h_kv = qsa_kv_heads_seen or 2
+                h_q = qsa_q_heads_seen or 16
                 nope_d = d_qsa - 64
-                if lastkv_meta["use_cross_head_dual_donor"] and "blend_params.mv_hi" in lastkv_alphas:
-                    add_fp32(f"{op}.qsa.lastkv.mk_rope_a", lastkv_alphas["blend_params.mk_rope_a_hi"][ci])
-                    add_fp32(f"{op}.qsa.lastkv.mk_rope_b", lastkv_alphas["blend_params.mk_rope_b_hi"][ci])
+
+                def _req_lkv(kname: str, exp_shape: tuple[int, ...]) -> torch.Tensor:
+                    if kname not in lastkv_alphas:
+                        raise ValueError(f"LastKV consumer L{li}: missing required tensor '{kname}' in alphas file")
+                    t = lastkv_alphas[kname]
+                    if tuple(t.shape) != exp_shape:
+                        raise ValueError(
+                            f"LastKV consumer L{li}: tensor '{kname}' shape {tuple(t.shape)} != expected {exp_shape}"
+                        )
+                    return t[ci]
+
+                if lastkv_meta["use_cross_head_dual_donor"]:
+                    add_fp32(f"{op}.qsa.lastkv.mk_rope_a", _req_lkv("blend_params.mk_rope_a_hi", (n_cons, h_kv, h_kv, 32)))
+                    add_fp32(f"{op}.qsa.lastkv.mk_rope_b", _req_lkv("blend_params.mk_rope_b_hi", (n_cons, h_kv, h_kv, 32)))
                     add_bf16(
                         f"{op}.qsa.lastkv.mk_nope",
-                        permute_xhdual_mk_nope_for_bmm(lastkv_alphas["blend_params.mk_nope_hi"][ci], h_kv=h_kv, nope_d=nope_d),
+                        permute_xhdual_mk_nope_for_bmm(
+                            _req_lkv("blend_params.mk_nope_hi", (n_cons, h_kv * nope_d, h_kv * nope_d)),
+                            h_kv=h_kv,
+                            nope_d=nope_d,
+                        ),
                     )
                     add_bf16(
                         f"{op}.qsa.lastkv.mv",
-                        permute_xhdual_mv_for_bmm(lastkv_alphas["blend_params.mv_hi"][ci], h_kv=h_kv, d_head=d_qsa),
+                        permute_xhdual_mv_for_bmm(
+                            _req_lkv("blend_params.mv_hi", (n_cons, h_kv * d_qsa, h_kv * d_qsa)),
+                            h_kv=h_kv,
+                            d_head=d_qsa,
+                        ),
                     )
-                    if lastkv_meta["use_dyn_adapter"] and "blend_params.dynq_w2" in lastkv_alphas:
-                        for dn in ("dynq_w1", "dynq_w3", "dynq_w2", "dyno_w1", "dyno_wq", "dyno_w2"):
-                            add_bf16(f"{op}.qsa.lastkv.{dn}", lastkv_alphas[f"blend_params.{dn}"][ci])
-                elif "blend_params.mv" in lastkv_alphas:
-                    if "blend_params.mk_rope_a" in lastkv_alphas:
-                        add_fp32(f"{op}.qsa.lastkv.mk_rope_a", lastkv_alphas["blend_params.mk_rope_a"][ci])
-                        add_fp32(f"{op}.qsa.lastkv.mk_rope_b", lastkv_alphas["blend_params.mk_rope_b"][ci])
-                    if "blend_params.mk_nope" in lastkv_alphas:
-                        add_bf16(f"{op}.qsa.lastkv.mk_nope", lastkv_alphas["blend_params.mk_nope"][ci])
-                    add_bf16(f"{op}.qsa.lastkv.mv", lastkv_alphas["blend_params.mv"][ci])
+                    if lastkv_meta["use_dyn_adapter"]:
+                        r_dyn = int(lastkv_meta["dyn_rank"])
+                        if r_dyn <= 0 or r_dyn > 256:
+                            raise ValueError(f"LastKV consumer L{li}: invalid dyn_rank={r_dyn}")
+                        dyn_specs = {
+                            "dynq_w1": (n_cons, h_q, nope_d, r_dyn),
+                            "dynq_w3": (n_cons, h_q, nope_d, r_dyn),
+                            "dynq_w2": (n_cons, h_q, r_dyn, h_kv * nope_d),
+                            "dyno_w1": (n_cons, h_q, h_kv * d_qsa, r_dyn),
+                            "dyno_wq": (n_cons, h_q, nope_d, r_dyn),
+                            "dyno_w2": (n_cons, h_q, r_dyn, d_qsa),
+                        }
+                        for dn, dshape in dyn_specs.items():
+                            add_bf16(f"{op}.qsa.lastkv.{dn}", _req_lkv(f"blend_params.{dn}", dshape))
+                else:
+                    if "blend_params.mk_rope_a" in lastkv_alphas or "blend_params.mk_rope_b" in lastkv_alphas:
+                        raise ValueError(
+                            f"LastKV per-head consumer L{li}: mk_rope_a/mk_rope_b unsupported when use_cross_head_dual_donor=false"
+                        )
+                    add_bf16(f"{op}.qsa.lastkv.mk_nope", _req_lkv("blend_params.mk_nope", (n_cons, h_kv, d_qsa, d_qsa)))
+                    add_bf16(f"{op}.qsa.lastkv.mv", _req_lkv("blend_params.mv", (n_cons, h_kv, d_qsa, d_qsa)))
+                if lastkv_meta["prev_chunk_mode"] != "sliding_1c":
+                    if str(li) not in lastkv_alpha_k_cfg or str(li) not in lastkv_alpha_v_cfg:
+                        raise ValueError(f"LastKV consumer L{li}: missing lastkv_alpha_k/v for mode={lastkv_meta['prev_chunk_mode']}")
                 if str(li) in lastkv_alpha_k_cfg:
-                    add_fp32(f"{op}.qsa.lastkv.alpha_k", torch.tensor(lastkv_alpha_k_cfg[str(li)], dtype=torch.float32))
+                    ak_t = torch.tensor(lastkv_alpha_k_cfg[str(li)], dtype=torch.float32)
+                    if tuple(ak_t.shape) != (h_kv,):
+                        raise ValueError(f"LastKV consumer L{li}: lastkv_alpha_k shape {tuple(ak_t.shape)} != ({h_kv},)")
+                    add_fp32(f"{op}.qsa.lastkv.alpha_k", ak_t)
                 if str(li) in lastkv_alpha_v_cfg:
-                    add_fp32(f"{op}.qsa.lastkv.alpha_v", torch.tensor(lastkv_alpha_v_cfg[str(li)], dtype=torch.float32))
+                    av_t = torch.tensor(lastkv_alpha_v_cfg[str(li)], dtype=torch.float32)
+                    if tuple(av_t.shape) != (h_kv,):
+                        raise ValueError(f"LastKV consumer L{li}: lastkv_alpha_v shape {tuple(av_t.shape)} != ({h_kv},)")
+                    add_fp32(f"{op}.qsa.lastkv.alpha_v", av_t)
 
         # MoE routed experts (auto-detect ModelOpt NVFP4 direct pass-through vs BF16 quantize!) + Shared Expert + exact shared_expert_gate!
         gate_w = get_t(f"{lp}.mlp.gate.weight")

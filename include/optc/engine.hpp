@@ -4504,10 +4504,17 @@ public:
         return info;
     }
 
+    bool any_qsa_bf16_pages_() const noexcept {
+        for (const auto* p : qsa_K_pages) {
+            if (p != nullptr) return true;
+        }
+        return false;
+    }
+
     q4_batch::Qwen4BatchKvMode kv_mode_for_batch() const noexcept {
         if (k4v4_only_kv) return q4_batch::QWEN4_KV_K4V4;
         if (k8v8_only_kv) return q4_batch::QWEN4_KV_K8V8;
-        if (!qsa_K_pages.empty() && qsa_K_pages[0] != nullptr) return q4_batch::QWEN4_KV_BF16;
+        if (any_qsa_bf16_pages_()) return q4_batch::QWEN4_KV_BF16;
         return q4_batch::QWEN4_KV_K8V8;
     }
 
@@ -6000,6 +6007,20 @@ public:
                     ad.rope_dim   = s.rope_rot_dim;
                     ad.nope_dim   = s.qsa_head_dim - s.rope_rot_dim;
                     const std::string lkp = p + ".qsa.lastkv.";
+                    auto check_nbytes = [&](const std::string& tname, size_t expected_bytes) {
+                        const size_t got = rd.entry(tname).nbytes;
+                        if (got != expected_bytes) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV tensor '" + tname +
+                                                     "' has " + std::to_string(got) + " bytes, expected " +
+                                                     std::to_string(expected_bytes));
+                        }
+                    };
+                    const size_t Hq_sz   = static_cast<size_t>(s.qsa_q_heads);
+                    const size_t Hkv_sz  = static_cast<size_t>(s.qsa_kv_heads);
+                    const size_t D_sz    = static_cast<size_t>(s.qsa_head_dim);
+                    const size_t rope_sz = static_cast<size_t>(s.rope_rot_dim);
+                    const size_t nope_sz = static_cast<size_t>(s.qsa_head_dim - s.rope_rot_dim);
+                    const size_t R_sz    = static_cast<size_t>(ad.dyn_rank);
                     if (rd.has(lkp + "mk_rope_a")) ad.mk_rope_a = queue_f32(lkp + "mk_rope_a");
                     if (rd.has(lkp + "mk_rope_b")) ad.mk_rope_b = queue_f32(lkp + "mk_rope_b");
                     if (rd.has(lkp + "mk_nope"))   ad.mk_nope   = queue_bf16(lkp + "mk_nope");
@@ -6016,10 +6037,44 @@ public:
                         throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
                                                  " is missing required mk_nope/mv adapter tensors");
                     }
-                    if (ad.cross_head && (ad.mk_rope_a == nullptr || ad.mk_rope_b == nullptr)) {
-                        throw std::runtime_error("OptcEngine::load_optc: LastKV xhdual consumer layer " + std::to_string(li) +
-                                                 " is missing required mk_rope_a/mk_rope_b tensors");
+                    if (ad.cross_head) {
+                        if (ad.mk_rope_a == nullptr || ad.mk_rope_b == nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV xhdual consumer layer " + std::to_string(li) +
+                                                     " is missing required mk_rope_a/mk_rope_b tensors");
+                        }
+                        check_nbytes(lkp + "mk_rope_a", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
+                        check_nbytes(lkp + "mk_rope_b", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
+                        check_nbytes(lkp + "mk_nope",   Hkv_sz * nope_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
+                        check_nbytes(lkp + "mv",        Hkv_sz * (Hkv_sz * D_sz) * D_sz * sizeof(__nv_bfloat16));
+                        if (ad.has_dyn) {
+                            if (ad.dynq_w1 == nullptr || ad.dynq_w3 == nullptr || ad.dynq_w2 == nullptr ||
+                                ad.dyno_w1 == nullptr || ad.dyno_wq == nullptr || ad.dyno_w2 == nullptr) {
+                                throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
+                                                         " has use_dyn_adapter=true but is missing required dynq/dyno tensors");
+                            }
+                            check_nbytes(lkp + "dynq_w1", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dynq_w3", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dynq_w2", Hq_sz * R_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_w1", Hq_sz * (Hkv_sz * D_sz) * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_wq", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
+                            check_nbytes(lkp + "dyno_w2", Hq_sz * R_sz * D_sz * sizeof(__nv_bfloat16));
+                        }
+                    } else {
+                        if (ad.mk_rope_a != nullptr || ad.mk_rope_b != nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV per-head consumer layer " + std::to_string(li) +
+                                                     " must not provide mk_rope_a/mk_rope_b when use_cross_head_dual_donor=false");
+                        }
+                        check_nbytes(lkp + "mk_nope", Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
+                        check_nbytes(lkp + "mv",      Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
                     }
+                    if (s.lastkv.prev_chunk_mode != LastKvPrevChunkMode::SLIDING_1C) {
+                        if (ad.alpha_k == nullptr || ad.alpha_v == nullptr) {
+                            throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
+                                                     " requires alpha_k/alpha_v tensors for prev_chunk_mode != sliding_1c");
+                        }
+                    }
+                    if (ad.alpha_k != nullptr) check_nbytes(lkp + "alpha_k", Hkv_sz * sizeof(float));
+                    if (ad.alpha_v != nullptr) check_nbytes(lkp + "alpha_v", Hkv_sz * sizeof(float));
                 }
                 ++n_qsa;
             }
@@ -6254,7 +6309,14 @@ public:
             if (alloc_k6v4) {
                 throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing supports BF16, K8V8, K4V4, NVFP4, and DEFECT (not K6V4)");
             }
-            const int own_p = std::min(vram_kv_pages, s.lastkv.consumer_own_pages(512));
+            const int req_own_p = s.lastkv.consumer_own_pages(512);
+            if (req_own_p > 0 && vram_kv_pages < req_own_p) {
+                throw std::invalid_argument(
+                    "OptcEngine::load_optc: LastKV consumer_own_pages(512)=" + std::to_string(req_own_p) +
+                    " exceeds max_pages=" + std::to_string(vram_kv_pages) +
+                    " (increase max_seq_tokens to at least " + std::to_string(req_own_p * 512) + ")");
+            }
+            const int own_p = req_own_p;
             for (int i = 0; i < n_qsa_slots; ++i) {
                 const int li = qsa_layer_of_slot[static_cast<size_t>(i)];
                 if (li >= 0 && s.lastkv.is_consumer(li)) {
@@ -6405,6 +6467,11 @@ public:
                 }
             }
             if (!dkm_path.empty() && n_qsa_slots > 0) {
+                if (s.lastkv.enabled) {
+                    throw std::invalid_argument(
+                        "OptcEngine::load_optc: LastKV with DEFECT KV supports Mode 0 Zero-Cal only "
+                        "(calibrated DKM1 codebook is not supported with LastKV)");
+                }
                 std::ifstream f(dkm_path, std::ios::binary);
                 if (!f) throw std::runtime_error("DEFECT Main KV: cannot open DKM1 codebook: " + dkm_path);
                 char magic[4] = {};
@@ -8464,7 +8531,7 @@ public:
         if (do_l2) {
             const size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
             if (kv_cnt > 0 && !qsa_K_pages.empty()) {
-                if (qsa_K_pages[0] != nullptr) {
+                if (any_qsa_bf16_pages_()) {
                     qsa_kv_kind = 1;
                     qsa_a_per = kv_cnt * 2ULL;
                     qsa_b_per = kv_cnt * 2ULL;
@@ -8838,34 +8905,52 @@ public:
             if (j.commit_l2 && pending_z1_dbg_qsa_b_ > 0) {
                 j.debug_ref_qsa.assign(pending_z1_dbg_qsa_b_, 0);
                 uint8_t* rq = j.debug_ref_qsa.data();
+                const int dbg_pages_used = (j.kv_len + 511) / 512;
+                auto dbg_slot_ratio = [&](size_t i, size_t full_bytes) -> size_t {
+                    const int cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                    if (cap <= 0 || dbg_pages_used <= 0) return 0ULL;
+                    if (cap >= dbg_pages_used) return full_bytes;
+                    return (full_bytes / static_cast<size_t>(dbg_pages_used)) * static_cast<size_t>(cap);
+                };
                 if (j.qsa_kv_kind == 1) {
                     for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_K_pages[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_V_pages[i], pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_K_pages[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_K_pages[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_V_pages[i] && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_V_pages[i], bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 4) {
                     for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_defect[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        if (qsa_KV_defect[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_defect[i], ba, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 5) {
                     for (size_t i = 0; i < qsa_KV_nvfp4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_nvfp4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_nvfp4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_nvfp4[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]    && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 6) {
                     for (size_t i = 0; i < qsa_KV_k6v4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k6v4[i],  pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k6v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k6v4[i],  ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 2) {
                     for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k4v4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k4v4[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k4v4[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 } else if (j.qsa_kv_kind == 3) {
                     for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k8v8[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                        const size_t ba = dbg_slot_ratio(i, pending_z1_dbg_qsa_ap_);
+                        const size_t bb = dbg_slot_ratio(i, pending_z1_dbg_qsa_bp_);
+                        if (qsa_KV_k8v8[i] && ba > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k8v8[i], ba, cudaMemcpyDeviceToHost, st_main));
+                        if (qsa_KV_sc[i]   && bb > 0) OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],   bb, cudaMemcpyDeviceToHost, st_main));
                     }
                 }
                 if (j.has_idx_boundary && j.bytes_idx_i8 > 0) {
@@ -9333,7 +9418,8 @@ public:
                (defect_only_kv ? 8u : 0u) |
                (d_defect_kv_cb != nullptr ? 16u : 0u) |
                (nvfp4_only_kv ? 32u : 0u) |
-               (k6v4_only_kv ? 64u : 0u);
+               (k6v4_only_kv ? 64u : 0u) |
+               (rt.shape.lastkv.enabled ? 128u : 0u);
     }
 
     bool serialize_prefix_snapshot_(const PrefixSnapshot& snap, std::vector<uint8_t>& out) const {
@@ -9788,23 +9874,34 @@ public:
                 bool need_tail_reset     = false;
                 if (layout_ok && kv_cnt > 0 && !qsa_K_pages.empty()) {
                     if (!ensure_vmm_kv_committed(hdr.kv_len, st_main)) return false;
-                    if (qsa_K_pages[0] != nullptr) {
+                    auto dma_slot_bytes = [&](size_t i, uint64_t full_per_b) -> uint64_t {
+                        const int cap = qsa_slot_kv_cap_pages(static_cast<int>(i));
+                        if (cap <= 0 || n_pages_used <= 0) return 0ULL;
+                        if (cap >= n_pages_used) return full_per_b;
+                        return (full_per_b / static_cast<uint64_t>(n_pages_used)) * static_cast<uint64_t>(cap);
+                    };
+                    if (any_qsa_bf16_pages_()) {
                         const uint64_t per_b = static_cast<uint64_t>(kv_cnt) * sizeof(__nv_bfloat16);
                         if (hdr.sec[5].bytes != qsa_K_pages.size() * per_b || hdr.sec[6].bytes != qsa_V_pages.size() * per_b) {
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                                add_span(qsa_K_pages[i], hdr.sec[5].offset + i * per_b, per_b);
-                                add_span(qsa_V_pages[i], hdr.sec[6].offset + i * per_b, per_b);
-                                if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                if (qsa_K_pages[i] != nullptr && sb > 0) {
+                                    add_span(qsa_K_pages[i], hdr.sec[5].offset + i * per_b, sb);
+                                    add_span(qsa_V_pages[i], hdr.sec[6].offset + i * per_b, sb);
+                                    if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
+                                }
                             }
                         }
                     } else if (!qsa_KV_defect.empty()) {
                         const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
                         if (hdr.sec[8].bytes != qsa_KV_defect.size() * per_b) layout_ok = false;
                         else {
-                            for (size_t i = 0; i < qsa_KV_defect.size(); ++i)
-                                add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, per_b);
+                            for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                if (qsa_KV_defect[i] != nullptr && sb > 0) add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, sb);
+                            }
                         }
                     } else if (!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) {
                         const bool is_nv = !qsa_KV_nvfp4.empty();
@@ -9816,8 +9913,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < vec.size(); ++i) {
-                                add_span(vec[i],       hdr.sec[8].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (vec[i] != nullptr && sb > 0) add_span(vec[i], hdr.sec[8].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     } else if (!qsa_KV_k4v4.empty()) {
@@ -9827,8 +9926,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                                add_span(qsa_KV_k4v4[i], hdr.sec[8].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (qsa_KV_k4v4[i] != nullptr && sb > 0) add_span(qsa_KV_k4v4[i], hdr.sec[8].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     } else if (!qsa_KV_k8v8.empty()) {
@@ -9838,8 +9939,10 @@ public:
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                                add_span(qsa_KV_k8v8[i], hdr.sec[7].offset + i * per_b, per_b);
-                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                                const uint64_t sb = dma_slot_bytes(i, per_b);
+                                const uint64_t cb = dma_slot_bytes(i, sc_b);
+                                if (qsa_KV_k8v8[i] != nullptr && sb > 0) add_span(qsa_KV_k8v8[i], hdr.sec[7].offset + i * per_b, sb);
+                                if (qsa_KV_sc[i] != nullptr && cb > 0) add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b, cb);
                             }
                         }
                     }
@@ -14085,6 +14188,15 @@ public:
                     if (donor_qi < 0 || T > lastkv_ws_.max_T) {
                         throw std::runtime_error("OptcEngine: invalid LastKV donor slot or T > lastkv_ws_.max_T");
                     }
+                    if (own_cap > 0) {
+                        const int max_safe_T = s.lastkv.max_safe_forward_T(512);
+                        if (T > max_safe_T) {
+                            throw std::runtime_error(
+                                "OptcEngine: LastKV forward T=" + std::to_string(T) +
+                                " exceeds non-aliasing own-KV ring limit " + std::to_string(max_safe_T) +
+                                " (sub-chunk prefill to <= " + std::to_string(std::min(2048, max_safe_T)) + ")");
+                        }
+                    }
                     if (own_cap <= 0) {
                         q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
                             dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
@@ -14159,7 +14271,6 @@ public:
                     zone.sink_tokens          = s.lastkv.sink_tokens;
                     zone.prev_chunk_mode      = static_cast<int>(s.lastkv.prev_chunk_mode);
                     zone.donor_after_consumer = (lw.lastkv_donor_layer > li);
-                    zone.batch_start_pos      = cur_pos;
                     zone.own_cap_pages        = own_cap;
 
                     const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
@@ -15358,6 +15469,9 @@ public:
     //   - 100% of MoE + Dense + HC + LM-Head weight HBM reads are shared across all `T = B_br * L_br` tokens!
     //   - Only the 3 sequence-state ops (Layer-1 PLE conv, 30 GDN conv+WY, 10 QSA scatter+decode+indexer) loop per branch!
     void enqueue_forward_body_branches(int B_br, int L_br, bool use_dev_sampler = false, bool argmax_only = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_forward_body_branches: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T = B_br * L_br;
         const int H = s.hidden_size;
@@ -15935,6 +16049,9 @@ public:
 
     // Capture a Multi-Branch Read-Only Speculative Verify Dual-Stream CUDA Graph keyed by `(B_br << 8) | L_br`!
     void capture_branch_verify_graph(int B_br, int L_br) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_branch_verify_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_g = B_br * L_br;
         if (B_br < 1 || L_br < 1 || T_g > spec_T_cap || T_g > max_batch_cap) return;
         ensure_fixed_origin_gdn();
@@ -17558,6 +17675,9 @@ public:
     // Commits `n_commit` tokens from winning branch `win_b` into untouched live gdn_S, gdn_conv, dPleConvState,
     // ple_history, QSA KV + QSA Indexer (restoring winning branch slots whenever win_b != B_br - 1!), dTapBuf, and cur_pos!
     void commit_spec_state_branch(int win_b, int n_commit, int B_br, int L_br, const int32_t* win_tokens) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_spec_state_branch: unsupported with LastKV cross-layer KV sharing");
+        }
         wait_pending_commit_on(st_main);
         if (n_commit <= 0) return;
         if (win_b < 0 || win_b >= B_br || n_commit > L_br || (B_br * L_br) > spec_T_cap) {
@@ -17767,6 +17887,9 @@ public:
     //   - 100% CUDA-Graphable across advancing `cur_pos` via `dTreeMeta` (`dTreeBasePos`, `dTreeCommittedPos`)!
     // ========================================================================
     void enqueue_tree_verify_body(int T, bool use_dev_sampler = false, bool argmax_only = false, bool sparse_mode = true, bool extract_dist = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_tree_verify_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         if (T < 1 || T > kTreeVerifyMaxNodes || T > spec_T_cap) {
             throw std::invalid_argument("OptcEngine::enqueue_tree_verify_body: T must be in [1, 32]");
@@ -18373,6 +18496,9 @@ public:
 
     // Capture Tree-16/32 Read-Only Speculative Verify Dual-Stream CUDA Graph(s) for bucket T_g in {4, 8, ..., 32}!
     void capture_tree_verify_graph(int T_g) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_tree_verify_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         if (T_g < 1 || T_g > kTreeVerifyMaxNodes || T_g > spec_T_cap || T_g > max_batch_cap) return;
         ensure_fixed_origin_gdn();
         if (tree_verify_graphs.count(T_g)) {
@@ -18817,6 +18943,9 @@ public:
     // Commits ONLY `win_nodes[0 .. n_commit - 1]` into live `(gdn_S, gdn_conv, dPleConvState, ple_history, QSA KV, QSA Indexer, dTapBuf, cur_pos)`.
     // Wave G4: Optional `commit_st` (e.g. `st_commit`) overlaps tree commit with next round's `draft_graph`!
     void commit_spec_state_tree(const TreeVerifyPlan& plan, const std::vector<int32_t>& win_nodes, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_spec_state_tree: unsupported with LastKV cross-layer KV sharing");
+        }
         if (commit_pending) {
             // Ensure prior async commit finished reading h_io_pinned->tree_commit before overwriting it!
             OPTC_CK(cudaEventSynchronize(ev_commit_done));
@@ -19236,6 +19365,9 @@ public:
         int pass_a_lm_tail_mode = 0, int pass_a_tree_mode = 0,
         int pass_a_k_top = 20, int pass_a_tree_size = 16, int pass_a_mask_id = -1
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_tidar_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T_tot = T_ver + T_msk;
         if (T_ver < 1 || T_ver > 16 || T_msk < 0 || T_msk > 16 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) {
@@ -19774,6 +19906,9 @@ public:
 
     // Capture a MoE-TiDAR Dual-Mode CUDA Graph keyed by `(T_ver, T_msk, sparse_mode)`!
     void capture_tidar_graph(int T_ver, int T_msk, bool sparse_mode) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_tidar_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_tot = T_ver + T_msk;
         if (T_ver < 1 || T_ver > 16 || T_msk < 0 || T_msk > 16 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) return;
         const uint64_t key = tidar_graph_key(T_ver, T_msk, sparse_mode);
@@ -20255,6 +20390,9 @@ public:
         bool draft_w9c_lm_topk = false,
         int  in_graph_tree16_mode = 0
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_solospec_duallane_tree_body: unsupported with LastKV cross-layer KV sharing");
+        }
         const auto& s = rt.shape;
         const int T_lane2 = 1 + B_d;
         const int T_tot   = T_ver + T_lane2;
@@ -21116,6 +21254,9 @@ public:
     }
 
     void capture_solospec_duallane_tree_graph(int T_ver, int B_d, bool sparse_mode, int draft_ver_attn_mode = 0) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::capture_solospec_duallane_tree_graph: unsupported with LastKV cross-layer KV sharing");
+        }
         const int T_tot = T_ver + 1 + B_d;
         if (T_ver < 1 || T_ver > 16 || B_d < 1 || B_d > 15 || T_tot > 32 || T_ver > spec_T_cap || T_tot > max_batch_cap) return;
         const uint64_t key     = duallane_graph_key(T_ver, B_d, sparse_mode, draft_ver_attn_mode);
@@ -21461,6 +21602,9 @@ public:
     //   - 10L QSA permanent KV pages + QSA Indexer (`qsa_idx_K_raw`, `qsa_idx_K_i8`, `qsa_idx_K_sc`)
     //   - DMTP taps + `cur_pos` + LSA clusters!
     void commit_tidar_state(int n_accept) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::commit_tidar_state: unsupported with LastKV cross-layer KV sharing");
+        }
         wait_pending_commit_on(st_main);
         if (n_accept <= 0) return;
         if (n_accept > last_tidar_T_ver || last_tidar_T_ver <= 0 || n_accept > spec_T_cap) {
@@ -23486,6 +23630,9 @@ public:
         , bool run_head = true
         , bool skip_penalties = false
     ) {
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::enqueue_batched_core_body: LastKV cross-layer sharing uses solo VMM path");
+        }
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
         const int C_k   = s.gdn_k_heads * s.gdn_head_dim;
@@ -25649,6 +25796,9 @@ public:
         wait_pending_commit_on(st_main);
         // Wave D1b Lever Q-D1: When batch slots use FP16 GDN S (`solo_slot0_alias == nullptr`),
         // convert solo FP32 `gdn_S_all` -> Slot[0] FP16 `slab.gdn_S` and copy `gdn_conv` + `ple_conv`!
+        if (lastkv_enabled()) {
+            throw std::runtime_error("OptcEngine::migrate_solo_qsa_kv_to_paged: unsupported with LastKV cross-layer KV sharing");
+        }
         if (slab.gdn_s_fp16 != 0) {
             const int n_gdn = static_cast<int>(gdn_S.size());
             const size_t gdn_conv_elems = (n_gdn > 0)

@@ -831,8 +831,17 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
                     throw std::invalid_argument("lastkv.donor_layers must be an array");
                 }
                 s.lastkv.donor_layers.clear();
+                std::array<uint8_t, kMaxLayers> d_seen{};
                 for (const auto& item : dl->arr) {
-                    s.lastkv.donor_layers.push_back(detail::parse_meta_int(item, "lastkv.donor_layers[]"));
+                    const int d_idx = detail::parse_meta_int(item, "lastkv.donor_layers[]");
+                    if (d_idx < 0 || d_idx >= kMaxLayers) {
+                        throw std::invalid_argument("invalid donor index in lastkv.donor_layers: " + std::to_string(d_idx));
+                    }
+                    if (d_seen[static_cast<size_t>(d_idx)]) {
+                        throw std::invalid_argument("duplicate donor index in lastkv.donor_layers: " + std::to_string(d_idx));
+                    }
+                    d_seen[static_cast<size_t>(d_idx)] = 1;
+                    s.lastkv.donor_layers.push_back(d_idx);
                 }
                 std::sort(s.lastkv.donor_layers.begin(), s.lastkv.donor_layers.end());
             }
@@ -847,6 +856,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
                     const long c_idx = std::strtol(kv.first.c_str(), &endp, 10);
                     if (!endp || *endp != '\0' || c_idx < 0 || c_idx >= kMaxLayers) {
                         throw std::invalid_argument("invalid layer key in lastkv.consumer_to_donor: " + kv.first);
+                    }
+                    if (s.lastkv.consumer_to_donor[static_cast<size_t>(c_idx)] >= 0) {
+                        throw std::invalid_argument("duplicate layer key in lastkv.consumer_to_donor: " + kv.first);
                     }
                     const int d_idx = detail::parse_meta_int(kv.second, "lastkv.consumer_to_donor[]");
                     if (d_idx < 0 || d_idx >= kMaxLayers) {

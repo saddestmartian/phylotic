@@ -11,8 +11,12 @@
 //     5. Per-head DualSubspaceAdapter CUDA vs CPU reference across ALL 5 KV formats (BF16/K8V8/K4V4/NVFP4/DEFECT)
 //        + pure-donor 0-byte consumer mode + fused WHT-64 epilogue parity
 //     6. Cross-head `xhdual` + Bounded Gated SwiGLU `DynQ`/`DynO` + `sliding_1c` (sink + window + donor + DONOR_AFTER_CONSUMER)
-//        CUDA vs CPU reference parity across decode (split-K=16), prefill (split-K=1), dense, sparse top-K, and blend mode
+//        CUDA vs CPU reference parity across decode (split-K=8), prefill (split-K=1), all 5 KV formats
 //     7. `qsa_q_only_norm_rope_kernel` exact RMSNorm + 2M-safe IMRoPE(64) parity
+//     8. Sparse top-K (`sparse_blocks != nullptr`, `total_blks > B_budget`) exact parity (prefill & split-K decode)
+//     9. Donor `RollingTailConstView` FP16 tail hits over K4V4 & DEFECT (`cos > 0.9998`)
+//    10. Wrapped multi-page ring (`> 4096` tokens across 11 physical pages) non-aliasing attention parity
+//    11. Real CUDA Graph capture at `pos_ids={0}` + replay at `pos_ids={60}` proving device `pos_ids[0]` `batch_start_pos`
 
 #include "optc/model_metadata.hpp"
 #include "optc/model_shape.hpp"
@@ -133,7 +137,8 @@ void test_cpu_metadata_and_validation() {
     }
     lkv_q4.validate();
     CHECK_TRUE(lkv_q4.num_donor_qsa_layers() == 1, "LastKV Qwen4 must have exactly 1 donor QSA layer");
-    CHECK_TRUE(lkv_q4.lastkv.consumer_own_pages(512) == 8, "sliding_1c (sink=1024, chunk=2048) must need 8 O(1) pages");
+    CHECK_TRUE(lkv_q4.lastkv.consumer_own_pages(512) == 11, "sliding_1c (sink=1024, chunk=2048) must need 11 O(1) pages (2 sink + 9 ring)");
+    CHECK_TRUE(lkv_q4.lastkv.max_safe_forward_T(512) >= 2048, "sliding_1c own-KV ring must safely support T=2048 prefill chunks");
 
     const std::string lkv_json = optc::serialize_model_shape_v2_json(lkv_q4);
     CHECK_TRUE(lkv_json.find("\"lastkv\":{") != std::string::npos, "LastKV v2 JSON must serialize lastkv block");
@@ -146,10 +151,19 @@ void test_cpu_metadata_and_validation() {
                lkv_parsed.shape.lastkv.dyn_rank == 128, "xhdual/dyn round-trip");
     CHECK_TRUE(lkv_parsed.shape.lastkv.donor_of(3) == 27 && lkv_parsed.shape.lastkv.donor_of(27) == -1, "donor_of map");
 
-    // 1c) Pure-donor 0-byte consumer mode (chunk_size == 0, sink_tokens == 0)
-    optc::ModelShape pure_lkv = lkv_q4;
+    // 1c) Pure-donor 0-byte consumer mode (chunk_size == 0, sink_tokens == 0; donor precedes all consumers)
+    optc::ModelShape pure_lkv = optc::ModelShape::qwen4_35b_a3b(true);
+    pure_lkv.lastkv.enabled = true;
     pure_lkv.lastkv.chunk_size = 0;
     pure_lkv.lastkv.sink_tokens = 0;
+    pure_lkv.lastkv.use_cross_head_dual_donor = false;
+    pure_lkv.lastkv.use_dyn_adapter = false;
+    pure_lkv.lastkv.dyn_rank = 0;
+    pure_lkv.lastkv.donor_layers = {3};
+    pure_lkv.lastkv.consumer_layers = {7, 11, 15, 19, 23, 27, 31, 35, 39};
+    for (int c : pure_lkv.lastkv.consumer_layers) {
+        pure_lkv.lastkv.consumer_to_donor[static_cast<size_t>(c)] = 3;
+    }
     pure_lkv.validate();
     CHECK_TRUE(pure_lkv.lastkv.consumer_own_pages(512) == 0, "pure-donor mode must allocate 0 own pages");
 
@@ -188,7 +202,59 @@ void test_cpu_metadata_and_validation() {
         b.qsa_head_dim = 128; // LastKV kernels require D=256
         expect_invalid(b, "qsa_head_dim != 256 must be rejected");
     }
-    std::printf("[PASS] Test 1: Backward-compatible v2 metadata + LastKV validation OK\n");
+    {
+        auto b = lkv_q4;
+        b.rope_rot_dim = 128; // LastKV kernels require rope_rot_dim == 64
+        expect_invalid(b, "rope_rot_dim != 64 must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.chunk_size = 0;
+        b.lastkv.sink_tokens = 1024; // sink > 0 with chunk == 0 must be rejected!
+        expect_invalid(b, "sink_tokens > 0 with chunk_size == 0 must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.chunk_size = 0;
+        b.lastkv.sink_tokens = 0; // L3..L23 precede L27 -> pure-donor donor_after_consumer impossible!
+        expect_invalid(b, "pure-donor donor_after_consumer must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.keep_own_indexer = false;
+        expect_invalid(b, "keep_own_indexer == false must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.donor_layers = {27, 27};
+        expect_invalid(b, "duplicate donor_layers must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.consumer_to_donor[50] = 27; // >= n_layers (40)
+        expect_invalid(b, "consumer_to_donor >= n_layers must be rejected");
+    }
+    {
+        auto b = lkv_q4;
+        b.lastkv.use_cross_head_dual_donor = false;
+        b.lastkv.use_dyn_adapter = true;
+        expect_invalid(b, "use_dyn_adapter without xhdual must be rejected");
+    }
+    {
+        // Duplicate donor_layers in JSON metadata must be rejected at parse time
+        std::string dup_json = lkv_json;
+        const size_t pos = dup_json.find("\"donor_layers\":[27]");
+        CHECK_TRUE(pos != std::string::npos, "find donor_layers in json");
+        dup_json.replace(pos, 19, "\"donor_layers\":[27,27]");
+        bool threw = false;
+        try {
+            (void)optc::parse_jane_metadata(dup_json);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK_TRUE(threw, "duplicate donor_layers in JSON must fail closed");
+    }
+    std::printf("[PASS] Test 1: Backward-compatible v2 metadata + LastKV validation (13 negative cases) OK\n");
 }
 
 // ============================================================================
@@ -293,35 +359,43 @@ void test_cpu_dual_algebraic_invariance() {
 // Test 3: O(1) Sink + Sliding-Window Ring Page Table Non-Aliasing Proof (CPU)
 // ============================================================================
 void test_cpu_ring_page_table_proof() {
-    const int sink_tokens = 1024;
-    const int chunk_size = 2048;
+    optc::LastKvConfig cfg{};
+    cfg.enabled = true;
+    cfg.chunk_size = 2048;
+    cfg.sink_tokens = 1024;
+    cfg.prev_chunk_mode = optc::LastKvPrevChunkMode::SLIDING_1C;
     const int page_tokens = 512;
-    const int sink_p = (sink_tokens + page_tokens - 1) / page_tokens; // 2
-    const int win_p  = (chunk_size + page_tokens - 1) / page_tokens + 2; // 6
-    const int own_p  = sink_p + win_p; // 8
+    const int sink_p = cfg.own_sink_pages(page_tokens);   // 2
+    const int win_p  = cfg.own_window_pages(page_tokens); // 9
+    const int own_p  = cfg.consumer_own_pages(page_tokens); // 11
+    const int max_T  = cfg.max_safe_forward_T(page_tokens); // 2050
+    CHECK_TRUE(sink_p == 2 && win_p == 9 && own_p == 11 && max_T == 2050, "exact own_window_pages / max_safe_forward_T");
     auto map_lp = [&](int lp) -> int {
         return (lp < sink_p) ? lp : (sink_p + ((lp - sink_p) % win_p));
     };
 
-    // Check up to 4M tokens (8192 pages):
-    // 1) Sink pages 0, 1 are NEVER aliased by any lp >= 2
-    // 2) Within any active sliding window + 512-tok prefill chunk [lp - 4 .. lp + 1], all 6 logical pages map to distinct physical pages!
-    for (int lp = 2; lp < 8192; ++lp) {
-        const int phys = map_lp(lp);
-        CHECK_TRUE(phys >= sink_p && phys < own_p, "non-sink page must map strictly into [sink_p, own_p)");
+    // Exhaustive proof across 0..4M tokens for ANY alignment pos0 with full T = 2048 prefill chunk:
+    //   - Sink pages 0, 1 are NEVER aliased by any lp >= 2
+    //   - Simultaneously live window [pos0 - chunk_size + 1 .. pos0 + T - 1] maps to strictly distinct physical pages!
+    for (int pos0 = 0; pos0 <= 4000000; pos0 += 257) {
+        const int min_need = std::max(sink_p * page_tokens, pos0 - cfg.chunk_size + 1);
+        const int max_writ = pos0 + 2048 - 1;
+        const int lp_lo = min_need >> 9;
+        const int lp_hi = max_writ >> 9;
         uint32_t mask = 0u;
-        const int lo = std::max(sink_p, lp - 4);
-        for (int p = lo; p <= lp + 1; ++p) {
-            const int ph = map_lp(p);
-            CHECK_TRUE((mask & (1u << ph)) == 0u, "sliding window + prefill chunk page aliasing detected");
+        for (int lp = std::max(sink_p, lp_lo); lp <= lp_hi; ++lp) {
+            const int ph = map_lp(lp);
+            CHECK_TRUE(ph >= sink_p && ph < own_p, "non-sink page must map strictly into [sink_p, own_p)");
+            CHECK_TRUE((mask & (1u << ph)) == 0u, "sliding window + T=2048 prefill chunk page aliasing detected");
             mask |= (1u << ph);
         }
     }
-    std::printf("[PASS] Test 3: O(1) sink+ring page table non-aliasing verified across 0..4M tokens (own_pages=%d)\n", own_p);
+    std::printf("[PASS] Test 3: O(1) sink+ring page table non-aliasing verified across 0..4M tokens @ T=2048 (own_pages=%d, max_safe_T=%d)\n",
+                own_p, max_T);
 }
 
 // ============================================================================
-// Test 4: 10x-72x KV VRAM Collapse Math Verification (CPU)
+// Test 4: 10x-71x KV VRAM Collapse Math Verification (CPU)
 // ============================================================================
 void test_cpu_kv_collapse_budget() {
     const int n_qsa = 10;
@@ -337,20 +411,20 @@ void test_cpu_kv_collapse_budget() {
     const size_t defect_page_b = hkv * 128ULL * 544ULL;                   // 139,264 B
 
     const double full_bf16_1m = static_cast<double>(n_qsa * pages_1m * bf16_page_b);
-    const size_t lkv_s1c_pages_1m  = pages_1m + 9ULL * 8ULL;  // 1 donor + 9x8 O(1)
+    const size_t lkv_s1c_pages_1m  = pages_1m + 9ULL * 11ULL; // 1 donor + 9x11 O(1) (T=2048 ring-safe!)
     const size_t lkv_pure_pages_1m = pages_1m;                // 1 donor + 9x0 B
 
     const double ratio_bf16_pure   = full_bf16_1m / static_cast<double>(lkv_pure_pages_1m * bf16_page_b);
     const double ratio_bf16_s1c    = full_bf16_1m / static_cast<double>(lkv_s1c_pages_1m * bf16_page_b);
     const double ratio_k4v4_s1c    = full_bf16_1m / static_cast<double>(lkv_s1c_pages_1m * k4v4_page_b);
     const double ratio_defect_s1c  = full_bf16_1m / static_cast<double>(lkv_s1c_pages_1m * defect_page_b);
-    const double defect_4m_gib     = static_cast<double>((pages_4m + 9ULL * 8ULL) * defect_page_b) / (1024.0 * 1024.0 * 1024.0);
-    const double k4v4_4m_gib       = static_cast<double>((pages_4m + 9ULL * 8ULL) * k4v4_page_b) / (1024.0 * 1024.0 * 1024.0);
+    const double defect_4m_gib     = static_cast<double>((pages_4m + 9ULL * 11ULL) * defect_page_b) / (1024.0 * 1024.0 * 1024.0);
+    const double k4v4_4m_gib       = static_cast<double>((pages_4m + 9ULL * 11ULL) * k4v4_page_b) / (1024.0 * 1024.0 * 1024.0);
 
     CHECK_TRUE(std::fabs(ratio_bf16_pure - 10.0) < 1e-9, "pure-donor LastKV BF16 must be exact 10.0x");
-    CHECK_TRUE(ratio_bf16_s1c > 9.65, "sliding_1c LastKV BF16 must be > 9.65x at 1M");
-    CHECK_TRUE(ratio_k4v4_s1c > 37.0, "LastKV + K4V4 must achieve > 37x vs BF16 Full-KV at 1M");
-    CHECK_TRUE(ratio_defect_s1c > 72.0, "LastKV + 2-bit DEFECT must achieve > 72x vs BF16 Full-KV at 1M");
+    CHECK_TRUE(ratio_bf16_s1c > 9.50, "sliding_1c LastKV BF16 must be > 9.50x at 1M");
+    CHECK_TRUE(ratio_k4v4_s1c > 36.8, "LastKV + K4V4 must achieve > 36.8x vs BF16 Full-KV at 1M");
+    CHECK_TRUE(ratio_defect_s1c > 71.5, "LastKV + 2-bit DEFECT must achieve > 71.5x vs BF16 Full-KV at 1M");
     CHECK_TRUE(defect_4m_gib < 1.15 && k4v4_4m_gib < 2.15, "4M context KV must fit under 1.15 GiB (DEFECT) / 2.15 GiB (K4V4)");
     (void)k8v8_page_b;
     (void)nvfp4_page_b;
@@ -814,10 +888,10 @@ void run_gpu_tests() {
         zone.sink_tokens          = 8;    // sink tokens 0..7
         zone.prev_chunk_mode      = 1;    // sliding_1c
         zone.donor_after_consumer = true;
-        zone.batch_start_pos      = 60;
         zone.own_cap_pages        = 1;
 
         // Exact CPU reference for T=4 (covers prefill num_splits=1 AND t=0 covers decode num_splits=8!)
+        const int ref_batch_start = hPos[0];
         std::vector<float> ref_y(T * Hq * D, 0.0f);
         const float scale = 1.0f / std::sqrt(static_cast<float>(D));
         for (int t = 0; t < T; ++t) {
@@ -881,7 +955,7 @@ void run_gpu_tests() {
                 std::vector<bool> is_cur(causal);
                 float mx = -1e30f;
                 for (int p = 0; p < causal; ++p) {
-                    bool cur = (p >= own_cut) || (p >= zone.batch_start_pos) || (p < zone.sink_tokens);
+                    bool cur = (p >= own_cut) || (p >= ref_batch_start) || (p < zone.sink_tokens);
                     is_cur[p] = cur;
                     float s = 0.0f;
                     if (cur) {
@@ -1028,6 +1102,376 @@ void run_gpu_tests() {
         cudaFree(dQG); cudaFree(dQout); cudaFree(dGam); cudaFree(dP2);
     }
 
+    // ------------------------------------------------------------------------
+    // Tests 8, 9, 11: Sparse Top-K, Rolling FP16 Donor Tail, and CUDA Graph `pos_ids[0]` Replay!
+    // ------------------------------------------------------------------------
+    {
+        // Identity per-head M_k / M_v (makes reference cleanly verify exact zone routing, tail hits, sparse blocks & graph replay!)
+        std::vector<__nv_bfloat16> hId(Hkv * D * D, __float2bfloat16(0.0f));
+        for (int h = 0; h < Hkv; ++h) {
+            for (int i = 0; i < D; ++i) hId[(h * D + i) * D + i] = __float2bfloat16(1.0f);
+        }
+        __nv_bfloat16 *dId = nullptr;
+        CHECK_CUDA(cudaMalloc(&dId, hId.size() * 2));
+        CHECK_CUDA(cudaMemcpy(dId, hId.data(), hId.size() * 2, cudaMemcpyHostToDevice));
+
+        LastKvAdapterDesc ad{};
+        ad.cross_head = false;
+        ad.mk_nope = dId;
+        ad.mv = dId;
+
+        LastKvZoneConfig zone{};
+        zone.chunk_size           = 16;
+        zone.sink_tokens          = 8;
+        zone.prev_chunk_mode      = 1;
+        zone.donor_after_consumer = true;
+        zone.own_cap_pages        = 1;
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        auto cpu_ref_perhead_selected = [&](int t, int q_pos, int b_start, const std::vector<int>& blks) {
+            const int own_cut = std::max(q_pos - zone.chunk_size + 1, 0);
+            std::vector<float> out(Hq * D, 0.0f);
+            for (int hq = 0; hq < Hq; ++hq) {
+                const int o_kv = hq / G;
+                const float* qr = hQ_f.data() + (t * Hq + hq) * D;
+                std::vector<int> toks;
+                for (int b : blks) {
+                    if (b < 0) continue;
+                    const int bp = b * 4;
+                    if (bp > q_pos) continue;
+                    for (int s = 0; s < std::min(4, q_pos - bp + 1); ++s) toks.push_back(bp + s);
+                }
+                std::vector<float> sc(toks.size());
+                std::vector<bool> cur_f(toks.size());
+                float mx = -1e30f;
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const int p = toks[i];
+                    const bool is_cur = (p >= own_cut) || (p >= b_start) || (p < zone.sink_tokens);
+                    cur_f[i] = is_cur;
+                    const float* kp = (is_cur ? hKo_f.data() : hKd_f.data()) + (p * Hkv + o_kv) * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += qr[d] * kp[d];
+                    sc[i] = dot * scale;
+                    mx = std::max(mx, sc[i]);
+                }
+                float z = 0.0f;
+                for (float& v : sc) { v = std::exp(v - mx); z += v; }
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const int p = toks[i];
+                    const float pr = sc[i] / z;
+                    const float* vp = (cur_f[i] ? hVo_f.data() : hVd_f.data()) + (p * Hkv + o_kv) * D;
+                    for (int d = 0; d < D; ++d) out[hq * D + d] += pr * vp[d];
+                }
+                for (int d = 0; d < D; ++d) {
+                    out[hq * D + d] *= sigmoid_cpu(hGate_f[(t * Hq + hq) * D + d]);
+                }
+            }
+            return out;
+        };
+
+        // --- Test 8: Sparse top-K (`sparse_blocks != nullptr`, total_blks=16 > B_budget=6) ---
+        {
+            const int B_bud = 6;
+            // Selected blocks cover sink (0), distant donor (3, 7, 10), and local window/self (13, 15)!
+            std::vector<int32_t> hSp(T * B_bud);
+            const int32_t sel_blks[B_bud] = {0, 3, 7, 10, 13, 15};
+            for (int t = 0; t < T; ++t) {
+                for (int bi = 0; bi < B_bud; ++bi) hSp[t * B_bud + bi] = sel_blks[bi];
+            }
+            int32_t* dSp = nullptr;
+            CHECK_CUDA(cudaMalloc(&dSp, hSp.size() * sizeof(int32_t)));
+            CHECK_CUDA(cudaMemcpy(dSp, hSp.data(), hSp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            std::vector<int> sel_vec(sel_blks, sel_blks + B_bud);
+            // Decode T=1 (num_splits=8) + Prefill T=4 (num_splits=1)
+            launch_lastkv_consumer_attention<false, D, ROPE_D>(
+                dQ, own_c.view(LastKvStorageKind::BF16, dPt), don_c.view(LastKvStorageKind::BF16, dPt),
+                ad, zone, ws, dPos, dSp, B_bud, dGate, Hq * D, dY, /*T=*/1, Hq, Hkv);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> hY1_b(Hq * D);
+            CHECK_CUDA(cudaMemcpy(hY1_b.data(), dY, Hq * D * 2, cudaMemcpyDeviceToHost));
+            std::vector<float> hY1(Hq * D);
+            for (size_t i = 0; i < hY1.size(); ++i) hY1[i] = __bfloat162float(hY1_b[i]);
+            const auto ref_sp1 = cpu_ref_perhead_selected(0, hPos[0], hPos[0], sel_vec);
+            const float cs_sp_dec = cosine_sim(ref_sp1, hY1);
+
+            launch_lastkv_consumer_attention<false, D, ROPE_D>(
+                dQ, own_c.view(LastKvStorageKind::BF16, dPt), don_c.view(LastKvStorageKind::BF16, dPt),
+                ad, zone, ws, dPos, dSp, B_bud, dGate, Hq * D, dY, T, Hq, Hkv);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> hY4_b(T * Hq * D);
+            CHECK_CUDA(cudaMemcpy(hY4_b.data(), dY, T * Hq * D * 2, cudaMemcpyDeviceToHost));
+            std::vector<float> hY4(T * Hq * D), ref_sp4;
+            for (size_t i = 0; i < hY4.size(); ++i) hY4[i] = __bfloat162float(hY4_b[i]);
+            for (int t = 0; t < T; ++t) {
+                auto rt = cpu_ref_perhead_selected(t, hPos[t], hPos[0], sel_vec);
+                ref_sp4.insert(ref_sp4.end(), rt.begin(), rt.end());
+            }
+            const float cs_sp_pf = cosine_sim(ref_sp4, hY4);
+            CHECK_TRUE(cs_sp_dec > 0.9998f && cs_sp_pf > 0.9998f, "Sparse top-K LastKV parity failed");
+            std::printf("[PASS] Test 8: Sparse top-K (B_budget=%d < total_blks=16): prefill_cos=%.6f decode_splitk_cos=%.6f OK\n",
+                        B_bud, cs_sp_pf, cs_sp_dec);
+            cudaFree(dSp);
+        }
+
+        // --- Test 9: RollingTailConstView FP16 Donor Tail Hits over DEFECT & K4V4 ---
+        {
+            // Populate donor Rolling FP16 Tail with page 0 = exact FP16 copy of hKd_f / hVd_f!
+            // If tail hit works, DEFECT (normally cos~0.88-0.93) jumps to lossless FP16 cos > 0.9998!
+            const int tail_pages = 2;
+            const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * 512ULL * D;
+            std::vector<__half> hTk(tail_elems, __float2half(0.0f)), hTv(tail_elems, __float2half(0.0f));
+            for (int p = 0; p < N_tok; ++p) {
+                for (int h = 0; h < Hkv; ++h) {
+                    const size_t dst = ((0ULL * Hkv + h) * 512ULL + p) * D;
+                    const size_t src = (static_cast<size_t>(p) * Hkv + h) * D;
+                    for (int d = 0; d < D; ++d) {
+                        hTk[dst + d] = __float2half(hKd_f[src + d]);
+                        hTv[dst + d] = __float2half(hVd_f[src + d]);
+                    }
+                }
+            }
+            int32_t hTids[optc::kernels::qsa_k4v4::kMaxTailPages] = {0, -1, -1, -1};
+            __half *dTk = nullptr, *dTv = nullptr;
+            int32_t* dTids = nullptr;
+            CHECK_CUDA(cudaMalloc(&dTk, tail_elems * sizeof(__half)));
+            CHECK_CUDA(cudaMalloc(&dTv, tail_elems * sizeof(__half)));
+            CHECK_CUDA(cudaMalloc(&dTids, sizeof(hTids)));
+            CHECK_CUDA(cudaMemcpy(dTk, hTk.data(), tail_elems * sizeof(__half), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dTv, hTv.data(), tail_elems * sizeof(__half), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dTids, hTids, sizeof(hTids), cudaMemcpyHostToDevice));
+
+            LastKvZoneConfig pure_z{};
+            pure_z.chunk_size = 0;
+            pure_z.sink_tokens = 0;
+            pure_z.own_cap_pages = 0;
+            std::vector<int> all_blks;
+            for (int b = 0; b < 16; ++b) all_blks.push_back(b);
+            const auto ref_pure = cpu_ref_perhead_selected(0, hPos[0], hPos[0], all_blks);
+            // Make pure donor ref (all tokens from donor_kv)
+            std::vector<float> ref_don_only(Hq * D, 0.0f);
+            for (int hq = 0; hq < Hq; ++hq) {
+                const int o_kv = hq / G;
+                const float* qr = hQ_f.data() + hq * D;
+                std::vector<float> sc(hPos[0] + 1);
+                float mx = -1e30f;
+                for (int p = 0; p <= hPos[0]; ++p) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += qr[d] * hKd_f[(p * Hkv + o_kv) * D + d];
+                    sc[p] = dot * scale;
+                    mx = std::max(mx, sc[p]);
+                }
+                float z = 0.0f;
+                for (float& v : sc) { v = std::exp(v - mx); z += v; }
+                for (int p = 0; p <= hPos[0]; ++p) {
+                    const float pr = sc[p] / z;
+                    for (int d = 0; d < D; ++d) ref_don_only[hq * D + d] += pr * hVd_f[(p * Hkv + o_kv) * D + d];
+                }
+                for (int d = 0; d < D; ++d) ref_don_only[hq * D + d] *= sigmoid_cpu(hGate_f[hq * D + d]);
+            }
+            (void)ref_pure;
+
+            for (LastKvStorageKind fk : {LastKvStorageKind::K4V4, LastKvStorageKind::DEFECT}) {
+                LastKvCacheView empty_own{};
+                empty_own.kind = fk;
+                auto don_v = don_c.view(fk, dPt);
+                don_v.tail = optc::kernels::qsa_k4v4::RollingTailConstView<__half>(dTk, dTv, dTids, tail_pages);
+                launch_lastkv_consumer_attention<false, D, ROPE_D>(
+                    dQ, empty_own, don_v, ad, pure_z, ws, dPos, nullptr, 0,
+                    dGate, Hq * D, dY, /*T=*/1, Hq, Hkv);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> hY_b(Hq * D);
+                CHECK_CUDA(cudaMemcpy(hY_b.data(), dY, Hq * D * 2, cudaMemcpyDeviceToHost));
+                std::vector<float> hY(Hq * D);
+                for (size_t i = 0; i < hY.size(); ++i) hY[i] = __bfloat162float(hY_b[i]);
+                const float cs_tail = cosine_sim(ref_don_only, hY);
+                CHECK_TRUE(cs_tail > 0.9998f, "RollingTailConstView FP16 donor tail hit failed");
+                std::printf("  [Test 9] Rolling FP16 Tail over %s: cos=%.6f (lossless hit!)\n",
+                            fk == LastKvStorageKind::K4V4 ? "K4V4  " : "DEFECT", cs_tail);
+            }
+            std::printf("[PASS] Test 9: Donor RollingTailConstView FP16 tail hits verified OK\n");
+            cudaFree(dTk); cudaFree(dTv); cudaFree(dTids);
+        }
+
+        // --- Test 11: Real CUDA Graph Capture at pos={0} + Replay at pos={60} (Device pos_ids[0]) ---
+        {
+            cudaStream_t gst = nullptr;
+            CHECK_CUDA(cudaStreamCreate(&gst));
+            int32_t* dPosG = nullptr;
+            CHECK_CUDA(cudaMalloc(&dPosG, sizeof(int32_t)));
+            const int32_t pos0_cap = 0;
+            CHECK_CUDA(cudaMemcpy(dPosG, &pos0_cap, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            // Capture graph at pos_ids={0} (just like OptcEngine::capture_decode_graph!)
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(gst, cudaStreamCaptureModeGlobal));
+            launch_lastkv_consumer_attention<false, D, ROPE_D>(
+                dQ, own_c.view(LastKvStorageKind::BF16, dPt), don_c.view(LastKvStorageKind::BF16, dPt),
+                ad, zone, ws, dPosG, nullptr, 0, dGate, Hq * D, dY, /*T=*/1, Hq, Hkv, gst);
+            CHECK_CUDA(cudaStreamEndCapture(gst, &graph));
+            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+            // Now update device memory dPosG to 60 and replay the EXACT captured graph!
+            // If batch_start_pos were frozen at 0, all 0..60 would read own_kv instead of donor_kv for 8..44!
+            const int32_t pos_rep = 60;
+            CHECK_CUDA(cudaMemcpyAsync(dPosG, &pos_rep, sizeof(int32_t), cudaMemcpyHostToDevice, gst));
+            CHECK_CUDA(cudaGraphLaunch(exec, gst));
+            CHECK_CUDA(cudaStreamSynchronize(gst));
+
+            std::vector<__nv_bfloat16> hYg_b(Hq * D);
+            CHECK_CUDA(cudaMemcpy(hYg_b.data(), dY, Hq * D * 2, cudaMemcpyDeviceToHost));
+            std::vector<float> hYg(Hq * D);
+            for (size_t i = 0; i < hYg.size(); ++i) hYg[i] = __bfloat162float(hYg_b[i]);
+
+            std::vector<int> all_blks;
+            for (int b = 0; b < 16; ++b) all_blks.push_back(b);
+            const auto ref_correct = cpu_ref_perhead_selected(0, 60, /*b_start=*/60, all_blks);
+            const auto ref_frozen0 = cpu_ref_perhead_selected(0, 60, /*b_start=*/0,  all_blks);
+            const float cs_correct = cosine_sim(ref_correct, hYg);
+            const float cs_frozen0 = cosine_sim(ref_frozen0, hYg);
+            CHECK_TRUE(cs_correct > 0.9998f, "CUDA Graph replay must read live device pos_ids[0] (not frozen 0)");
+            CHECK_TRUE(cs_correct > cs_frozen0 + 0.01f, "CUDA Graph replay must strictly separate live pos_ids[0] from frozen 0");
+            std::printf("[PASS] Test 11: CUDA Graph capture(pos=0)->replay(pos=60): live_cos=%.6f vs frozen0_cos=%.6f OK\n",
+                        cs_correct, cs_frozen0);
+
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            cudaStreamDestroy(gst);
+            cudaFree(dPosG);
+        }
+
+        cudaFree(dId);
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 10: Wrapped Multi-Page Ring (> 4096 tokens, 12 logical pages -> 11 physical own pages)
+    // ------------------------------------------------------------------------
+    {
+        // Use real LastKV-Qwen4-Preview geometry: sink=1024 (2 pages), chunk=2048 (9 ring pages -> 11 own pages),
+        // donor has 12 logical pages (N_big = 6144 tokens; logical page 11 wraps to physical ring page 2!).
+        const int N_big = 6144;
+        const int don_pages = 12;
+        const int own_sink_p = 2;
+        const int own_win_p = 9;
+        const int own_cap_p = own_sink_p + own_win_p; // 11
+        const int q_pos_big = 5900; // lp = 11 -> wrapped ring! own_cut = 5900 - 2048 + 1 = 3853 (lp=7)
+        // Live own pages: sink {0, 1} + window {7, 8, 9, 10, 11} -> phys {0, 1} + {7, 8, 9, 10, 2}!
+        // Distant donor tokens: [1024 .. 3852] read from donor pages {2..7}!
+
+        std::vector<int32_t> hPtDon(don_pages), hPtOwn(don_pages);
+        for (int lp = 0; lp < don_pages; ++lp) {
+            hPtDon[lp] = lp;
+            hPtOwn[lp] = (lp < own_sink_p) ? lp : (own_sink_p + ((lp - own_sink_p) % own_win_p));
+        }
+        int32_t *dPtDon = nullptr, *dPtOwn = nullptr;
+        CHECK_CUDA(cudaMalloc(&dPtDon, don_pages * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&dPtOwn, don_pages * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(dPtDon, hPtDon.data(), don_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dPtOwn, hPtOwn.data(), don_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        std::vector<float> hKoB_f, hVoB_f, hKdB_f, hVdB_f;
+        auto hKoB = make_bf16(N_big * Hkv * D, nd, hKoB_f);
+        auto hVoB = make_bf16(N_big * Hkv * D, nd, hVoB_f);
+        auto hKdB = make_bf16(N_big * Hkv * D, nd, hKdB_f);
+        auto hVdB = make_bf16(N_big * Hkv * D, nd, hVdB_f);
+
+        __nv_bfloat16 *dKoB, *dVoB, *dKdB, *dVdB, *dOwnK, *dOwnV, *dDonK, *dDonV, *dIdB;
+        CHECK_CUDA(cudaMalloc(&dKoB, hKoB.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dVoB, hVoB.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dKdB, hKdB.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dVdB, hVdB.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dOwnK, static_cast<size_t>(own_cap_p) * Hkv * 512ULL * D * 2));
+        CHECK_CUDA(cudaMalloc(&dOwnV, static_cast<size_t>(own_cap_p) * Hkv * 512ULL * D * 2));
+        CHECK_CUDA(cudaMalloc(&dDonK, static_cast<size_t>(don_pages) * Hkv * 512ULL * D * 2));
+        CHECK_CUDA(cudaMalloc(&dDonV, static_cast<size_t>(don_pages) * Hkv * 512ULL * D * 2));
+        CHECK_CUDA(cudaMemcpy(dKoB, hKoB.data(), hKoB.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVoB, hVoB.data(), hVoB.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dKdB, hKdB.data(), hKdB.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVdB, hVdB.data(), hVdB.size() * 2, cudaMemcpyHostToDevice));
+
+        // Scatter all 6144 tokens chronologically through ring page table (lp=11 overwrites stale lp=2 in own_kv!)
+        // Write page-by-page in chronological order so lp=11 strictly overwrites lp=2 (matching real prefill!)
+        for (int p0 = 0; p0 < N_big; p0 += 512) {
+            write_bf16_kv_kernel<<<dim3(512, Hkv), 256>>>(
+                dKoB + static_cast<size_t>(p0) * Hkv * D,
+                dVoB + static_cast<size_t>(p0) * Hkv * D,
+                dOwnK, dOwnV, dPtOwn + (p0 >> 9), 512, Hkv);
+        }
+        write_bf16_kv_kernel<<<dim3(N_big, Hkv), 256>>>(dKdB, dVdB, dDonK, dDonV, dPtDon, N_big, Hkv);
+
+        std::vector<__nv_bfloat16> hIdB(Hkv * D * D, __float2bfloat16(0.0f));
+        for (int h = 0; h < Hkv; ++h) {
+            for (int i = 0; i < D; ++i) hIdB[(h * D + i) * D + i] = __float2bfloat16(1.0f);
+        }
+        CHECK_CUDA(cudaMalloc(&dIdB, hIdB.size() * 2));
+        CHECK_CUDA(cudaMemcpy(dIdB, hIdB.data(), hIdB.size() * 2, cudaMemcpyHostToDevice));
+
+        int32_t* dPosBig = nullptr;
+        CHECK_CUDA(cudaMalloc(&dPosBig, sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(dPosBig, &q_pos_big, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        LastKvAdapterDesc adB{};
+        adB.cross_head = false;
+        adB.mk_nope = dIdB;
+        adB.mv = dIdB;
+        LastKvZoneConfig zB{};
+        zB.chunk_size           = 2048;
+        zB.sink_tokens          = 1024;
+        zB.prev_chunk_mode      = 1;
+        zB.donor_after_consumer = true;
+        zB.own_cap_pages        = own_cap_p;
+
+        LastKvCacheView own_vb{}, don_vb{};
+        own_vb.kind = LastKvStorageKind::BF16; own_vb.bf16_k = dOwnK; own_vb.bf16_v = dOwnV; own_vb.page_tbl = dPtOwn;
+        don_vb.kind = LastKvStorageKind::BF16; don_vb.bf16_k = dDonK; don_vb.bf16_v = dDonV; don_vb.page_tbl = dPtDon;
+
+        launch_lastkv_consumer_attention<false, D, ROPE_D>(
+            dQ, own_vb, don_vb, adB, zB, ws, dPosBig, nullptr, 0,
+            dGate, Hq * D, dY, /*T=*/1, Hq, Hkv);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> hY_b(Hq * D);
+        CHECK_CUDA(cudaMemcpy(hY_b.data(), dY, Hq * D * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> hY(Hq * D), ref_big(Hq * D, 0.0f);
+        for (size_t i = 0; i < hY.size(); ++i) hY[i] = __bfloat162float(hY_b[i]);
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const int own_cut = q_pos_big - 2048 + 1;
+        for (int hq = 0; hq < Hq; ++hq) {
+            const int o_kv = hq / G;
+            const float* qr = hQ_f.data() + hq * D;
+            std::vector<float> sc(q_pos_big + 1);
+            float mx = -1e30f;
+            for (int p = 0; p <= q_pos_big; ++p) {
+                const bool is_cur = (p < 1024) || (p >= own_cut);
+                const float* kp = (is_cur ? hKoB_f.data() : hKdB_f.data()) + (static_cast<size_t>(p) * Hkv + o_kv) * D;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qr[d] * kp[d];
+                sc[p] = dot * scale;
+                mx = std::max(mx, sc[p]);
+            }
+            float z = 0.0f;
+            for (float& v : sc) { v = std::exp(v - mx); z += v; }
+            for (int p = 0; p <= q_pos_big; ++p) {
+                const bool is_cur = (p < 1024) || (p >= own_cut);
+                const float pr = sc[p] / z;
+                const float* vp = (is_cur ? hVoB_f.data() : hVdB_f.data()) + (static_cast<size_t>(p) * Hkv + o_kv) * D;
+                for (int d = 0; d < D; ++d) ref_big[hq * D + d] += pr * vp[d];
+            }
+            for (int d = 0; d < D; ++d) ref_big[hq * D + d] *= sigmoid_cpu(hGate_f[hq * D + d]);
+        }
+        const float cs_ring = cosine_sim(ref_big, hY);
+        CHECK_TRUE(cs_ring > 0.9998f, "Wrapped multi-page ring (>4096 tok) parity failed");
+        std::printf("[PASS] Test 10: Wrapped multi-page ring (pos=%d > 4096, 12->11 ring pages): cos=%.6f OK\n",
+                    q_pos_big, cs_ring);
+
+        cudaFree(dPtDon); cudaFree(dPtOwn);
+        cudaFree(dKoB); cudaFree(dVoB); cudaFree(dKdB); cudaFree(dVdB);
+        cudaFree(dOwnK); cudaFree(dOwnV); cudaFree(dDonK); cudaFree(dDonV);
+        cudaFree(dIdB); cudaFree(dPosBig);
+    }
+
     own_c.free_all();
     don_c.free_all();
     cudaFree(dQ); cudaFree(dGate); cudaFree(dKo_in); cudaFree(dVo_in); cudaFree(dKd_in); cudaFree(dVd_in);
@@ -1056,6 +1500,6 @@ int main(int argc, char** argv) {
     }
 
     run_gpu_tests();
-    std::printf("[ALL PASS] test_lastkv_adapter (7/7 CPU+GPU tests passed)\n");
+    std::printf("[ALL PASS] test_lastkv_adapter (11/11 CPU+GPU tests passed)\n");
     return 0;
 }

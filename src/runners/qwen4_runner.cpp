@@ -1761,6 +1761,23 @@ public:
             return auto_16k ? 16384 : 8192;
         }();
         int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
+        if (shape.lastkv.enabled) {
+            if (!drafter_v3_path.empty() || !solospec_lora_path.empty()) {
+                throw std::invalid_argument(
+                    "Qwen4Runner: LastKV cross-layer KV sharing does not support tree/TiDAR/SoloSpec drafters "
+                    "(use solo decode or flat DMTP verify)");
+            }
+            const int lkv_safe = shape.lastkv.max_safe_forward_T(512);
+            if (lkv_safe > 0) {
+                int lkv_cap = std::min(2048, lkv_safe);
+                if (lkv_cap >= 64) lkv_cap = (lkv_cap / 64) * 64;
+                if (tc_chunk > lkv_cap) {
+                    printf("[OPTC-SERVER] LastKV prefill chunk clamped %d -> %d (own-KV ring non-aliasing cap=%d)\n",
+                           tc_chunk, lkv_cap, lkv_safe);
+                    tc_chunk = lkv_cap;
+                }
+            }
+        }
         const bool want_vmm_kv = optc_env_bool("OPTC_VMM_KV", true) && !cold_kv_enabled;
         int n_qsa_shape = 0;
         for (auto lt : shape.layer_types) {
@@ -2049,6 +2066,7 @@ public:
             }
             if (engine->cold_kv_enabled) disk_kv_mode_ += "_cold";
             if (engine->use_defect_kidx_z2) disk_kv_mode_ += "_defect";
+            if (shape.lastkv.enabled) disk_kv_mode_ += "_lastkv";
             if (!cfg_.kv_cache_dir.empty()) {
                 std::error_code fsec;
                 const uint64_t fsz = std::filesystem::file_size(model_path, fsec);

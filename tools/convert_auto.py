@@ -1182,7 +1182,12 @@ def detect_family(insp: InputInspection) -> DetectionResult:
         q4_sigs.append(f"model_type={mts}")
     if "hc_count" in tc and "linear_num_key_heads" in tc and "num_experts" in tc:
         q4_sigs.append("text_config:hc_count+linear_num_key_heads+num_experts")
-    if isinstance(tc.get("lastkv_donor_layers"), list) and isinstance(tc.get("lastkv_consumer_to_donor"), dict):
+    if (
+        isinstance(tc.get("lastkv_donor_layers"), list)
+        and len(tc["lastkv_donor_layers"]) > 0
+        and isinstance(tc.get("lastkv_consumer_to_donor"), dict)
+        and len(tc["lastkv_consumer_to_donor"]) > 0
+    ):
         q4_sigs.append(
             f"lastkv:donors={tc['lastkv_donor_layers']},consumers={len(tc['lastkv_consumer_to_donor'])},"
             f"mode={tc.get('lastkv_prev_chunk_mode', 'sliding_1c')}"
