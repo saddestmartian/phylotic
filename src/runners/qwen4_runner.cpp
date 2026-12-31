@@ -9034,7 +9034,7 @@ public:
                 run_batch_spec = false;
             } else {
                 // Atomic combined headroom check BEFORE lazy `dmtp_kv_slab_` init or scratch allocation!
-                const int est_k_per_slot   = (n_decode_ops == 1) ? 7 : 3;
+                const int est_k_per_slot   = (n_decode_ops == 1) ? std::min<int>(plan.spec_draft_k, 7) : 3;
                 const int est_need_T       = std::min<int>(max_T_verify, std::max<int>(n_decode_ops, n_decode_ops + n_spec_eligible * est_k_per_slot));
                 const size_t est_eng_sc    = estimate_engine_batch_spec_scratch_bytes_locked(est_need_T);
                 const size_t est_dmtp_sc   = ((drafter_dmtp->batch_scratch_bytes() == 0ULL)
@@ -9069,9 +9069,7 @@ public:
             const int32_t active_k_ov = (n_dec <= 4) ? k_low_ov : k_high_ov;
             int32_t eff_step_k = (n_dec > q4::kDmtpBatchMaxSlots && k_high_ov <= 0)
                 ? std::min<int32_t>(plan.spec_draft_k, k_wide_env)
-                : ((n_dec == 1 && k_low_ov <= 0)
-                    ? std::min<int32_t>(drafter_dmtp->dmtp_total_drafts, 7)
-                    : plan.spec_draft_k);
+                : plan.spec_draft_k;
             const int32_t row_budget_cap = (n_dec <= 4)
                 ? 16
                 : ((n_dec <= 8) ? (q4_spec_graph_on ? 32 : 16) : max_T_verify);
@@ -10241,8 +10239,10 @@ public:
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
         }
         const auto& surv_sl = batch_slots_[static_cast<size_t>(surviving_slot)];
-        const bool keep_surv_spec = optc_batch_spec_is_active_for_caps(batch_caps_) &&
-                                    !surv_sl.use_pen && !surv_sl.fsm;
+        const bool keep_surv_spec =
+            (compute_adaptive_batch_spec_k(batch_caps_, 1, 0, 1) > 0) &&
+            (surv_sl.dmtp_kv_slot >= 0) &&
+            !surv_sl.use_pen && !surv_sl.fsm;
         if (keep_surv_spec) {
             if (dmtp_kv_slab_.is_valid()) {
                 (void)dmtp_kv_slab_.trim_unused_tail();
@@ -11325,6 +11325,7 @@ private:
         batch_caps_.batch_spec_max_slots           = qwen4_batch_spec_max_slots_;
         batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(4, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(q4_spec_graph_on ? 3 : 1, drafter_dmtp->dmtp_total_drafts) : 0;
+        batch_caps_.batch_spec_max_k_c1            = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
         batch_caps_.max_slots_hardware             = batch_max_slots_configured_;
         batch_caps_.max_slots_configured           = batch_max_slots_configured_;

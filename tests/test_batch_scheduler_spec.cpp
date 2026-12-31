@@ -502,6 +502,7 @@ static void test_adaptive_policy_and_env() {
         CHECK(optc_batch_spec_k_high_override() == 3);
         CHECK(optc_batch_spec_k_low(7) == 7);
         CHECK(optc_batch_spec_k_high(3) == 3);
+        CHECK(compute_adaptive_batch_spec_k(caps, 1, 0) == 7);
         CHECK(compute_adaptive_batch_spec_k(caps, 4, 0) == 7);
         CHECK(compute_adaptive_batch_spec_k(caps, 8, 0) == 3);
     }
@@ -510,34 +511,58 @@ static void test_adaptive_policy_and_env() {
         ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "2");
         CHECK(optc_batch_spec_k_low_override() == 5);
         CHECK(optc_batch_spec_k_high_override() == 2);
+        CHECK(compute_adaptive_batch_spec_k(caps, 1, 0) == 5);
         CHECK(compute_adaptive_batch_spec_k(caps, 3, 0) == 5);
         CHECK(compute_adaptive_batch_spec_k(caps, 6, 0) == 2);
     }
-    // OPTC_BATCH_SPEC_K_LOW=0 disables c=2..4 while c=5..8 still runs
+    // OPTC_BATCH_SPEC_K_LOW=0 disables c=1..4 while c=5..8 still runs
     {
         ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "0");
         CHECK(optc_batch_spec_k_low_override() == 0);
         CHECK(optc_batch_spec_k_high_override() == -1);
         CHECK(optc_batch_spec_k_low(7) == 0);
-        for (int c = 2; c <= 4; ++c) {
+        for (int c = 1; c <= 4; ++c) {
             CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 0);
         }
         for (int c = 5; c <= 8; ++c) {
             CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 3);
         }
     }
-    // OPTC_BATCH_SPEC_K_HIGH=0 disables c=5..8 while c=2..4 still runs
+    // OPTC_BATCH_SPEC_K_HIGH=0 disables c=5..8 while c=1..4 still runs
     {
         ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "0");
         CHECK(optc_batch_spec_k_low_override() == -1);
         CHECK(optc_batch_spec_k_high_override() == 0);
         CHECK(optc_batch_spec_k_high(3) == 0);
-        for (int c = 2; c <= 4; ++c) {
+        for (int c = 1; c <= 4; ++c) {
             CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 7);
         }
         for (int c = 5; c <= 8; ++c) {
             CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 0);
         }
+    }
+    // Single-source-of-truth `batch_spec_max_k_c1` (Qwen4: c=1 -> 7, c=2..4 -> 4) & `batch_spec_min_decode_ops = 2` (Nano)
+    {
+        BatchCapabilities q4_caps = caps;
+        q4_caps.batch_spec_max_k_low  = 4;
+        q4_caps.batch_spec_max_k_high = 3;
+        q4_caps.batch_spec_max_k_c1   = 7;
+        CHECK(compute_adaptive_batch_spec_k(q4_caps, 1, 0) == 7);
+        CHECK(compute_adaptive_batch_spec_k(q4_caps, 2, 0) == 4);
+        CHECK(compute_adaptive_batch_spec_k(q4_caps, 4, 0) == 4);
+        CHECK(compute_adaptive_batch_spec_k(q4_caps, 5, 0) == 3);
+        {
+            ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "0");
+            CHECK(compute_adaptive_batch_spec_k(q4_caps, 1, 0) == 0);
+        }
+        {
+            ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "3");
+            CHECK(compute_adaptive_batch_spec_k(q4_caps, 1, 0) == 3);
+        }
+        BatchCapabilities nano_caps = caps;
+        nano_caps.batch_spec_min_decode_ops = 2;
+        CHECK(compute_adaptive_batch_spec_k(nano_caps, 1, 0) == 0);
+        CHECK(compute_adaptive_batch_spec_k(nano_caps, 2, 0) == 7);
     }
     // Invalid / negative env strings fall back to -1 (unset sentinel)
     {
@@ -1491,9 +1516,85 @@ static void test_telemetry_accept_rate_and_http_parity() {
 // Test 11: Straggler c=1 Drain Stays Speculative (+ Guards, Cancel & Cold SOLO Parity)
 // ============================================================================
 static void test_straggler_c1_drain_spec_and_guards() {
-    // 11a: Heterogeneous c=4 batch (max_tokens = 4, 6, 8, 40) draining 4 -> 1:
-    //      proves the surviving c=1 straggler keeps spec_draft_k == 7, spec_policy_b == 8,
-    //      padded_bucket == 0, op.allow_spec == true, and exact token parity!
+    // 11a: Heterogeneous c=4 batch (max_tokens = 4, 6, 8, 34 -> rem < 8 and rem == 1 clamping!)
+    //      draining 4 -> 1 with full K=7 (`burst_emit_override = 8`):
+    //      proves surviving c=1 straggler keeps spec_draft_k == 7, spec_policy_b == 8,
+    //      padded_bucket == 0, exact text sequence parity, and clean rem==1 clamp!
+    {
+        ScopedEnv e0("OPTC_BATCH_SPEC", "1");
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.supports_solo_promotion      = false;
+        caps.supports_batch_speculation   = true;
+        caps.batch_spec_max_k_low         = 4;
+        caps.batch_spec_max_k_c1          = 7;
+        caps.max_slots_hardware           = 8;
+        caps.max_slots_configured         = 8;
+        caps.context_pool_tokens          = 65536;
+        caps.total_kv_pages               = 128;
+        caps.recommended_b_tok            = 512;
+
+        MockSpecRunner runner(caps);
+        runner.step_delay_ms       = 2;
+        runner.burst_emit_override = 8; // Full K=7 (1 + 7 = 8 tok/step) to test rem < 8 & rem == 1 clamping!
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        // Slot 3 max_tokens = 34: prefill emits 1, then 4 full 8-tok bursts = 33, final step has rem == 1!
+        const int lens[4] = {4, 6, 8, 34};
+        std::array<IngressSubmitOutcome, 4> outs{};
+        std::array<std::string, 4> texts{};
+        run_synchronized_batch(sched, runner, 4, [&](int i) {
+            RequestProgress prog;
+            GenerateRequest r = make_req(static_cast<uint64_t>(1100 + i), lens[i]);
+            outs[static_cast<size_t>(i)] = sched.execute_request(
+                r, prog,
+                [&](const std::string& piece) {
+                    texts[static_cast<size_t>(i)] += piece;
+                    return true;
+                },
+                nullptr);
+        });
+
+        for (int i = 0; i < 4; ++i) {
+            CHECK(outs[static_cast<size_t>(i)].http_status == 200);
+            CHECK(outs[static_cast<size_t>(i)].stats.completion_tokens == lens[i]);
+            CHECK(texts[static_cast<size_t>(i)] == expected_seq(static_cast<uint64_t>(1100 + i), lens[i]));
+        }
+
+        const auto plans = runner.snapshot_plans();
+        int c1_spec_steps = 0;
+        bool saw_c1_rem1_clamp = false;
+        for (const auto& p : plans) {
+            if (!p.any_prefill && p.n_decode_ops == 1) {
+                CHECK(p.seq_ops.size() == 1);
+                if (p.seq_ops[0].max_emit_tokens == 1) {
+                    // Final 1-token tail must cleanly disable spec (`allow_spec == false`)
+                    CHECK(p.seq_ops[0].allow_spec == false);
+                    CHECK(p.spec_draft_k == 0);
+                    saw_c1_rem1_clamp = true;
+                } else {
+                    CHECK(p.spec_draft_k == 7);
+                    CHECK(p.spec_policy_b == 8);
+                    CHECK(p.padded_bucket == 0);
+                    CHECK(p.seq_ops[0].allow_spec == true);
+                    ++c1_spec_steps;
+                }
+            }
+        }
+        CHECK(c1_spec_steps >= 2);
+        CHECK(saw_c1_rem1_clamp);
+
+        const auto snap = sched.telemetry_snapshot();
+        CHECK(snap.active_slots == 0 && snap.queued_requests == 0);
+        CHECK(runner.admitted.load(std::memory_order_acquire) == runner.released.load(std::memory_order_acquire));
+        sched.stop();
+    }
+
+    // 11b: Draining c=1 straggler mid-burst EOS inside K=7 burst -> exact stop finish_reason & token parity
     {
         ScopedEnv e0("OPTC_BATCH_SPEC", "1");
         BatchCapabilities caps;
@@ -1507,47 +1608,45 @@ static void test_straggler_c1_drain_spec_and_guards() {
         caps.recommended_b_tok            = 512;
 
         MockSpecRunner runner(caps);
-        runner.step_delay_ms = 2;
-        runner.burst_emit_override = 4; // 4 tok/step during spec
+        runner.step_delay_ms       = 2;
+        runner.burst_emit_override = 8;
+        std::atomic<bool> saw_c1_eos_step{false};
+        runner.on_step_hook = [&](const BatchStepPlan& plan) {
+            if (!plan.seq_ops.empty() && plan.n_decode_ops == 1 && plan.spec_draft_k == 7) {
+                runner.eos_at_emit_idx = 3; // EOS token at idx 3 inside K=7 c=1 burst -> 3 visible + 1 EOS then stop
+                saw_c1_eos_step.store(true, std::memory_order_release);
+            }
+        };
 
         BatchSchedulerConfig cfg;
         cfg.max_slots = 8;
         BatchScheduler sched(&runner, cfg);
         sched.start();
 
-        const int lens[4] = {4, 6, 8, 40};
-        std::array<IngressSubmitOutcome, 4> outs{};
-        run_synchronized_batch(sched, runner, 4, [&](int i) {
+        std::array<IngressSubmitOutcome, 2> outs{};
+        std::array<std::string, 2> texts{};
+        run_synchronized_batch(sched, runner, 2, [&](int i) {
             RequestProgress prog;
-            GenerateRequest r = make_req(static_cast<uint64_t>(1100 + i), lens[i]);
-            outs[static_cast<size_t>(i)] =
-                sched.execute_request(r, prog, [](const std::string&) { return true; }, nullptr);
+            GenerateRequest r = make_req(static_cast<uint64_t>(1150 + i), (i == 0) ? 4 : 40);
+            outs[static_cast<size_t>(i)] = sched.execute_request(
+                r, prog,
+                [&](const std::string& piece) {
+                    texts[static_cast<size_t>(i)] += piece;
+                    return true;
+                },
+                nullptr);
         });
-
-        for (int i = 0; i < 4; ++i) {
-            CHECK(outs[static_cast<size_t>(i)].http_status == 200);
-            CHECK(outs[static_cast<size_t>(i)].stats.completion_tokens == lens[i]);
-        }
-
-        const auto plans = runner.snapshot_plans();
-        int c1_spec_steps = 0;
-        for (const auto& p : plans) {
-            if (!p.any_prefill && p.n_decode_ops == 1) {
-                CHECK(p.spec_draft_k == 7);
-                CHECK(p.spec_policy_b == 8);
-                CHECK(p.padded_bucket == 0);
-                CHECK(p.seq_ops.size() == 1 && p.seq_ops[0].allow_spec == true);
-                ++c1_spec_steps;
-            }
-        }
-        CHECK(c1_spec_steps >= 4);
-
-        const auto snap = sched.telemetry_snapshot();
-        CHECK(snap.active_slots == 0 && snap.queued_requests == 0);
+        CHECK(saw_c1_eos_step.load(std::memory_order_acquire));
+        CHECK(outs[0].http_status == 200 && outs[0].stats.completion_tokens == 4);
+        CHECK(outs[1].http_status == 200 && outs[1].stats.finish_reason == "stop");
+        CHECK(outs[1].stats.completion_tokens < 40 && outs[1].stats.completion_tokens > 4);
+        // `kSpecMockEos` counts in completion_tokens (gen_n) without emitting visible text: visible == gen_n - 1
+        CHECK(texts[1] == expected_seq(1151, outs[1].stats.completion_tokens - 1));
+        CHECK(runner.admitted.load(std::memory_order_acquire) == runner.released.load(std::memory_order_acquire));
         sched.stop();
     }
 
-    // 11b: Draining c=1 straggler with logprobs=true MUST disable speculation (spec_draft_k == 0, bucketed)
+    // 11c: Draining c=1 straggler with logprobs=true MUST disable speculation (spec_draft_k == 0, bucketed)
     {
         ScopedEnv e0("OPTC_BATCH_SPEC", "1");
         BatchCapabilities caps;
@@ -1597,7 +1696,7 @@ static void test_straggler_c1_drain_spec_and_guards() {
         sched.stop();
     }
 
-    // 11c: Draining c=1 straggler mid-burst cancellation -> clean rollback, 0 leaked slots
+    // 11d: Draining c=1 straggler mid-burst cancellation -> clean rollback, 499 status, 0 leaked slots
     {
         ScopedEnv e0("OPTC_BATCH_SPEC", "1");
         BatchCapabilities caps;
@@ -1612,7 +1711,7 @@ static void test_straggler_c1_drain_spec_and_guards() {
 
         MockSpecRunner runner(caps);
         runner.step_delay_ms       = 2;
-        runner.burst_emit_override = 4;
+        runner.burst_emit_override = 8;
 
         BatchSchedulerConfig cfg;
         cfg.max_slots = 8;
@@ -1638,12 +1737,15 @@ static void test_straggler_c1_drain_spec_and_guards() {
         });
         CHECK(outs[0].http_status == 200 && outs[0].stats.completion_tokens == 4);
         CHECK(outs[1].reject == IngressRejectKind::kCancelled499);
+        CHECK(outs[1].http_status == 499);
         const auto snap = sched.telemetry_snapshot();
         CHECK(snap.active_slots == 0 && snap.queued_requests == 0);
+        CHECK(runner.active_slots.load(std::memory_order_acquire) == 0);
+        CHECK(runner.admitted.load(std::memory_order_acquire) == runner.released.load(std::memory_order_acquire));
         sched.stop();
     }
 
-    // 11d: Cold c=1 request starting from IDLE STILL enters SOLO fast path (0 batch steps!)
+    // 11e: Cold c=1 request starting from IDLE STILL enters SOLO fast path (0 batch steps!)
     {
         ScopedEnv e0("OPTC_BATCH_SPEC", "1");
         BatchCapabilities caps;

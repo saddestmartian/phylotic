@@ -6603,9 +6603,11 @@ public:
             (void)target_swa_slab_.trim_unused_tail();
         }
         const auto& surv_sl = batch_slots_[static_cast<size_t>(surviving_slot)];
-        const bool keep_surv_spec = has_drafter_ &&
-                                    optc_batch_spec_is_active_for_caps(batch_caps_) &&
-                                    !surv_sl.use_pen && !surv_sl.fsm;
+        const bool keep_surv_spec =
+            has_drafter_ &&
+            (compute_adaptive_batch_spec_k(batch_caps_, 1, 0, 1) > 0) &&
+            surv_sl.has_draft_swa_slab &&
+            !surv_sl.use_pen && !surv_sl.fsm;
         if (keep_surv_spec) {
             if (draft_swa_slab_.is_valid()) {
                 (void)draft_swa_slab_.trim_unused_tail();
