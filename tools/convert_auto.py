@@ -40,6 +40,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -86,6 +87,228 @@ _EMBED_KEYS = (
     "model.embed_tokens.weight",
     "model.language_model.embed_tokens.weight",
 )
+
+# ============================================================================
+# UD3.5 Multi-Domain Agentic Calibration Mix (`--calibration-mix default|agentic`)
+# ============================================================================
+CALIBRATION_MIX_CHOICES = ("default", "agentic")
+UD35_AGENTIC_SEED = 20260350
+UD35_AGENTIC_DOMAIN_WEIGHTS: dict[str, float] = {
+    "agentic_coding": 0.35,
+    "long_reasoning": 0.30,
+    "strict_json": 0.20,
+    "multilingual": 0.15,
+}
+
+# Deterministic built-in seed samples spanning all 4 UD3.5 calibration domains
+# (zero network dependency; directly consumable by imatrix / quant packers).
+_UD35_AGENTIC_SEED_SAMPLES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "ud35_code_01",
+        "domain": "agentic_coding",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "system", "content": "You are an autonomous software engineer. Use tools precisely."},
+            {"role": "user", "content": "Fix the off-by-one bug in ring_buffer.hpp and run unit tests."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Inspect ring_buffer.hpp around wrap-around index modulo capacity before editing.",
+                "content": "Checking ring_buffer.hpp first.",
+                "tool_calls": [
+                    {"id": "call_1", "name": "read_file", "arguments": '{"path":"include/ring_buffer.hpp","start_line":1,"end_line":80}'}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "size_t next(size_t i) const { return (i + 1 == cap_) ? 1 : (i + 1); } // BUG: should wrap to 0",
+            },
+            {
+                "role": "assistant",
+                "reasoning_content": "Found it: wrap-around returns 1 instead of 0. Patch with edit_file and verify.",
+                "content": "Patching wrap-around index to 0.",
+                "tool_calls": [
+                    {"id": "call_2", "name": "edit_file", "arguments": '{"path":"include/ring_buffer.hpp","target":"? 1 :","replacement":"? 0 :"}'}
+                ],
+            },
+        ],
+    },
+    {
+        "id": "ud35_code_02",
+        "domain": "agentic_coding",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Diagnose why git bisect flagged commit 9f2a1c4 on the CUDA prefix-sum kernel."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Check warp-level shuffle mask and shared-memory bank stride in the diff for 9f2a1c4.",
+                "content": "```diff\n- __shfl_up_sync(0xffffffffu, val, offset);\n+ __shfl_up_sync(active_mask, val, offset);\n```\nEnsure inactive lanes are masked cleanly before writing to smem.",
+            },
+        ],
+    },
+    {
+        "id": "ud35_reason_01",
+        "domain": "long_reasoning",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Prove whether every graph with n>=3 vertices and minimum degree >= n/2 has a Hamiltonian cycle, and verify on n=6."},
+            {
+                "role": "assistant",
+                "reasoning_content": (
+                    "This is Dirac's theorem (1952). Suppose for contradiction there exists a maximal non-Hamiltonian graph G on n>=3 vertices "
+                    "with delta(G) >= n/2. Adding any missing edge creates a Hamiltonian cycle, hence G has a Hamiltonian path v_1, ..., v_n "
+                    "with v_1 not adjacent to v_n. Let A = {i in [1, n-1] : (v_1, v_{i+1}) in E} and B = {i in [1, n-1] : (v_i, v_n) in E}. "
+                    "Then |A| = deg(v_1) >= n/2 and |B| = deg(v_n) >= n/2. Since A, B are subsets of {1, ..., n-1} of size n-1, by pigeonhole "
+                    "|A intersect B| >= n/2 + n/2 - (n-1) = 1. Picking k in A intersect B yields the cycle v_1 - v_{k+1} - ... - v_n - v_k - ... - v_1, "
+                    "contradiction. Check n=6: K_{3,3} has delta=3=n/2 and is Hamiltonian; K_{2,4} has delta=2<3 and is not."
+                ),
+                "content": "Yes — by Dirac's theorem, any simple graph with n >= 3 vertices and minimum degree >= n/2 is Hamiltonian.",
+            },
+        ],
+    },
+    {
+        "id": "ud35_reason_02",
+        "domain": "long_reasoning",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "A KV cache holds 256K tokens across 10 attention layers, 4 KV heads, head_dim 256, at 4.25 bits/elem. Estimate MiB."},
+            {
+                "role": "assistant",
+                "reasoning_content": (
+                    "Elements per token per layer (K+V) = 2 * 4 * 256 = 2048 elements. "
+                    "Across 10 layers = 20,480 elements/token. "
+                    "At 4.25 bits/element = 20,480 * 4.25 / 8 = 10,880 bytes/token. "
+                    "For 262,144 tokens: 262,144 * 10,880 = 2,852,126,720 bytes = 2,720.0 MiB (~2.66 GiB). Double-check: 262144/1024 = 256, 256*10880/1024 = 2720 MiB exact."
+                ),
+                "content": "Exactly 2,720.0 MiB (2.65625 GiB).",
+            },
+        ],
+    },
+    {
+        "id": "ud35_json_01",
+        "domain": "strict_json",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "system", "content": "Respond ONLY with valid JSON matching the requested schema."},
+            {"role": "user", "content": "Emit a deployment plan JSON with keys service, replicas (int), canary (bool), regions (list of strings), and limits (object)."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Ensure strict RFC 8259 JSON with no trailing commas, exact types, and escaped strings.",
+                "content": '{"service":"phylotic-gateway","replicas":4,"canary":true,"regions":["us-west-2","eu-central-1"],"limits":{"max_vram_mib":28672,"timeout_ms":30000,"fallback":null}}',
+            },
+        ],
+    },
+    {
+        "id": "ud35_json_02",
+        "domain": "strict_json",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Serialize a nested tool-call audit record with escaped quotes and newline payloads in strict JSON."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Validate all backslashes and quotes inside diff_patch string.",
+                "content": '{"audit_id":"aud-2026-0042","ok":true,"metrics":{"latency_ms":14.25,"retries":0},"diff_patch":"@@ -1,2 +1,2 @@\\n-old=\\"a\\"\\n+new=\\"b\\""}',
+            },
+        ],
+    },
+    {
+        "id": "ud35_multi_01",
+        "domain": "multilingual",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Summarize in Japanese, Chinese, and French why preserving multi-turn thinking helps coding agents."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Draft concise accurate translations in ja, zh, and fr preserving technical terms.",
+                "content": (
+                    "JA: マルチターン思考履歴を保持することで、コーディングエージェントの推論一貫性が大幅に向上します。\n"
+                    "ZH: 保留多轮思考上下文可以避免空思考锁定，显著提升代码智能体的准确率。\n"
+                    "FR: Conserver la réflexion multi-tours évite l'effondrement du raisonnement et stabilise les agents de code."
+                ),
+            },
+        ],
+    },
+    {
+        "id": "ud35_multi_02",
+        "domain": "multilingual",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Translate the SQL diagnostic message into Spanish, German, Korean, and Arabic while preserving identifiers."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Keep identifier `idx_orders_created_at` verbatim across all four scripts.",
+                "content": (
+                    "ES: El índice `idx_orders_created_at` requiere reconstrucción.\n"
+                    "DE: Der Index `idx_orders_created_at` muss neu erstellt werden.\n"
+                    "KO: 인덱스 `idx_orders_created_at`를 다시 작성해야 합니다.\n"
+                    "AR: يجب إعادة بناء الفهرس `idx_orders_created_at`."
+                ),
+            },
+        ],
+    },
+)
+
+
+def resolve_calibration_mix(mix: str | None) -> str:
+    """Validates and normalizes `--calibration-mix` (`None` -> `'default'`)."""
+    if mix is None:
+        return "default"
+    norm = str(mix).strip().lower()
+    if norm not in CALIBRATION_MIX_CHOICES:
+        raise AutoDetectError(
+            f"Unknown --calibration-mix {mix!r}. Supported values: {', '.join(CALIBRATION_MIX_CHOICES)}"
+        )
+    return norm
+
+
+def build_calibration_profile(mix: str) -> dict[str, Any]:
+    """Builds a 100% deterministic UD3.5 calibration profile dictionary for quant packers / imatrix tools."""
+    norm = resolve_calibration_mix(mix)
+    if norm == "default":
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "profile": "default",
+            "standard": "phylotic_default_v1",
+            "seed": 0,
+            "preserve_thinking": True,
+            "domain_weights": {},
+            "imatrix_options": {
+                "chunk_tokens": 512,
+                "preserve_thinking_tags": True,
+            },
+            "samples": [],
+        }
+    else:
+        payload = {
+            "schema_version": 1,
+            "profile": "agentic",
+            "standard": "ud35_agentic_v1",
+            "seed": UD35_AGENTIC_SEED,
+            "preserve_thinking": True,
+            "recommended_seq_len": 4096,
+            "recommended_max_seq_len": 8192,
+            "recommended_num_samples": 512,
+            "domain_weights": dict(UD35_AGENTIC_DOMAIN_WEIGHTS),
+            "imatrix_options": {
+                "chunk_tokens": 512,
+                "preserve_thinking_tags": True,
+                "protect_tool_delimiters": True,
+                "protect_json_delimiters": True,
+                "protect_multilingual_tails": True,
+            },
+            "samples": [dict(s) for s in _UD35_AGENTIC_SEED_SAMPLES],
+        }
+    canonical_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload["profile_sha256"] = hashlib.sha256(canonical_bytes).hexdigest()
+    return payload
+
+
+def write_calibration_profile(out_path: Path, mix: str = "agentic") -> tuple[Path, dict[str, Any]]:
+    """Writes a deterministic, public-hygiene-clean calibration profile JSON to `out_path`."""
+    profile = build_calibration_profile(mix)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_path, profile
 
 
 class AutoDetectError(ValueError):
@@ -1079,10 +1302,13 @@ def build_conversion_plan(
     name: str | None = None,
     mtp_path: Path | None = None,
     ple_out: Path | None = None,
+    calibration_mix: str | None = None,
+    calibration_out: Path | None = None,
     extra_packer_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Inspects input, resolves family & packer, validates format/inputs, and constructs exact argv."""
     extra = list(extra_packer_args or [])
+    cal_mix = resolve_calibration_mix(calibration_mix)
     insp = inspect_input(input_path)
 
     if family_override:
@@ -1231,7 +1457,7 @@ def build_conversion_plan(
         argv.extend(extra)
 
     input_ok = effective_input.exists() and packer_path.is_file() and not missing_required
-    return {
+    plan: dict[str, Any] = {
         "family": spec.family,
         "role": spec.role,
         "source_format": det.source_format,
@@ -1257,6 +1483,27 @@ def build_conversion_plan(
             "inspected": insp.to_summary_dict(),
         },
     }
+    if cal_mix != "default":
+        cal_profile = build_calibration_profile(cal_mix)
+        cal_sidecar = calibration_out if calibration_out is not None else Path(f"{out_path}.calibration.json")
+        plan["calibration"] = {
+            "mix": cal_mix,
+            "standard": cal_profile["standard"],
+            "seed": cal_profile["seed"],
+            "preserve_thinking": cal_profile["preserve_thinking"],
+            "domain_weights": cal_profile["domain_weights"],
+            "imatrix_options": cal_profile["imatrix_options"],
+            "num_seed_samples": len(cal_profile["samples"]),
+            "profile_sha256": cal_profile["profile_sha256"],
+            "profile_path": str(cal_sidecar),
+            "profile_file": cal_sidecar.name,
+            "env": {
+                "PHYLOTIC_CALIBRATION_MIX": cal_mix,
+                "PHYLOTIC_CALIBRATION_PROFILE": str(cal_sidecar),
+                "PHYLOTIC_CALIBRATION_SHA256": cal_profile["profile_sha256"],
+            },
+        }
+    return plan
 
 
 # ============================================================================
@@ -1737,6 +1984,13 @@ def emit_sha256_and_manifest(
         manifest["source_format"] = plan["source_format"]
         manifest["format"] = plan["format"]
         manifest["packer"] = Path(str(plan["packer"])).name
+        cal = plan.get("calibration")
+        if isinstance(cal, dict) and cal.get("mix") and cal.get("mix") != "default":
+            manifest["calibration_mix"] = str(cal["mix"])
+            manifest["calibration_standard"] = str(cal["standard"])
+            manifest["calibration_profile_file"] = Path(str(cal["profile_file"])).name
+            manifest["calibration_profile_sha256"] = str(cal["profile_sha256"])
+            manifest["calibration_domain_weights"] = dict(cal["domain_weights"])
 
     manifest_path = Path(f"{out_path}.manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1803,6 +2057,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional OPNG3v01 .ple output path (for flash_next_exl3)",
     )
+    ap.add_argument(
+        "--calibration-mix",
+        choices=CALIBRATION_MIX_CHOICES,
+        default=None,
+        help="Optional UD3.5 calibration mix profile for quant packers/imatrix (default: omitted/default; agentic: coding+reasoning+json+multilingual)",
+    )
+    ap.add_argument(
+        "--calibration-out",
+        type=Path,
+        default=None,
+        help="Optional explicit output path for exported calibration profile JSON (default: <out>.calibration.json when --calibration-mix agentic)",
+    )
+    ap.add_argument(
+        "--export-calibration",
+        type=Path,
+        default=None,
+        help="Standalone export of the deterministic calibration profile JSON (defaults to --calibration-mix agentic if omitted)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Inspect & print resolved conversion plan without executing")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
     ap.add_argument(
@@ -1854,6 +2126,35 @@ def main(argv: list[str] | None = None) -> int:
                     f"{r['family']:22s} [{r['role']:11s}] -> {r['packer']:30s} "
                     f"formats={','.join(r['supported_formats'])}"
                 )
+        return 0
+
+    if args.export_calibration is not None and args.auto_input is None:
+        mix = args.calibration_mix if args.calibration_mix is not None else "agentic"
+        try:
+            cal_path, profile = write_calibration_profile(args.export_calibration, mix)
+        except AutoDetectError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "calibration_file": cal_path.name,
+                        "profile": profile["profile"],
+                        "standard": profile["standard"],
+                        "profile_sha256": profile["profile_sha256"],
+                        "domain_weights": profile["domain_weights"],
+                        "num_seed_samples": len(profile["samples"]),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(
+                f"[CALIBRATION EXPORT] {cal_path.name} | profile={profile['profile']} "
+                f"({profile['standard']}) | samples={len(profile['samples'])} | sha256={profile['profile_sha256']}"
+            )
         return 0
 
     verify_enabled = args.verify is not None
@@ -1908,6 +2209,8 @@ def main(argv: list[str] | None = None) -> int:
             name=args.name,
             mtp_path=args.mtp_path,
             ple_out=args.ple_out,
+            calibration_mix=args.calibration_mix,
+            calibration_out=args.calibration_out or args.export_calibration,
             extra_packer_args=extra_packer_args,
         )
     except (AutoDetectError, FileNotFoundError) as exc:
@@ -1924,6 +2227,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             if plan["argv"]:
                 print(f"  argv: {' '.join(plan['argv'])}")
+            if "calibration" in plan:
+                cal = plan["calibration"]
+                print(
+                    f"  calibration: mix={cal['mix']} ({cal['standard']}) "
+                    f"profile={cal['profile_file']} sha256={cal['profile_sha256'][:16]}..."
+                )
             if plan["input_validation"]["warnings"]:
                 for w in plan["input_validation"]["warnings"]:
                     print(f"  warning: {w}")
@@ -1941,6 +2250,14 @@ def main(argv: list[str] | None = None) -> int:
     # Ensure parent output directories exist before dispatching
     for out_spec in plan["outputs"]:
         Path(out_spec["path"]).parent.mkdir(parents=True, exist_ok=True)
+
+    # Export opt-in calibration profile sidecar & build subprocess env when requested
+    sub_env: dict[str, str] | None = None
+    if "calibration" in plan:
+        cal = plan["calibration"]
+        write_calibration_profile(Path(cal["profile_path"]), cal["mix"])
+        sub_env = os.environ.copy()
+        sub_env.update(cal["env"])
 
     # Execute conversion
     if plan["dispatch_mode"] == "library":
@@ -1960,6 +2277,7 @@ def main(argv: list[str] | None = None) -> int:
         proc = subprocess.run(
             plan["argv"],
             stdout=sub_stdout,
+            env=sub_env,
             check=False,
         )
         if proc.returncode != 0:

@@ -552,6 +552,25 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(py_convert_auto PROPERTIES LABELS "inner;core;cpu")
 
+        # Quick Hit M6c: UD3.5 preserve_thinking=True audit, overthinking gate & agentic calibration mix
+        phylotic_add_cpu_test(test_ud35_preserve_thinking tests/test_ud35_preserve_thinking.cpp inner core)
+        target_link_libraries(test_ud35_preserve_thinking PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+
+        add_test(NAME py_check_thinking_length_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_thinking_length.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_check_thinking_length_selftest PROPERTIES LABELS "inner;core;cpu")
+
+        add_test(NAME py_convert_auto_ud35
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_convert_auto_ud35.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_convert_auto_ud35 PROPERTIES LABELS "inner;core;cpu")
+
         phylotic_add_cpu_test(test_batch_scheduler tests/test_batch_scheduler.cpp inner core)
         target_link_libraries(test_batch_scheduler PRIVATE
             $<$<PLATFORM_ID:Windows>:ws2_32>

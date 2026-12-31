@@ -379,6 +379,105 @@ inline std::string trim_ascii(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+inline bool is_ascii_ws_only(std::string_view s) noexcept {
+    for (char c : s) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+    }
+    return true;
+}
+
+// Strips inline `<think>...</think>` and `[THINK]...[/THINK]` blocks from assistant content.
+// - When `empty_only == false` (`preserve_thinking == false`): removes all thinking blocks
+//   (including unclosed trailing thinking blocks) without ever injecting empty `<think></think>`.
+// - When `empty_only == true` (`preserve_thinking == true` UD3.5 default): preserves all real
+//   thinking verbatim while neutralizing empty `<think></think>` / `[THINK][/THINK]` lock-in blocks.
+inline std::string strip_thinking_blocks(std::string_view text, bool empty_only = false) {
+    if (text.find("<think>") == std::string_view::npos &&
+        text.find("[THINK]") == std::string_view::npos) {
+        return std::string(text);
+    }
+
+    constexpr std::string_view kXmlOpen  = "<think>";
+    constexpr std::string_view kXmlClose = "</think>";
+    constexpr std::string_view kBrOpen   = "[THINK]";
+    constexpr std::string_view kBrClose  = "[/THINK]";
+
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t p_xml = text.find(kXmlOpen, pos);
+        const size_t p_br  = text.find(kBrOpen, pos);
+        if (p_xml == std::string_view::npos && p_br == std::string_view::npos) {
+            out.append(text.data() + pos, text.size() - pos);
+            break;
+        }
+        const bool is_xml = (p_xml != std::string_view::npos) &&
+                            (p_br == std::string_view::npos || p_xml <= p_br);
+        const size_t open_pos = is_xml ? p_xml : p_br;
+        const std::string_view open_tag  = is_xml ? kXmlOpen  : kBrOpen;
+        const std::string_view close_tag = is_xml ? kXmlClose : kBrClose;
+
+        if (open_pos > pos) {
+            out.append(text.data() + pos, open_pos - pos);
+        }
+
+        const size_t body_start = open_pos + open_tag.size();
+        const size_t close_pos = text.find(close_tag, body_start);
+        const size_t next_pos = (close_pos == std::string_view::npos)
+            ? text.size()
+            : (close_pos + close_tag.size());
+        const std::string_view inner = (close_pos == std::string_view::npos)
+            ? text.substr(body_start)
+            : text.substr(body_start, close_pos - body_start);
+
+        const bool should_strip = empty_only
+            ? (close_pos != std::string_view::npos && is_ascii_ws_only(inner))
+            : true;
+
+        if (!should_strip) {
+            out.append(text.data() + open_pos, next_pos - open_pos);
+            pos = next_pos;
+            continue;
+        }
+
+        size_t adv = next_pos;
+        if (out.empty() || out.back() == '\n') {
+            while (adv < text.size() && (text[adv] == '\r' || text[adv] == '\n')) {
+                ++adv;
+            }
+        }
+        if (adv >= text.size()) {
+            while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) {
+                out.pop_back();
+            }
+        }
+        pos = adv;
+    }
+    return out;
+}
+
+// Strips historical assistant reasoning (`reasoning_content` and inline `<think>`/`[THINK]` blocks)
+// in-place when `preserve_thinking == false`. Leaves user/system/tool messages and tool_calls intact.
+inline void strip_historical_thinking(std::vector<ChatMessage>& msgs) {
+    for (auto& m : msgs) {
+        if (m.role != "assistant") continue;
+        m.reasoning_content.clear();
+        m.content = strip_thinking_blocks(m.content, /*empty_only=*/false);
+        for (auto& part : m.parts) {
+            if (part.kind == ChatContentPart::Kind::Text) {
+                part.text = strip_thinking_blocks(part.text, /*empty_only=*/false);
+            }
+        }
+    }
+}
+
+inline std::vector<ChatMessage> with_stripped_historical_thinking(const std::vector<ChatMessage>& msgs) {
+    std::vector<ChatMessage> copy = msgs;
+    strip_historical_thinking(copy);
+    return copy;
+}
+
 inline std::string format_qwen4_tool_call_xml(const ToolCallSpec& tc) {
     std::string out = "<tool_call>\n<function=" + tc.name + ">\n";
     JsonVal args_v;
@@ -522,7 +621,8 @@ inline std::string format_qwen4_chat_prompt(
     const std::vector<ChatMessage>& msgs,
     bool enable_thinking = true,
     const std::vector<std::string>& tools_json = {},
-    std::string_view reasoning_effort = {})
+    std::string_view reasoning_effort = {},
+    bool preserve_thinking = true)
 {
     const std::string_view reasoning_instructions =
         qwen4_reasoning_effort_instructions(enable_thinking, reasoning_effort);
@@ -605,10 +705,14 @@ inline std::string format_qwen4_chat_prompt(
             }
         } else if (m.role == "assistant") {
             p += "<|im_start|>assistant\n";
-            if (!m.reasoning_content.empty()) {
-                p += "<think>\n" + trim_ascii(m.reasoning_content) + "\n</think>\n\n";
+            if (preserve_thinking) {
+                const std::string trimmed_reasoning = trim_ascii(m.reasoning_content);
+                if (!trimmed_reasoning.empty()) {
+                    p += "<think>\n" + trimmed_reasoning + "\n</think>\n\n";
+                }
             }
-            std::string body = trim_ascii(m.content);
+            const std::string filtered_content = strip_thinking_blocks(m.content, /*empty_only=*/preserve_thinking);
+            std::string body = trim_ascii(filtered_content);
             p += body;
             if (!m.tool_calls.empty()) {
                 for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
@@ -690,6 +794,26 @@ public:
         return format_prompt(msgs, enable_thinking, tools_json);
     }
 
+    // Extended formatting hook supporting UD3.5 `preserve_thinking` (default: true).
+    // Preserves 100% compatibility with existing IChatTemplate subclasses.
+    virtual std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view reasoning_effort = {},
+        bool preserve_thinking = true) const
+    {
+        if (preserve_thinking) {
+            return reasoning_effort.empty()
+                ? format_prompt(msgs, enable_thinking, tools_json)
+                : format_prompt_with_effort(msgs, enable_thinking, tools_json, reasoning_effort);
+        }
+        const auto stripped = with_stripped_historical_thinking(msgs);
+        return reasoning_effort.empty()
+            ? format_prompt(stripped, enable_thinking, tools_json)
+            : format_prompt_with_effort(stripped, enable_thinking, tools_json, reasoning_effort);
+    }
+
     virtual bool parse_tool_calls(
         const std::string& text,
         std::string& clean_text,
@@ -763,7 +887,20 @@ public:
         const std::string_view eff = reasoning_effort.empty()
             ? std::string_view(default_reasoning_effort_)
             : reasoning_effort;
-        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json, eff);
+        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json, eff, /*preserve_thinking=*/true);
+    }
+
+    std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view reasoning_effort = {},
+        bool preserve_thinking = true) const override
+    {
+        const std::string_view eff = reasoning_effort.empty()
+            ? std::string_view(default_reasoning_effort_)
+            : reasoning_effort;
+        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json, eff, preserve_thinking);
     }
 
     bool parse_tool_calls(
@@ -1384,7 +1521,8 @@ inline bool parse_muse_tool_calls(const std::string& text, std::string& clean_te
 inline std::string format_muse_chat_prompt(
     const std::vector<ChatMessage>& msgs,
     bool enable_thinking = true,
-    const std::vector<std::string>& tools_json = {})
+    const std::vector<std::string>& tools_json = {},
+    bool preserve_thinking = true)
 {
     size_t est_bytes = 2560;
     for (const auto& tj : tools_json) est_bytes += tj.size() + 96;
@@ -1495,15 +1633,17 @@ inline std::string format_muse_chat_prompt(
             multimodal_detail::render_message_body(out, m, kMuseImagePlaceholder, emit_muse_esc);
             out.append("\n</tool_output><|eot|>");
         } else if (role == "assistant") {
-            if (!m.reasoning_content.empty()) {
+            const bool emit_reasoning = preserve_thinking && !is_ascii_ws_only(m.reasoning_content);
+            if (emit_reasoning) {
                 out.append("<|start|>assistant to=self<|message|>");
                 muse_detail::append_escaped(out, m.reasoning_content);
                 out.append("<|eom|>");
             }
+            const std::string filtered_content = strip_thinking_blocks(m.content, /*empty_only=*/preserve_thinking);
             if (!m.tool_calls.empty()) {
-                if (!m.content.empty()) {
+                if (!filtered_content.empty()) {
                     out.append("<|start|>assistant to=commentary<|message|>");
-                    muse_detail::append_escaped(out, m.content);
+                    muse_detail::append_escaped(out, filtered_content);
                     out.append("<|eom|>");
                 }
                 for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
@@ -1514,9 +1654,9 @@ inline std::string format_muse_chat_prompt(
                     append_muse_tool_call_atem(out, tc);
                     out.append((ti + 1 == m.tool_calls.size()) ? end_token : "<|eom|>");
                 }
-            } else if (!m.content.empty() || m.reasoning_content.empty()) {
+            } else if (!filtered_content.empty() || !emit_reasoning) {
                 out.append("<|start|>assistant to=user<|message|>");
-                muse_detail::append_escaped(out, m.content);
+                muse_detail::append_escaped(out, filtered_content);
                 out.append("<|eot|>");
             }
         }
@@ -1817,7 +1957,17 @@ public:
         bool enable_thinking = true,
         const std::vector<std::string>& tools_json = {}) const override
     {
-        return format_muse_chat_prompt(msgs, enable_thinking, tools_json);
+        return format_muse_chat_prompt(msgs, enable_thinking, tools_json, /*preserve_thinking=*/true);
+    }
+
+    std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view /*reasoning_effort*/ = {},
+        bool preserve_thinking = true) const override
+    {
+        return format_muse_chat_prompt(msgs, enable_thinking, tools_json, preserve_thinking);
     }
 
     bool parse_tool_calls(
@@ -1942,7 +2092,8 @@ inline bool parse_mistral_tool_calls(
 inline std::string format_mistral_chat_prompt(
     const std::vector<ChatMessage>& msgs,
     bool enable_thinking = true,
-    const std::vector<std::string>& tools_json = {})
+    const std::vector<std::string>& tools_json = {},
+    bool preserve_thinking = true)
 {
     std::string system_prompt;
     size_t est = 256;
@@ -1996,12 +2147,13 @@ inline std::string format_mistral_chat_prompt(
             multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_mistral_esc);
             out.append("[/INST]");
         } else if (m.role == "assistant") {
-            if (!m.reasoning_content.empty()) {
+            if (preserve_thinking && !is_ascii_ws_only(m.reasoning_content)) {
                 out.append("[THINK]");
                 out.append(m.reasoning_content);
                 out.append("[/THINK]");
             }
-            out.append(m.content);
+            const std::string filtered_content = strip_thinking_blocks(m.content, /*empty_only=*/preserve_thinking);
+            out.append(filtered_content);
             for (const auto& tc : m.tool_calls) {
                 out.append("[TOOL_CALLS]");
                 out.append(tc.name);
@@ -2164,7 +2316,17 @@ public:
         bool enable_thinking = true,
         const std::vector<std::string>& tools_json = {}) const override
     {
-        return format_mistral_chat_prompt(msgs, enable_thinking, tools_json);
+        return format_mistral_chat_prompt(msgs, enable_thinking, tools_json, /*preserve_thinking=*/true);
+    }
+
+    std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view /*reasoning_effort*/ = {},
+        bool preserve_thinking = true) const override
+    {
+        return format_mistral_chat_prompt(msgs, enable_thinking, tools_json, preserve_thinking);
     }
 
     bool parse_tool_calls(
