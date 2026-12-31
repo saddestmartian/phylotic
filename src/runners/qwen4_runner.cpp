@@ -10940,6 +10940,10 @@ private:
             ? std::max(chunk, paged_kv_align_up_any(qsa_page_stride, chunk))
             : 0ULL;
 
+        if (shape_.lastkv.enabled) {
+            disable_batching("LastKV cross-layer KV sharing uses dedicated solo VMM KV path");
+            return;
+        }
         if (slab_info_.n_qsa_layers > 0 && avail_dynamic < min_qsa_budget) {
             disable_batching("insufficient dynamic VRAM for QSA KV pool");
             return;
