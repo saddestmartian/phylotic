@@ -6716,7 +6716,7 @@ public:
     }
 
     // Reclaim idle solo VMM Global KV backing under VRAM pressure (non-blocking try_lock).
-    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) {
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
         std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
         if (!lk.owns_lock()) return 0ULL;
         if (!use_vmm_kv_ || n_global_ <= 0 || vmm_committed_pages_ <= 0) return 0ULL;

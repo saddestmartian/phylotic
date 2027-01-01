@@ -2287,9 +2287,8 @@ public:
         return flushed;
     }
 
-    // Runner-locked elastic solo VRAM yielding (declared without `override` for isolated worktree
-    // compilation; binds polymorphically onto `IModelRunner::yield_idle_vram_for_pressure`).
-    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) {
+    // Runner-locked elastic solo VRAM yielding (non-blocking try_lock).
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
         if (target_reclaim_bytes == 0 || !use_vmm_kv_ || qsa_vmm_.empty() || n_qsa_layers_ <= 0) {
             return 0;
         }
