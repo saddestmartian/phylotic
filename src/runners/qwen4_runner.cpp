@@ -1835,7 +1835,17 @@ public:
         for (auto lt : shape.layer_types) {
             if (lt == LayerType::QSA) ++n_qsa_shape;
         }
-        const int eff_qsa_slots = n_qsa_shape * (use_loop ? loop_depth : 1);
+        LoopKvCollapseMode eff_kv_collapse = parse_loop_kv_collapse_mode(cfg_.loop_kv_collapse);
+        if (const char* env_kc = std::getenv("OPTC_LOOP_KV_COLLAPSE"); env_kc && *env_kc) {
+            eff_kv_collapse = parse_loop_kv_collapse_mode(env_kc);
+        }
+        const bool loop_kv_collapsed = use_loop && (eff_kv_collapse != LoopKvCollapseMode::Off);
+        // Accurate QSA slot count for VRAM/arena budgeting:
+        // - Uncollapsed Qwen4 default_t3 has 10 + 2*4 = 18 QSA slots (not 30);
+        // - Collapsed N2 keeps exact base `n_qsa_shape` = 10 QSA slots (-44.4% QSA KV VRAM!).
+        const int eff_qsa_slots = loop_kv_collapsed
+            ? n_qsa_shape
+            : (use_loop ? (n_qsa_shape + (loop_depth - 1) * std::max(1, n_qsa_shape / 2)) : n_qsa_shape);
         const size_t qsa_vmm_offload_bytes = [&]() -> size_t {
             if (!want_vmm_kv || eff_qsa_slots <= 0) return 0ULL;
             const size_t mp = static_cast<size_t>((max_ctx + 511) / 512);
@@ -1864,7 +1874,7 @@ public:
         auto compute_arena_bytes_for_chunk = [&](int try_chunk) -> size_t {
             size_t ab = arena_bytes;
             bool applied_tight_vmm = false;
-            if (want_vmm_kv && !use_loop && drafter_v3_path.empty() && !cold_kv_enabled &&
+            if (want_vmm_kv && (!use_loop || loop_kv_collapsed) && drafter_v3_path.empty() && !cold_kv_enabled &&
                 shape.n_layers >= 40 && tgt_payload > 0) {
                 // All QSA KV pages live in lazy VMM outside `rt.arena`; only weights, activations,
                 // GDN recurrent slab, and per-block indexer keys (`132 B/block/QSA-layer`) live in `rt.arena`.
@@ -1892,9 +1902,10 @@ public:
                                          static_cast<size_t>(shape.idx_head_dim) * sizeof(float);
                     }
                 }
-                const size_t chunk_extra  = extra_chunks_8k * (1024ULL << 20) + raw_ring_extra;
+                const size_t chunk_extra     = extra_chunks_8k * (1024ULL << 20) + raw_ring_extra;
+                const size_t loop_gdn_extra  = use_loop ? (static_cast<size_t>(loop_depth - 1) * (128ULL << 20)) : 0ULL;
                 const size_t tight_vmm_arena = static_cast<size_t>(tgt_payload) +
-                                               (2048ULL << 20) + idx_kv_bytes + lsa_extra + chunk_extra;
+                                               (2048ULL << 20) + idx_kv_bytes + lsa_extra + chunk_extra + loop_gdn_extra;
                 if (ab > tight_vmm_arena) ab = tight_vmm_arena;
                 applied_tight_vmm = true;
             }
@@ -1918,8 +1929,13 @@ public:
                     ab = std::max(ab, min_long_arena);
                 }
                 if (use_loop) {
-                    // Extra arena headroom (~1.3 GiB per extra core pass for +12 GDN + 4 QSA KV/indexer slots!)
-                    ab += static_cast<size_t>(loop_depth - 1) * (1344ULL << 20);
+                    // Extra arena headroom:
+                    // - Uncollapsed: +1344 MiB/extra pass (12 GDN + 4 QSA KV/indexer slots)
+                    // - Collapsed + VMM: only +12 GDN states + trace (~64 MiB/extra pass; QSA KV/idx stays at base!)
+                    const size_t per_extra_pass_b = (loop_kv_collapsed && want_vmm_kv)
+                        ? (128ULL << 20)
+                        : (1344ULL << 20);
+                    ab += static_cast<size_t>(loop_depth - 1) * per_extra_pass_b;
                 }
                 // Keep WDDM headroom on Windows (+ ~320 MiB SoloSpec, LoopAdapter weights+scratch, ~1350-1600 MiB OptcDmtpDrafter outside rt.arena)!
                 const size_t solospec_extra = !solospec_lora_path.empty() ? (320ULL << 20) : 0ULL;
@@ -2014,6 +2030,7 @@ public:
             }
 
             if (use_loop) {
+                engine->set_loop_kv_collapse_mode(cfg_.loop_kv_collapse);
                 engine->set_loop_gate_config(
                     cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target,
                     cfg_.loop_gate_tau3, cfg_.loop_gate_tau3_explicit, cfg_.loop_gate_target3);
@@ -2121,6 +2138,12 @@ public:
             if (engine->cold_kv_enabled) disk_kv_mode_ += "_cold";
             if (engine->use_defect_kidx_z2) disk_kv_mode_ += "_defect";
             if (shape.lastkv.enabled) disk_kv_mode_ += "_lastkv";
+            if (engine->loop_enabled()) {
+                disk_kv_mode_ += "_loop" + std::to_string(engine->loop_depth);
+                if (engine->loop_kv_collapse_active()) {
+                    disk_kv_mode_ += std::string("_kvc_") + engine->loop_kv_collapse_mode_name();
+                }
+            }
             if (!cfg_.kv_cache_dir.empty()) {
                 std::error_code fsec;
                 const uint64_t fsz = std::filesystem::file_size(model_path, fsec);
@@ -2900,6 +2923,7 @@ public:
             "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\","
             "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f,\"loop_gate_target\":%.4f,\"loop_gate_target3\":%.4f,"
             "\"loop_self_draft\":%s,\"loop_self_draft_k\":%d,"
+            "\"loop_kv_collapse\":\"%s\",\"n_qsa_slots\":%zu,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2928,6 +2952,8 @@ public:
             loop_sum_h.gate_target3,
             loop_self_draft_ctrl_.config().enabled ? "true" : "false",
             loop_self_draft_ctrl_.config().draft_k,
+            engine ? engine->loop_kv_collapse_mode_name() : "off",
+            engine ? engine->qsa_k_pages_count() : size_t(0),
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",

@@ -3604,6 +3604,28 @@ public:
         return loop_depth > 1 && loop_adapter != nullptr && loop_adapter->enabled();
     }
 
+    // Moonshot N2: Cross-Pass KV Collapse (`ReDAPT` x `LastKV` Unified Donor)
+    LoopKvCollapseMode loop_kv_collapse_mode = LoopKvCollapseMode::Off;
+
+    static LoopKvCollapseMode resolve_loop_kv_collapse_env(LoopKvCollapseMode mode) noexcept {
+        if (const char* v = std::getenv("OPTC_LOOP_KV_COLLAPSE"); v && *v) {
+            return parse_loop_kv_collapse_mode(v);
+        }
+        return mode;
+    }
+
+    void set_loop_kv_collapse_mode(LoopKvCollapseMode mode) noexcept {
+        loop_kv_collapse_mode = resolve_loop_kv_collapse_env(mode);
+    }
+
+    void set_loop_kv_collapse_mode(const std::string& mode_str) noexcept {
+        set_loop_kv_collapse_mode(parse_loop_kv_collapse_mode(mode_str));
+    }
+
+    bool loop_kv_collapse_active() const noexcept {
+        return loop_enabled() && loop_kv_collapse_mode != LoopKvCollapseMode::Off;
+    }
+
     // Track B Rank 1 (B5): Dynamic Loop-2 Gate configuration & runtime helpers
     LoopGateConfig pending_loop_gate_cfg_{};
 
@@ -3803,7 +3825,7 @@ public:
     }
 
     int qsa_slot_of(int li, int pass = 0) const noexcept {
-        if (pass <= 0) return qsa_base_slot[static_cast<size_t>(li)];
+        if (pass <= 0 || loop_kv_collapse_active()) return qsa_base_slot[static_cast<size_t>(li)];
         return base_n_qsa + (pass - 1) * core_n_qsa + core_qsa_rank[static_cast<size_t>(li)];
     }
 
@@ -6412,16 +6434,19 @@ public:
                 else                                   core_qsa_rank[static_cast<size_t>(li)] = core_n_qsa++;
             }
         }
-        const int extra_loop_passes = loop_active ? (loop_depth - 1) : 0;
+        // Resolve OPTC_LOOP_KV_COLLAPSE env override before allocating QSA KV / indexer slots
+        loop_kv_collapse_mode = resolve_loop_kv_collapse_env(loop_kv_collapse_mode);
+        const int extra_loop_passes     = loop_active ? (loop_depth - 1) : 0;
+        const int extra_loop_qsa_passes = (loop_active && !loop_kv_collapse_active()) ? (loop_depth - 1) : 0;
         const int n_gdn_slots = base_n_gdn + extra_loop_passes * core_n_gdn;
-        const int n_qsa_slots = base_n_qsa + extra_loop_passes * core_n_qsa;
+        const int n_qsa_slots = base_n_qsa + extra_loop_qsa_passes * core_n_qsa;
         qsa_layer_of_slot.assign(static_cast<size_t>(n_qsa_slots), -1);
         for (int li = 0; li < s.n_layers; ++li) {
             if (layers[li].type == LayerType::QSA) {
                 qsa_layer_of_slot[static_cast<size_t>(qsa_slot_of(li, 0))] = li;
             }
         }
-        if (loop_active) {
+        if (loop_active && !loop_kv_collapse_active()) {
             const int c0 = loop_adapter->core_start();
             const int c1 = loop_adapter->core_end();
             for (int pass = 1; pass < loop_depth; ++pass) {
@@ -6431,6 +6456,21 @@ public:
                     }
                 }
             }
+        }
+        if (loop_kv_collapse_active()) {
+            const int uncollapsed_qsa = base_n_qsa + extra_loop_passes * core_n_qsa;
+            const int eff_full_donors = s.lastkv.enabled ? static_cast<int>(s.lastkv.donor_layers.size()) : n_qsa_slots;
+            if (loop_kv_collapse_mode == LoopKvCollapseMode::Adapter && !s.lastkv.enabled) {
+                std::printf("[OPTC] N2 Cross-Pass KV Collapse: mode=adapter requested on non-LastKV model -> using pass_last (Stage 1A proved cross-pass cos=0.983-0.996, I+dW gain <=0.5%%, pass_last dPPL=-0.41%%)\n");
+            }
+            std::printf("[OPTC] N2 Cross-Pass KV Collapse active: mode=%s n_qsa_slots=%d full_ctx_donors=%d (collapsed from %d; %.1f%% QSA KV reduction%s)\n",
+                        loop_kv_collapse_mode_name(loop_kv_collapse_mode),
+                        n_qsa_slots,
+                        eff_full_donors,
+                        uncollapsed_qsa,
+                        100.0 * static_cast<double>(uncollapsed_qsa - eff_full_donors) /
+                            static_cast<double>(std::max(1, uncollapsed_qsa)),
+                        s.lastkv.enabled ? ", Unified ReDAPT x LastKV Mode D!" : "");
         }
 
         // Allocate recurrent GDN states (contiguous for 1-launch Zero-Replay commit!) + 512-tok PagedKV + Indexer + PLE states
@@ -6558,8 +6598,10 @@ public:
         d_lastkv_own_page_table_ = nullptr;
         lastkv_ws_ = q4_lastkv::LastKvScratchView{};
         if (s.lastkv.enabled && n_qsa_slots > 0) {
-            if (loop_active || loop_depth > 1) {
-                throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with loop_depth > 1");
+            if ((loop_active || loop_depth > 1) && !loop_kv_collapse_active()) {
+                throw std::invalid_argument(
+                    "OptcEngine::load_optc: LastKV cross-layer sharing with loop_depth > 1 requires "
+                    "--loop-kv-collapse <pass_last|pass0|adapter> (Unified ReDAPT x LastKV Mode D)");
             }
             if (use_cold_kv) {
                 throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with cold_kv_enabled");
@@ -13036,7 +13078,7 @@ public:
                 if (layers[li].type != LayerType::QSA) continue;
                 const int qi0 = qsa_slot_of(li, src_pass);
                 const int qi1 = qsa_slot_of(li, dst_pass);
-                if (qi0 < 0 || qi1 < 0) continue;
+                if (qi0 < 0 || qi1 < 0 || qi0 == qi1) continue;
 
                 // Flush aged dst-pass Rolling FP16 Tail slot if crossing a 512-token boundary before mirroring
                 if (qsa_k4v4_tail_pages > 0 && !qsa_K_tail.empty() && s.qsa_kv_heads > 0) {
@@ -14204,16 +14246,23 @@ public:
                         int32_t* ldst = d3b_prev_sparse_for_layer(qi, B_budget);
                         sparse_ptr = (ldst != nullptr) ? ldst : dSparseBlocks;
                     } else {
-                    kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
-                        dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
-                    if (use_defect_kidx_z2) {
-                        kernels::launch_qsa_indexer_pack_defect_z2(
-                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
-                            T, 1e-6f, idx_raw_ring_mask, aux_st);
+                    const bool skip_idx_k_write = (pass > 0 && loop_kv_collapse_active()
+                                                   && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
+                    if (skip_idx_k_write) {
+                        kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads), 128, 0, aux_st>>>(
+                            dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                     } else {
-                        int max_touched = (T + 3) / 4 + 1;
-                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
-                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
+                            dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        if (use_defect_kidx_z2) {
+                            kernels::launch_qsa_indexer_pack_defect_z2(
+                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                T, 1e-6f, idx_raw_ring_mask, aux_st);
+                        } else {
+                            int max_touched = (T + 3) / 4 + 1;
+                            kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        }
                     }
                     if (!skip_qsa_score_topk) {
                         const bool need_sorted_topk = (T >= 32) && ((qsa_KV_k8v8.empty() && qsa_KV_k4v4.empty() && qsa_KV_defect.empty() && qsa_KV_nvfp4.empty() && qsa_KV_k6v4.empty()) || canonical_prefix_invariant);
@@ -14459,7 +14508,11 @@ public:
                                            && (rt.scratch.fp8_x_main != nullptr);
                 const bool qsa_kv_reuse_mxf4 = lw.qsa_kv.is_nvfp4() && lw.qsa_q_gate.is_nvfp4()
                                             && (attn_x_is_mxf4 || (T > 32 && ((H % 128) == 0) && rt.scratch.mxf4_x_q4_main != nullptr));
-                launch_dense_main_prerot(dAttnRot, lw.qsa_kv, dTmp2, T, st_main, pq8_main, psc_main, qsa_kv_skip_q8 || qsa_kv_reuse_fp8, dY_in, qsa_kv_reuse_mxf4);
+                const bool skip_kv_proj_scatter = (pass > 0 && loop_kv_collapse_active()
+                                                   && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
+                if (!skip_kv_proj_scatter) {
+                    launch_dense_main_prerot(dAttnRot, lw.qsa_kv, dTmp2, T, st_main, pq8_main, psc_main, qsa_kv_skip_q8 || qsa_kv_reuse_fp8, dY_in, qsa_kv_reuse_mxf4);
+                }
                 auto* dQ = dQsaBuf;
                 uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
@@ -14487,7 +14540,7 @@ public:
                                 " (sub-chunk prefill to <= " + std::to_string(std::min(2048, max_safe_T)) + ")");
                         }
                     }
-                    if (own_cap <= 0) {
+                    if (own_cap <= 0 || skip_kv_proj_scatter) {
                         q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
                             dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
                     } else {
@@ -14617,7 +14670,7 @@ public:
                     }
                 } else {
                     const int32_t* scatter_phys_ptr = nullptr;
-                    if (use_cold_kv && k8_ptr != nullptr) {
+                    if (!skip_kv_proj_scatter && use_cold_kv && k8_ptr != nullptr) {
                         if (cold_kv->graphed_mode) {
                             cold_kv->prepare_scatter_slots_gpu(qi, dPosIds, T, k8_ptr, sc_ptr, st_main);
                         } else {
@@ -14625,7 +14678,12 @@ public:
                         }
                         scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                     }
-                    if (def_ptr != nullptr) {
+                    if (skip_kv_proj_scatter) {
+                        // N2 Mode A (Pass-0 Donor Reuse): Pass-0 KV already resides in shared slot `qi`;
+                        // skip KV scatter and run Q-only RMSNorm + IMRoPE(64).
+                        q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
+                            dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
+                    } else if (def_ptr != nullptr) {
                         const auto tail_v = qsa_k4v4_tail_view(qi);
                         kernels::qsa_defect::launch_qsa_defect_tail_fused_norm_rope_write_kv<256, 64, __half>(
                             dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
@@ -16135,15 +16193,22 @@ public:
                         float*   qsc_b = dIdxQsc + t_off * s.idx_n_heads;
                         const int32_t* pos_b = dPosIds + t_off;
                         int32_t* sb_b = dSparseBlocks + t_off * B_budget;
-                        kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(L_br, s.idx_n_heads + 1), 128, 0, aux_st>>>(
-                            qk_b, lw.qsa_idx_qn, pos_b, qi8_b, qsc_b, qsa_idx_K_raw[qi], L_br, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
-                        if (use_defect_kidx_z2) {
-                            kernels::launch_qsa_indexer_pack_defect_z2(
-                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
-                                L_br, 1e-6f, idx_raw_ring_mask, aux_st);
+                        const bool mb_skip_kv = (pass > 0 && loop_kv_collapse_active()
+                                                 && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
+                        if (mb_skip_kv) {
+                            kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(L_br, s.idx_n_heads), 128, 0, aux_st>>>(
+                                qk_b, lw.qsa_idx_qn, pos_b, qi8_b, qsc_b, qsa_idx_K_raw[qi], L_br, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                         } else {
-                            kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
-                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], L_br, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                            kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(L_br, s.idx_n_heads + 1), 128, 0, aux_st>>>(
+                                qk_b, lw.qsa_idx_qn, pos_b, qi8_b, qsc_b, qsa_idx_K_raw[qi], L_br, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_indexer_pack_defect_z2(
+                                    qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    L_br, 1e-6f, idx_raw_ring_mask, aux_st);
+                            } else {
+                                kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                                    qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], L_br, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                            }
                         }
                         if (run_lsa) {
                             const int P_use = std::min(std::min(lsa_P_buckets, 1024), lsa_n_clusters);
@@ -16193,10 +16258,14 @@ public:
                 const bool qsa_x_preq_fp8 = attn_in_fp8 && attn_x_is_mxf4;
                 launch_dense_main_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T, st_main, pq8_main, psc_main, qsa_x_preq_fp8, dY_in, attn_in_nvfp4 && attn_x_is_mxf4);
                 apply_thinkingless_qsa_gate_(lw, T, /*is_batch=*/false, st_main);
+                const bool mb_skip_kv_proj = (pass > 0 && loop_kv_collapse_active()
+                                              && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                 __nv_bfloat16* kv_in_ptr = (spec_qsa_kv_in_all != nullptr)
                     ? (spec_qsa_kv_in_all + static_cast<size_t>(qi) * spec_T_cap * (2 * C_kv))
                     : dTmp2;
-                launch_dense_main_prerot(dAttnRot, lw.qsa_kv, kv_in_ptr, T, st_main, pq8_main, psc_main, false, dY_in, attn_x_is_mxf4);
+                if (!mb_skip_kv_proj) {
+                    launch_dense_main_prerot(dAttnRot, lw.qsa_kv, kv_in_ptr, T, st_main, pq8_main, psc_main, false, dY_in, attn_x_is_mxf4);
+                }
 
                 uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
@@ -16212,7 +16281,7 @@ public:
                     const int32_t* pos_b = dPosIds + t_off;
                     const int32_t* sp_b  = sparse_ptr ? (sparse_ptr + t_off * B_budget) : nullptr;
                     const int32_t* scatter_phys_ptr = nullptr;
-                    if (use_cold_kv && k8_ptr != nullptr) {
+                    if (!mb_skip_kv_proj && use_cold_kv && k8_ptr != nullptr) {
                         if (cold_kv->graphed_mode) {
                             cold_kv->prepare_scatter_slots_gpu(qi, pos_b, L_br, k8_ptr, sc_ptr, st_main);
                         } else {
@@ -16220,7 +16289,10 @@ public:
                         }
                         scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                     }
-                    if (def_ptr != nullptr) {
+                    if (mb_skip_kv_proj) {
+                        q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
+                            qg_b, dQ_b, lw.qsa_q_norm, pos_b, L_br, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
+                    } else if (def_ptr != nullptr) {
                         const auto tail_v = qsa_k4v4_tail_view(qi);
                         kernels::qsa_defect::launch_qsa_defect_tail_fused_norm_rope_write_kv<256, 64, __half>(
                             qg_b, kv_b, dQ_b, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
@@ -18893,13 +18965,16 @@ public:
                                 dY_in, lw.qsa_idx_qk, tree_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim, H, aux_st);
                         }
                     } else {
+                        const bool tree_skip_k_raw = (pass > 0 && loop_kv_collapse_active()
+                                                      && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
+                        float* eff_tree_k_raw_dst = tree_skip_k_raw ? nullptr : tree_k_raw_dst;
                         if (!(use_w5b_qsa_idx_tc && !canonical_prefix_invariant
                               && kernels::launch_qsa_indexer_qk_proj_tc(
-                                  dY_in, lw.qsa_idx_qk, dIdxQK, tree_k_raw_dst, T, T, s.idx_n_heads, s.idx_head_dim, H, aux_st))) {
+                                  dY_in, lw.qsa_idx_qk, dIdxQK, eff_tree_k_raw_dst, T, T, s.idx_n_heads, s.idx_head_dim, H, aux_st))) {
                             kernels::launch_qsa_indexer_qk_proj_tiled(dY_in, lw.qsa_idx_qk, dIdxQK, T, N_qk, H, aux_st, canonical_prefix_invariant);
-                            if (tree_k_raw_dst != nullptr) {
+                            if (eff_tree_k_raw_dst != nullptr) {
                                 save_qsa_idx_k_raw_kernel<<<T, s.idx_head_dim, 0, aux_st>>>(
-                                    dIdxQK, tree_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim);
+                                    dIdxQK, eff_tree_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim);
                             }
                         }
                         // Launch ONLY `s.idx_n_heads` (Q heads only; skips h == idx_n_heads so K_ring_raw is untouched!)
@@ -18971,13 +19046,20 @@ public:
                 }
 
                 // QKV projections + transient tree Q/K/V RoPE (ZERO writes to committed KV pages!)
+                const bool tree_skip_kv_proj = (pass > 0 && loop_kv_collapse_active()
+                                                && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                 launch_dense_main_prerot(dAttnRot, lw.qsa_q_gate, dTmp, T, st_main, nullptr, nullptr, false, dY_in, attn_x_is_mxf4);
                 apply_thinkingless_qsa_gate_(lw, T, /*is_batch=*/false, st_main);
-                launch_dense_main_prerot(dAttnRot, lw.qsa_kv, dTmp2, T, st_main, nullptr, nullptr, false, dY_in, attn_x_is_mxf4);
-                kernels::launch_qsa_tree_norm_rope_transient(
-                    dTmp, dTmp2, dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
-                    lw.qsa_q_norm, lw.qsa_k_norm, dPosIds,
-                    T, s.qsa_q_heads, s.qsa_kv_heads, st_main, s.rope_theta, 1e-6f, 2 * C_q, 2 * C_kv);
+                if (tree_skip_kv_proj) {
+                    q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
+                        dTmp, dQsaBuf, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
+                } else {
+                    launch_dense_main_prerot(dAttnRot, lw.qsa_kv, dTmp2, T, st_main, nullptr, nullptr, false, dY_in, attn_x_is_mxf4);
+                    kernels::launch_qsa_tree_norm_rope_transient(
+                        dTmp, dTmp2, dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                        lw.qsa_q_norm, lw.qsa_k_norm, dPosIds,
+                        T, s.qsa_q_heads, s.qsa_kv_heads, st_main, s.rope_theta, 1e-6f, 2 * C_q, 2 * C_kv);
+                }
 
                 if (lw.qsa_idx_qk != nullptr && use_dual) {
                     OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));

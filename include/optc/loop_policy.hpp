@@ -149,6 +149,89 @@ inline LoopGateMode parse_loop_gate_mode(const std::string& raw) noexcept {
 }
 
 // ============================================================================
+// Cross-Pass KV Collapse Policy (Moonshot N2: ReDAPT x LastKV Unified Donor)
+// Model-agnostic contract shared across all 4 flagship architectures
+// (Qwen4, Muse, Mistral-5-Nano, Flash-Next).
+// ============================================================================
+enum class LoopKvCollapseMode : int {
+    Off      = 0, // Distinct KV slots per pass: base_n_qsa + (loop_depth - 1) * core_n_qsa (bit-exact default)
+    Pass0    = 1, // Mode A: Pass 1..D-1 attend directly to Pass-0 KV (skip Pass 1..D-1 K/V proj, scatter & idx-K)
+    PassLast = 2, // Mode B: Shared single slot per core QSA layer; each pass overwrites current token(s) in-place
+    Adapter  = 3, // Mode C: Pass-0 donor slot + per-(layer, pass) DualSubspaceAdapter (M_k, M_v) via LastKV kernel
+};
+
+inline const char* loop_kv_collapse_mode_name(LoopKvCollapseMode m) noexcept {
+    switch (m) {
+        case LoopKvCollapseMode::Pass0:    return "pass0";
+        case LoopKvCollapseMode::PassLast: return "pass_last";
+        case LoopKvCollapseMode::Adapter:  return "adapter";
+        default:                           return "off";
+    }
+}
+
+inline LoopKvCollapseMode parse_loop_kv_collapse_mode(const std::string& raw) noexcept {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (s == "pass0" || s == "pass_0" || s == "p0" || s == "donor0") return LoopKvCollapseMode::Pass0;
+    if (s == "pass_last" || s == "pass-last" || s == "passlast" || s == "last" || s == "overwrite" ||
+        s == "auto" || s == "on" || s == "1" || s == "true") {
+        return LoopKvCollapseMode::PassLast;
+    }
+    if (s == "adapter" || s == "ridge" || s == "dual" || s == "lastkv") return LoopKvCollapseMode::Adapter;
+    return LoopKvCollapseMode::Off;
+}
+
+inline bool is_valid_loop_kv_collapse_str(const std::string& raw) noexcept {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return s == "off" || s == "0" || s == "false" || s == "none" ||
+           s == "auto" || s == "on" || s == "1" || s == "true" ||
+           s == "pass0" || s == "pass_0" || s == "p0" || s == "donor0" ||
+           s == "pass_last" || s == "pass-last" || s == "passlast" || s == "last" || s == "overwrite" ||
+           s == "adapter" || s == "ridge" || s == "dual" || s == "lastkv";
+}
+
+// Model-agnostic physical global-attention KV slot budget across all 4 flagship architectures
+// (Qwen4, Muse, Mistral-5-Nano, Flash-Next).
+// - Standard looped model (`Off`):      `base_qsa + (loop_depth - 1) * core_qsa` (e.g. Qwen4 T=3: 10 + 8 = 18)
+// - Cross-Pass KV Collapse (`!= Off`):  `base_qsa` (e.g. Qwen4 T=3: 10 -> 3.0x looped-core shrink, -44.4% total)
+// - Unified ReDAPT x LastKV (`lastkv_donors > 0` & collapse active): `lastkv_donors` physical full-ctx donors (18 -> 1!)
+inline int loop_kv_effective_qsa_slots(
+    int base_qsa, int core_qsa, int loop_depth, LoopKvCollapseMode mode, int lastkv_donors = 0
+) noexcept {
+    if (base_qsa <= 0) return 0;
+    const int eff_depth = (loop_depth > 1) ? loop_depth : 1;
+    if (mode != LoopKvCollapseMode::Off) {
+        if (lastkv_donors > 0) return std::min(base_qsa, lastkv_donors);
+        return base_qsa;
+    }
+    return base_qsa + (eff_depth - 1) * std::max(0, core_qsa);
+}
+
+struct LoopKvCollapseBudgetSummary {
+    int    uncollapsed_slots = 0; // base_qsa + (loop_depth - 1) * core_qsa
+    int    collapsed_slots   = 0; // effective full-ctx physical KV slots
+    double total_kv_shrink_x = 1.0;
+    double vram_saved_pct    = 0.0;
+};
+
+inline LoopKvCollapseBudgetSummary compute_loop_kv_collapse_budget(
+    int base_qsa, int core_qsa, int loop_depth, LoopKvCollapseMode mode, int lastkv_donors = 0
+) noexcept {
+    LoopKvCollapseBudgetSummary out{};
+    out.uncollapsed_slots = loop_kv_effective_qsa_slots(base_qsa, core_qsa, loop_depth, LoopKvCollapseMode::Off, 0);
+    out.collapsed_slots   = loop_kv_effective_qsa_slots(base_qsa, core_qsa, loop_depth, mode, lastkv_donors);
+    if (out.uncollapsed_slots > 0 && out.collapsed_slots > 0) {
+        out.total_kv_shrink_x = static_cast<double>(out.uncollapsed_slots) / static_cast<double>(out.collapsed_slots);
+        out.vram_saved_pct    = 100.0 * static_cast<double>(out.uncollapsed_slots - out.collapsed_slots) /
+                                static_cast<double>(out.uncollapsed_slots);
+    }
+    return out;
+}
+
+// ============================================================================
 // Pass-1 Self-Drafting Speculative Depth (TVD=0, Zero Extra Drafter Weights)
 // ============================================================================
 struct LoopSelfDraftConfig {

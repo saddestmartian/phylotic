@@ -859,6 +859,12 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(py_pack_ple_hot_tier_selftest PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_track_b_b5_loop_gate tests/test_track_b_b5_loop_gate.cu inner qwen4)
+        phylotic_add_cuda_test(test_n2_kv_collapse tests/test_n2_kv_collapse.cu inner qwen4)
+        target_sources(test_n2_kv_collapse PRIVATE src/runners/qwen4_lastkv_kernels.cu)
+        add_test(NAME test_n2_kv_collapse_cpu
+            COMMAND $<TARGET_FILE:test_n2_kv_collapse> --cpu-only
+        )
+        set_tests_properties(test_n2_kv_collapse_cpu PROPERTIES LABELS "inner;qwen4;cpu")
         phylotic_add_cuda_test(test_track_b_b2_tree_dedc tests/test_track_b_b2_tree_dedc.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b1_eagle3_megakernel tests/test_track_b_b1_eagle3_megakernel.cu inner qwen4)
         add_test(NAME py_train_eagle3_b1_selftest
@@ -925,12 +931,12 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)
         target_sources(test_qwen4_batch_parity PRIVATE src/runners/qwen4_batch_kernels.cu)
         phylotic_add_cuda_test(test_track_d_qwen4_deepselect tests/test_track_d_qwen4_deepselect.cu inner qwen4)
-        target_sources(test_track_d_qwen4_deepselect PRIVATE src/runners/qwen4_batch_kernels.cu)
+        target_sources(test_track_d_qwen4_deepselect PRIVATE src/runners/qwen4_batch_kernels.cu src/runners/qwen4_lastkv_kernels.cu)
         set_tests_properties(test_track_d_qwen4_deepselect PROPERTIES
             FIXTURES_REQUIRED mini_jane_fixture
         )
         phylotic_add_cuda_test(test_qwen4_batch_cold_kv tests/test_qwen4_batch_cold_kv.cu inner qwen4)
-        target_sources(test_qwen4_batch_cold_kv PRIVATE src/runners/qwen4_batch_kernels.cu)
+        target_sources(test_qwen4_batch_cold_kv PRIVATE src/runners/qwen4_batch_kernels.cu src/runners/qwen4_lastkv_kernels.cu)
         phylotic_add_cuda_test(test_qwen4_topk_1pass tests/test_qwen4_topk_1pass.cu inner qwen4)
     endif()
 

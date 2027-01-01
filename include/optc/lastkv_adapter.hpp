@@ -14,6 +14,7 @@
 //      and Nano per-token split MQA POD descriptors + launcher declarations implemented in
 //      `src/runners/qwen4_lastkv_kernels.cu`.
 
+#include "loop_policy.hpp"
 #include "model_shape.hpp"
 #include "paged_kv_pool.hpp"
 #include "../../src/runners/qwen4_lastkv_launchers.hpp"
@@ -262,6 +263,31 @@ inline PagedKvPoolConfig build_lastkv_donor_paged_pool_config(
         cfg.num_sub_tensors     = 1;
     }
     return cfg;
+}
+
+// 4-Model Fleet Unified `ReDAPT` x `LastKV` (Moonshot N2 Mode D) KV Slot Budget Contract.
+// Counts full-context global attention layers (`QSA` for Qwen4 / Flash-Next / Nano; `GLOBAL_NOPE` for Muse)
+// inside and outside `[core_start, core_end)` and computes exact uncollapsed vs collapsed physical donor slots.
+inline LoopKvCollapseBudgetSummary compute_fleet_redapt_lastkv_budget(
+    const ModelShape& s,
+    int core_start,
+    int core_end,
+    int loop_depth,
+    LoopKvCollapseMode mode
+) noexcept {
+    int base_global = 0;
+    int core_global = 0;
+    const int c0 = (std::max)(0, core_start);
+    const int c1 = (std::min)(s.n_layers, core_end);
+    for (int li = 0; li < s.n_layers; ++li) {
+        const bool is_glob = (s.layer_types[li] == LayerType::QSA ||
+                              s.layer_types[li] == LayerType::GLOBAL_NOPE);
+        if (!is_glob) continue;
+        ++base_global;
+        if (li >= c0 && li < c1) ++core_global;
+    }
+    const int lastkv_donors = s.lastkv.enabled ? (std::max)(1, s.num_donor_global_attn_layers()) : 0;
+    return compute_loop_kv_collapse_budget(base_global, core_global, loop_depth, mode, lastkv_donors);
 }
 
 namespace q4_lastkv {

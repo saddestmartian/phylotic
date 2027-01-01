@@ -14,6 +14,7 @@
 
 #include "optc/batch_scheduler.hpp"
 #include "optc/chat_template.hpp"
+#include "optc/loop_policy.hpp"
 #include "optc/thinkingless.hpp"
 #include "optc/mid_edit_heal.hpp"
 #include "optc/container.hpp"
@@ -1146,6 +1147,19 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         if (std::strcmp(argv[i], "--no-loop-self-draft") == 0) { cfg.loop_self_draft = false; continue; }
         if (std::strcmp(argv[i], "--loop-self-draft-k") == 0 && i + 1 < argc) {
             cfg.loop_self_draft_k = (std::max)(2, (std::min)(8, std::atoi(argv[++i])));
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-kv-collapse") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --loop-kv-collapse requires <off|pass0|pass_last|adapter>\n");
+                return false;
+            }
+            const std::string raw = ascii_lower_str(argv[++i]);
+            if (!optc::is_valid_loop_kv_collapse_str(raw)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-kv-collapse '%s' (expected off|pass0|pass_last|adapter)\n", raw.c_str());
+                return false;
+            }
+            cfg.loop_kv_collapse = raw;
             continue;
         }
         if (std::strcmp(argv[i], "--mid-edit-heal") == 0) {
@@ -2771,6 +2785,7 @@ private:
         next_cfg.loop_gate_target3       = base_cfg.loop_gate_target3;
         next_cfg.loop_self_draft         = base_cfg.loop_self_draft;
         next_cfg.loop_self_draft_k       = base_cfg.loop_self_draft_k;
+        next_cfg.loop_kv_collapse        = base_cfg.loop_kv_collapse;
         // Propagate generic non-runner, non-vision sections; keep vision_section_path empty
         // on model switch unless explicitly requested (and validated against target hidden_size).
         for (const auto& kv : base_cfg.sections) {
