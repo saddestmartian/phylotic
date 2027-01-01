@@ -1120,17 +1120,7 @@ void EngineProxy::set_loop_gate_config(const std::string& policy, const std::str
 }
 bool EngineProxy::loop_gate_enabled() const noexcept { return raw->loop_gate_enabled(); }
 LoopGateStatsProxy EngineProxy::loop_gate_stats() const {
-    const auto st = raw->loop_gate_stats();
-    LoopGateStatsProxy out{};
-    out.total_tokens     = st.total_tokens;
-    out.pass2_tokens     = st.pass2_tokens;
-    out.batch_fast_skips = st.batch_fast_skips;
-    out.batch_calls      = st.batch_calls;
-    out.pass3_tokens     = st.pass3_tokens;
-    out.pass3_fast_skips = st.pass3_fast_skips;
-    out.current_tau      = st.current_tau;
-    out.current_tau3     = st.current_tau3;
-    return out;
+    return raw->loop_gate_stats();
 }
 void EngineProxy::reset_loop_gate_stats() { raw->reset_loop_gate_stats(); }
 void EngineProxy::set_loop_gate_draft_p1_from_dists(
@@ -1139,12 +1129,13 @@ void EngineProxy::set_loop_gate_draft_p1_from_dists(
     raw->set_loop_gate_draft_p1_from_dists(probs_base, stride_floats, dist_k, n_drafts, T_verify, st);
 }
 void EngineProxy::clear_loop_gate_draft_p1(int T, cudaStream_t st) { raw->clear_loop_gate_draft_p1(T, st); }
+bool EngineProxy::loop_self_draft_supported() const noexcept { return raw->loop_self_draft_supported(); }
 bool EngineProxy::can_run_loop_self_draft_greedy() const noexcept { return raw->can_run_loop_self_draft_greedy(); }
 void EngineProxy::run_loop_self_draft_round_greedy(
     int32_t anchor_tok, int K, std::vector<int32_t>& out_emitted, int& out_n_acc,
-    int32_t eos0, int32_t eos1
+    const int32_t* eos_ids, int n_eos
 ) {
-    raw->run_loop_self_draft_round_greedy(anchor_tok, K, out_emitted, out_n_acc, eos0, eos1);
+    raw->run_loop_self_draft_round_greedy(anchor_tok, K, out_emitted, out_n_acc, eos_ids, n_eos);
 }
 void EngineProxy::set_moe_prune_config(const MoeRouterPruneConfigProxy& cfg) {
     tier_c::MoeRouterPruneConfig c{};

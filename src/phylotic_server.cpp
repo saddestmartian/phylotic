@@ -1075,14 +1075,43 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             continue;
         }
         if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) { cfg.loop_gate_mode = ascii_lower_str(argv[++i]); continue; }
-        if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) { cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i])); continue; }
-        if (std::strcmp(argv[i], "--loop-gate-tau3") == 0 && i + 1 < argc) {
-            cfg.loop_gate_tau3 = static_cast<float>(std::atof(argv[++i]));
+        if (std::strcmp(argv[i], "--loop-gate-tau") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_tau = static_cast<float>(v);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-tau3") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau3 (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_tau3 = static_cast<float>(v);
             cfg.loop_gate_tau3_explicit = true;
             continue;
         }
-        if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) { cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i])); continue; }
-        if (std::strcmp(argv[i], "--loop-gate-target3") == 0 && i + 1 < argc) { cfg.loop_gate_target3 = static_cast<float>(std::atof(argv[++i])); continue; }
+        if (std::strcmp(argv[i], "--loop-gate-target") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_target = static_cast<float>(v);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-target3") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target3 (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_target3 = static_cast<float>(v);
+            continue;
+        }
         if (std::strcmp(argv[i], "--loop-self-draft") == 0) { cfg.loop_self_draft = true; continue; }
         if (std::strcmp(argv[i], "--no-loop-self-draft") == 0) { cfg.loop_self_draft = false; continue; }
         if (std::strcmp(argv[i], "--loop-self-draft-k") == 0 && i + 1 < argc) {

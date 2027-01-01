@@ -2873,7 +2873,7 @@ public:
         {
             const bool has_any_drafter = (drafter_dmtp != nullptr || drafter_v3 != nullptr || drafter != nullptr || solospec != nullptr);
             LoopSelfDraftConfig sd_cfg{};
-            sd_cfg.enabled = cfg_.loop_self_draft && engine && engine->loop_enabled() && !engine->loop_gate_enabled() && !has_any_drafter;
+            sd_cfg.enabled = cfg_.loop_self_draft && engine && engine->loop_self_draft_supported() && !has_any_drafter;
             sd_cfg.draft_k = cfg_.loop_self_draft_k;
             loop_self_draft_ctrl_.configure(sd_cfg);
             if (cfg_.loop_self_draft) {
@@ -2881,8 +2881,9 @@ public:
                     printf("[OPTC-SERVER] LoopSelfDraft: ENABLED (K=%d, depth=%d, TVD=0 lossless prefix-reuse verify, 0 drafter weights)\n",
                            loop_self_draft_ctrl_.config().draft_k, engine->loop_depth);
                 } else {
-                    printf("[OPTC-SERVER] LoopSelfDraft: auto-disabled (drafter=%d loop_enabled=%d loop_gate=%d)\n",
-                           has_any_drafter ? 1 : 0, (engine && engine->loop_enabled()) ? 1 : 0,
+                    printf("[OPTC-SERVER] LoopSelfDraft: auto-disabled (drafter=%d supported=%d loop_enabled=%d loop_gate=%d)\n",
+                           has_any_drafter ? 1 : 0, (engine && engine->loop_self_draft_supported()) ? 1 : 0,
+                           (engine && engine->loop_enabled()) ? 1 : 0,
                            (engine && engine->loop_gate_enabled()) ? 1 : 0);
                 }
             }
@@ -8185,7 +8186,9 @@ public:
                             if (eff_sd_k >= kLoopSelfDraftMinK) {
                                 std::vector<int32_t> sd_emitted;
                                 int sd_acc = 0;
-                                engine->run_loop_self_draft_round_greedy(next_tok, eff_sd_k, sd_emitted, sd_acc, eos0_, eos1_);
+                                engine->run_loop_self_draft_round_greedy(
+                                    next_tok, eff_sd_k, sd_emitted, sd_acc,
+                                    resolved_eos_ids_.data(), static_cast<int>(resolved_eos_ids_.size()));
                                 const int n_em = static_cast<int>(sd_emitted.size());
                                 loop_self_draft_ctrl_.observe_round(eff_sd_k, sd_acc, n_em);
                                 st.spec_rounds   += 1;

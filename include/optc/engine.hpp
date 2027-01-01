@@ -1792,10 +1792,11 @@ optc_sd_save_bf16_at_step_kernel(
     __nv_bfloat16*       __restrict__ dst_base,
     const __nv_bfloat16* __restrict__ src,
     const int32_t*       __restrict__ d_step_idx,
-    int elems
+    int elems,
+    int max_K
 ) {
     const int step = *d_step_idx;
-    if (step < 0) return;
+    if (step < 0 || step >= max_K) return;
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int u4_n = elems >> 3;
     if (idx < u4_n) {
@@ -1840,9 +1841,9 @@ optc_sd_stash_gdn_trace_kernel(
         reinterpret_cast<uint4*>(spec_gdn_conv_in_all + c_dst)[i] =
             reinterpret_cast<const uint4*>(spec_gdn_conv_in_all + c_src)[i];
     }
-    if (tid < Hv) {
-        const size_t d_src = (static_cast<size_t>(gi) * spec_T_cap) * Hv + tid;
-        const size_t d_dst = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(dst_t)) * Hv + tid;
+    for (int h = tid; h < Hv; h += 256) {
+        const size_t d_src = (static_cast<size_t>(gi) * spec_T_cap) * Hv + h;
+        const size_t d_dst = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(dst_t)) * Hv + h;
         spec_gdn_dec_all[d_dst]  = spec_gdn_dec_all[d_src];
         spec_gdn_beta_all[d_dst] = spec_gdn_beta_all[d_src];
     }
@@ -1883,9 +1884,9 @@ optc_sd_unpack_gdn_traces_kernel(
         reinterpret_cast<uint4*>(spec_gdn_conv_in_all + c_dst)[i] =
             reinterpret_cast<const uint4*>(spec_gdn_conv_in_all + c_src)[i];
     }
-    if (tid < Hv) {
-        const size_t d_src = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(src_t)) * Hv + tid;
-        const size_t d_dst = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(t)) * Hv + tid;
+    for (int h = tid; h < Hv; h += 256) {
+        const size_t d_src = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(src_t)) * Hv + h;
+        const size_t d_dst = (static_cast<size_t>(gi) * spec_T_cap + static_cast<size_t>(t)) * Hv + h;
         spec_gdn_dec_all[d_dst]  = spec_gdn_dec_all[d_src];
         spec_gdn_beta_all[d_dst] = spec_gdn_beta_all[d_src];
     }
@@ -3614,17 +3615,23 @@ public:
             cfg.mode = parse_loop_gate_mode(v);
         }
         if (const char* v = std::getenv("OPTC_LOOP_GATE_TAU"); v && *v) {
-            cfg.tau = static_cast<float>(std::atof(v));
+            float parsed = 0.0f;
+            if (parse_finite_float(v, parsed)) cfg.tau = parsed;
         }
         if (const char* v = std::getenv("OPTC_LOOP_GATE_TAU3"); v && *v) {
-            cfg.tau3 = static_cast<float>(std::atof(v));
-            cfg.tau3_explicit = true;
+            float parsed = 0.0f;
+            if (parse_finite_float(v, parsed)) {
+                cfg.tau3 = parsed;
+                cfg.tau3_explicit = true;
+            }
         }
         if (const char* v = std::getenv("OPTC_LOOP_GATE_TARGET"); v && *v) {
-            cfg.target_rate = static_cast<float>(std::atof(v));
+            float parsed = 0.0f;
+            if (parse_finite_float(v, parsed)) cfg.target_rate = parsed;
         }
         if (const char* v = std::getenv("OPTC_LOOP_GATE_TARGET3"); v && *v) {
-            cfg.target_rate3 = static_cast<float>(std::atof(v));
+            float parsed = 0.0f;
+            if (parse_finite_float(v, parsed)) cfg.target_rate3 = parsed;
         }
         return cfg;
     }
@@ -15543,19 +15550,19 @@ public:
                 if (ple.enabled && li == s.ple_layer_idx && dPleConvState != nullptr && d_sd_ple_conv_hist_ != nullptr) {
                     const int ple_elems = sw * 12;
                     optc_sd_save_bf16_at_step_kernel<<<((ple_elems >> 3) + 255) / 256, 256, 0, st_main>>>(
-                        d_sd_ple_conv_hist_, dPleConvState, d_sd_step_idx_, ple_elems);
+                        d_sd_ple_conv_hist_, dPleConvState, d_sd_step_idx_, ple_elems, sd_max_K_);
                 }
             }
             if (d_sd_anchor_buf_ != nullptr) {
                 optc_sd_save_bf16_at_step_kernel<<<((sw >> 3) + 255) / 256, 256, 0, st_main>>>(
-                    d_sd_anchor_buf_, dX, d_sd_step_idx_, sw);
+                    d_sd_anchor_buf_, dX, d_sd_step_idx_, sw, sd_max_K_);
             }
             for (int li = c0; li < c1; ++li) {
                 run_layer(li, gdn_slot_of(li, 0), qsa_slot_of(li, 0), 0, false);
             }
             if (d_sd_sprev_buf_ != nullptr) {
                 optc_sd_save_bf16_at_step_kernel<<<((sw >> 3) + 255) / 256, 256, 0, st_main>>>(
-                    d_sd_sprev_buf_, dX, d_sd_step_idx_, sw);
+                    d_sd_sprev_buf_, dX, d_sd_step_idx_, sw, sd_max_K_);
             }
             if (sd_pre_core_n_gdn_ > 0 && spec_gdn_K_all != nullptr && d_sd_step_idx_ != nullptr) {
                 optc_sd_stash_gdn_trace_kernel<<<static_cast<unsigned>(sd_pre_core_n_gdn_), 256, 0, st_main>>>(
@@ -15568,6 +15575,7 @@ public:
         } else if (body_slice == ForwardBodySlice::LoopSelfDraftVerify) {
             const int c0 = loop_adapter->core_start();
             const int c1 = loop_adapter->core_end();
+            loop_adapter->ensure_scratch_covers(T);
             const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(4 * H) * sizeof(__nv_bfloat16);
             OPTC_CK(cudaMemcpyAsync(loop_adapter->d_anchor_mut(), d_sd_anchor_buf_, bytes, cudaMemcpyDeviceToDevice, st_main));
             OPTC_CK(cudaMemcpyAsync(dX, d_sd_sprev_buf_, bytes, cudaMemcpyDeviceToDevice, st_main));
@@ -16936,10 +16944,25 @@ public:
     // =========================================================================
     // Zero-VRAM Pass-1 Self-Drafting Speculative Depth (TVD=0 to Full Depth)
     // =========================================================================
-    bool can_run_loop_self_draft_greedy() const noexcept {
+    bool loop_self_draft_supported() const noexcept {
         if (!loop_enabled() || loop_depth < 2 || loop_gate_enabled()) return false;
         if (cold_kv_enabled || use_lsa_indexer || has_causal_ema_router_ || fixed_origin_gdn || canonical_prefix_invariant) return false;
+        if (rt.shape.lastkv.enabled) return false;
+        if (kv_retrieve_stride > 1) return false;
+        if (ple.enabled && (rt.shape.ple_layer_idx < 0 || rt.shape.ple_layer_idx >= loop_adapter->core_start())) return false;
         if (qsa_k4v4_tail_pages > 0 || spec_T_cap < 16) return false;
+        if (loop_adapter->max_scratch_tokens() < kLoopSelfDraftMinK) return false;
+        if (base_n_gdn > 0 && (gdn_S_all == nullptr || gdn_conv_all == nullptr ||
+                               spec_gdn_K_all == nullptr || spec_gdn_V_all == nullptr ||
+                               spec_gdn_dec_all == nullptr || spec_gdn_beta_all == nullptr ||
+                               spec_gdn_conv_in_all == nullptr)) {
+            return false;
+        }
+        return true;
+    }
+
+    bool can_run_loop_self_draft_greedy() const noexcept {
+        if (!loop_self_draft_supported()) return false;
         if (sample_temperature > 0.0f) return false;
         if (sample_presence_penalty != 0.0f || sample_frequency_penalty != 0.0f) return false;
         if (sample_repetition_penalty > 0.0f && sample_repetition_penalty != 1.0f) return false;
@@ -16947,8 +16970,10 @@ public:
     }
 
     void ensure_loop_self_draft_ready(int max_K) {
-        const int eff_K = std::max(kLoopSelfDraftMinK, std::min(kLoopSelfDraftMaxK, max_K));
+        const int cap_K = std::min(kLoopSelfDraftMaxK, loop_adapter->max_scratch_tokens());
+        const int eff_K = std::max(kLoopSelfDraftMinK, std::min(cap_K, max_K));
         if (d_sd_arena_ != nullptr && sd_max_K_ >= eff_K) return;
+        if (st_main) OPTC_CK(cudaStreamSynchronize(st_main));
         free_loop_self_draft_resources();
 
         const auto& s = rt.shape;
@@ -16965,8 +16990,8 @@ public:
         auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
         const size_t sz_gdn_S    = static_cast<size_t>(base_n_gdn) * s.gdn_v_heads * s.gdn_head_dim * s.gdn_head_dim * sizeof(float);
         const size_t sz_gdn_conv = static_cast<size_t>(base_n_gdn) * C_qkv * 3ULL * sizeof(__nv_bfloat16);
-        const size_t sz_ple_one  = static_cast<size_t>(4 * H) * 12ULL * sizeof(__nv_bfloat16);
-        const size_t sz_ple_hist = static_cast<size_t>(eff_K) * sz_ple_one;
+        const size_t sz_ple_one  = ple.enabled ? (static_cast<size_t>(4 * H) * 12ULL * sizeof(__nv_bfloat16)) : 0ULL;
+        const size_t sz_ple_hist = ple.enabled ? (static_cast<size_t>(eff_K) * sz_ple_one) : 0ULL;
         const size_t sz_anc      = static_cast<size_t>(eff_K) * static_cast<size_t>(4 * H) * sizeof(__nv_bfloat16);
         const size_t sz_sprev    = sz_anc;
         const size_t sz_step     = sizeof(int32_t);
@@ -16982,10 +17007,10 @@ public:
 
         OPTC_CK(cudaMalloc(&d_sd_arena_, off));
         auto* base = static_cast<uint8_t*>(d_sd_arena_);
-        d_sd_gdn_S_bak_     = reinterpret_cast<float*>(base + off_S);
-        d_sd_gdn_conv_bak_  = reinterpret_cast<__nv_bfloat16*>(base + off_conv);
-        d_sd_ple_conv_bak_  = reinterpret_cast<__nv_bfloat16*>(base + off_pleb);
-        d_sd_ple_conv_hist_ = reinterpret_cast<__nv_bfloat16*>(base + off_pleh);
+        d_sd_gdn_S_bak_     = (sz_gdn_S > 0)    ? reinterpret_cast<float*>(base + off_S) : nullptr;
+        d_sd_gdn_conv_bak_  = (sz_gdn_conv > 0) ? reinterpret_cast<__nv_bfloat16*>(base + off_conv) : nullptr;
+        d_sd_ple_conv_bak_  = (sz_ple_one > 0)  ? reinterpret_cast<__nv_bfloat16*>(base + off_pleb) : nullptr;
+        d_sd_ple_conv_hist_ = (sz_ple_hist > 0) ? reinterpret_cast<__nv_bfloat16*>(base + off_pleh) : nullptr;
         d_sd_anchor_buf_    = reinterpret_cast<__nv_bfloat16*>(base + off_anc);
         d_sd_sprev_buf_     = reinterpret_cast<__nv_bfloat16*>(base + off_sp);
         d_sd_step_idx_      = reinterpret_cast<int32_t*>(base + off_step);
@@ -17081,12 +17106,13 @@ public:
         int K,
         std::vector<int32_t>& out_emitted,
         int& out_n_acc,
-        int32_t eos0 = -1,
-        int32_t eos1 = -1
+        const int32_t* eos_ids = nullptr,
+        int n_eos = 0
     ) {
         out_emitted.clear();
         out_n_acc = 0;
-        const int eff_K = std::max(kLoopSelfDraftMinK, std::min(kLoopSelfDraftMaxK, K));
+        const int cap_K = std::min(kLoopSelfDraftMaxK, loop_adapter->max_scratch_tokens());
+        const int eff_K = std::max(kLoopSelfDraftMinK, std::min(cap_K, K));
         ensure_loop_self_draft_ready(eff_K);
         capture_sd_p1_step_graph();
         capture_sd_verify_graph(eff_K);
@@ -17176,22 +17202,32 @@ public:
         }
 
         // 5) Exact greedy verification (`target_pred[j]` verifies `batch_toks[j + 1]`)
+        auto is_eos_id = [&](int32_t tk) noexcept -> bool {
+            for (int e = 0; e < n_eos; ++e) {
+                if (eos_ids != nullptr && eos_ids[e] == tk) return true;
+            }
+            return false;
+        };
         int n_acc = 0;
+        bool accepted_eos = false;
         while (n_acc < eff_K && target_pred[n_acc] == batch_toks[n_acc + 1]) {
             const int32_t tk = target_pred[n_acc];
-            if ((eos0 >= 0 && tk == eos0) || (eos1 >= 0 && tk == eos1)) break;
             ++n_acc;
+            if (is_eos_id(tk)) {
+                accepted_eos = true;
+                break;
+            }
         }
         int n_commit = 0;
         out_emitted.reserve(static_cast<size_t>(eff_K));
         for (int j = 0; j < n_acc; ++j) {
             out_emitted.push_back(batch_toks[j + 1]);
         }
-        if (n_acc < eff_K) {
+        if (accepted_eos || n_acc == eff_K) {
+            n_commit = n_acc;     // accepted EOS or all K matched; commits batch_toks[0..n_acc-1]; next anchor is batch_toks[n_acc]
+        } else {
             out_emitted.push_back(target_pred[n_acc]);
             n_commit = n_acc + 1; // commits batch_toks[0..n_acc]; next anchor is target_pred[n_acc]
-        } else {
-            n_commit = eff_K;     // all K drafts matched; commits batch_toks[0..eff_K-1]; next anchor is batch_toks[eff_K]
         }
         out_n_acc = n_acc;
 

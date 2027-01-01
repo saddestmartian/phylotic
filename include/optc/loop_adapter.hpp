@@ -2564,6 +2564,7 @@ public:
     const __nv_bfloat16* d_s_prev() const noexcept { return d_s_prev_; }
     __nv_bfloat16*       d_anchor_mut() noexcept { return d_anchor_; }
     __nv_bfloat16*       d_s_prev_mut() noexcept { return d_s_prev_; }
+    void ensure_scratch_covers(int T) const { check_scratch(T); }
 
     // Dynamic Multi-Tier Elastic Loop Gate (supports arbitrary loop_depth >= 2)
     const LoopGateConfig& gate_config() const noexcept { return gate_cfg_; }
@@ -2594,6 +2595,10 @@ public:
 
     void set_gate_config(const LoopGateConfig& cfg, cudaStream_t st = nullptr) {
         gate_cfg_ = cfg;
+        if (!std::isfinite(gate_cfg_.tau))          gate_cfg_.tau = 0.55f;
+        if (!std::isfinite(gate_cfg_.tau3))         gate_cfg_.tau3 = 0.52f;
+        if (!std::isfinite(gate_cfg_.target_rate))  gate_cfg_.target_rate = -1.0f;
+        if (!std::isfinite(gate_cfg_.target_rate3)) gate_cfg_.target_rate3 = -1.0f;
         gate_cfg_.late_layers = std::max(1, std::min(kLoopGateMaxSlots, gate_cfg_.late_layers));
         if (gate_cfg_.target_rate > 0.0f) {
             gate_cfg_.target_rate = std::max(0.05f, std::min(0.85f, gate_cfg_.target_rate));

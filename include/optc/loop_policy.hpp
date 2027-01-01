@@ -7,9 +7,23 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace optc {
+
+inline bool parse_finite_float(const char* raw, float& out) noexcept {
+    if (raw == nullptr) return false;
+    while (*raw && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (*raw == '\0') return false;
+    char* endp = nullptr;
+    const float v = std::strtof(raw, &endp);
+    if (endp == raw || !std::isfinite(v)) return false;
+    while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+    if (*endp != '\0') return false;
+    out = v;
+    return true;
+}
 
 static constexpr int kLoopGateMaxSlots = 4; // Up to 4 late-core layers tracked per pass
 static constexpr int kLoopGateMaxK     = 8; // Top-K experts tracked per layer
@@ -59,15 +73,17 @@ struct LoopGateConfig {
     }
 
     // Gate 2 only executes on batches that passed Gate 1 (`P(Pass 2) ~= target_rate`), so to achieve
-    // overall unconditional `P(Pass 3) = r3`, Gate 2 regulates conditional `P(Pass 3 | Pass 2) = r3 / target_rate`.
+    // overall unconditional `P(Pass 3) = r3`, Gate 2 regulates conditional `P(Pass 3 | Pass 2) = r3 / r2`.
+    // When `target_rate <= 0` (Gate 1 uses fixed `tau` without PI), returns `r3` directly as the Gate-2 target.
     float effective_cond_target_rate3() const noexcept {
-        const float r3 = effective_target_rate3();
-        if (r3 <= 0.0f) return -1.0f;
+        const float r3_raw = effective_target_rate3();
+        if (r3_raw <= 0.0f) return -1.0f;
         if (target_rate > 0.0f) {
             const float r2 = std::max(0.05f, std::min(0.85f, target_rate));
-            return std::max(0.05f, std::min(0.90f, r3 / r2));
+            const float r3 = std::min(r3_raw, r2);
+            return std::max(0.02f, std::min(0.90f, r3 / r2));
         }
-        return r3;
+        return r3_raw;
     }
 };
 
@@ -90,7 +106,8 @@ struct LoopGateStats {
     }
 
     double avg_passes(int loop_depth = 2) const noexcept {
-        if (total_tokens == 0ULL || loop_depth <= 1) return static_cast<double>(std::max(1, loop_depth));
+        if (total_tokens == 0ULL) return 0.0;
+        if (loop_depth <= 1) return 1.0;
         double p = 1.0 + pass2_rate();
         if (loop_depth >= 3) p += pass3_rate();
         return p;
@@ -172,8 +189,10 @@ public:
     void configure(const LoopSelfDraftConfig& cfg) noexcept {
         cfg_ = cfg;
         cfg_.draft_k = std::max(kLoopSelfDraftMinK, std::min(kLoopSelfDraftMaxK, cfg_.draft_k));
-        cfg_.ema_alpha = std::max(0.05f, std::min(0.80f, cfg_.ema_alpha));
-        cfg_.min_accept_ratio = std::max(0.10f, std::min(0.95f, cfg_.min_accept_ratio));
+        const float raw_alpha = std::isfinite(cfg_.ema_alpha) ? cfg_.ema_alpha : 0.25f;
+        const float raw_min_r = std::isfinite(cfg_.min_accept_ratio) ? cfg_.min_accept_ratio : 0.45f;
+        cfg_.ema_alpha = std::max(0.05f, std::min(0.80f, raw_alpha));
+        cfg_.min_accept_ratio = std::max(0.10f, std::min(0.95f, raw_min_r));
         cfg_.pause_steps = std::max(1, cfg_.pause_steps);
         reset_sequence();
     }

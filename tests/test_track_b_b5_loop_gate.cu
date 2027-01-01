@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -924,6 +925,48 @@ void test_3tier_elastic_gate_fp64_parity() {
         CHECK_TRUE(h_dp1_after[t] == -1.0f, "dp1[%d] not auto-cleared", t);
         CHECK_TRUE(std::fabs(h_dp1_s2_after[t] - h_dp1[t]) < 1e-6f, "dp1_s2[%d] forward mismatch", t);
     }
+    // Exact CPU FP64 reference check for h_avg, cross-pass n_churn, r_conv, u_dr, and score_p3
+    const double inv_logK = 1.0 / std::log(static_cast<double>(K));
+    for (int t = 0; t < T; ++t) {
+        double h_sum_ref = 0.0;
+        double n_sum_ref = 0.0;
+        for (int s = 0; s < kSlots; ++s) {
+            double wsum = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double w = std::max(0.0, static_cast<double>(h_p1_w[s][t * K + k]));
+                wsum += w;
+            }
+            const double inv_w = (wsum > 1e-12) ? (1.0 / wsum) : 0.0;
+            double H = 0.0;
+            int matches = 0;
+            for (int k = 0; k < K; ++k) {
+                const double p = std::max(0.0, static_cast<double>(h_p1_w[s][t * K + k])) * inv_w;
+                if (p > 1e-9) H -= p * std::log(p);
+                const int32_t eid = h_p1_exp[s][t * K + k];
+                for (int j = 0; j < K; ++j) {
+                    if (h_p0_exp[s][t * K + j] == eid) { ++matches; break; }
+                }
+            }
+            h_sum_ref += std::min(1.0, std::max(0.0, H * inv_logK));
+            n_sum_ref += 1.0 - (static_cast<double>(matches) / static_cast<double>(K));
+        }
+        const double h_avg_ref = h_sum_ref / static_cast<double>(kSlots);
+        const double n_avg_ref = n_sum_ref / static_cast<double>(kSlots);
+        double d2_ref = 0.0, p2_ref = 0.0;
+        for (int i = 0; i < kW; ++i) {
+            const double xf = static_cast<double>(optc::loop_detail::bf16_to_f32_host(h_p1[t * kW + i]));
+            const double pf = static_cast<double>(optc::loop_detail::bf16_to_f32_host(h_p0[t * kW + i]));
+            const double dx = xf - pf;
+            d2_ref += dx * dx;
+            p2_ref += pf * pf;
+        }
+        const double r_conv_ref = std::min(1.0, std::sqrt(d2_ref / std::max(p2_ref, 1e-6)));
+        const double u_dr_ref   = std::min(1.0, std::max(0.0, 1.0 - static_cast<double>(h_dp1[t])));
+        const double wsum_ref   = 0.45 + 0.25 + 0.15 + 0.30;
+        const double sc3_ref    = (0.45 * h_avg_ref + 0.25 * n_avg_ref + 0.15 * r_conv_ref + 0.30 * u_dr_ref) / wsum_ref;
+        CHECK_TRUE(std::fabs(static_cast<double>(h_sc3[t]) - sc3_ref) < 1e-4,
+                   "score_p3[%d] FP64 parity mismatch: gpu=%.6f ref=%.6f", t, h_sc3[t], sc3_ref);
+    }
     CHECK_TRUE(h_m3[0] == 0u && h_m3[2] == 0u, "converged t=0,2 should skip Pass-3, got %u,%u (scores %.3f, %.3f)",
                h_m3[0], h_m3[2], h_sc3[0], h_sc3[2]);
     CHECK_TRUE(h_m3[1] == 1u && h_m3[3] == 1u, "churning t=1,3 should run Pass-3, got %u,%u (scores %.3f, %.3f)",
@@ -947,7 +990,26 @@ void test_3tier_elastic_gate_fp64_parity() {
     gcfg_cond.target_rate3 = 0.08f;
     CHECK_TRUE(std::fabs(gcfg_cond.effective_cond_target_rate3() - 0.32f) < 1e-5f,
                "conditional target3 mismatch: got %.6f exp 0.32", gcfg_cond.effective_cond_target_rate3());
-    std::printf("[PASS] test_3tier_elastic_gate_fp64_parity (cross-pass churn + R_conv + dp1_s2 + tau3 PI + Bayes cond target3 + 6-counter stats)\n");
+    // Edge cases for effective_cond_target_rate3() & LoopGateStats::avg_passes()
+    gcfg_cond.target_rate  = 0.10f;
+    gcfg_cond.target_rate3 = 0.50f; // r3 > r2 -> r3 clamped to r2, ratio clamped to 0.90f
+    CHECK_TRUE(std::fabs(gcfg_cond.effective_cond_target_rate3() - 0.90f) < 1e-5f,
+               "r3 > r2 clamp mismatch: got %.6f exp 0.90", gcfg_cond.effective_cond_target_rate3());
+    gcfg_cond.target_rate  = 0.80f;
+    gcfg_cond.target_rate3 = 0.001f; // r3_raw clamped to 0.02f -> 0.02 / 0.80 = 0.025f
+    CHECK_TRUE(std::fabs(gcfg_cond.effective_cond_target_rate3() - 0.025f) < 1e-5f,
+               "tiny r3/r2 mismatch: got %.6f exp 0.025", gcfg_cond.effective_cond_target_rate3());
+    gcfg_cond.target_rate  = -1.0f; // Gate-1 fixed tau, Gate-2 PI enabled -> returns r3_raw (0.08f)
+    gcfg_cond.target_rate3 = 0.08f;
+    CHECK_TRUE(std::fabs(gcfg_cond.effective_cond_target_rate3() - 0.08f) < 1e-5f,
+               "fixed Gate-1 + PI Gate-2 should return 0.08f, got %.6f", gcfg_cond.effective_cond_target_rate3());
+    gcfg_cond.target_rate  = -1.0f; // Both PI disabled -> -1.0f
+    gcfg_cond.target_rate3 = -1.0f;
+    CHECK_TRUE(gcfg_cond.effective_cond_target_rate3() == -1.0f,
+               "both PI disabled should return -1.0f, got %.6f", gcfg_cond.effective_cond_target_rate3());
+    optc::LoopGateStats empty_st{};
+    CHECK_TRUE(empty_st.avg_passes(3) == 0.0, "avg_passes on 0 tokens must be 0.0, got %.6f", empty_st.avg_passes(3));
+    std::printf("[PASS] test_3tier_elastic_gate_fp64_parity (cross-pass churn + R_conv + FP64 score_p3 + dp1_s2 + tau3 PI + Bayes cond target3 + 6-counter stats)\n");
 }
 
 // Test 6: Single static CUDA Graph with 4 flat sibling `cudaGraphCondTypeIf` nodes (3-tier elastic exit):
@@ -1097,29 +1159,149 @@ void test_loop_self_draft_controller_and_kernels() {
     for (int i = 0; i < 3; ++i) ctrl.note_paused_step();
     CHECK_TRUE(!ctrl.is_paused() && ctrl.select_k(20) >= 2, "expected recovery after pause_steps");
 
-    // Verify optc_sd_save_bf16_at_step_kernel bit-exact across K=4 steps
+    // Verify parse_finite_float & NaN/Inf guards on LoopSelfDraftController
+    float parsed = 0.0f;
+    CHECK_TRUE(optc::parse_finite_float("0.52", parsed) && std::fabs(parsed - 0.52f) < 1e-6f, "parse_finite_float valid");
+    CHECK_TRUE(!optc::parse_finite_float("nan", parsed), "parse_finite_float must reject NaN");
+    CHECK_TRUE(!optc::parse_finite_float("inf", parsed), "parse_finite_float must reject Inf");
+    CHECK_TRUE(!optc::parse_finite_float("-inf", parsed), "parse_finite_float must reject -Inf");
+    CHECK_TRUE(!optc::parse_finite_float("0.5abc", parsed), "parse_finite_float must reject trailing garbage");
+    CHECK_TRUE(!optc::parse_finite_float("", parsed) && !optc::parse_finite_float(nullptr, parsed), "parse_finite_float empty/null");
+    {
+        optc::LoopSelfDraftConfig nan_cfg{};
+        nan_cfg.enabled = true;
+        nan_cfg.draft_k = 6;
+        nan_cfg.min_accept_ratio = std::numeric_limits<float>::quiet_NaN();
+        nan_cfg.ema_alpha        = std::numeric_limits<float>::infinity();
+        optc::LoopSelfDraftController nan_ctrl(nan_cfg);
+        CHECK_TRUE(std::isfinite(nan_ctrl.config().min_accept_ratio) && std::isfinite(nan_ctrl.config().ema_alpha),
+                   "LoopSelfDraftController::configure must sanitize NaN/Inf");
+    }
+
+    // Verify optc_sd_save_bf16_at_step_kernel bit-exact across K=4 steps + out-of-bounds guard
     constexpr int K = 4;
     constexpr int elems = 2048;
     std::vector<uint16_t> h_src(K * elems);
     for (int i = 0; i < K * elems; ++i) h_src[i] = static_cast<uint16_t>((i * 29 + 7) & 0xFFFFu);
+    std::vector<uint16_t> h_sentinel(elems, 0xBEEFu);
     __nv_bfloat16 *d_src = nullptr, *d_dst = nullptr;
     int32_t* d_step = nullptr;
     ck(cudaMalloc(&d_src, elems * sizeof(uint16_t)), "m sd_src");
-    ck(cudaMalloc(&d_dst, K * elems * sizeof(uint16_t)), "m sd_dst");
+    // Allocate (K + 1) rows so we can prove step == K does NOT touch guard row K!
+    ck(cudaMalloc(&d_dst, (K + 1) * elems * sizeof(uint16_t)), "m sd_dst");
     ck(cudaMalloc(&d_step, sizeof(int32_t)), "m sd_step");
+    ck(cudaMemcpy(d_dst + K * elems, h_sentinel.data(), elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d guard");
     for (int s = 0; s < K; ++s) {
         ck(cudaMemcpy(d_src, h_src.data() + s * elems, elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d sd_src");
         ck(cudaMemcpy(d_step, &s, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d sd_step");
-        optc::optc_sd_save_bf16_at_step_kernel<<<((elems >> 3) + 255) / 256, 256>>>(d_dst, d_src, d_step, elems);
+        optc::optc_sd_save_bf16_at_step_kernel<<<((elems >> 3) + 255) / 256, 256>>>(d_dst, d_src, d_step, elems, K);
+    }
+    // Out-of-bounds step = K and step = -1 must be no-ops!
+    std::vector<uint16_t> h_poison(elems, 0xDEADu);
+    ck(cudaMemcpy(d_src, h_poison.data(), elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d poison");
+    for (int bad_s : {K, -1}) {
+        ck(cudaMemcpy(d_step, &bad_s, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d bad_s");
+        optc::optc_sd_save_bf16_at_step_kernel<<<((elems >> 3) + 255) / 256, 256>>>(d_dst, d_src, d_step, elems, K);
     }
     ck(cudaDeviceSynchronize(), "sync sd_save");
-    std::vector<uint16_t> h_dst(K * elems, 0);
-    ck(cudaMemcpy(h_dst.data(), d_dst, K * elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h sd_dst");
+    std::vector<uint16_t> h_dst((K + 1) * elems, 0);
+    ck(cudaMemcpy(h_dst.data(), d_dst, (K + 1) * elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h sd_dst");
     for (int i = 0; i < K * elems; ++i) {
         CHECK_TRUE(h_dst[i] == h_src[i], "sd_save_bf16 mismatch at %d", i);
     }
+    for (int i = 0; i < elems; ++i) {
+        CHECK_TRUE(h_dst[K * elems + i] == 0xBEEFu, "sd_save_bf16 OOB step overwrote guard row at %d", i);
+    }
     cudaFree(d_src); cudaFree(d_dst); cudaFree(d_step);
-    std::printf("[PASS] test_loop_self_draft_controller_and_kernels (LoopSelfDraftController + GPU stash parity)\n");
+
+    // Verify optc_sd_stash_gdn_trace_kernel + optc_sd_unpack_gdn_traces_kernel across K=4 steps
+    // including Hv = 300 (> 256 threads) to exercise the stride loop for all 5 GDN buffers!
+    {
+        constexpr int kGdn = 3;
+        constexpr int kCap = 16;
+        constexpr int kStashBase = 8;
+        constexpr int C_k = 256, C_v = 512, C_qkv = 2 * C_k + C_v, Hv = 300;
+        std::vector<uint16_t> hK(kGdn * kCap * C_k, 0x1111u);
+        std::vector<uint16_t> hV(kGdn * kCap * C_v, 0x2222u);
+        std::vector<uint16_t> hC(kGdn * kCap * C_qkv, 0x3333u);
+        std::vector<float>    hD(kGdn * kCap * Hv, -1.0f);
+        std::vector<float>    hB(kGdn * kCap * Hv, -2.0f);
+
+        // Expected per-step payloads that will be written to slot 0 at each draft step s=0..K-1
+        std::vector<std::vector<uint16_t>> expK(K, std::vector<uint16_t>(kGdn * C_k));
+        std::vector<std::vector<uint16_t>> expV(K, std::vector<uint16_t>(kGdn * C_v));
+        std::vector<std::vector<uint16_t>> expC(K, std::vector<uint16_t>(kGdn * C_qkv));
+        std::vector<std::vector<float>>    expD(K, std::vector<float>(kGdn * Hv));
+        std::vector<std::vector<float>>    expB(K, std::vector<float>(kGdn * Hv));
+        for (int s = 0; s < K; ++s) {
+            for (int g = 0; g < kGdn; ++g) {
+                for (int i = 0; i < C_k; ++i)   expK[s][g * C_k + i]   = static_cast<uint16_t>(0x4100u + s * 131 + g * 17 + i);
+                for (int i = 0; i < C_v; ++i)   expV[s][g * C_v + i]   = static_cast<uint16_t>(0x5200u + s * 137 + g * 19 + i);
+                for (int i = 0; i < C_qkv; ++i) expC[s][g * C_qkv + i] = static_cast<uint16_t>(0x6300u + s * 149 + g * 23 + i);
+                for (int h = 0; h < Hv; ++h) {
+                    expD[s][g * Hv + h] = 1.0f + 10.0f * s + 100.0f * g + 0.001f * h;
+                    expB[s][g * Hv + h] = 2.0f + 10.0f * s + 100.0f * g + 0.001f * h;
+                }
+            }
+        }
+
+        __nv_bfloat16 *dK = nullptr, *dV = nullptr, *dC = nullptr;
+        float *dD = nullptr, *dB = nullptr;
+        int32_t* dSt = nullptr;
+        ck(cudaMalloc(&dK, hK.size() * sizeof(uint16_t)), "m sd_gdn_K");
+        ck(cudaMalloc(&dV, hV.size() * sizeof(uint16_t)), "m sd_gdn_V");
+        ck(cudaMalloc(&dC, hC.size() * sizeof(uint16_t)), "m sd_gdn_C");
+        ck(cudaMalloc(&dD, hD.size() * sizeof(float)), "m sd_gdn_D");
+        ck(cudaMalloc(&dB, hB.size() * sizeof(float)), "m sd_gdn_B");
+        ck(cudaMalloc(&dSt, sizeof(int32_t)), "m sd_gdn_st");
+        ck(cudaMemcpy(dK, hK.data(), hK.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d gdnK");
+        ck(cudaMemcpy(dV, hV.data(), hV.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d gdnV");
+        ck(cudaMemcpy(dC, hC.data(), hC.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d gdnC");
+        ck(cudaMemcpy(dD, hD.data(), hD.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d gdnD");
+        ck(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d gdnB");
+
+        // Simulate K draft steps: write step s payload into t=0 of each layer g, then stash into t=kStashBase+s
+        for (int s = 0; s < K; ++s) {
+            for (int g = 0; g < kGdn; ++g) {
+                ck(cudaMemcpy(dK + static_cast<size_t>(g * kCap) * C_k,   expK[s].data() + g * C_k,   C_k * sizeof(uint16_t),   cudaMemcpyHostToDevice), "h2d stepK");
+                ck(cudaMemcpy(dV + static_cast<size_t>(g * kCap) * C_v,   expV[s].data() + g * C_v,   C_v * sizeof(uint16_t),   cudaMemcpyHostToDevice), "h2d stepV");
+                ck(cudaMemcpy(dC + static_cast<size_t>(g * kCap) * C_qkv, expC[s].data() + g * C_qkv, C_qkv * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d stepC");
+                ck(cudaMemcpy(dD + static_cast<size_t>(g * kCap) * Hv,    expD[s].data() + g * Hv,    Hv * sizeof(float),       cudaMemcpyHostToDevice), "h2d stepD");
+                ck(cudaMemcpy(dB + static_cast<size_t>(g * kCap) * Hv,    expB[s].data() + g * Hv,    Hv * sizeof(float),       cudaMemcpyHostToDevice), "h2d stepB");
+            }
+            ck(cudaMemcpy(dSt, &s, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d st");
+            optc::optc_sd_stash_gdn_trace_kernel<<<kGdn, 256>>>(
+                dK, dV, dD, dB, dC, dSt, kGdn, kStashBase, kCap, C_k, C_v, C_qkv, Hv);
+        }
+        // Unpack t=kStashBase..kStashBase+K-1 back into contiguous t=0..K-1
+        optc::optc_sd_unpack_gdn_traces_kernel<<<dim3(kGdn, K), 256>>>(
+            dK, dV, dD, dB, dC, kGdn, K, kStashBase, kCap, C_k, C_v, C_qkv, Hv);
+        ck(cudaDeviceSynchronize(), "sync sd_gdn");
+
+        ck(cudaMemcpy(hK.data(), dK, hK.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h gdnK");
+        ck(cudaMemcpy(hV.data(), dV, hV.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h gdnV");
+        ck(cudaMemcpy(hC.data(), dC, hC.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h gdnC");
+        ck(cudaMemcpy(hD.data(), dD, hD.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h gdnD");
+        ck(cudaMemcpy(hB.data(), dB, hB.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h gdnB");
+
+        for (int g = 0; g < kGdn; ++g) {
+            for (int s = 0; s < K; ++s) {
+                const size_t baseK = static_cast<size_t>(g * kCap + s) * C_k;
+                const size_t baseV = static_cast<size_t>(g * kCap + s) * C_v;
+                const size_t baseC = static_cast<size_t>(g * kCap + s) * C_qkv;
+                const size_t baseH = static_cast<size_t>(g * kCap + s) * Hv;
+                for (int i = 0; i < C_k; ++i)   CHECK_TRUE(hK[baseK + i] == expK[s][g * C_k + i], "gdn K unpack mismatch g=%d s=%d i=%d", g, s, i);
+                for (int i = 0; i < C_v; ++i)   CHECK_TRUE(hV[baseV + i] == expV[s][g * C_v + i], "gdn V unpack mismatch g=%d s=%d i=%d", g, s, i);
+                for (int i = 0; i < C_qkv; ++i) CHECK_TRUE(hC[baseC + i] == expC[s][g * C_qkv + i], "gdn C unpack mismatch g=%d s=%d i=%d", g, s, i);
+                for (int h = 0; h < Hv; ++h) {
+                    CHECK_TRUE(hD[baseH + h] == expD[s][g * Hv + h], "gdn dec unpack mismatch g=%d s=%d h=%d", g, s, h);
+                    CHECK_TRUE(hB[baseH + h] == expB[s][g * Hv + h], "gdn beta unpack mismatch g=%d s=%d h=%d", g, s, h);
+                }
+            }
+        }
+        cudaFree(dK); cudaFree(dV); cudaFree(dC); cudaFree(dD); cudaFree(dB); cudaFree(dSt);
+    }
+    std::printf("[PASS] test_loop_self_draft_controller_and_kernels (LoopSelfDraftController + parse_finite_float + GPU save/OOB + GDN 5-buf stash/unpack Hv=300 parity)\n");
 }
 
 } // namespace
