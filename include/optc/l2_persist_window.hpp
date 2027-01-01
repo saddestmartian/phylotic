@@ -324,7 +324,13 @@ public:
 
     void reset() noexcept {
         if (active_) {
-            clear_stream_window(stream_);
+            const cudaStream_t st = stream_;
+            clear_stream_window(st);
+            if (!detail::stream_is_capturing(st)) {
+                // Release the device persisting L2 set-aside immediately on solo decode exit so
+                // subsequent compute-bound prefill and batched GEMMs recover the full L2 capacity.
+                reset_persisting_l2_and_limit();
+            }
             active_ = false;
             stream_ = nullptr;
         }
