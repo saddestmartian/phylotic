@@ -84,6 +84,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (iv == 1) return ArchFamily::DENSE_HYBRID;
         if (iv == 2) return ArchFamily::NEMOCHONK_LATENT_MOE;
         if (iv == 3) return ArchFamily::FLASH_NEXT_EXL3;
+        if (iv == 4) return ArchFamily::INKLING2_LOOP;
         throw std::invalid_argument("unknown arch_family enum value: " + std::to_string(iv));
     }
     if (v.kind == JsonVal::JStr) {
@@ -92,6 +93,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (s == "dense_hybrid") return ArchFamily::DENSE_HYBRID;
         if (s == "nemochonk_latent_moe") return ArchFamily::NEMOCHONK_LATENT_MOE;
         if (s == "flash_next_exl3") return ArchFamily::FLASH_NEXT_EXL3;
+        if (s == "inkling2_loop" || s == "inkling2") return ArchFamily::INKLING2_LOOP;
         throw std::invalid_argument("unknown arch_family: " + v.str);
     }
     throw std::invalid_argument("metadata field 'arch_family' must be string or int");
@@ -235,7 +237,7 @@ inline LayerFfnType parse_layer_ffn_type(const JsonVal& v) {
 inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
     if (v.kind == JsonVal::JNum) {
         const int iv = parse_meta_int(v, field);
-        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::MXFP4_UE8M0_G32)) {
+        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::MXFP8_U8)) {
             return static_cast<QuantFormat>(iv);
         }
         throw std::invalid_argument(std::string("unknown ") + field + " enum value: " + std::to_string(iv));
@@ -255,6 +257,7 @@ inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
         if (s == "exl3_mul1") return QuantFormat::EXL3_MUL1;
         if (s == "fp16") return QuantFormat::FP16;
         if (s == "mxfp4" || s == "mxfp4_ue8m0_g32") return QuantFormat::MXFP4_UE8M0_G32;
+        if (s == "mxfp8" || s == "mxfp8_u8") return QuantFormat::MXFP8_U8;
         throw std::invalid_argument(std::string("unknown ") + field + ": " + v.str);
     }
     throw std::invalid_argument(std::string("metadata field '") + field + "' must be string or int");
@@ -316,6 +319,7 @@ inline const char* arch_family_name(ArchFamily af) {
         case ArchFamily::DENSE_HYBRID:         return "dense_hybrid";
         case ArchFamily::NEMOCHONK_LATENT_MOE: return "nemochonk_latent_moe";
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
+        case ArchFamily::INKLING2_LOOP:        return "inkling2_loop";
     }
     return "qwen4_exp";
 }
@@ -371,6 +375,8 @@ inline const char* quant_format_name(QuantFormat qf) {
         case QuantFormat::FP8_E4M3:        return "fp8_e4m3";
         case QuantFormat::EXL3_MUL1:       return "exl3_mul1";
         case QuantFormat::FP16:            return "fp16";
+        case QuantFormat::MXFP4_UE8M0_G32: return "mxfp4_ue8m0_g32";
+        case QuantFormat::MXFP8_U8:        return "mxfp8_u8";
     }
     return "bf16";
 }
@@ -540,6 +546,45 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         s.dense_quant = QuantFormat::EXL3_MUL1;
         s.lm_head_quant = QuantFormat::EXL3_MUL1;
         s.max_context_tokens = 262144;
+    } else if (s.arch_family == ArchFamily::INKLING2_LOOP) {
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "inkling2";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::SWIGLU;
+        s.n_layers = 24;
+        s.hidden_size = 2304;
+        s.vocab_size = 201024;
+        s.hc_count = 1;
+        s.hc_lowrank = 0;
+        s.n_experts = 128;
+        s.moe_intermediate = 1152;
+        s.shared_intermediate = 0;
+        s.moe_routed_scale = 8.0f;
+        s.gdn_k_heads = 0;
+        s.gdn_v_heads = 0;
+        s.gdn_head_dim = 0;
+        s.qsa_q_heads = 24;
+        s.qsa_kv_heads = 8;
+        s.qsa_head_dim = 128;
+        s.swa_window = 1024;
+        s.idx_n_heads = 0;
+        s.idx_head_dim = 0;
+        s.idx_compress_ratio = 0;
+        s.idx_budget = 0;
+        s.rope_rot_dim = 0;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.rms_norm_eps = 1e-6f;
+        s.final_logit_softcapping = 30.0f;
+        s.eos_token_ids = {200006, 200010, 199999};
+        s.expert_quant = QuantFormat::NVFP4_UE4M3_G16;
+        s.dense_quant = QuantFormat::FP8_E4M3;
+        s.lm_head_quant = QuantFormat::FP8_E4M3;
+        s.max_context_tokens = 262144;
+        for (int i = 0; i < 24; ++i) {
+            s.layer_types[i] = ((i + 1) % 6 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA;
+            s.layer_top_k[i] = 8;
+        }
     }
 
     if (const JsonVal* v = get_field("name")) s.name = detail::parse_meta_string(*v, "name");
@@ -892,6 +937,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     } else if (s.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
         out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 32768;
+    } else if (s.arch_family == ArchFamily::INKLING2_LOOP) {
+        out.default_arena_bytes = 22ULL * 1024ULL * 1024ULL * 1024ULL;
+        out.default_max_ctx = 131072;
     } else {
         out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 16384;

@@ -4,17 +4,19 @@
 Unifies all Phylotic packer scripts in `tools/pack_*.py` behind a single
 deterministic, fail-closed auto-detecting CLI with zero packer logic duplication:
 
-  Target Models (4 families):
+  Target Models (5 families):
     - `qwen4_mdd`            -> `tools/pack_jane.py` (Qwen4-35B-A3B BF16/NVFP4/FP8 + `.jane` optimize)
     - `dense_hybrid`         -> `tools/pack_muse_jane.py` (Muse-Glimmer-1.5-30B ModelOpt NVFP4 / BF16)
     - `nemochonk_latent_moe` -> `tools/pack_nemochonk_exl3_jane.py` (Mistral 5 Nano 95B EXL3 mul1)
     - `flash_next_exl3`      -> `tools/pack_flash_next_exl3_jane.py` (Qwen 3.8 Flash-Next 125B EXL3 mul1 + ng3 PLE)
+    - `inkling2_loop`        -> `tools/pack_inkling2_jane.py` (Inkling-2-Mini Looped MoE native NVFP4/MXFP8/FP8)
 
-  Speculative Drafters (4 families):
+  Speculative Drafters (5 families):
     - `dmtp`                 -> `tools/pack_drafter_dmtp.py` (Qwen4 MTP-T1 + 5L DMTP)
     - `muse_dflash2`         -> `tools/pack_muse_dflash2.py` (Muse DFlash-2)
     - `nemochonk_dflash2`    -> `tools/pack_nemochonk_dflash2.py` (Mistral 5 Nano DFlash-2)
     - `flash_next_dflash2`   -> `tools/pack_flash_next_dflash2.py` (Qwen 3.8 Flash-Next DFlash-2)
+    - `inkling2_dspark`      -> `tools/pack_inkling2_dspark.py` (Inkling-2-Mini 3L DSpark Markov drafter)
 
   Auxiliary Artifacts (3 families):
     - `ple_df11`             -> `tools/pack_ple_df11.py` (Qwen4 Layer-1 FP8 PLE -> `OPDF11v1`)
@@ -372,6 +374,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         aliases=("flash_next_exl3", "flash_next", "flash-next", "qwen3.8_flash_next", "qwen3.8-flash-next"),
         description="Qwen 3.8 Flash-Next 125B EXL3 mul1 target model (+ optional ng3 .ple) -> .jane v2",
     ),
+    "inkling2_loop": FamilySpec(
+        family="inkling2_loop",
+        role="target",
+        packer="pack_inkling2_jane.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto",),
+        aliases=("inkling2_loop", "inkling2", "inkling-2", "inkling-2-mini", "inkling2_mini"),
+        description="Inkling-2-Mini Looped MoE target model (native NVFP4 L0..19 + MXFP8 L20..23 + FP8 dense -> .jane v2)",
+    ),
     "dmtp": FamilySpec(
         family="dmtp",
         role="drafter",
@@ -411,6 +423,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         supported_formats=("auto", "nvfp4", "bf16"),
         aliases=("flash_next_dflash2", "flash-next-dflash2", "qwen3.8_flash_next_dflash2"),
         description="Qwen 3.8 Flash-Next DFlash-2 speculative drafter (BF16 -> NVFP4/BF16 .jane v2)",
+    ),
+    "inkling2_dspark": FamilySpec(
+        family="inkling2_dspark",
+        role="drafter",
+        packer="pack_inkling2_dspark.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto",),
+        aliases=("inkling2_dspark", "inkling2-dspark", "dspark"),
+        description="Inkling-2-Mini 3-layer DSpark Markov speculative drafter (mtp.safetensors -> .jane v2)",
     ),
     "ple_df11": FamilySpec(
         family="ple_df11",
@@ -1083,6 +1105,21 @@ def detect_family(insp: InputInspection) -> DetectionResult:
                 source_format="fp8_e4m3",
                 signals=["safetensors:ngram_embedding.shard_0.weight(F8_E4M3,[*,128])"],
             )
+        if "markov_head.rnn_proj.weight" in insp.tensor_keys and "fuse_weight" in insp.tensor_keys:
+            parent_dir = insp.input_path.parent
+            if not (parent_dir / "config.json").is_file():
+                raise AutoDetectError(
+                    _format_fail_closed_diagnostic(
+                        "Detected Inkling-2 DSpark mtp.safetensors, but sibling config.json is missing",
+                        insp,
+                    )
+                )
+            return DetectionResult(
+                spec=FAMILY_SPECS["inkling2_dspark"],
+                source_format=insp.source_format,
+                signals=["safetensors:markov_head.rnn_proj.weight+fuse_weight(DSpark)"],
+                resolved_input=parent_dir,
+            )
         drafter_res = _detect_drafter_family(insp)
         if drafter_res is not None:
             return drafter_res
@@ -1214,6 +1251,17 @@ def detect_family(insp: InputInspection) -> DetectionResult:
             )
         else:
             matched_targets["qwen4_mdd"] = q4_sigs
+
+    # 5d) Inkling-2-Mini Looped MoE (`inkling2_loop`)
+    ink_sigs: list[str] = []
+    if any("inkling2" in a for a in arch_low):
+        ink_sigs.append(f"architectures={insp.architectures}")
+    if any("inkling2" in m for m in mts):
+        ink_sigs.append(f"model_type={mts}")
+    if isinstance(tc.get("loop_config"), dict) and "n_layers_per_attn_res_block" in tc and "d_rel" in tc:
+        ink_sigs.append("text_config:loop_config+n_layers_per_attn_res_block+d_rel")
+    if ink_sigs:
+        matched_targets["inkling2_loop"] = ink_sigs
 
     if len(matched_targets) == 0:
         raise AutoDetectError(
@@ -1392,6 +1440,24 @@ def build_conversion_plan(
             outputs.append({"path": str(ple_out), "magic_group": "ple"})
         if name and not _extra_has_flag(extra, "--name"):
             argv.extend(["--name", name])
+    elif spec.family == "inkling2_loop":
+        if not (effective_input.is_dir() and (effective_input / "config.json").is_file()):
+            missing_required.append("inkling2_ckpt_dir")
+            warnings.append("pack_inkling2_jane.py requires an Inkling-2 HF checkpoint directory containing config.json.")
+        argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if name and not _extra_has_flag(extra, "--name"):
+            argv.extend(["--name", name])
+        if device and not _extra_has_flag(extra, "--device"):
+            argv.extend(["--device", device])
+    elif spec.family == "inkling2_dspark":
+        if effective_input.is_file() and effective_input.suffix.lower() == ".safetensors":
+            effective_input = effective_input.parent
+        if not (effective_input.is_dir() and (effective_input / "config.json").is_file() and (effective_input / "mtp.safetensors").is_file()):
+            missing_required.append("inkling2_dspark_ckpt_dir")
+            warnings.append("pack_inkling2_dspark.py requires a checkpoint directory containing config.json and mtp.safetensors.")
+        argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if device and not _extra_has_flag(extra, "--device"):
+            argv.extend(["--device", device])
     elif spec.family == "dmtp":
         resolved_mtp = mtp_path
         auto_found_mtp = False

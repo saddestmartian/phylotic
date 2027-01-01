@@ -24,6 +24,7 @@
 #include "optc/runner_factory.hpp"
 #include "optc/runner_registry.hpp"
 #include "optc/runner_sdk.hpp"
+#include "optc/inkling2_runner.hpp"
 #include "optc/template_runner_ref.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vision_encoder.hpp"
@@ -312,6 +313,7 @@ bool try_arch_family_from_str(const std::string& arch_str, ArchFamily& out) {
     if (a == "dense_hybrid")         { out = ArchFamily::DENSE_HYBRID;         return true; }
     if (a == "nemochonk_latent_moe") { out = ArchFamily::NEMOCHONK_LATENT_MOE; return true; }
     if (a == "flash_next_exl3")      { out = ArchFamily::FLASH_NEXT_EXL3;      return true; }
+    if (a == "inkling2_loop")        { out = ArchFamily::INKLING2_LOOP;        return true; }
     return false;
 }
 
@@ -321,6 +323,7 @@ std::string normalize_preset_name(const std::string& raw) {
     if (s == "muse-glimmer" || s == "muse" || s == "muse-glimmer-30b" || s == "muse-glimmer-1.5-30b") return "muse-glimmer";
     if (s == "mistral5-nano" || s == "mistral5" || s == "nemochonk" || s == "nemochonk-nano" || s == "nano") return "mistral5-nano";
     if (s == "flash-next" || s == "flash_next" || s == "flash-next-125b" || s == "qwen3.8-flash-next") return "flash-next";
+    if (s == "inkling2" || s == "inkling-2" || s == "inkling-2-mini" || s == "inkling2_loop") return "inkling2";
     return s;
 }
 
@@ -330,6 +333,7 @@ std::string family_from_arch(ArchFamily af) {
         case ArchFamily::DENSE_HYBRID:         return "muse-glimmer";
         case ArchFamily::NEMOCHONK_LATENT_MOE: return "mistral5-nano";
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash-next";
+        case ArchFamily::INKLING2_LOOP:        return "inkling2";
     }
     return "qwen4";
 }
@@ -339,6 +343,7 @@ std::string family_from_arch_str(const std::string& arch) {
     if (a.find("dense_hybrid") != std::string::npos || a.find("muse") != std::string::npos) return "muse-glimmer";
     if (a.find("nemochonk") != std::string::npos || a.find("mistral") != std::string::npos) return "mistral5-nano";
     if (a.find("flash_next") != std::string::npos || a.find("flash-next") != std::string::npos) return "flash-next";
+    if (a.find("inkling2") != std::string::npos) return "inkling2";
     return "qwen4";
 }
 
@@ -380,6 +385,9 @@ std::string quant_recipe_for_model(const std::string& family, bool has_ple, bool
     } else if (family == "flash-next") {
         base = has_ple ? "EXL3 mul1 + ng3 NVMe PLE" : "EXL3 mul1";
         if (has_drafter) base += " + Tree-DFlash2";
+    } else if (family == "inkling2") {
+        base = "NVFP4 + MXFP8 + FP8";
+        if (has_drafter) base += " + DSpark-3L";
     } else {
         base = ".jane";
     }
@@ -390,6 +398,7 @@ bool is_drafter_filename(const std::string& filename) {
     const std::string s = ascii_lower_str(filename);
     return (s.find("dflash2") != std::string::npos ||
             s.find("dmtp") != std::string::npos ||
+            s.find("dspark") != std::string::npos ||
             s.find("drafter") != std::string::npos ||
             s.find("assistant") != std::string::npos ||
             s.find("solospec") != std::string::npos);
@@ -403,6 +412,8 @@ bool is_drafter_metadata(const std::string& meta_json) {
         s.find("\"arch_family\": \"nemochonk_dflash2\"") != std::string::npos ||
         s.find("\"arch_family\":\"flash_next_dflash2\"") != std::string::npos ||
         s.find("\"arch_family\": \"flash_next_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\":\"inkling2_dspark\"") != std::string::npos ||
+        s.find("\"arch_family\": \"inkling2_dspark\"") != std::string::npos ||
         s.find("dmtp_v1") != std::string::npos ||
         s.find("qwen4_dmtp") != std::string::npos ||
         s.find("hydra_eagle_archc_v1") != std::string::npos ||
@@ -515,24 +526,28 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
         if (family == "qwen4" || family == "muse-glimmer") return 262144;
         if (family == "mistral5-nano") return 65536;
         if (family == "flash-next") return cold_kv_enabled ? 262144 : 32768;
+        if (family == "inkling2") return 131072;
         return 65536;
     }
     if (mem_preset == "1m") {
         if (family == "qwen4") return 1064960;
         if (family == "muse-glimmer" || family == "mistral5-nano") return 1048576;
         if (family == "flash-next") return cold_kv_enabled ? 1048576 : 262144;
+        if (family == "inkling2") return 262144;
         return 1048576;
     }
     if (mem_preset == "2m") {
         if (family == "qwen4" || family == "mistral5-nano") return 2097152;
         if (family == "flash-next") return cold_kv_enabled ? 1048576 : 524288;
         if (family == "muse-glimmer") return 1048576;
+        if (family == "inkling2") return 262144;
         return 2097152;
     }
     // Default 32gb
     if (family == "qwen4" || family == "muse-glimmer") return 524288;
     if (family == "mistral5-nano") return 65536;
     if (family == "flash-next") return 131072;
+    if (family == "inkling2") return 131072;
     return (fallback_ctx > 0) ? fallback_ctx : 65536;
 }
 
@@ -651,7 +666,7 @@ std::vector<CatalogEntry> scan_models_catalog(
             ce.hf_repo_url = hf_repo_for_family(ce.family, fname);
             ce.capabilities.supports_sam = true;
             ce.capabilities.supports_drafter = true;
-            ce.capabilities.supports_k4v4 = true;
+            ce.capabilities.supports_k4v4 = (pm.shape.arch_family != ArchFamily::INKLING2_LOOP);
             ce.capabilities.supports_thinking = (pm.shape.arch_family != ArchFamily::DENSE_HYBRID);
             ce.capabilities.max_ctx = ce.default_max_ctx;
             models.push_back(std::move(ce));
@@ -678,6 +693,11 @@ std::vector<CatalogEntry> scan_models_catalog(
                 if (mem_preset == "1m" && dn.find("v1prefix") != std::string::npos) score += 30;
                 else if (mem_preset != "1m" && dn.find("joint") != std::string::npos) score += 30;
                 else score += 15;
+            } else if (ce.family == "inkling2") {
+                if (dn.find("dspark") == std::string::npos) return;
+                if (dn.rfind(stem_low, 0) == 0) score += 40;
+                else if (dn.find("inkling") != std::string::npos) score += 25;
+                else if (!same_dir) return;
             } else {
                 if (dn.find("dflash2") == std::string::npos && dn.find("assistant") == std::string::npos) return;
                 if (dn.rfind(stem_low, 0) == 0) score += 40;
@@ -817,7 +837,7 @@ ActiveModelMeta build_active_model_meta(
     }
     am.capabilities.supports_sam = sam_ok;
     am.capabilities.supports_drafter = (rinfo.arch_family != "tokenizer_only");
-    am.capabilities.supports_k4v4 = (rinfo.arch_family != "tokenizer_only");
+    am.capabilities.supports_k4v4 = (rinfo.arch_family != "tokenizer_only" && rinfo.arch_family != "inkling2_loop");
     am.capabilities.supports_thinking = chat_tmpl.tags().supports_thinking;
     am.capabilities.supports_vision = rinfo.supports_vision;
     am.capabilities.vision_arch = rinfo.vision_arch;
@@ -1769,8 +1789,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     // Apply --model-preset auto-discovery & optimal defaults when requested
     if (!opts.model_preset.empty()) {
         if (opts.model_preset != "qwen4" && opts.model_preset != "muse-glimmer" &&
-            opts.model_preset != "mistral5-nano" && opts.model_preset != "flash-next") {
-            fprintf(stderr, "[OPTC-SERVER] Invalid --model-preset '%s' (expected qwen4|muse-glimmer|mistral5-nano|flash-next)\n",
+            opts.model_preset != "mistral5-nano" && opts.model_preset != "flash-next" &&
+            opts.model_preset != "inkling2") {
+            fprintf(stderr, "[OPTC-SERVER] Invalid --model-preset '%s' (expected qwen4|muse-glimmer|mistral5-nano|flash-next|inkling2)\n",
                     opts.model_preset.c_str());
             return false;
         }
@@ -1961,8 +1982,11 @@ struct LoadedModelBundle {
 };
 
 static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
-    // Anchor Track E10 reference runner static registration against dead-stripping.
+    // Anchor Track E10 reference runner & Runner #5 Inkling-2-Mini static registrations against dead-stripping.
     (void)reference_modular_runner_registered();
+#if !defined(PHYLOTIC_ENABLE_INKLING2) || PHYLOTIC_ENABLE_INKLING2
+    (void)inkling2_runner_registered();
+#endif
 
     ServerConfig cfg = in_cfg;
     bool has_parsed_meta = false;
@@ -2717,8 +2741,14 @@ private:
             if (target.family == "muse-glimmer") {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
             } else {
-                apply_requested_kv_mode(next_cfg, RequestedKvMode::Defect);
-                next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
+                std::string tmp_err;
+                if (validate_kv_mode_registry_first(
+                        std::string{}, target.shape_name, true, target.arch_family_enum, RequestedKvMode::Defect, tmp_err)) {
+                    apply_requested_kv_mode(next_cfg, RequestedKvMode::Defect);
+                    next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
+                } else {
+                    apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
+                }
             }
         } else if (base_cfg.nvfp4_kv) {
             std::string tmp_err;
@@ -2737,7 +2767,13 @@ private:
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
             }
         } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
-            apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
+            std::string tmp_err;
+            if (validate_kv_mode_registry_first(
+                    std::string{}, target.shape_name, true, target.arch_family_enum, RequestedKvMode::K4v4, tmp_err)) {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
+            } else {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
+            }
         }
 
         // Fail-closed KV mode validation for target architecture BEFORE unloading the active runner (E8-0 / E10).

@@ -294,6 +294,10 @@ std::unique_ptr<IModelRunner> create_model_runner(
             throw std::runtime_error(
                 "ArchFamily::FLASH_NEXT_EXL3 runner is not linked or registered "
                 "(link src/runners/flash_next_runner.cu or call register_flash_next_runner_factory)");
+        case ArchFamily::INKLING2_LOOP:
+            throw std::runtime_error(
+                "ArchFamily::INKLING2_LOOP runner is disabled in this scoped build "
+                "(reconfigure with -DPHYLOTIC_BUILD_ONLY=all or inkling2)");
         default:
             throw std::runtime_error(
                 "Unsupported ArchFamily enum value: " +

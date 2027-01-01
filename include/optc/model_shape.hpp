@@ -35,6 +35,7 @@ enum class ArchFamily : uint8_t {
     DENSE_HYBRID = 1,
     NEMOCHONK_LATENT_MOE = 2,
     FLASH_NEXT_EXL3 = 3,
+    INKLING2_LOOP = 4,
 };
 
 enum class NormType : uint8_t {
@@ -81,6 +82,7 @@ enum class QuantFormat : uint8_t {
     EXL3_MUL1 = 10,      // Phase 2: ExLlamaV3 mul1 (0x83DCD12D) trellis [K/16, N/16, 8*bits_x2] + suh/svh (1.0..8.0 bpw)
     FP16 = 11,           // Phase 2: IEEE-754 FP16 (EXL3 suh/svh scales, NemoChonk router/beta/decay/indexer weights)
     MXFP4_UE8M0_G32 = 12, // Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0, 4.25 bpw)
+    MXFP8_U8 = 13,        // Runner #5: Native Blackwell MXFP8 (E4M3 g32 UE8M0, 8.25 bpw; Inkling-2 L20..23)
 };
 
 enum class LastKvPrevChunkMode : uint8_t {
@@ -317,6 +319,12 @@ struct ModelShape {
                 if (hc_lowrank < 0 || (hc_lowrank > 0 && (hc_lowrank % 64) != 0))
                     throw std::invalid_argument("hc_lowrank must be 0 or multiple of 64 for NEMOCHONK_LATENT_MOE");
                 break;
+            case ArchFamily::INKLING2_LOOP:
+                if (hc_count != 1)
+                    throw std::invalid_argument("hc_count must be 1 for INKLING2_LOOP");
+                if (hc_lowrank != 0)
+                    throw std::invalid_argument("hc_lowrank must be 0 for INKLING2_LOOP");
+                break;
             default:
                 throw std::invalid_argument("unknown arch_family");
         }
@@ -390,7 +398,11 @@ struct ModelShape {
 
         if (n_experts > 0) {
             check_m64(moe_intermediate, "moe_intermediate");
-            check_m64(shared_intermediate, "shared_intermediate");
+            if (arch_family != ArchFamily::INKLING2_LOOP) {
+                check_m64(shared_intermediate, "shared_intermediate");
+            } else if (shared_intermediate < 0 || (shared_intermediate > 0 && (shared_intermediate % 64) != 0)) {
+                throw std::invalid_argument("shared_intermediate must be 0 or multiple of 64 for INKLING2_LOOP");
+            }
             bool has_dense_ffn = false;
             for (int i = 0; i < n_layers; ++i) {
                 const LayerFfnType ft = layer_ffn_types[i];

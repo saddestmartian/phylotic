@@ -81,6 +81,7 @@ inline const char* kv_arch_family_name(ArchFamily arch) noexcept {
         case ArchFamily::DENSE_HYBRID:         return "dense_hybrid";
         case ArchFamily::NEMOCHONK_LATENT_MOE: return "nemochonk_latent_moe";
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
+        case ArchFamily::INKLING2_LOOP:        return "inkling2_loop";
     }
     return "unknown";
 }
@@ -161,6 +162,11 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
                 RequestedKvMode::K6v4,
                 RequestedKvMode::K4v4,
                 RequestedKvMode::Defect,
+            };
+        case ArchFamily::INKLING2_LOOP:
+            return {
+                RequestedKvMode::K8v8,
+                RequestedKvMode::Bf16,
             };
     }
     return {};

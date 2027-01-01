@@ -825,10 +825,12 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "dense_hybrid",
                 "nemochonk_latent_moe",
                 "flash_next_exl3",
+                "inkling2_loop",
                 "dmtp",
                 "muse_dflash2",
                 "nemochonk_dflash2",
                 "flash_next_dflash2",
+                "inkling2_dspark",
                 "ple_df11",
                 "vocab_block_v1",
                 "vision_section",
@@ -1325,6 +1327,72 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
             self.assertEqual((ns_c, sr_c, len(locs_c)), (1, rows_per_shard, 1))
             self.assertAlmostEqual(ws_c, 1.0)
             self.assertGreater(db, 8)
+
+    def test_inkling2_loop_and_dspark_detection_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ink_dir = root / "inkling2_hf"
+            ink_dir.mkdir()
+            (ink_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["Inkling2LoopForConditionalGeneration"],
+                        "model_type": "inkling2_loop",
+                        "text_config": {
+                            "model_type": "inkling2_loop_text",
+                            "num_hidden_layers": 24,
+                            "hidden_size": 2304,
+                            "vocab_size": 201024,
+                            "unpadded_vocab_size": 200058,
+                            "d_rel": 16,
+                            "n_layers_per_attn_res_block": 6,
+                            "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
+                        },
+                        "mtp_config": {
+                            "num_hidden_layers": 3,
+                            "hidden_size": 2304,
+                            "block_size": 8,
+                            "markov_rank": 256,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _write_safetensors(
+                ink_dir / "mtp.safetensors",
+                {
+                    "fuse_weight": ("F32", [4, 4], b"\x00" * 64),
+                    "markov_head.rnn_proj.weight": ("BF16", [768, 2560], b"\x00" * (768 * 2560 * 2)),
+                },
+            )
+            plan_tgt = ca.build_conversion_plan(
+                input_path=ink_dir, out_path=root / "inkling2.jane", name="Inkling-2-Mini-Uncensored", device="cpu"
+            )
+            self.assertEqual(plan_tgt["family"], "inkling2_loop")
+            self.assertEqual(plan_tgt["role"], "target")
+            self.assertEqual(plan_tgt["packer"], "pack_inkling2_jane.py")
+            self.assertTrue(plan_tgt["input_validation"]["ok"])
+            help_tgt = _extract_packer_help_flags("pack_inkling2_jane.py")
+            for fl in _extract_argv_flags(plan_tgt["argv"]):
+                self.assertIn(fl, help_tgt)
+
+            plan_ds = ca.build_conversion_plan(
+                input_path=ink_dir / "mtp.safetensors", out_path=root / "inkling2-dspark.jane", device="cpu"
+            )
+            self.assertEqual(plan_ds["family"], "inkling2_dspark")
+            self.assertEqual(plan_ds["role"], "drafter")
+            self.assertEqual(plan_ds["packer"], "pack_inkling2_dspark.py")
+            self.assertTrue(plan_ds["input_validation"]["ok"])
+            self.assertEqual(Path(plan_ds["effective_input"]), ink_dir)
+            help_ds = _extract_packer_help_flags("pack_inkling2_dspark.py")
+            for fl in _extract_argv_flags(plan_ds["argv"]):
+                self.assertIn(fl, help_ds)
+
+            plan_ds_ov = ca.build_conversion_plan(
+                input_path=ink_dir, out_path=root / "inkling2-dspark2.jane", family_override="dspark", device="cpu"
+            )
+            self.assertEqual(plan_ds_ov["family"], "inkling2_dspark")
+            self.assertTrue(plan_ds_ov["input_validation"]["ok"])
 
 
 if __name__ == "__main__":
