@@ -911,6 +911,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_nvfp4_tma_m6 tests/test_nvfp4_tma_m6.cu outer muse)
         phylotic_add_cuda_test(test_muse_nvfp4_kv tests/test_muse_nvfp4_kv.cu outer muse)
         phylotic_add_cuda_test(test_muse_batch_parity tests/test_muse_batch_parity.cu inner muse)
+        phylotic_add_cuda_test(test_muse_t32_m2_parity tests/test_muse_t32_m2_parity.cu inner muse)
     endif()
 
     if(_scope_nano)

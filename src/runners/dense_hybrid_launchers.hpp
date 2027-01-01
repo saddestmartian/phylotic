@@ -64,7 +64,19 @@ static constexpr int kWhileRingCap           = 128;
 static constexpr int kMaxWhileEos            = 8;
 static constexpr int kSpecWhileMaxRounds     = 16;
 static constexpr int kMaxSamTokens           = 64;
-static constexpr int kSamBuckets             = 6;
+static constexpr int kSamBuckets             = 7;
+static constexpr int kSamBucketSizes[kSamBuckets] = {4, 8, 16, 24, 32, 48, 64};
+
+constexpr int choose_sam_bucket_idx(int T) noexcept {
+    if (T <= 4)  return 0;
+    if (T <= 8)  return 1;
+    if (T <= 16) return 2;
+    if (T <= 24) return 3;
+    if (T <= 32) return 4;
+    if (T <= 48) return 5;
+    if (T <= 64) return 6;
+    return -1;
+}
 static constexpr int kTreeMaxNodes           = 32;
 static constexpr int kRunnerMaxSpecBlock     =
     (kDFlash2MaxBlockSize > 32) ? kDFlash2MaxBlockSize : 32;
@@ -330,6 +342,7 @@ bool   optc_use_muse_prefill_m4();
 bool   optc_use_muse_prefill_m6_1t();
 bool   optc_use_muse_fused_prequant();
 bool   optc_use_muse_t16_m2() noexcept;
+bool   optc_muse_single_pass_t32_active() noexcept;
 bool   optc_muse_dflash_pdl() noexcept;
 size_t nvfp4_prefill_m4_scratch_bytes(int max_T, int max_K, int max_splitk_N = 8704);
 size_t nvfp4_prefill_m4_prequant_only_bytes(int max_T, int max_K);
