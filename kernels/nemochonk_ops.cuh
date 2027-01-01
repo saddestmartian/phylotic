@@ -56,6 +56,38 @@ inline bool optc_nano_ops_env_flag(const char* key, bool def_val) noexcept {
     return true;
 }
 
+// Strict whole-token case-insensitive boolean env parser (accepts 0/false/off/no or 1/true/on/yes).
+inline bool optc_nano_ops_env_bool_exact(const char* key, bool def_val) noexcept {
+    const char* v = std::getenv(key);
+    if (!v) return def_val;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end != '\0') ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    const size_t n = static_cast<size_t>(end - v);
+    if (n == 0) return def_val;
+    auto eq_ci = [&](const char* lit) noexcept -> bool {
+        size_t i = 0;
+        for (; i < n && lit[i] != '\0'; ++i) {
+            char c = v[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
+        return (i == n) && (lit[i] == '\0');
+    };
+    if (eq_ci("0") || eq_ci("false") || eq_ci("off") || eq_ci("no"))  return false;
+    if (eq_ci("1") || eq_ci("true")  || eq_ci("on")  || eq_ci("yes")) return true;
+    return def_val;
+}
+
+// Fast K8V8 Flash-MQA prefill (`OPTC_NANO_NOPE_MQA_FAST`, default ON; set =0/false/off/no to opt out):
+// 256-thread (8-warp, 2x occupancy) ldmatrix + exact sequential Q@K^T + FP32 P@V K8V8 Flash-MQA prefill
+// (strict 0-ULP bit-exact parity with the 128-thread baseline kernel).
+inline bool optc_nano_nope_mqa_fast() noexcept {
+    static const bool enabled = optc_nano_ops_env_bool_exact("OPTC_NANO_NOPE_MQA_FAST", true);
+    return enabled;
+}
+
 inline bool optc_nano_n2_cluster4() noexcept {
     static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_N2_CLUSTER4", true);
     return enabled;

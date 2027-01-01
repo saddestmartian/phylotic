@@ -11,6 +11,7 @@
 #include "dflash2_drafter.cuh"
 #include "exl3_mul1_gemm.cuh"
 #include "mxfp4_ue8m0_ops.cuh"
+#include "nemochonk_rank1_f16.cuh"
 #include "nvfp4_dense_gemm.cuh"
 
 #include <atomic>
@@ -4418,6 +4419,31 @@ void launch_dflash2_ingest_ctx_kv_tree(
     kernels::launch_dflash2_ingest_ctx_kv_tree(
         d_k, d_tap_buf, d_win_path, d_n_commit, d_pos_ref,
         d_tap_compact, d_ctx_proj, d_ctx_kv_all, T_cap, pos_is_post_commit, stream);
+}
+
+void launch_nemo_rank1_add_f16_inplace(
+    const __half*  x_in,
+    __half*        out_io,
+    const float*   a_vec,
+    const float*   b_vec,
+    const float*   d_row_scales,
+    const float*   d_scalar_scale,
+    float          host_scale,
+    int            num_tokens,
+    int            K,
+    int            N,
+    int64_t        x_row_stride,
+    int64_t        out_row_stride,
+    int64_t        out_col_offset,
+    cudaStream_t   stream,
+    const int32_t* d_active_T
+) {
+    kernels::nemochonk::launch_nemo_rank1_add_f16_inplace_inline(
+        x_in, out_io, a_vec, b_vec,
+        d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, N,
+        x_row_stride, out_row_stride, out_col_offset,
+        stream, d_active_T);
 }
 
 } // namespace optc::nemo_launch
