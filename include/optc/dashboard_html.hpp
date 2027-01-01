@@ -579,35 +579,35 @@ let lastMouseX = null;
 
 const FAMILY_CLAIMS = {
   qwen4: {
-    title: 'Qwen4-35B-A3B-MDD · RTX 5090 v3 Claims vs Live',
-    decodeName: 'DMTP Decode / c=64 Batch', decodeRef: '1,058–1,464 · c=64 3,573',
-    ppName: 'Cold Prefill (64K / 512K / 2M)', ppRef: '66.1K / 61.0K / 36.1K pp/s',
-    msrName: 'Round Time (1K / 512K / 2M)', msrRef: '4.74 / 4.93 / 5.81 ms/r',
-    ttftName: 'Warm TTFT (2-Turn / 2M MT)', ttftRef: '4.3 ms / 156 ms (2.09M)',
+    title: 'Qwen4-35B-A3B-MDD · RTX 5090 v4 Claims vs Live',
+    decodeName: 'DMTP Decode / c=64 Batch', decodeRef: '1,021–1,462 · c=64 4,991',
+    ppName: 'Cold Prefill (64K / 512K / 2M)', ppRef: '68.7K / 62.4K / 37.2K pp/s',
+    msrName: 'Round Time (1K / 512K / 2M)', msrRef: '4.84 / 4.69 / 5.59 ms/r',
+    ttftName: 'Warm TTFT (64K 2T / 2M MT)', ttftRef: '31.2 ms / 111.5 ms (2.09M)',
     draftLabel: '5L DMTP'
   },
   'muse-glimmer': {
-    title: 'Muse-Glimmer-1.5-30B · RTX 5090 v3 Claims vs Live',
-    decodeName: 'Tree-DFlash2 / c=64 Batch', decodeRef: '431–543 · c=64 6,253',
-    ppName: 'Cold Prefill (8K / 64K K8V8)', ppRef: '16.7K / 13.4K pp/s',
-    msrName: 'Round Time (64K / 1M NVFP4)', msrRef: '14.4 / 28.6 ms/r',
-    ttftName: 'Warm TTFT (RAM / 1M MT)', ttftRef: '18.0 ms / 743 ms (22.6G)',
+    title: 'Muse-Glimmer-1.5-30B · RTX 5090 v4 Claims vs Live',
+    decodeName: 'Tree-DFlash2 / c=64 Batch', decodeRef: '373–2,600 SAM · c=64 3,026',
+    ppName: 'Cold Prefill (16K / 64K K8V8)', ppRef: '18.3K / 14.8K pp/s',
+    msrName: 'Round Time (64K / 1M NVFP4)', msrRef: '14.3 / 27.5 ms/r',
+    ttftName: 'Warm TTFT (64K 2T / 1M MT)', ttftRef: '17.3 ms / 720 ms (21.2G)',
     draftLabel: 'Tree-DFlash2'
   },
   'mistral5-nano': {
-    title: 'Mistral-5-Nano-95B-A7B · RTX 5090 v3 Claims vs Live',
-    decodeName: 'EXL3 + DFlash2 / c=16 Batch', decodeRef: '550–726 · c=16 3,036',
-    ppName: 'Cold Prefill (4K / 64K / 1M)', ppRef: '17.2K / 16.2K / 5.4K pp/s',
-    msrName: 'Round Time (1K / 512K / 1M)', msrRef: '5.31 / 6.20 / 7.91 ms/r',
-    ttftName: 'O(1) Warm TTFT (256K / 1M)', ttftRef: '101.6 / 210.9 ms (1M)',
+    title: 'Mistral-5-Nano-95B-A7B · RTX 5090 v4 Claims vs Live',
+    decodeName: 'EXL3 + DFlash2 / c=16 Batch', decodeRef: '678–852 · c=16 2,966',
+    ppName: 'Cold Prefill (16K / 64K / 1M)', ppRef: '21.9K / 21.2K / 5.5K pp/s',
+    msrName: 'Round Time (1K / 512K / 1M)', msrRef: '4.02 / 4.71 / 6.00 ms/r',
+    ttftName: 'Warm TTFT (16K 2T / 1M MT)', ttftRef: '10.5 ms / 225.9 ms (1M)',
     draftLabel: 'Tree-DFlash2'
   },
   'flash-next': {
-    title: 'Qwen3.8-Flash-Next-125B · RTX 5090 v3 Claims vs Live',
-    decodeName: 'EXL3 + DFlash2 / c=8 Batch', decodeRef: '381–529 · c=8 898',
-    ppName: 'Cold Prefill (16K / 64K / 256K)', ppRef: '14.0K / 14.3K / 13.2K pp/s',
-    msrName: 'Round Time (1K / 64K / 256K)', msrRef: '9.72 / 9.89 / 11.52 ms/r',
-    ttftName: 'Warm TTFT (64K / 256K MT)', ttftRef: '64.9 / 96.6 ms (100% hit)',
+    title: 'Qwen3.8-Flash-Next-125B · RTX 5090 v4 Claims vs Live',
+    decodeName: 'EXL3 + DFlash2 / c=64 Batch', decodeRef: '415–1,069 SAM · c=64 2,159',
+    ppName: 'Cold Prefill (16K / 64K / 256K)', ppRef: '14.9K / 14.9K / 14.0K pp/s',
+    msrName: 'Round Time (1K / 64K / 256K)', msrRef: '9.49 / 9.85 / 11.26 ms/r',
+    ttftName: 'Warm TTFT (64K 2T / 256K MT)', ttftRef: '13.8 ms / 79.0 ms (100% hit)',
     draftLabel: 'Tree-DFlash2'
   }
 };
