@@ -966,6 +966,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_d_deepselect_v2 tests/test_track_d_deepselect_v2.cu inner core)
         phylotic_add_cuda_test(test_disk_kv_dma tests/test_disk_kv_dma.cu inner core)
         phylotic_add_cuda_test(test_cold_kv_tier3 tests/test_cold_kv_tier3.cu inner core)
+        phylotic_add_cuda_test(test_tiered_moe_streaming tests/test_tiered_moe_streaming.cu inner core)
+        add_test(NAME test_tiered_moe_streaming_cpu
+            COMMAND $<TARGET_FILE:test_tiered_moe_streaming> --cpu-only
+        )
+        set_tests_properties(test_tiered_moe_streaming_cpu PROPERTIES LABELS "inner;core;cpu")
         set_source_files_properties(tests/test_vram_yield_prefix_mirror.cpp PROPERTIES LANGUAGE CUDA)
         phylotic_add_cuda_test(test_vram_yield_prefix_mirror tests/test_vram_yield_prefix_mirror.cpp inner core)
         target_link_libraries(test_vram_yield_prefix_mirror PRIVATE
