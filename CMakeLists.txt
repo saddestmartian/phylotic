@@ -883,6 +883,22 @@ if(PHYLOTIC_BUILD_TESTS)
             COMMAND $<TARGET_FILE:test_lastkv_adapter> --cpu-only
         )
         set_tests_properties(test_lastkv_adapter_cpu PROPERTIES LABELS "inner;qwen4;cpu")
+        phylotic_add_cuda_test(test_lastkv_kernels tests/test_lastkv_kernels.cu inner qwen4)
+        target_sources(test_lastkv_kernels PRIVATE src/runners/qwen4_lastkv_kernels.cu)
+        add_test(NAME test_lastkv_kernels_cpu
+            COMMAND $<TARGET_FILE:test_lastkv_kernels> --cpu-only
+        )
+        set_tests_properties(test_lastkv_kernels_cpu PROPERTIES LABELS "inner;qwen4;cpu")
+        add_test(NAME py_pack_lastkv_jane_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_lastkv_jane.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_pack_lastkv_jane_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_test_lastkv_packer
+            COMMAND ${Python3_EXECUTABLE} -m pytest -q "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lastkv_packer.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_test_lastkv_packer PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
         phylotic_add_cuda_test(test_wave_z8 tests/test_wave_z8.cu inner qwen4)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)

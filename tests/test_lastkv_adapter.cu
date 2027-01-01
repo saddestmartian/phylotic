@@ -7,7 +7,7 @@
 //     2. Exact FP64 mathematical dual invariance (`Q @ M_k^T` vs `K_d @ M_k`, `O_d @ M_v` vs `V_d @ M_v`, RoPE equivariance)
 //     3. O(1) Sink + Sliding-Window Ring Page-Table non-aliasing proof up to 4,000,000 tokens
 //     4. 10x-72x KV VRAM Collapse math verification (1M & 4M across BF16, K8V8, K4V4, NVFP4, 2-Bit DEFECT)
-//   [GPU — skipped under `--cpu-only`, run on RTX 5090 by bench-verifier]
+//   [GPU — skipped under `--cpu-only`, run on GPU-enabled hosts]
 //     5. Per-head DualSubspaceAdapter CUDA vs CPU reference across ALL 5 KV formats (BF16/K8V8/K4V4/NVFP4/DEFECT)
 //        + pure-donor 0-byte consumer mode + fused WHT-64 epilogue parity
 //     6. Cross-head `xhdual` + Bounded Gated SwiGLU `DynQ`/`DynO` + `sliding_1c` (sink + window + donor + DONOR_AFTER_CONSUMER)
