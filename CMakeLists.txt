@@ -934,6 +934,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_phase3_ple_nvme_cache tests/test_phase3_ple_nvme_cache.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_k4v4_fp16_tail tests/test_phase3_k4v4_fp16_tail.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_flash_next_ops tests/test_phase3_flash_next_ops.cu outer flash_next)
+        phylotic_add_cuda_test(test_fn_qsa_prefill_tc tests/test_fn_qsa_prefill_tc.cu inner flash_next)
         phylotic_add_cuda_test(test_flash_next_batch_parity tests/test_flash_next_batch_parity.cu inner flash_next)
         target_sources(test_flash_next_batch_parity PRIVATE
             src/runners/flash_next_batch_kernels.cu
