@@ -40,24 +40,24 @@
 
 ### Why Phylotic
 
-- **Exact `TVD=0` speed** — On-policy fine-tuned `5L` drafters and `SAM K=63` push up to **`1,446 t/s`** single-stream and **`2,478 t/s`** on code edits with mathematically identical output distributions (exact Leviathan rejection sampling).
-- **Extreme single-GPU context** — **`2.09M`** GPU-resident tokens on one `32 GB` RTX 5090 (`2-Bit Compact KV`), **`1M` in `21.8 GiB`** (`NVFP4` KV, fits `24 GB`), and **`1M` Cold-KV** across all four flagship families.
-- **Drop-in production server** — OpenAI & Anthropic APIs, multimodal vision (`Muse`, `Pixtral`, `Qwen-VL`), `TVD=0` `json_schema` FSM, continuous batching up to `c=64` (**`4,148 t/s`** steady), and `<80 ms` NVMe Disk KV.
+- **Exact `TVD=0` speed** — On-policy fine-tuned `5L` drafters, `SAM K=63`, and Grammar-Collapsed JSON speculation push up to **`1,462 t/s`** single-stream, **`2,600 t/s`** on code edits, and **`3.3×–11.0×`** on constrained `json_schema` output (`c=1..8`) with mathematically identical output distributions (exact Leviathan rejection sampling).
+- **Extreme single-GPU context** — **`2.09M`** GPU-resident tokens on one `32 GB` RTX 5090 (`2-Bit Compact KV`, **`613 t/s`**), **`1M` in `21.2 GiB`** (`NVFP4` KV, fits `24 GB`), **`1M` Cold-KV** across all four flagship families, plus cross-layer `10×` KV sharing (`LastKV`).
+- **Drop-in production server** — OpenAI & Anthropic APIs, multimodal vision (`Muse`, `Pixtral`, `Qwen-VL`), continuous batching up to `c=64` (**`4,374 t/s`** steady), `<80 ms` NVMe Disk KV, `51 ms` mid-context edit healing (`64K`), effort-gated Thinkingless steering (`-32%` reasoning tokens), 3-tier elastic loop & zero-VRAM self-drafting, and elastic desktop VRAM yielding (`--auto-vram-yield`).
 - **Zero-dependency binary** — One static C++20/CUDA executable (`WS2_32.dll + KERNEL32.dll` only on Windows), `1.5–5.5 s` cold boot via `.jane`, and a 1-command Hugging Face / EXL3 converter.
 
 ---
 
 ## Models
 
-All four flagship packs ship **Uncensored** by default (with Stock variants preserved where applicable) and pass `50/50` single-stream needles (`1K → 2.09M`) plus full max-context batched needles (`1K → 1M`). Click any model to inspect specs and launch commands.
+All four flagship packs ship **Uncensored** by default (with Stock variants preserved where applicable) and pass full single-stream needles (`1K → 2.09M`) plus max-context batched needles (`1K → 1M`). Click any model to inspect specs and launch commands.
 
 <details>
-<summary><img src="docs/assets/icons/icon_qwen4.svg" width="20" align="absmiddle" /> &nbsp;<strong>Qwen4-35B-A3B-MDD</strong> &nbsp;&mdash;&nbsp; <code>1,010 t/s</code> mean &middot; <code>68.3K pp/s</code> &middot; <code>2.09M</code> context &middot; <code>128/154</code> &nbsp;<code>UNCENSORED</code></summary>
+<summary><img src="docs/assets/icons/icon_qwen4.svg" width="20" align="absmiddle" /> &nbsp;<strong>Qwen4-35B-A3B-MDD</strong> &nbsp;&mdash;&nbsp; <code>1,021 t/s</code> mean &middot; <code>68.7K pp/s</code> &middot; <code>2.09M</code> context &middot; <code>128/154</code> &nbsp;<code>UNCENSORED</code></summary>
 <br />
 
-- **Architecture:** `35B / A3B` `256E` MoE (`30 GDN / 10 QSA`), co-tuned `NVFP4 + FP8` + lossless `DFloat11` PLE, unified `5L DMTP B=16` drafter.
-- **Highlights:** `1,445.6 t/s` peak (`c=1`), `2,075.0 t/s` code-edit `SAM`, **`4,148.1 t/s`** steady at `c=64` (`64/64` slots, `25.36 GiB`), **`2.09M`** GPU-resident context in `29.63 GiB`, `31.0 ms` 2-turn warm TTFT at `64K`, `3.80 s` cold boot.
-- **Vision & Modes:** Supports `Qwen-VL` vision (`--section vision=...`), `1M K8V8` Cold-KV (`29.41 GiB`), and dynamic Loop-2 refinement (`--loop-gate`).
+- **Architecture:** `35B / A3B` `256E` MoE (`30 GDN / 10 QSA`), co-tuned `NVFP4 + FP8` + lossless `DFloat11` / Zipf-hot PLE (`2.76 GiB` host RAM), unified `5L DMTP B=16` drafter, persisting L2 recurrent-state window.
+- **Highlights:** `1,461.9 t/s` peak (`c=1`), `2,088.7 t/s` code-edit `SAM`, **`4,374.4 t/s`** steady at `c=64` (`64/64` slots, `24.55 GiB`), **`2.09M`** GPU-resident context at **`612.7 t/s`** in `29.01 GiB`, `31.2 ms` 2-turn warm TTFT at `64K`, **`11.0×`** solo / **`2.15×`** `c=8` `TVD=0` JSON.
+- **Vision & Modes:** Supports `Qwen-VL` vision (`--section vision=...`), `1M K8V8` Cold-KV (`+114–163%` prefill), opt-in `51 ms` `64K` mid-context edit healing (`--mid-edit-heal`), 3-tier elastic loop (`--loop-gate`, `+40–43%`), and zero-VRAM Pass-1 self-drafting (`--loop-self-draft`, `+29%`).
 - **Repositories:** [`saddestmartian/Qwen4-35B-A3B-MDD`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD) &middot; [`Qwen4-35B-A3B-MDD-DMTP`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP) &middot; [Model Card](huggingface/Qwen4-35B-A3B-MDD/README.md)
 
 ```bash
@@ -69,11 +69,11 @@ phylotic run --model-preset qwen4 --preset 2m --open-ui      # 2.09M 2-Bit Compa
 </details>
 
 <details>
-<summary><img src="docs/assets/icons/icon_nano.svg" width="20" align="absmiddle" /> &nbsp;<strong>Mistral 5 Nano 95B</strong> &nbsp;&mdash;&nbsp; <code>667 t/s</code> mean &middot; <code>20.1K pp/s</code> &middot; <code>1M</code> context &middot; <code>135/154</code> (#1) &nbsp;<code>UNCENSORED</code></summary>
+<summary><img src="docs/assets/icons/icon_nano.svg" width="20" align="absmiddle" /> &nbsp;<strong>Mistral 5 Nano 95B</strong> &nbsp;&mdash;&nbsp; <code>678 t/s</code> mean &middot; <code>21.0K pp/s</code> &middot; <code>1M</code> context &middot; <code>135/154</code> (#1) &nbsp;<code>UNCENSORED</code></summary>
 <br />
 
-- **Architecture:** `95B / A7B` `512E` Latent-MoE (`32 GDP / 8 Sparse MQA`), native `EXL3 2.12 bpw` + on-policy `5L Tree-DFlash2`.
-- **Highlights:** **Highest quality on the ledger (`135/154`, `87.7%`, `11/12` LCB v6)**, `640.9 / 840.7 t/s` at `64K`, `1,532.3 t/s` `SAM`, **`2,846.6 t/s`** steady at `c=16`, `13.8 ms` 2-turn warm TTFT, `1M K4V4` VRAM or `1M K8V8` Cold-KV.
+- **Architecture:** `95B / A7B` `512E` Latent-MoE (`32 GDP / 8 Sparse MQA`), native `EXL3 2.12 bpw` + on-policy `5L Tree-DFlash2` + `0-ULP` Tensor-Core Flash-MQA prefill + `c>=24` INT8-TC EXL3 decode.
+- **Highlights:** **Highest quality on the ledger (`135/154`, `87.7%`, `11/12` LCB v6)**, `650.6 / 851.7 t/s` at `64K`, `1,525.0 t/s` `SAM`, **`2,966.2 t/s`** steady at `c=16` (`2,598 t/s` at `c=32`), **`10.5 ms`** (`16K`) / `19.6 ms` (`64K`) warm TTFT, `3.3×` solo / `1.45×` `c=4` JSON, `1M K4V4` VRAM (`30.17 GiB`, `395.3 t/s`).
 - **Vision & Variants:** Supports `Pixtral` vision; optional higher-precision `-H2-Uncensored` trunk available.
 - **Repositories:** [`Mistral-5-Nano-95B-EXL3-ENDER-Uncensored`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored) &middot; [`-H2-Uncensored`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-H2-Uncensored)
 
@@ -86,28 +86,28 @@ phylotic run --model-preset mistral5-nano --kv-retrieve-stride 2 --open-ui   # 5
 </details>
 
 <details>
-<summary><img src="docs/assets/icons/icon_muse.svg" width="20" align="absmiddle" /> &nbsp;<strong>Muse-Glimmer-1.5-30B</strong> &nbsp;&mdash;&nbsp; <code>378 t/s</code> mean &middot; <code>2,478 t/s</code> SAM &middot; <code>1M</code> in <code>21.8 GiB</code> &middot; <code>126/154</code> &nbsp;<code>UNCENSORED</code></summary>
+<summary><img src="docs/assets/icons/icon_muse.svg" width="20" align="absmiddle" /> &nbsp;<strong>Muse-Glimmer-1.5-30B</strong> &nbsp;&mdash;&nbsp; <code>373 t/s</code> mean &middot; <code>2,600 t/s</code> SAM &middot; <code>1M</code> in <code>21.2 GiB</code> &middot; <code>126/154</code> &nbsp;<code>UNCENSORED</code></summary>
 <br />
 
-- **Architecture:** `30B` Dense Hybrid (`39 SWA / 13 Global NoPE`), native `NVFP4` (`14.60 GiB`) + on-policy `5L Tree-DFlash2`.
-- **Highlights:** **Fits `1M` context on a `24 GB` GPU** (`21.81 GiB` via QAT-exact `NVFP4-g16` KV, `10/10` needles), **`2,478.3 t/s`** code-edit `SAM`, `1,072.8 / 2,311 t/s` agentic multi-turn at `1K`, **`2,975.6 t/s`** steady at `c=64` (`64K`), `1.53 s` boot.
+- **Architecture:** `30B` Dense Hybrid (`39 SWA / 13 Global NoPE`), native `NVFP4` (`14.60 GiB`) + on-policy `5L Tree-DFlash2` + single-pass `T=32` verify.
+- **Highlights:** **Fits `1M` context on a `24 GB` GPU** (`21.19 GiB` via QAT-exact `NVFP4-g16` KV, `10/10` needles), **`2,599.5 t/s`** code-edit `SAM`, `1,097.6 / 2,371 t/s` agentic multi-turn at `1K`, **`3,025.5 t/s`** steady at `c=64` (`64K`, `18.22 GiB`), **`15.9–17.3 ms`** warm TTFT, `4.5×` solo / `2.39×` `c=4` JSON, and opt-in Thinkingless steering (`--thinkingless`, `-32.4%` `xhigh` / `-27.2%` `high` tokens at `+0.01%` step tax, `0.0 pp` quality delta).
 - **Vision & Variants:** Supports `Muse Vision`; Stock (`128/154`) and Uncensored (`126/154`, `33/40` GPQA) packs available.
 - **Repositories:** [`Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored) &middot; [`Stock`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL)
 
 ```bash
 phylotic pull muse-glimmer
 phylotic run --model-preset muse-glimmer --open-ui
-phylotic run --model-preset muse-glimmer --kv-mode nvfp4 --max-ctx 1048576   # 1M in 21.8 GiB
+phylotic run --model-preset muse-glimmer --kv-mode nvfp4 --max-ctx 1048576   # 1M in 21.2 GiB
 ```
 
 </details>
 
 <details>
-<summary><img src="docs/assets/icons/icon_flash.svg" width="20" align="absmiddle" /> &nbsp;<strong>Qwen 3.8 Flash-Next 125B</strong> &nbsp;&mdash;&nbsp; <code>413 t/s</code> mean &middot; <code>13.0K pp/s</code> @ 1M &middot; <code>1.5 GiB</code> RAM &middot; <code>123/154</code> &nbsp;<code>UNCENSORED</code></summary>
+<summary><img src="docs/assets/icons/icon_flash.svg" width="20" align="absmiddle" /> &nbsp;<strong>Qwen 3.8 Flash-Next 125B</strong> &nbsp;&mdash;&nbsp; <code>415 t/s</code> mean &middot; <code>13.2K pp/s</code> @ 1M &middot; <code>1.5 GiB</code> RAM &middot; <code>123/154</code> &nbsp;<code>UNCENSORED</code></summary>
 <br />
 
-- **Architecture:** `125B` `512E` MoE (`36 GDN / 12 QSA`), `EXL3 1.66 bpw` + streaming NVMe PLE (`1.5 GiB` host RAM) + `5L Tree-DFlash2`.
-- **Highlights:** `412.7 t/s` mean (`436.8` code), **`12.8 ms`** 2-turn warm TTFT, `1,060.4 t/s` `SAM`, `1,117.8 t/s` steady at `c=12` (`1,321.0` at `c=64`), `256K` VRAM-resident or **`1M` Cold-KV** at **`13.0K pp/s`** (`29.13 GiB` VRAM).
+- **Architecture:** `125B` `512E` MoE (`36 GDN / 12 QSA`), `EXL3 1.66 bpw` + streaming NVMe / Zipf-hot PLE (`1.5 GiB` host RAM) + `5L Tree-DFlash2` + `0-ULP` FP32 Tensor-Core QSA prefill (`+50–73%` on `K6V4`/`NVFP4`).
+- **Highlights:** `414.5 t/s` mean (`433.7` code), **`13.8 ms`** `64K` warm TTFT, `1,068.8 t/s` `SAM`, **`2,158.7 t/s`** steady at `c=64` (`1,147.0` at `c=12`), `392.7 t/s` at `128K` / `369.9 t/s` at `256K` VRAM or **`1M` Cold-KV** at **`13.2K pp/s`** & `330.0 t/s` (`28.46 GiB` VRAM), `7.1×` solo / `2.22×` `c=4` JSON, plus opt-in GDN-gate Sparse-MoE prefill (`+19–20%`, `17.8K pp/s` @ `60K`).
 - **Vision & Variants:** Supports `Qwen-VL` vision; Uncensored (`0/68` refusals, `30/40` GPQA, `+0.73%` PPL) default, Stock (`127/154`) via `--variant stock`.
 - **Repositories:** [`Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN-Uncensored) &middot; [`Stock`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN)
 
@@ -168,14 +168,14 @@ phylotic bench --tier quick --concurrency 8              # c=8 continuous batchi
 
 ## Benchmarks
 
-All numbers measured on **`1× NVIDIA RTX 5090 32 GB`** (`sm_120a`, Windows 11, CUDA 13.2) using out-of-the-box default **`TVD=0`** configs (`--moe-topp` OFF), with `50/50` single-stream needles + max-context batched needles passing and `5/5` zero-spill PTXAS/SASS gates passing (`0 B` register spills, `0` `[R+UR]` SASS traps).
+All numbers measured on **`1× NVIDIA RTX 5090 32 GB`** (`sm_120a`, Windows 11, CUDA 13.2) using out-of-the-box default **`TVD=0`** configs (`--moe-topp` OFF), with single-stream needles (`1K → 2.09M`) + max-context batched needles passing and `6/6` zero-spill PTXAS/SASS gates passing (`0 B` register spills, `0` `[R+UR]` SASS traps).
 
 | Model (Default `TVD=0`) | Short `c=1` | Code Edit (`SAM`) | `64K` Prefill | Max Context | Peak Batch | `154`-Item |
 |---|---:|---:|---:|---|---:|---:|
-| **Qwen4-35B-A3B-MDD** | **`1,010 t/s`** | `2,075 t/s` | **`68.3K pp/s`** | **`2.09M`** *(2-Bit KV)* | **`4,148 t/s`** *(c=64)* | `128/154` |
-| **Mistral 5 Nano 95B** | `667 t/s` | `1,532 t/s` | `19.7K pp/s` | **`1M`** *(K4V4 / Cold)* | `2,847 t/s` *(c=16)* | **`135/154`** |
-| **Muse-Glimmer-1.5-30B** | `378 t/s` | **`2,478 t/s`** | `14.6K pp/s` | **`1M`** *(`21.8 GiB` NVFP4)* | `2,976 t/s` *(c=64)* | `126/154` |
-| **Flash-Next 125B** | `413 t/s` | `1,060 t/s` | `14.7K pp/s` | **`1M`** *(Cold-KV `13K pp/s`)* | `1,321 t/s` *(c=64)* | `123/154` |
+| **Qwen4-35B-A3B-MDD** | **`1,021 t/s`** | `2,089 t/s` | **`68.7K pp/s`** | **`2.09M`** *(2-Bit KV, `613 t/s`)* | **`4,374 t/s`** *(c=64)* | `128/154` |
+| **Mistral 5 Nano 95B** | `678 t/s` | `1,525 t/s` | `20.4K pp/s` | **`1M`** *(K4V4 / Cold)* | `2,966 t/s` *(c=16)* | **`135/154`** |
+| **Muse-Glimmer-1.5-30B** | `373 t/s` | **`2,600 t/s`** | `14.8K pp/s` | **`1M`** *(`21.2 GiB` NVFP4)* | `3,026 t/s` *(c=64)* | `126/154` |
+| **Flash-Next 125B** | `415 t/s` | `1,069 t/s` | `14.9K pp/s` | **`1M`** *(Cold-KV `13.2K pp/s`)* | `2,159 t/s` *(c=64)* | `123/154` |
 
 <br />
 
@@ -209,17 +209,17 @@ All numbers measured on **`1× NVIDIA RTX 5090 32 GB`** (`sm_120a`, Windows 11, 
 
 | Depth | KV Mode | Cold Prefill | Warm MT TTFT | Decode Mean / Max | Round | Peak VRAM | Needle |
 |---:|---|---:|---:|---:|---:|---:|:---:|
-| **`1K`** | `K8V8` | `20.3K pp/s` | `47.9 ms` | `825.3 / 1,002.1 t/s` | `4.72 ms` | `25.84 GiB` | PASS |
-| **`8K`** | `K8V8` | `57.8K pp/s` | `47.3 ms` | `851.7 / 1,194.5 t/s` | `4.76 ms` | `25.84 GiB` | PASS |
-| **`16K`** | `K8V8` | `65.3K pp/s` | `45.8 ms` | `834.0 / 953.2 t/s` | `4.94 ms` | `25.84 GiB` | PASS |
-| **`32K`** | `K8V8` | `67.5K pp/s` | `46.9 ms` | `801.5 / 942.9 t/s` | `4.96 ms` | `25.85 GiB` | PASS |
-| **`64K`** | `K8V8` | **`68.3K pp/s`** | `47.0 ms` *(31.0 ms 2T)* | `776.4 / 885.4 t/s` | `4.81 ms` | `25.84 GiB` | PASS |
-| **`128K`** | `K8V8` | `67.6K pp/s` | `71.0 ms` | `729.5 / 924.1 t/s` | `4.87 ms` | `26.44 GiB` | PASS |
-| **`256K`** | `K8V8` | `65.6K pp/s` | `52.5 ms` | `726.6 / 888.9 t/s` | `4.99 ms` | `27.69 GiB` | PASS |
-| **`512K`** | `K8V8` | `62.0K pp/s` | `62.2 ms` | `687.2 / 908.1 t/s` | `4.82 ms` | `30.00 GiB` | PASS |
-| **`1M`** | `K4V4 + Tail` | `49.9K pp/s` | `88.2 ms` | `659.7 / 802.0 t/s` | `5.09 ms` | `29.17 GiB` | PASS |
-| **`1M`** | `2-Bit Compact KV` | `46.4K pp/s` | `99.8 ms` | `652.8 / 856.6 t/s` | `5.57 ms` | `27.52 GiB` | PASS |
-| **`2.09M`** | `2-Bit Compact KV` | **`36.9K pp/s`** | **`121.0 ms`** | **`533.6 / 683.7 t/s`** | `5.75 ms` | **`29.63 GiB`** | PASS |
+| **`1K`** | `K8V8` | `21.6K pp/s` | `70.9 ms` *(31.9 ms 2T)* | `906.6 / 1,039.8 t/s` | `4.84 ms` | `25.25 GiB` | PASS |
+| **`8K`** | `K8V8` | `58.8K pp/s` | `45.3 ms` | `765.6 / 937.0 t/s` | `4.74 ms` | `25.25 GiB` | PASS |
+| **`16K`** | `K8V8` | `66.1K pp/s` | `45.4 ms` | `774.8 / 811.4 t/s` | `4.72 ms` | `25.25 GiB` | PASS |
+| **`32K`** | `K8V8` | `68.2K pp/s` | `70.2 ms` | `748.9 / 863.7 t/s` | `4.65 ms` | `25.25 GiB` | PASS |
+| **`64K`** | `K8V8` | **`68.7K pp/s`** | `45.9 ms` *(31.2 ms 2T)* | `715.2 / 864.6 t/s` | `4.87 ms` | `25.25 GiB` | PASS |
+| **`128K`** | `K8V8` | `68.1K pp/s` | `87.2 ms` | `742.7 / 854.0 t/s` | `4.86 ms` | `25.85 GiB` | PASS |
+| **`256K`** | `K8V8` | `66.0K pp/s` | `86.8 ms` | `763.4 / 1,009.2 t/s` | `4.75 ms` | `27.10 GiB` | PASS |
+| **`512K`** | `K8V8` | `62.4K pp/s` | `81.8 ms` | `720.5 / 878.9 t/s` | `4.69 ms` | `29.41 GiB` | PASS |
+| **`1M`** | `K4V4 + Tail` | `50.2K pp/s` | `102.8 ms` | `664.1 / 780.0 t/s` | `5.03 ms` | `28.58 GiB` | PASS |
+| **`1M`** | `2-Bit Compact KV` | `46.8K pp/s` | `95.2 ms` | `650.6 / 795.2 t/s` | `5.23 ms` | `26.59 GiB` | PASS |
+| **`2.09M`** | `2-Bit Compact KV` | **`37.2K pp/s`** | **`111.5 ms`** | **`612.7 / 768.2 t/s`** | `5.59 ms` | **`29.01 GiB`** | PASS |
 
 </details>
 
@@ -258,9 +258,9 @@ Every `phylotic-server` embeds a zero-dependency real-time dashboard at `http://
 <summary><strong>Quick Reference: Hardware Tiers, Dev Builds &amp; Key CLI Flags</strong></summary>
 <br />
 
-- **GPUs:** `RTX 5090 32 GB` (primary, all 4 models verified up to `2.09M`), `RTX 5090 24 GB Laptop` (`--24gb`; Muse `1M` in `21.81 GiB`, Qwen4 `256K` in `22.99 GiB`), `RTX PRO 6000 96 GB` (same binary, full `1M+` lossless `K8V8`).
+- **GPUs:** `RTX 5090 32 GB` (primary, all 4 models verified up to `2.09M`), `RTX 5090 24 GB Laptop` (`--24gb`; Muse `1M` in `21.19 GiB`, Qwen4 `256K` in `22.99 GiB`), `RTX PRO 6000 96 GB` (same binary, full `1M+` lossless `K8V8`).
 - **Dev Builds:** `powershell -ExecutionPolicy Bypass -File scripts\dev_build.ps1 -Preset ninja-release -InnerOnly -RunTests` (or `cmake --preset ninja-release && cmake --build --preset ninja-release && ctest --preset inner` on Linux). Build-time `scripts/check_ptxas_gate.py` enforces `0 B` register spills and `0` `[R+UR]` SASS traps across all runners.
-- **Key Flags:** `--kv-mode <bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>`, `--preset <32gb|1m|2m|24gb>`, `--section vision=<path>`, `--cold-kv-prefetch`, `--kv-retrieve-stride 2`, `--kv-cache-dir <dir>`, `--max-slots <1..64>`, `--loop-gate`, `--sam` / `--no-sam`. See [`docs/REFERENCE.md`](docs/REFERENCE.md) for all flags and runtime overrides.
+- **Key Flags:** `--kv-mode <bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>`, `--preset <32gb|1m|2m|24gb>`, `--section vision=<path>`, `--cold-kv-prefetch`, `--kv-retrieve-stride 2`, `--kv-cache-dir <dir>`, `--max-slots <1..64>`, `--thinkingless <adapter.safetensors>`, `--loop-gate`, `--loop-self-draft`, `--mid-edit-heal`, `--auto-vram-yield`, `--sam` / `--no-sam`. See [`docs/REFERENCE.md`](docs/REFERENCE.md) for all flags and runtime overrides.
 
 </details>
 
