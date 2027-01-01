@@ -49,6 +49,7 @@
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
 #include "optc/hydra_drafter_runtime.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include "nemochonk_launchers.hpp"
 #include "nemochonk_batch_launchers.hpp"
@@ -1966,6 +1967,11 @@ public:
         if (!cfg_.thinkingless_path.empty()) {
             load_thinkingless_adapter_locked();
         }
+        if (cfg_.mid_edit_heal_enabled) {
+            std::fprintf(stderr,
+                "[NEMOCHONK] Note: --mid-edit-heal is not yet wired for Mistral-5-Nano (GDP+Sparse-MQA parity path pending); "
+                "using exact prefix cache.\n");
+        }
 
         if (fast_boot::boot_profile_enabled()) {
             const double tot_gb = static_cast<double>(tgt_payload + drf_payload) / 1e9;
@@ -2026,6 +2032,9 @@ public:
         snap_small_pool_buf_.reset();
         if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
         if (st_main_) (void)cudaStreamSynchronize(st_main_);
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         destroy_graphs();
         release_batch_spec_resources_locked();
         destroy_batch_scratch_locked();
@@ -2212,6 +2221,9 @@ public:
                 (void)qsa_kv_pool_.trim_unused_vmm_tail();
             }
             trim_qsa_kv_vmm_locked(nemo_launch::kKvPageSize);
+            if (optc::l2::persist_window_enabled()) {
+                optc::l2::reset_persisting_l2_and_limit();
+            }
         } else {
             sync_hydra_h0_to_main_locked();
             OPTC_CK(cudaStreamSynchronize(st_main_));
@@ -2330,6 +2342,9 @@ public:
             inplace_prefix_.valid    = false;
             inplace_prefix_.tokens.clear();
             hydra_.invalidate_h0();
+        }
+        if (!any_batch_slot_active_locked() && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         return total_reclaimed;
     }
@@ -9773,6 +9788,16 @@ public:
         auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
         hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
+
+        // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+        // pins contiguous solo GDP state slab (27.09 MiB) on `st_main_` when
+        // `buf_bytes <= MaxPersistingL2CacheSize` (avoids baking Streaming into `st_moe_` KV compact).
+        optc::l2::ScopedL2PersistWindow l2_persist_main;
+        if (optc::l2::persist_window_enabled() && solo_gdp_slab_base_ != nullptr && solo_gdp_slab_bytes_ > 0) {
+            const auto win = optc::l2::make_hot_state_window(
+                solo_gdp_slab_base_, solo_gdp_slab_bytes_, cudaAccessPropertyStreaming);
+            l2_persist_main.activate(st_main_, win);
+        }
 
         // Fence any remaining async H2D checkpoint restore on st_main_ AFTER Token 0 / `t_pf1` is
         // recorded (zero CPU stall; overlaps heavy state restore with prefill/Token-0!).

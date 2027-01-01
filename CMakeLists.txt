@@ -582,6 +582,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cpu_test(test_bayesian_spec_controller tests/test_bayesian_spec_controller.cpp inner core)
         phylotic_add_cpu_test(test_disk_kv_cache tests/test_disk_kv_cache.cpp inner core)
         phylotic_add_cpu_test(test_radix_prefix_pool tests/test_radix_prefix_pool.cpp inner core)
+        phylotic_add_cpu_test(test_mid_edit_heal tests/test_mid_edit_heal.cpp inner core)
         phylotic_add_cpu_test(test_kv_mode_validation tests/test_kv_mode_validation.cpp inner core)
 
         add_test(NAME py_convert_auto
@@ -670,6 +671,7 @@ if(PHYLOTIC_BUILD_TESTS)
 
         # Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0) CPU/Packer/GPU tests
         phylotic_add_cpu_test(test_mxfp4_ue8m0_cpu tests/test_mxfp4_ue8m0_cpu.cpp inner core)
+        phylotic_add_cpu_test(test_sparse_prefill_moe tests/test_sparse_prefill_moe.cpp inner core)
         add_test(NAME py_pack_mxfp4_jane_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_mxfp4_jane.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -980,6 +982,7 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/flash_next_ops_kernels.cu
             src/runners/flash_next_batch_kernels.cu
         )
+        phylotic_add_cuda_test(test_sparse_prefill_moe_gpu tests/test_sparse_prefill_moe_gpu.cu inner flash_next)
     endif()
 
     if(_scope_nano OR _scope_flash_next)
@@ -1017,6 +1020,7 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(test_tiered_moe_streaming_cpu PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_cold_kv_uva_bench tests/test_cold_kv_uva_bench.cu inner core)
+        phylotic_add_cuda_test(test_l2_moe_arena tests/test_l2_moe_arena.cu inner core)
         set_source_files_properties(tests/test_vram_yield_prefix_mirror.cpp PROPERTIES LANGUAGE CUDA)
         phylotic_add_cuda_test(test_vram_yield_prefix_mirror tests/test_vram_yield_prefix_mirror.cpp inner core)
         target_link_libraries(test_vram_yield_prefix_mirror PRIVATE

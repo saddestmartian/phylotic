@@ -23,6 +23,7 @@
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
 #include "optc/hydra_drafter_runtime.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include "dense_hybrid_launchers.hpp"
 
@@ -1932,6 +1933,11 @@ public:
         if (!cfg_.thinkingless_path.empty()) {
             load_thinkingless_adapter_locked();
         }
+        if (cfg_.mid_edit_heal_enabled) {
+            fprintf(stderr,
+                    "[DENSE-HYBRID] Note: --mid-edit-heal is disabled on dense-global attention models "
+                    "(multi-hop stale-KV protection); using exact prefix cache.\n");
+        }
 
         const double arena_used_mb = arena_->used_bytes() / (1024.0 * 1024.0);
         const double arena_cap_mb  = arena_->capacity_bytes() / (1024.0 * 1024.0);
@@ -1960,6 +1966,9 @@ public:
         batch_cow_swa_cache_.clear();
         batch_cow_pinned_pool_.clear();
         batch_cow_swa_bytes_ = 0;
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         for (int g = 0; g < 2; ++g) {
             for (int s = 0; s < kTreeBudgetSlots; ++s) {
                 if (tree_spec_while_exec_[g][s]) cudaGraphExecDestroy(tree_spec_while_exec_[g][s]);
@@ -2178,6 +2187,16 @@ public:
         batch_cow_swa_cache_.clear();
         batch_cow_pinned_pool_.clear();
         batch_cow_swa_bytes_ = 0;
+        bool any_batch_active = false;
+        for (size_t s = 0; s < batch_slots_.size(); ++s) {
+            if (batch_slots_[s].active) {
+                any_batch_active = true;
+                break;
+            }
+        }
+        if (!any_batch_active && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         if (d_batch_pen_overflow_) {
             cudaFree(d_batch_pen_overflow_);
             d_batch_pen_overflow_ = nullptr;
@@ -4019,6 +4038,15 @@ public:
         st.cache_n    = cache_n;
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
         hooks_.emit_prefill(prompt_n, cache_n);
+
+        // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+        // activates only when contiguous SWA KV ring fits `<= MaxPersistingL2CacheSize` (auto-skips 78 MiB on 60 MiB GPUs).
+        optc::l2::ScopedL2PersistWindow l2_persist_guard;
+        if (optc::l2::persist_window_enabled() && swa_ring_span_base_ != nullptr && swa_ring_span_bytes_ > 0) {
+            l2_persist_guard.activate(
+                st_main_,
+                optc::l2::make_hot_state_window(swa_ring_span_base_, swa_ring_span_bytes_, cudaAccessPropertyStreaming));
+        }
 
         if (deferred_prompt_swa_ckpt) {
             begin_async_live_swa_ckpt_capture(
@@ -6766,6 +6794,9 @@ public:
 
         invalidate_live_vram_state();
         trim_solo_global_vmm_to(keep_pages);
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         const size_t after_bytes = vmm_kv_committed_bytes();
         return (before_bytes > after_bytes) ? (before_bytes - after_bytes) : 0ULL;
     }
@@ -7443,6 +7474,14 @@ private:
         for (int s = 0; s < n_swa_; ++s) {
             d_swa_k_[s] = arena_->alloc_typed<__nv_bfloat16>(swa_alloc_elems);
             d_swa_v_[s] = arena_->alloc_typed<__nv_bfloat16>(swa_alloc_elems);
+        }
+        if (n_swa_ > 0 && d_swa_k_[0] != nullptr && d_swa_v_[n_swa_ - 1] != nullptr) {
+            const uintptr_t beg_p = reinterpret_cast<uintptr_t>(d_swa_k_[0]);
+            const uintptr_t end_p = reinterpret_cast<uintptr_t>(d_swa_v_[n_swa_ - 1] + swa_alloc_elems);
+            if (end_p > beg_p) {
+                swa_ring_span_base_  = d_swa_k_[0];
+                swa_ring_span_bytes_ = static_cast<size_t>(end_p - beg_p);
+            }
         }
 
         // Global NoPE paged KV pools (Lever #4: VMM Lazy KV Backing when OPTC_VMM_KV=1, else static arena_)
@@ -15038,6 +15077,8 @@ private:
     std::vector<VmmLazyKvArena> vmm_glob_a_;
     std::vector<VmmLazyKvArena> vmm_glob_b_;
     std::vector<__nv_bfloat16*> d_swa_k_;
+    void*                       swa_ring_span_base_  = nullptr;
+    size_t                      swa_ring_span_bytes_ = 0;
     std::vector<__nv_bfloat16*> d_swa_v_;
     std::vector<__nv_bfloat16*> d_glob_k_bf16_;
     std::vector<__nv_bfloat16*> d_glob_v_bf16_;

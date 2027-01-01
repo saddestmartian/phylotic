@@ -6,6 +6,7 @@
 // single sm_120a `-rdc=false` TU (zero LNK2005, 100% identical PTXAS/SASS!).
 
 #include "optc/container.hpp"
+#include "optc/loop_policy.hpp"
 #include "optc/model_shape.hpp"
 #include "optc/nemochonk_fast_loader.hpp"
 #include "optc/session_sam.hpp"
@@ -596,19 +597,12 @@ struct LoopAdapterSummary {
     std::string gate_policy = "off";
     std::string gate_mode = "hybrid";
     float gate_tau = 0.55f;
+    float gate_tau3 = 0.52f;
     float gate_target = -1.0f;
+    float gate_target3 = -1.0f;
 };
 
-struct LoopGateStatsProxy {
-    uint64_t total_tokens = 0;
-    uint64_t pass2_tokens = 0;
-    uint64_t batch_fast_skips = 0;
-    uint64_t batch_calls = 0;
-    float current_tau = 0.55f;
-    double pass2_rate() const noexcept {
-        return (total_tokens > 0ULL) ? (static_cast<double>(pass2_tokens) / static_cast<double>(total_tokens)) : 0.0;
-    }
-};
+using LoopGateStatsProxy = optc::LoopGateStats;
 
 struct MoeRouterPruneConfigProxy {
     float   topp      = 1.0f;
@@ -767,12 +761,17 @@ struct EngineProxy {
     bool has_causal_ema_router() const noexcept;
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
-    void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate);
+    void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate,
+                              float tau3 = 0.52f, bool tau3_explicit = false, float target_rate3 = -1.0f);
     bool loop_gate_enabled() const noexcept;
     LoopGateStatsProxy loop_gate_stats() const;
     void reset_loop_gate_stats();
     void set_loop_gate_draft_p1_from_dists(const float* probs_base, int stride_floats, int dist_k, int n_drafts, int T_verify, cudaStream_t st = nullptr);
     void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr);
+    bool loop_self_draft_supported() const noexcept;
+    bool can_run_loop_self_draft_greedy() const noexcept;
+    void run_loop_self_draft_round_greedy(int32_t anchor_tok, int K, std::vector<int32_t>& out_emitted, int& out_n_acc,
+                                          const int32_t* eos_ids = nullptr, int n_eos = 0);
     void set_moe_prune_config(const MoeRouterPruneConfigProxy& cfg);
     MoeRouterPruneConfigProxy moe_prune_config() const noexcept;
     bool sticky_router_telemetry_active() const noexcept;
@@ -816,6 +815,17 @@ struct EngineProxy {
         std::vector<uint16_t>& out_taps_bf16,
         std::vector<uint16_t>& out_hidden_bf16,
         std::string& err_out);
+    bool     mid_edit_supported() const noexcept;
+    size_t   mid_edit_ckpt_bytes() const noexcept;
+    void     mid_edit_clear() noexcept;
+    void     mid_edit_erase_range(int32_t gt_pos, int32_t le_pos) noexcept;
+    bool     mid_edit_capture_ckpt(size_t max_ram_mb, int32_t pinned_pos = -1);
+    void     mid_edit_commit_session(const std::vector<int32_t>& tokens, uint64_t steering_salt);
+    bool     mid_edit_query_bank(
+        uint64_t steering_salt,
+        std::vector<int32_t>& out_old_tokens,
+        std::vector<int32_t>& out_ckpt_positions) const;
+    bool     mid_edit_restore_ckpt(int32_t ckpt_pos);
     static void store_release_u64_host(uint64_t* p, uint64_t v) noexcept;
     void invalidate_inplace_prefix() noexcept;
     void abort_pending_prefix_checkpoint_z1() noexcept;

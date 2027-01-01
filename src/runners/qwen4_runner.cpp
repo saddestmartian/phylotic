@@ -8,14 +8,17 @@
 #include "optc/chat_template.hpp"
 #include "optc/disk_kv_cache.hpp"
 #include "optc/json_mini.hpp"
+#include "optc/loop_policy.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/paged_kv_pool.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/thinkingless.hpp"
+#include "optc/mid_edit_heal.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2011,7 +2014,9 @@ public:
             }
 
             if (use_loop) {
-                engine->set_loop_gate_config(cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target);
+                engine->set_loop_gate_config(
+                    cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target,
+                    cfg_.loop_gate_tau3, cfg_.loop_gate_tau3_explicit, cfg_.loop_gate_target3);
                 engine->load_loop_adapter(loop_dir, loop_depth);
             }
             {
@@ -2867,14 +2872,34 @@ public:
                           : (drafter ? drafter->arch.c_str()
                                      : (solospec ? "solospec_m3" : "none")));
         const auto loop_sum_h = engine ? engine->loop_adapter_summary() : LoopAdapterSummary{};
-        char hbuf[1792];
+        {
+            const bool has_any_drafter = (drafter_dmtp != nullptr || drafter_v3 != nullptr || drafter != nullptr || solospec != nullptr);
+            LoopSelfDraftConfig sd_cfg{};
+            sd_cfg.enabled = cfg_.loop_self_draft && engine && engine->loop_self_draft_supported() && !has_any_drafter;
+            sd_cfg.draft_k = cfg_.loop_self_draft_k;
+            loop_self_draft_ctrl_.configure(sd_cfg);
+            if (cfg_.loop_self_draft) {
+                if (sd_cfg.enabled) {
+                    printf("[OPTC-SERVER] LoopSelfDraft: ENABLED (K=%d, depth=%d, TVD=0 lossless prefix-reuse verify, 0 drafter weights)\n",
+                           loop_self_draft_ctrl_.config().draft_k, engine->loop_depth);
+                } else {
+                    printf("[OPTC-SERVER] LoopSelfDraft: auto-disabled (drafter=%d supported=%d loop_enabled=%d loop_gate=%d)\n",
+                           has_any_drafter ? 1 : 0, (engine && engine->loop_self_draft_supported()) ? 1 : 0,
+                           (engine && engine->loop_enabled()) ? 1 : 0,
+                           (engine && engine->loop_gate_enabled()) ? 1 : 0);
+                }
+            }
+        }
+        char hbuf[2048];
         std::snprintf(hbuf, sizeof(hbuf),
             "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
             "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
             "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
             "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
             "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d,"
-            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\",\"loop_gate_tau\":%.4f,\"loop_gate_target\":%.4f,"
+            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\","
+            "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f,\"loop_gate_target\":%.4f,\"loop_gate_target3\":%.4f,"
+            "\"loop_self_draft\":%s,\"loop_self_draft_k\":%d,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2898,7 +2923,11 @@ public:
             json_escape(loop_sum_h.gate_policy).c_str(),
             json_escape(loop_sum_h.gate_mode).c_str(),
             loop_sum_h.gate_tau,
+            loop_sum_h.gate_tau3,
             loop_sum_h.gate_target,
+            loop_sum_h.gate_target3,
+            loop_self_draft_ctrl_.config().enabled ? "true" : "false",
+            loop_self_draft_ctrl_.config().draft_k,
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
@@ -2906,7 +2935,26 @@ public:
             batch_ready_ ? "true" : "false",
             batch_max_slots_configured_);
         health_extra_json_ = hbuf;
+        mid_edit_cfg_ = mid_edit::resolve_mid_edit_heal_config(
+            cfg_.mid_edit_heal_enabled, cfg_.mid_edit_heal_enabled_explicit,
+            cfg_.mid_edit_heal_buf, cfg_.mid_edit_heal_buf_explicit,
+            cfg_.mid_edit_heal_stride, cfg_.mid_edit_heal_stride_explicit);
+        mid_edit_active_ = mid_edit_cfg_.enabled && engine && engine->mid_edit_supported();
+        if (mid_edit_cfg_.enabled) {
+            printf("[OPTC-SERVER] Mid-Edit Spliced Prefix Healing: %s (buf=%d, stride=%d, max_edit=%d, min_tail=%d, ram_cap=%zu MiB)\n",
+                   mid_edit_active_ ? "ON (opt-in approximate GDN+QSA splice)" : "INACTIVE (unsupported KV/cold/loop mode)",
+                   mid_edit_cfg_.heal_buffer, mid_edit_cfg_.ckpt_stride,
+                   mid_edit_cfg_.max_edit_tokens, mid_edit_cfg_.min_tail_tokens, mid_edit_cfg_.max_ram_mb);
+        }
         if (engine) {
+            {
+                char meb[192];
+                std::snprintf(meb, sizeof(meb),
+                    ",\"mid_edit_heal\":%s,\"mid_edit_heal_buf\":%d,\"mid_edit_heal_stride\":%d",
+                    mid_edit_active_ ? "true" : "false",
+                    mid_edit_cfg_.heal_buffer, mid_edit_cfg_.ckpt_stride);
+                health_extra_json_ += meb;
+            }
             const auto pcfg = engine->moe_prune_config();
             if (pcfg.topp < 1.0f || pcfg.min_rel_w > 0.0f) {
                 char pb[256];
@@ -2956,6 +3004,9 @@ public:
         dmtp_kv_slab_.reset();
         qsa_kv_pool_.reset();
         state_slab_.reset();
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
     }
 
     RunnerInfo info() const override { return info_; }
@@ -3038,6 +3089,63 @@ public:
                 rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
             out += rb;
         }
+        if (engine && engine->loop_gate_enabled()) {
+            q4::LoopGateStatsProxy lgs{};
+            {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                lgs = last_loop_gate_stats_;
+            }
+            char lgb[512];
+            std::snprintf(lgb, sizeof(lgb),
+                ",\"loop_gate_total_tokens\":%llu,\"loop_gate_pass2_tokens\":%llu,\"loop_gate_pass2_rate\":%.4f,"
+                "\"loop_gate_pass3_tokens\":%llu,\"loop_gate_pass3_rate\":%.4f,\"loop_gate_avg_passes\":%.4f,"
+                "\"loop_gate_fast_skips\":%llu,\"loop_gate_pass3_fast_skips\":%llu,\"loop_gate_batch_calls\":%llu,"
+                "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f",
+                static_cast<unsigned long long>(lgs.total_tokens),
+                static_cast<unsigned long long>(lgs.pass2_tokens),
+                lgs.pass2_rate(),
+                static_cast<unsigned long long>(lgs.pass3_tokens),
+                lgs.pass3_rate(),
+                lgs.avg_passes(engine->loop_depth),
+                static_cast<unsigned long long>(lgs.batch_fast_skips),
+                static_cast<unsigned long long>(lgs.pass3_fast_skips),
+                static_cast<unsigned long long>(lgs.batch_calls),
+                lgs.current_tau,
+                lgs.current_tau3);
+            out += lgb;
+        }
+        if (loop_self_draft_ctrl_.config().enabled) {
+            LoopSelfDraftStats sds{};
+            {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                sds = last_loop_self_draft_stats_;
+            }
+            char sdb[384];
+            std::snprintf(sdb, sizeof(sdb),
+                ",\"loop_self_draft_rounds\":%llu,\"loop_self_draft_drafted\":%llu,"
+                "\"loop_self_draft_accepted\":%llu,\"loop_self_draft_emitted\":%llu,"
+                "\"loop_self_draft_accept_rate\":%.4f,\"loop_self_draft_emit_per_round\":%.3f",
+                static_cast<unsigned long long>(sds.rounds),
+                static_cast<unsigned long long>(sds.drafted),
+                static_cast<unsigned long long>(sds.accepted),
+                static_cast<unsigned long long>(sds.emitted),
+                sds.accept_rate(),
+                sds.emit_per_round());
+            out += sdb;
+        }
+        {
+            char meb[320];
+            std::snprintf(meb, sizeof(meb),
+                ",\"mid_edit_heal\":{\"enabled\":%s,\"buf\":%d,\"stride\":%d,"
+                "\"hits\":%llu,\"fallbacks\":%llu,\"tokens_saved\":%llu,\"tokens_recomputed\":%llu}",
+                mid_edit_active_ ? "true" : "false",
+                mid_edit_cfg_.heal_buffer, mid_edit_cfg_.ckpt_stride,
+                static_cast<unsigned long long>(mid_edit_hits_.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(mid_edit_fallbacks_.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(mid_edit_tokens_saved_.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(mid_edit_tokens_recomputed_.load(std::memory_order_relaxed)));
+            out += meb;
+        }
         return out;
     }
 
@@ -3065,6 +3173,7 @@ public:
             drafter_dmtp->sync_ckpt_host();
         }
         engine->clear_prefix_cache();
+        if (mid_edit_active_) engine->mid_edit_clear();
         inplace_dmtp_prefix.valid = false;
         inplace_dmtp_prefix.entry.reset();
         inplace_dmtp_prethink_prefix.valid = false;
@@ -3096,6 +3205,9 @@ public:
         engine->sample_seed               = 0;
         engine->sample_min_p              = 0.0f;
         engine->sample_repetition_penalty = 1.0f;
+        if (!any_batch_active && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
     }
 
     size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
@@ -3110,10 +3222,14 @@ public:
         }
         const size_t reclaimed = engine->yield_solo_vmm_kv(target_reclaim_bytes);
         if (reclaimed > 0ULL) {
+            if (mid_edit_active_) engine->mid_edit_clear();
             inplace_dmtp_prefix.valid = false;
             inplace_dmtp_prefix.entry.reset();
             inplace_dmtp_prethink_prefix.valid = false;
             inplace_dmtp_prethink_prefix.entry.reset();
+        }
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         return reclaimed;
     }
@@ -3331,6 +3447,9 @@ public:
             engine->set_solo_thinkingless_state(req_tl_scale, req_steering_salt);
             if (engine && engine->sticky_router_telemetry_active() && engine->sticky_router_telemetry_per_req()) {
                 engine->reset_router_telemetry();
+            }
+            if (loop_self_draft_ctrl_.config().enabled) {
+                loop_self_draft_ctrl_.reset_sequence();
             }
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
@@ -3636,13 +3755,13 @@ public:
                 inplace_dmtp_prethink_prefix.valid         = true;
             };
 
-            auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg) {
+            auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg, bool allow_l2_and_disk = true) {
                 const size_t L_cur = safe_ids.size();
                 const int H_eng = engine->rt.shape.hidden_size;
                 bool saved_inplace_eng = false;
                 bool engine_l2_handled = false;
                 if (short_ttft_z1) {
-                    const bool want_eng_l2 = (L_cur <= 4096 || cfg_.prefix_ram_mb > 0);
+                    const bool want_eng_l2 = allow_l2_and_disk && (L_cur <= 4096 || cfg_.prefix_ram_mb > 0);
                     if (z1_eng_ckpt_started) {
                         engine->finalize_prefix_checkpoint_z1(logits_row_arg);
                         z1_eng_ckpt_started = false;
@@ -3698,7 +3817,7 @@ public:
                     }
                     saved_dmtp_snap = true;
                 }
-                if (L_cur <= 4096) {
+                if (allow_l2_and_disk && L_cur <= 4096) {
                     if (!engine_l2_handled) {
                         engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
                     }
@@ -4029,6 +4148,10 @@ public:
                                 st.cache_n  = static_cast<int>(L_old);
                                 save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
                                 ext_guard.committed = true;
+                                if (mid_edit_active_) {
+                                    engine->mid_edit_erase_range(static_cast<int32_t>(L_old), (std::numeric_limits<int32_t>::max)());
+                                    engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                }
                                 next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                 drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
                                 prefill_handled = true;
@@ -4128,6 +4251,10 @@ public:
                                 st.cache_n  = static_cast<int>(L_old);
                                 save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
                                 ext_guard.committed = true;
+                                if (mid_edit_active_) {
+                                    engine->mid_edit_erase_range(static_cast<int32_t>(L_old), (std::numeric_limits<int32_t>::max)());
+                                    engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                }
                                 next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                 drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
                                 prefill_handled = true;
@@ -4180,6 +4307,10 @@ public:
                             if (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                         }
                         ext_guard.committed = true;
+                        if (mid_edit_active_) {
+                            engine->mid_edit_erase_range(restored_len, (std::numeric_limits<int32_t>::max)());
+                            engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                        }
                         next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                         prefill_handled = true;
                     }
@@ -4237,8 +4368,244 @@ public:
                 }
             }
 
+            // Opt-in Mid-Context Edit Spliced Prefix Healing (hybrid GDN+QSA only; 0% overhead when OFF!)
+            auto cut_len_for_mid_edit = [&](size_t cur_off, size_t cur_len, size_t stride_sz, size_t end_ckpt_sz) -> size_t {
+                if (!mid_edit_active_ || stride_sz == 0) return cur_len;
+                const size_t next_stride = ((cur_off / stride_sz) + 1ULL) * stride_sz;
+                if (next_stride > cur_off && next_stride < cur_off + cur_len) {
+                    cur_len = next_stride - cur_off;
+                }
+                if (end_ckpt_sz > cur_off && end_ckpt_sz < cur_off + cur_len) {
+                    cur_len = end_ckpt_sz - cur_off;
+                }
+                return cur_len;
+            };
+            auto maybe_capture_mid_edit = [&](size_t new_pos, size_t stride_sz, size_t end_ckpt_sz, int32_t pinned_pos = -1) {
+                if (!mid_edit_active_ || new_pos == 0 || (new_pos % 16ULL) != 0) return;
+                if ((stride_sz > 0 && (new_pos % stride_sz) == 0) || (end_ckpt_sz > 0 && new_pos == end_ckpt_sz)) {
+                    (void)engine->mid_edit_capture_ckpt(mid_edit_cfg_.max_ram_mb, pinned_pos);
+                }
+            };
+
+            const int32_t dmtp_splice_tail_win = will_use_dmtp ? dmtp::dmtp_prefill_tail_window() : 0;
+            const bool dmtp_splice_ok = !will_use_dmtp || (dmtp_splice_tail_win > 0);
+            if (!prefill_handled && mid_edit_active_ && dmtp_splice_ok && !need_v3_prefill_warm &&
+                !engine->should_use_layer_prefill(static_cast<int>(safe_ids.size())) &&
+                static_cast<int>(safe_ids.size()) <= engine->max_seq_cap) {
+                std::vector<int32_t> me_old_toks;
+                std::vector<int32_t> me_ckpts;
+                if (engine->mid_edit_query_bank(req_steering_salt, me_old_toks, me_ckpts)) {
+                    const int32_t dmtp_min_tail = will_use_dmtp
+                        ? std::max<int32_t>(dmtp::kDmtpRing, dmtp_splice_tail_win)
+                        : 0;
+                    const mid_edit::MidEditSplicePlan me_plan = mid_edit::detect_mid_edit_splice_plan(
+                        me_old_toks, safe_ids, me_ckpts, mid_edit_cfg_, dmtp_min_tail, /*exact_dmtp_ckpt_pos=*/-1);
+                    if (me_plan.valid && engine->ensure_vmm_kv_committed(static_cast<int>(safe_ids.size()))) {
+                        struct MidEditSpliceGuard {
+                            OptcEngine* eng = nullptr;
+                            InplaceDmtpPrefixEntry* dmtp_ck = nullptr;
+                            InplaceDmtpPrefixEntry* dmtp_pt_ck = nullptr;
+                            bool committed = false;
+                            ~MidEditSpliceGuard() {
+                                if (eng) {
+                                    eng->tap_capture_tail_n = 0;
+                                    eng->tap_capture_all_prefill = false;
+                                    if (!committed) {
+                                        eng->invalidate_inplace_prefix();
+                                        eng->mid_edit_clear();
+                                    }
+                                }
+                                if (!committed) {
+                                    if (dmtp_ck) dmtp_ck->valid = false;
+                                    if (dmtp_pt_ck) dmtp_pt_ck->valid = false;
+                                }
+                            }
+                        } splice_guard{engine.get(), &inplace_dmtp_prefix, &inplace_dmtp_prethink_prefix};
+
+                        const size_t L = safe_ids.size();
+                        const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
+                        const size_t eff_stride = static_cast<size_t>(mid_edit::compute_effective_ckpt_stride(
+                            static_cast<int32_t>(L), engine->mid_edit_ckpt_bytes(), mid_edit_cfg_));
+                        const size_t end_ckpt_pos = (L > 16) ? (((L - 1ULL) / 16ULL) * 16ULL) : 0ULL;
+
+                        // Erase stale checkpoints inside overwritten edit+heal span and past ckpt_tail_pos before Phase 1
+                        engine->mid_edit_erase_range(me_plan.ckpt_edit_pos, me_plan.heal_end);
+                        engine->mid_edit_erase_range(me_plan.ckpt_tail_pos, (std::numeric_limits<int32_t>::max)());
+
+                        // Phase 1: Re-prefill ONLY [ckpt_edit_pos .. heal_end) overwriting QSA KV & Indexer in-place
+                        if (engine->mid_edit_restore_ckpt(me_plan.ckpt_edit_pos)) {
+                            engine->tap_capture_all_prefill = false;
+                            engine->tap_capture_tail_n      = 0;
+                            size_t off = static_cast<size_t>(me_plan.ckpt_edit_pos);
+                            const size_t p1_end = static_cast<size_t>(me_plan.heal_end);
+                            while (off < p1_end) {
+                                size_t len = std::min(step_sz, p1_end - off);
+                                len = cut_len_for_mid_edit(off, len, eff_stride, 0ULL);
+                                const size_t next_off = off + len;
+                                const int32_t* next_ptr = (next_off < p1_end) ? (safe_ids.data() + next_off) : nullptr;
+                                const int next_len = (next_off < p1_end) ? static_cast<int>(std::min(step_sz, p1_end - next_off)) : 0;
+                                std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                                (void)engine->prefill_tokens(chunk, /*skip_head=*/true, next_ptr, next_len);
+                                off += len;
+                                maybe_capture_mid_edit(off, eff_stride, 0ULL, /*pinned_pos=*/me_plan.ckpt_tail_pos);
+                            }
+
+                            // Phase 2: Splice jump to ckpt_tail_pos and prefill [ckpt_tail_pos .. L)
+                            if (engine->mid_edit_restore_ckpt(me_plan.ckpt_tail_pos)) {
+                                if (will_use_dmtp) {
+                                    const int H_eng = engine->rt.shape.hidden_size;
+                                    const int W_tail = std::max<int>(dmtp::kDmtpRing, dmtp_splice_tail_win);
+                                    const size_t split_pos = (L > static_cast<size_t>(W_tail)) ? (L - static_cast<size_t>(W_tail)) : static_cast<size_t>(me_plan.ckpt_tail_pos);
+                                    dmtp_pos_base = static_cast<int>(split_pos);
+                                    const size_t prethink_pos = find_prethink_split_pos(safe_ids, split_pos);
+                                    const size_t tail_chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
+
+                                    bool dmtp_reset_done = false;
+                                    bool dmtp_obs_done   = false;
+                                    size_t off2 = static_cast<size_t>(me_plan.ckpt_tail_pos);
+                                    while (off2 < L) {
+                                        const bool in_dmtp_tail = (off2 >= split_pos);
+                                        size_t len = std::min(in_dmtp_tail ? tail_chunk_cap : step_sz, L - off2);
+                                        if (!in_dmtp_tail && split_pos > off2 && split_pos < off2 + len) {
+                                            len = split_pos - off2;
+                                        }
+                                        if (prethink_pos > off2 && prethink_pos < off2 + len) {
+                                            len = prethink_pos - off2;
+                                        }
+                                        len = cut_len_for_mid_edit(off2, len, eff_stride, end_ckpt_pos);
+                                        const bool is_prethink_cut = (prethink_pos > 0 && off2 + len == prethink_pos);
+                                        const bool is_last = (off2 + len >= L);
+                                        const size_t next_off = off2 + len;
+                                        const int32_t* next_ptr = (next_off < L) ? (safe_ids.data() + next_off) : nullptr;
+                                        const int next_len = (next_off < L) ? static_cast<int>(std::min(step_sz, L - next_off)) : 0;
+                                        const size_t ov_start = std::max(off2, split_pos);
+                                        const size_t ov_end   = off2 + len;
+                                        const size_t ov_n     = (ov_end > ov_start) ? (ov_end - ov_start) : 0;
+                                        std::vector<int32_t> chunk(safe_ids.begin() + off2, safe_ids.begin() + off2 + len);
+
+                                        if (ov_n == 0) {
+                                            engine->tap_capture_all_prefill = false;
+                                            engine->tap_capture_tail_n      = 0;
+                                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/true, next_ptr, next_len);
+                                            last_T = engine->last_tap_T;
+                                            last_pos_off = static_cast<int>(len) - 1;
+                                        } else {
+                                            if (!dmtp_reset_done) {
+                                                drafter_dmtp->reset_state(engine->st_main);
+                                                dmtp_reset_done = true;
+                                                drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
+                                                dmtp_obs_done = true;
+                                            }
+                                            engine->tap_capture_all_prefill = true;
+                                            engine->tap_capture_tail_n      = static_cast<int>(ov_n);
+                                            if (is_last) start_async_sam_build();
+                                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len, /*defer_sync=*/false);
+                                            last_T = engine->last_tap_T;
+                                            last_pos_off = static_cast<int>(len) - 1;
+
+                                            const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
+                                            const size_t local_row0 = ov_start - off2;
+                                            const bool skip_swa = (ov_end + static_cast<size_t>(dmtp::kDmtpRing) <= L);
+                                            drafter_dmtp->ingest_prefill_chunk(
+                                                engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                                static_cast<int32_t>(ov_n), rel_off,
+                                                engine->st_main, skip_swa, last_T);
+                                            const size_t mtp_n = (is_last || is_prethink_cut) ? (ov_n - 1) : ov_n;
+                                            if (mtp_n > 0) {
+                                                dmtp_ingest_mtp_rows(
+                                                    engine->last_layer_dX() + local_row0 * 4 * static_cast<size_t>(H_eng),
+                                                    safe_ids.data() + ov_start + 1,
+                                                    rel_off, static_cast<int>(mtp_n));
+                                            }
+                                            if (is_last || is_prethink_cut) {
+                                                OPTC_CK(cudaMemcpyAsync(
+                                                    dmtp_io.d_pending_x_4H,
+                                                    engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                                    static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                                    cudaMemcpyDeviceToDevice, engine->st_main));
+                                            }
+                                            if (is_prethink_cut) {
+                                                save_dmtp_prethink_state(prethink_pos, last_T);
+                                                const int pt_kv_len = static_cast<int>(prethink_pos) - dmtp_pos_base;
+                                                if (pt_kv_len > 0) {
+                                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[prethink_pos], pt_kv_len - 1, 1);
+                                                }
+                                            } else {
+                                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                            }
+                                        }
+                                        off2 += len;
+                                        maybe_capture_mid_edit(off2, eff_stride, end_ckpt_pos);
+                                    }
+                                    engine->tap_capture_tail_n = 0;
+                                    if (!dmtp_obs_done) {
+                                        drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
+                                    }
+                                    dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
+                                    mtp_kv_len  = dmtp_kv_len - 1;
+                                    // Never persist approximate spliced KV into L2 RAM or disk prefix caches.
+                                    save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T, /*allow_l2_and_disk=*/false);
+                                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                                    drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                                } else {
+                                    if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
+                                    const size_t prethink_pos = find_prethink_split_pos(safe_ids, static_cast<size_t>(me_plan.ckpt_tail_pos));
+                                    size_t off2 = static_cast<size_t>(me_plan.ckpt_tail_pos);
+                                    while (off2 < L) {
+                                        size_t len = std::min(step_sz, L - off2);
+                                        if (prethink_pos > off2 && prethink_pos < off2 + len) {
+                                            len = prethink_pos - off2;
+                                        }
+                                        len = cut_len_for_mid_edit(off2, len, eff_stride, end_ckpt_pos);
+                                        const bool is_prethink_cut = (prethink_pos > 0 && off2 + len == prethink_pos);
+                                        const bool is_last = (off2 + len >= L);
+                                        const size_t next_off = off2 + len;
+                                        const int32_t* next_ptr = (next_off < L) ? (safe_ids.data() + next_off) : nullptr;
+                                        const int next_len = (next_off < L) ? static_cast<int>(std::min(step_sz, L - next_off)) : 0;
+                                        std::vector<int32_t> chunk(safe_ids.begin() + off2, safe_ids.begin() + off2 + len);
+                                        if (is_last) start_async_sam_build();
+                                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                        last_T = engine->last_tap_T;
+                                        last_pos_off = static_cast<int>(len) - 1;
+                                        if (is_prethink_cut) {
+                                            std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
+                                            (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                                        }
+                                        off2 += len;
+                                        maybe_capture_mid_edit(off2, eff_stride, end_ckpt_pos);
+                                    }
+                                    // Never persist approximate spliced KV into L2 RAM or disk prefix caches.
+                                    if (short_ttft_z1) {
+                                        (void)engine->save_prefix_checkpoint_z1(
+                                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/false);
+                                    } else {
+                                        (void)engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                                    }
+                                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                                }
+
+                                engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                splice_guard.committed = true;
+                                mid_edit_hits_.fetch_add(1, std::memory_order_relaxed);
+                                mid_edit_tokens_saved_.fetch_add(static_cast<uint64_t>(me_plan.skipped_tokens), std::memory_order_relaxed);
+                                mid_edit_tokens_recomputed_.fetch_add(static_cast<uint64_t>(me_plan.total_recompute_tokens), std::memory_order_relaxed);
+                                st.cache_n = std::max(0, static_cast<int>(L) - me_plan.total_recompute_tokens);
+                                prefill_handled = true;
+                            } else {
+                                mid_edit_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } else {
+                            mid_edit_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (me_plan.lcp_tokens >= 1024 &&
+                               me_plan.reject_reason != mid_edit::MidEditRejectReason::NoDivergenceOrPureExtension) {
+                        mid_edit_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+
             if (prefill_handled) {
-                // Already restored (exact hit or in-place prefix extension) bit-exactly!
+                // Already restored (exact hit, in-place prefix extension, or spliced mid-edit heal)!
             } else {
                 // Guard oversized prompts up-front before chunked prefill (returns HTTP 400 cleanly via std::out_of_range)
                 if (static_cast<int>(safe_ids.size()) > engine->max_seq_cap) {
@@ -4247,6 +4614,13 @@ public:
                         " exceeds max_seq_cap " + std::to_string(engine->max_seq_cap));
                 }
                 engine->reset_state();
+                if (mid_edit_active_) engine->mid_edit_clear();
+                const size_t me_eff_stride = mid_edit_active_
+                    ? static_cast<size_t>(mid_edit::compute_effective_ckpt_stride(
+                          static_cast<int32_t>(safe_ids.size()), engine->mid_edit_ckpt_bytes(), mid_edit_cfg_))
+                    : 0ULL;
+                const size_t me_end_ckpt = (mid_edit_active_ && safe_ids.size() > 16)
+                    ? (((safe_ids.size() - 1ULL) / 16ULL) * 16ULL) : 0ULL;
                 const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
                 if (will_use_dmtp) {
                     const size_t L = safe_ids.size();
@@ -4275,6 +4649,9 @@ public:
                             size_t len = std::min(step_sz, L - off);
                             if (prethink_pos > off && prethink_pos < off + len) {
                                 len = prethink_pos - off;
+                            }
+                            if (mid_edit_active_) {
+                                len = cut_len_for_mid_edit(off, len, me_eff_stride, me_end_ckpt);
                             }
                             const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                             const bool is_last = (off + len >= L);
@@ -4350,6 +4727,9 @@ public:
                                 }
                             }
                             off += len;
+                            if (mid_edit_active_) {
+                                maybe_capture_mid_edit(off, me_eff_stride, me_end_ckpt);
+                            }
                         }
                         engine->tap_capture_tail_n = 0;
                         if (!dmtp_obs_done) {
@@ -4429,6 +4809,9 @@ public:
                     dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
                     mtp_kv_len  = dmtp_kv_len - 1;
                     save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
+                    if (mid_edit_active_) {
+                        engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                    }
                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                     // Wave Q3: `observe_session_tokens(&next_tok, 1)` uses pass-by-value kernel on st_main (no extra sync needed!)
                     drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
@@ -4494,6 +4877,9 @@ public:
                             if (prethink_pos > off && prethink_pos < off + len) {
                                 len = prethink_pos - off;
                             }
+                            if (mid_edit_active_) {
+                                len = cut_len_for_mid_edit(off, len, me_eff_stride, me_end_ckpt);
+                            }
                             const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                             const bool is_last = (off + len >= safe_ids.size());
                             const size_t next_off = off + len;
@@ -4509,6 +4895,9 @@ public:
                                 (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
                             }
                             off += len;
+                            if (mid_edit_active_) {
+                                maybe_capture_mid_edit(off, me_eff_stride, me_end_ckpt);
+                            }
                         }
                     }
                     if (short_ttft_z1) {
@@ -4520,6 +4909,9 @@ public:
                     } else {
                         engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                         if (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                    }
+                    if (mid_edit_active_) {
+                        engine->mid_edit_commit_session(safe_ids, req_steering_salt);
                     }
                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                 }
@@ -4538,6 +4930,20 @@ public:
             auto t_pre1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
             hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
+
+            // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+            // pins contiguous GDN `S_t` (60 MiB) in L2 when `buf_bytes <= MaxPersistingL2CacheSize`
+            // (`hitRatio == 1.0`, `missProp=Streaming`, 0 bit diffs, RAII stream reset on exit).
+            optc::l2::ScopedL2PersistWindow l2_persist_guard;
+            if (optc::l2::persist_window_enabled() && engine && engine->gdn_S_all != nullptr) {
+                const auto slab_info = engine->solo_recurrent_slab_info();
+                const size_t gdn_bytes = static_cast<size_t>(slab_info.n_gdn_layers) * slab_info.gdn_s_layer_bytes;
+                if (gdn_bytes > 0) {
+                    l2_persist_guard.activate(
+                        engine->st_main,
+                        optc::l2::make_hot_state_window(engine->gdn_S_all, gdn_bytes, cudaAccessPropertyStreaming));
+                }
+            }
 
             int max_gen = (req.max_tokens > 0) ? req.max_tokens : 64;
             int avail_ctx = engine->max_seq_cap - engine->cur_pos - 2;
@@ -8101,6 +8507,49 @@ public:
                             rem_think = std::max(0, think_budget - st.completion_tokens);
                         }
                         const int chain_steps = std::min({rem_gen, rem_ctx, rem_think});
+                        const bool can_self_draft_now = loop_self_draft_ctrl_.config().enabled
+                                                     && !req.logprobs
+                                                     && !has_fsm
+                                                     && !stop_filter.active()
+                                                     && (chain_steps >= kLoopSelfDraftMinK)
+                                                     && engine->can_run_loop_self_draft_greedy();
+                        if (can_self_draft_now) {
+                            const int eff_sd_k = loop_self_draft_ctrl_.select_k(chain_steps);
+                            if (eff_sd_k >= kLoopSelfDraftMinK) {
+                                std::vector<int32_t> sd_emitted;
+                                int sd_acc = 0;
+                                engine->run_loop_self_draft_round_greedy(
+                                    next_tok, eff_sd_k, sd_emitted, sd_acc,
+                                    resolved_eos_ids_.data(), static_cast<int>(resolved_eos_ids_.size()));
+                                const int n_em = static_cast<int>(sd_emitted.size());
+                                loop_self_draft_ctrl_.observe_round(eff_sd_k, sd_acc, n_em);
+                                st.spec_rounds   += 1;
+                                st.spec_drafted  += eff_sd_k;
+                                st.spec_accepted += sd_acc;
+                                st.spec_emitted  += n_em;
+                                for (int e = 0; e + 1 < n_em; ++e) {
+                                    const int32_t tk = sd_emitted[static_cast<size_t>(e)];
+                                    ++st.completion_tokens;
+                                    hooks_.emit_tokens(1);
+                                    gen_ids.push_back(tk);
+                                    solo_emitted_ids.push_back(tk);
+                                    engine->record_generated_tokens(&tk, 1);
+                                    if (req.stream) {
+                                        std::string piece = tok.decode_stream_piece(tk, utf8_carry);
+                                        if (!piece.empty() && !cb(piece)) { client_ok = false; break; }
+                                    }
+                                    check_think_closed(tk);
+                                }
+                                if (n_em > 0) {
+                                    next_tok = sd_emitted.back();
+                                }
+                                continue;
+                            } else {
+                                loop_self_draft_ctrl_.note_paused_step();
+                                next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
+                                continue;
+                            }
+                        }
                         const bool can_chain_now = !req.logprobs
                                                 && !has_fsm
                                                 && engine->can_run_decode_chain_t1()
@@ -8413,6 +8862,17 @@ public:
                            rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
                 }
             }
+            if (engine && engine->loop_gate_enabled()) {
+                const auto lgs = engine->loop_gate_stats();
+                {
+                    std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                    last_loop_gate_stats_ = lgs;
+                }
+            }
+            if (loop_self_draft_ctrl_.config().enabled) {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                last_loop_self_draft_stats_ = loop_self_draft_ctrl_.stats();
+            }
             fflush(stdout);
             return st;
     }
@@ -8500,6 +8960,7 @@ public:
             err_out = "Qwen4Runner continuous batching resources not initialized";
             return false;
         }
+        if (mid_edit_active_) engine->mid_edit_clear();
         if (init.slot_id < 0 || init.slot_id >= batch_max_slots_configured_) {
             err_out = "batch_admit_slot: slot_id out of configured range";
             return false;
@@ -10172,6 +10633,7 @@ public:
         }
 
         engine->init_batch_engine_scratch();
+        if (mid_edit_active_) engine->mid_edit_clear();
 
         // Acquire Slot[0] in `state_slab_` (zero-copy aliased to `solo_recurrent_slab_base_` -> 0 B copied!).
         if (state_slab_.is_valid()) {
@@ -11536,6 +11998,10 @@ private:
     std::string health_extra_json_;
     mutable std::mutex router_tel_mu_;
     q4::StickyRouterTelemetrySummary last_router_telemetry_{};
+    mutable std::mutex loop_tel_mu_;
+    q4::LoopGateStatsProxy last_loop_gate_stats_{};
+    LoopSelfDraftController loop_self_draft_ctrl_{};
+    LoopSelfDraftStats last_loop_self_draft_stats_{};
     LiveTelemetryHooks hooks_;
 
     // Config mirrors matching original local names in Qwen4 hot paths
@@ -12496,6 +12962,13 @@ private:
     FsmVocabCache                                               fsm_vcache_;
     FsmGpuMaskBuffer                                            fsm_mask_buf_;
     int32_t*                                                    d_fsm_sample_pos_ = nullptr;
+
+    mid_edit::MidEditHealConfig                                 mid_edit_cfg_{};
+    bool                                                        mid_edit_active_ = false;
+    mutable std::atomic<uint64_t>                               mid_edit_hits_{0};
+    mutable std::atomic<uint64_t>                               mid_edit_fallbacks_{0};
+    mutable std::atomic<uint64_t>                               mid_edit_tokens_saved_{0};
+    mutable std::atomic<uint64_t>                               mid_edit_tokens_recomputed_{0};
 };
 
 } // namespace

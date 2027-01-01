@@ -307,10 +307,15 @@ struct ServerConfig {
     std::string loop_dir;
     int loop_depth = 1;
     bool loop_depth_explicit = false;
-    std::string loop_gate = "off";       // "off" | "auto" | "dynamic" (Track B B5)
+    std::string loop_gate = "off";       // "off" | "auto" | "dynamic"
     std::string loop_gate_mode = "hybrid"; // "hybrid" | "router" | "draft-conf"
     float loop_gate_tau = 0.55f;
+    float loop_gate_tau3 = 0.52f;
+    bool  loop_gate_tau3_explicit = false;
     float loop_gate_target = -1.0f;      // <= 0 disables online PI target rate
+    float loop_gate_target3 = -1.0f;     // <= 0 auto-derives when loop_gate_target > 0
+    bool  loop_self_draft = false;       // Zero-VRAM Pass-1 self-drafting (auto-off when drafter attached)
+    int   loop_self_draft_k = 6;         // Pass-1 self-draft length K in [2..8]
     std::string model_id_override;
     std::string kv_cache_dir;
     size_t kv_cache_max_gb = 32;
@@ -348,6 +353,14 @@ struct ServerConfig {
     bool    moe_min_rel_w_explicit   = false;
     bool    moe_min_k_explicit       = false;
     bool    moe_prune_min_t_explicit = false;
+
+    // Opt-in Approximate Mid-Context Edit Spliced Prefix Healing (hybrid GDN+QSA models; default OFF -> 0% tax)
+    bool    mid_edit_heal_enabled          = false;
+    bool    mid_edit_heal_enabled_explicit = false;
+    int32_t mid_edit_heal_buf              = 0;    // Post-edit healing buffer H in [0..4096] (multiple of 16)
+    bool    mid_edit_heal_buf_explicit     = false;
+    int32_t mid_edit_heal_stride           = 4096; // Periodic recurrent checkpoint stride in [512..32768] (multiple of 512)
+    bool    mid_edit_heal_stride_explicit  = false;
 };
 
 // Synchronizes `ServerConfig::requested_kv_mode` and all 5 backward-compat KV booleans cleanly.
