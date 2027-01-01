@@ -83,7 +83,7 @@ inline bool stream_is_capturing(cudaStream_t stream) noexcept {
     const cudaError_t err = cudaStreamGetCaptureInfo(stream, &status, nullptr);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
-        return false;
+        return true; // Fail closed: avoid mutating stream attributes on capture-info error.
     }
     return status != cudaStreamCaptureStatusNone;
 }

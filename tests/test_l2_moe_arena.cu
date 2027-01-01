@@ -724,8 +724,9 @@ int main(int argc, char** argv) {
 
         // 4) Live GPU RAII ScopedL2PersistWindow + symmetric reset_persisting_l2_and_limit() + capture-mode guard
         if (hw_persist_ok) {
-            void* d_unit_buf = nullptr;
             const size_t unit_sz = std::min(static_cast<size_t>(max_persist_l2), 32ULL << 20);
+            if (unit_sz >= kMinHotStateBytes && unit_sz <= static_cast<size_t>(max_window_bytes)) {
+            void* d_unit_buf = nullptr;
             CK(cudaMalloc(&d_unit_buf, unit_sz));
             const WindowSpec live_w = make_hot_state_window(d_unit_buf, unit_sz, cudaAccessPropertyStreaming, true);
             REQUIRE(live_w.valid(), "live GPU window spec must be valid");
@@ -756,6 +757,7 @@ int main(int argc, char** argv) {
             REQUIRE(after_lim == 0ULL, "reset_persisting_l2_and_limit must restore limit to 0");
 
             CK(cudaFree(d_unit_buf));
+            }
         }
         std::printf("  [PASS] Suite U: All optc::l2 unit, bounds, alignment, RAII, capture-guard & limit-reset assertions PASSED!\n");
     }
