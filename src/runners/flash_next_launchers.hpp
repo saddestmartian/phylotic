@@ -253,6 +253,26 @@ struct MoeRouterPrunePod {
     int32_t min_t     = 2;
 };
 
+struct SparsePrefillMoePod {
+    int32_t      mode         = 0;
+    int32_t      k_low        = 4;
+    float        tau          = 0.75f;
+    float        beta_tau     = -1.20f;
+    int32_t      bulk_beg     = 0;
+    int32_t      bulk_end     = 0;
+    float        inv_bulk_len = 0.0f;
+    const float* beta_score   = nullptr;
+    const float* beta_sum     = nullptr;
+};
+
+struct SparsePrefillStatsAccumPod {
+    uint64_t invocations       = 0;
+    uint64_t sum_active_slots  = 0;
+    uint64_t sum_nominal_slots = 0;
+    uint64_t sum_bulk_tokens   = 0;
+    uint64_t sum_total_tokens  = 0;
+};
+
 struct Exl3StickyRouterAccumPod {
     uint64_t sample_count       = 0;
     uint64_t sum_tokens         = 0;
@@ -592,7 +612,18 @@ extern cudaError_t router_topk_csr(
     int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active, int32_t* d_active_exp,
     int32_t* d_tok_offsets, int32_t* d_tok_ids, float* d_tok_weights, int32_t* d_slot_map,
     int T, int H, int E, int top_k, cudaStream_t stream,
-    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {});
+    const int32_t* d_active_T = nullptr, MoeRouterPrunePod prune = {},
+    SparsePrefillMoePod sparse_pp = {});
+
+extern void sparse_pp_reduce_gdn_beta(
+    const float* beta, float* beta_score, float* beta_sum,
+    int tc, int Hv, int t_off, int bulk_beg, int bulk_end,
+    bool reset_sum, cudaStream_t stream);
+
+extern void sparse_pp_stats_accum(
+    const int32_t* d_U_active, const int32_t* tok_offsets,
+    int32_t T, int32_t K, int32_t bulk_tokens,
+    SparsePrefillStatsAccumPod* accum, cudaStream_t stream);
 
 extern cudaError_t router_topk_csr_t1_fast_from_logits(
     const float* logits, int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active,

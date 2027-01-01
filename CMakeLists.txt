@@ -671,6 +671,7 @@ if(PHYLOTIC_BUILD_TESTS)
 
         # Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0) CPU/Packer/GPU tests
         phylotic_add_cpu_test(test_mxfp4_ue8m0_cpu tests/test_mxfp4_ue8m0_cpu.cpp inner core)
+        phylotic_add_cpu_test(test_sparse_prefill_moe tests/test_sparse_prefill_moe.cpp inner core)
         add_test(NAME py_pack_mxfp4_jane_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_mxfp4_jane.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -981,6 +982,7 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/flash_next_ops_kernels.cu
             src/runners/flash_next_batch_kernels.cu
         )
+        phylotic_add_cuda_test(test_sparse_prefill_moe_gpu tests/test_sparse_prefill_moe_gpu.cu inner flash_next)
     endif()
 
     if(_scope_nano OR _scope_flash_next)

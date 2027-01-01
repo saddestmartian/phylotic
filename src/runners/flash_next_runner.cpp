@@ -1094,6 +1094,21 @@ public:
             OPTC_CK(cudaMalloc(&d_sticky_accum_, sizeof(fn_launch::Exl3StickyRouterAccumPod)));
             OPTC_CK(cudaMemset(d_sticky_accum_, 0, sizeof(fn_launch::Exl3StickyRouterAccumPod)));
         }
+        sparse_pp_cfg_ = optc::tier_c::sparse_prefill_moe_config_from_env();
+        if (sparse_pp_cfg_.enabled()) {
+            const int eff_lmax = (sparse_pp_cfg_.layer_max < 0)
+                ? (n_layers_ + sparse_pp_cfg_.layer_max)
+                : ((sparse_pp_cfg_.layer_max == 0 || sparse_pp_cfg_.layer_max > n_layers_) ? n_layers_ : sparse_pp_cfg_.layer_max);
+            fprintf(stderr,
+                    "[FLASH-NEXT] Prefill-only adaptive sparse MoE enabled: mode=%d k_low=%d tau=%.3f beta_tau=%.3f sink=%d tail=%d min_prompt=%d layers=[%d,%d) qsa_policy=%d\n",
+                    sparse_pp_cfg_.mode, sparse_pp_cfg_.k_low, sparse_pp_cfg_.tau, sparse_pp_cfg_.beta_tau,
+                    sparse_pp_cfg_.sink_tokens, sparse_pp_cfg_.tail_tokens, sparse_pp_cfg_.min_prompt,
+                    sparse_pp_cfg_.layer_min, eff_lmax, sparse_pp_cfg_.qsa_policy);
+            if (optc::tier_c::sparse_prefill_stats_enabled()) {
+                OPTC_CK(cudaMalloc(&d_sparse_pp_stats_, sizeof(fn_launch::SparsePrefillStatsAccumPod)));
+                OPTC_CK(cudaMemset(d_sparse_pp_stats_, 0, sizeof(fn_launch::SparsePrefillStatsAccumPod)));
+            }
+        }
 
         auto ms_since = [](auto a, auto b) -> double {
             return std::chrono::duration<double, std::milli>(b - a).count();
@@ -1477,6 +1492,10 @@ public:
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
         if (h_ple_io_)        cudaFreeHost(h_ple_io_);
         if (d_sticky_accum_)             cudaFree(d_sticky_accum_);
+        if (d_sparse_beta_score_)        { cudaFree(d_sparse_beta_score_); d_sparse_beta_score_ = nullptr; }
+        if (d_sparse_beta_sum_)          { cudaFree(d_sparse_beta_sum_);   d_sparse_beta_sum_   = nullptr; }
+        sparse_beta_cap_ = 0;
+        if (d_sparse_pp_stats_)          { cudaFree(d_sparse_pp_stats_);   d_sparse_pp_stats_   = nullptr; }
         if (d_tl_vecs_)                  cudaFree(d_tl_vecs_);
         if (d_tl_solo_scale_)            cudaFree(d_tl_solo_scale_);
         if (d_tl_batch_row_scales_)      cudaFree(d_tl_batch_row_scales_);
@@ -3956,12 +3975,18 @@ private:
     // + existing SM120 cluster/PDL Top-K CSR compaction for `T > 1` (zero redundant `small_fp16_proj_gemm`!).
     void run_router_topk_csr(
         const __half* X, const __half* W_gate, int T, cudaStream_t stream,
-        const int32_t* d_active_T = nullptr
+        const int32_t* d_active_T = nullptr,
+        const fn_launch::SparsePrefillMoePod& sparse_pp = {}
     ) {
         OPTC_CK(fn_launch::router_topk_csr(
             X, W_gate, d_router_ws_, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
             d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
-            T, H_, E_, top_k_, stream, d_active_T, moe_prune_cfg_));
+            T, H_, E_, top_k_, stream, d_active_T, moe_prune_cfg_, sparse_pp));
+        if (sparse_pp.mode > 0 && sparse_pp.bulk_end > sparse_pp.bulk_beg && d_sparse_pp_stats_ != nullptr) {
+            fn_launch::sparse_pp_stats_accum(
+                d_moe_U_active_, d_moe_tok_offsets_, T, top_k_,
+                sparse_pp.bulk_end - sparse_pp.bulk_beg, d_sparse_pp_stats_, stream);
+        }
         if (d_sticky_accum_ != nullptr) {
             fn_launch::exl3_sticky_router_accum(
                 d_moe_raw_exp_, T, top_k_, E_, d_active_T, d_sticky_accum_, stream);
@@ -4078,6 +4103,11 @@ private:
 
         bool need_attn_hc_read    = true;
         bool fused_final_collapse = false;
+        const bool sparse_pp_fwd_allowed = !is_spec_verify && !is_tree_verify && (prefill_kv_len >= T)
+            && sparse_pp_cfg_.enabled() && (T > 16)
+            && (active_prefill_prompt_len_ >= sparse_pp_cfg_.min_prompt);
+        const int sparse_chunk_pos_beg = sparse_pp_fwd_allowed ? (prefill_kv_len - T) : 0;
+        bool sparse_beta_valid_in_chunk = false;
 
         for (int l = eff_l_beg; l < eff_l_end; ++l) {
             const FlashNextLayerW& L = layers_[static_cast<size_t>(l)];
@@ -4166,6 +4196,21 @@ private:
 
                     fn_launch::gdn_ab_gate(
                         d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, tc, gdn_hv_, stream);
+
+                    if (sparse_pp_fwd_allowed && sparse_pp_cfg_.uses_beta()) {
+                        const bool need_beta_here = sparse_pp_cfg_.layer_eligible(l, n_layers_)
+                            || ((l + 1 < eff_l_end) && layers_[static_cast<size_t>(l + 1)].is_qsa
+                                && sparse_pp_cfg_.effective_qsa_policy() == 1
+                                && sparse_pp_cfg_.layer_eligible(l + 1, n_layers_));
+                        int b0 = 0, b1 = 0;
+                        if (need_beta_here && sparse_pp_cfg_.chunk_bulk_range(sparse_chunk_pos_beg, T, active_prefill_prompt_len_, b0, b1)) {
+                            ensure_sparse_beta_buf(T);
+                            fn_launch::sparse_pp_reduce_gdn_beta(
+                                beta_dst, d_sparse_beta_score_, d_sparse_beta_sum_,
+                                tc, gdn_hv_, g_t0, b0, b1, /*reset_sum=*/(g_t0 == 0), stream);
+                            if (g_t0 + tc >= T) sparse_beta_valid_in_chunk = true;
+                        }
+                    }
 
                     bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
@@ -4870,7 +4915,21 @@ private:
 
             const int32_t* moe_active_T = (tree_dedc_active_fwd || tree_tau_can_prune_fwd)
                                               ? &d_tree_plan_->size : nullptr;
-            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T);
+            fn_launch::SparsePrefillMoePod sparse_pp_pod{};
+            if (sparse_pp_fwd_allowed) {
+                const auto p = sparse_pp_cfg_.build_pod(
+                    l, n_layers_, !L.is_qsa, top_k_,
+                    sparse_chunk_pos_beg, T, active_prefill_prompt_len_,
+                    d_sparse_beta_score_, d_sparse_beta_sum_, sparse_beta_valid_in_chunk);
+                if (p.active(top_k_)) {
+                    sparse_pp_pod = {
+                        p.mode, p.k_low, p.tau, p.beta_tau,
+                        p.bulk_beg, p.bulk_end, p.inv_bulk_len,
+                        p.beta_score, p.beta_sum
+                    };
+                }
+            }
+            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T, sparse_pp_pod);
 
             const int max_slots = T * top_k_;
             const int max_active = (std::min)(E_, max_slots);
@@ -7274,6 +7333,7 @@ private:
 
         // Declared AFTER all resource guards/buffers so reverse-destruction order syncs BOTH streams first!
         cudaStream_t st_io = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get());
+        ActivePrefillLenGuard sparse_len_guard(this, (active_prefill_prompt_len_ > 0) ? active_prefill_prompt_len_ : total);
         struct StreamSyncGuard {
             cudaStream_t main_st = nullptr;
             cudaStream_t io_st   = nullptr;
@@ -7484,11 +7544,15 @@ private:
 
         // Track D3b (`A7-v2`) + Wave F4: Auto-route to Row-Major Layer-Grouped Prefill (`layer_prefill`)
         // when Cold-KV v2 is active at `cur_pos_ == 0` (either pooled Hot-LRU or transient-VRAM for 1M!).
+        ActivePrefillLenGuard sparse_len_guard(this, cur_pos_ + total);
         if (should_use_layer_prefill(total)) {
             hydra_.invalidate_h0();
             const int32_t lg_tok = prefill_tokens_layer_grouped_locked(
                 ids_ptr, total, sp, greedy, use_pen, compute_final_logits);
-            if (lg_tok != -2147483647) return lg_tok;
+            if (lg_tok != -2147483647) {
+                log_sparse_pp_stats_if_enabled();
+                return lg_tok;
+            }
         }
         if (cur_pos_ == 0) {
             last_layer_prefill_passes_    = 1;
@@ -7653,6 +7717,7 @@ private:
         if (d_stride_step_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main_));
         }
+        log_sparse_pp_stats_if_enabled();
         return last_tok;
     }
 
@@ -16582,6 +16647,68 @@ private:
     fn_launch::Exl3StickyRouterAccumPod*       d_sticky_accum_            = nullptr;
     mutable std::mutex                         router_tel_mu_;
     fn_launch::Exl3StickyRouterAccumPod        last_router_tel_{};
+
+    // Opt-in Prefill-Only Adaptive Sparse-MoE state
+    optc::tier_c::SparsePrefillMoeConfig       sparse_pp_cfg_{};
+    float*                                     d_sparse_beta_score_       = nullptr;
+    float*                                     d_sparse_beta_sum_         = nullptr;
+    int                                        sparse_beta_cap_           = 0;
+    int                                        active_prefill_prompt_len_ = 0;
+    fn_launch::SparsePrefillStatsAccumPod*     d_sparse_pp_stats_         = nullptr;
+
+    struct ActivePrefillLenGuard {
+        FlashNextRunner* r = nullptr;
+        int prev_len       = 0;
+        ActivePrefillLenGuard(FlashNextRunner* runner, int total_len) noexcept : r(runner) {
+            if (r != nullptr) {
+                prev_len = r->active_prefill_prompt_len_;
+                r->active_prefill_prompt_len_ = total_len;
+            }
+        }
+        ActivePrefillLenGuard(const ActivePrefillLenGuard&) = delete;
+        ActivePrefillLenGuard& operator=(const ActivePrefillLenGuard&) = delete;
+        ActivePrefillLenGuard(ActivePrefillLenGuard&&) = delete;
+        ActivePrefillLenGuard& operator=(ActivePrefillLenGuard&&) = delete;
+        ~ActivePrefillLenGuard() noexcept {
+            if (r != nullptr) r->active_prefill_prompt_len_ = prev_len;
+        }
+    };
+
+    void ensure_sparse_beta_buf(int T) {
+        if (T <= sparse_beta_cap_ && d_sparse_beta_score_ != nullptr && d_sparse_beta_sum_ != nullptr) return;
+        if (st_main_ != nullptr && (d_sparse_beta_score_ != nullptr || d_sparse_beta_sum_ != nullptr)) {
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+        if (d_sparse_beta_score_ != nullptr) { cudaFree(d_sparse_beta_score_); d_sparse_beta_score_ = nullptr; }
+        if (d_sparse_beta_sum_ != nullptr)   { cudaFree(d_sparse_beta_sum_);   d_sparse_beta_sum_   = nullptr; }
+        sparse_beta_cap_ = 0;
+        OPTC_CK(cudaMalloc(&d_sparse_beta_score_, static_cast<size_t>(T) * sizeof(float)));
+        OPTC_CK(cudaMalloc(&d_sparse_beta_sum_, sizeof(float)));
+        sparse_beta_cap_ = T;
+    }
+
+    void log_sparse_pp_stats_if_enabled() {
+        if (d_sparse_pp_stats_ == nullptr) return;
+        fn_launch::SparsePrefillStatsAccumPod st{};
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        OPTC_CK(cudaMemcpy(&st, d_sparse_pp_stats_, sizeof(st), cudaMemcpyDeviceToHost));
+        if (st.invocations > 0 && st.sum_nominal_slots > 0) {
+            const double keep_ratio = static_cast<double>(st.sum_active_slots) / static_cast<double>(st.sum_nominal_slots);
+            const double k_eff      = (st.sum_total_tokens > 0)
+                ? (static_cast<double>(st.sum_active_slots) / static_cast<double>(st.sum_total_tokens))
+                : 0.0;
+            fprintf(stderr,
+                    "[SPARSE-PP] flash_next: layers_inv=%llu total_tok=%llu bulk_tok=%llu active_slots=%llu/%llu (keep=%.2f%%, pruned=%.2f%%, K_eff=%.3f)\n",
+                    static_cast<unsigned long long>(st.invocations),
+                    static_cast<unsigned long long>(st.sum_total_tokens),
+                    static_cast<unsigned long long>(st.sum_bulk_tokens),
+                    static_cast<unsigned long long>(st.sum_active_slots),
+                    static_cast<unsigned long long>(st.sum_nominal_slots),
+                    keep_ratio * 100.0, (1.0 - keep_ratio) * 100.0, k_eff);
+            fflush(stderr);
+        }
+        OPTC_CK(cudaMemsetAsync(d_sparse_pp_stats_, 0, sizeof(fn_launch::SparsePrefillStatsAccumPod), st_main_));
+    }
 };
 
 } // namespace
