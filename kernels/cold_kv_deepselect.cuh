@@ -22,8 +22,67 @@
 
 namespace optc::kernels::deepselect {
 
-static constexpr int kUvaCopyCtas = 32;
+static constexpr int kUvaCopyCtas     = 32;
+static constexpr int kUvaFastCopyCtas = 96; // Static CUDA-Graph grid; caps active CTAs to 32 when n_ld > 128
 static constexpr int kDefaultPrefixMirrorTokens = 2048; // 512 blks @ 4 tok/blk = 20 MiB across 10 QSA layers
+
+// Exact whole-token case-insensitive boolean parser for `OPTC_COLD_KV_FAST_UVA`.
+// Unset, empty, or unrecognized strings default ON (true).
+inline bool parse_fast_uva_bool_str(const char* v) noexcept {
+    if (!v) return true;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end != '\0') ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    const size_t len = static_cast<size_t>(end - v);
+    if (len == 0) return true;
+    auto eq_ci = [&](const char* lit, size_t lit_len) noexcept -> bool {
+        if (len != lit_len) return false;
+        for (size_t i = 0; i < len; ++i) {
+            char c = v[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
+        return true;
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3)) return true;
+    return true;
+}
+
+inline int& fast_uva_test_override_slot_() noexcept {
+    static int s_override = -1; // -1 = use cached env, 0 = force legacy, 1 = force fast
+    return s_override;
+}
+
+inline void set_fast_uva_enabled_override_for_test(int mode) noexcept {
+    fast_uva_test_override_slot_() = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+}
+
+// Runtime opt-out switch (`OPTC_COLD_KV_FAST_UVA=1|0`) for Parallel 128-thread Ballot CLOCK +
+// adaptive streaming `ld.global.cs` UVA gather. Cached once from env; `0|false|off|no` restores legacy serial kernels.
+inline bool resolve_fast_uva_enabled_from_env() noexcept {
+    const int ovr = fast_uva_test_override_slot_();
+    if (ovr >= 0) return ovr != 0;
+    static const bool cached = parse_fast_uva_bool_str(std::getenv("OPTC_COLD_KV_FAST_UVA"));
+    return cached;
+}
+
+__device__ __forceinline__ uint4 ds_ld_global_cs_u4(const uint4* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float ds_ld_global_cs_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.cs.f32 %0, [%1];"
+                 : "=f"(v)
+                 : "l"(ptr));
+    return v;
+}
 
 // Shared solo-only GPU Prefix Mirror resolver (`OPTC_COLD_KV_PREFIX_MIRROR=1|0`).
 // Pins the first `2,048` sink/system tokens in GPU Hot-LRU so they are never evicted during
@@ -181,6 +240,61 @@ void deepselect_uva_load_kernel(DeepSelectLayerDesc desc) {
         uva_copy_host_to_hot_blk(
             desc.d_host_kv_uva, desc.d_host_sc_uva, desc.d_hot_kv, desc.d_hot_sc,
             blk, slot, desc.Hkv, tid);
+    }
+}
+
+// Adaptive-CTA non-allocating streaming (`ld.global.cs`) UVA load kernel:
+//   - n_ld <= 128: up to 96 active CTAs for low-latency 1-2 wave gather
+//   - n_ld >  128: caps active CTAs to 32 to avoid PCIe root-complex read-tag oversubscription
+//   - Hkv == 2 fast path pipelines both KV heads + scales in registers before VRAM Hot-LRU writes
+static __global__ __launch_bounds__(128, 8)
+void deepselect_uva_load_fast_kernel(DeepSelectLayerDesc desc) {
+    const int n_ld = __ldg(desc.d_xfer_counts + 1);
+    if (n_ld <= 0) return;
+    const int active_ctas = (n_ld <= 128) ? static_cast<int>(gridDim.x) : kUvaCopyCtas;
+    const int bid = static_cast<int>(blockIdx.x);
+    if (bid >= active_ctas) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (desc.Hkv == 2) {
+        for (int i = bid; i < n_ld; i += active_ctas) {
+            const int slot = __ldg(desc.d_miss_slot + i);
+            const int blk  = __ldg(desc.d_miss_blk + i);
+            const size_t src0 = static_cast<size_t>(blk) * 2ULL;
+            const size_t src1 = src0 + 1ULL;
+            const uint4 v0 = ds_ld_global_cs_u4(reinterpret_cast<const uint4*>(desc.d_host_kv_uva + src0 * 2048ULL) + tid);
+            const uint4 v1 = ds_ld_global_cs_u4(reinterpret_cast<const uint4*>(desc.d_host_kv_uva + src1 * 2048ULL) + tid);
+            float sc0 = 0.0f, sc1 = 0.0f;
+            if (tid < 8) {
+                sc0 = ds_ld_global_cs_f32(desc.d_host_sc_uva + src0 * 8ULL + tid);
+                sc1 = ds_ld_global_cs_f32(desc.d_host_sc_uva + src1 * 8ULL + tid);
+            }
+            const int page_id  = slot >> 7;
+            const int blk_in_p = slot & 127;
+            const size_t dst0 = (static_cast<size_t>(page_id) * 2ULL + 0ULL) * 128ULL + static_cast<size_t>(blk_in_p);
+            const size_t dst1 = (static_cast<size_t>(page_id) * 2ULL + 1ULL) * 128ULL + static_cast<size_t>(blk_in_p);
+            reinterpret_cast<uint4*>(desc.d_hot_kv + dst0 * 2048ULL)[tid] = v0;
+            reinterpret_cast<uint4*>(desc.d_hot_kv + dst1 * 2048ULL)[tid] = v1;
+            if (tid < 8) {
+                desc.d_hot_sc[dst0 * 8ULL + tid] = sc0;
+                desc.d_hot_sc[dst1 * 8ULL + tid] = sc1;
+            }
+        }
+    } else {
+        for (int i = bid; i < n_ld; i += active_ctas) {
+            const int slot = __ldg(desc.d_miss_slot + i);
+            const int blk  = __ldg(desc.d_miss_blk + i);
+            const int page_id  = slot >> 7;
+            const int blk_in_p = slot & 127;
+            for (int h = 0; h < desc.Hkv; ++h) {
+                const size_t src_bidx = static_cast<size_t>(blk) * static_cast<size_t>(desc.Hkv) + static_cast<size_t>(h);
+                const size_t dst_bidx = (static_cast<size_t>(page_id) * static_cast<size_t>(desc.Hkv) + static_cast<size_t>(h)) * 128ULL + static_cast<size_t>(blk_in_p);
+                const uint4 v = ds_ld_global_cs_u4(reinterpret_cast<const uint4*>(desc.d_host_kv_uva + src_bidx * 2048ULL) + tid);
+                float sc = 0.0f;
+                if (tid < 8) sc = ds_ld_global_cs_f32(desc.d_host_sc_uva + src_bidx * 8ULL + tid);
+                reinterpret_cast<uint4*>(desc.d_hot_kv + dst_bidx * 2048ULL)[tid] = v;
+                if (tid < 8) desc.d_hot_sc[dst_bidx * 8ULL + tid] = sc;
+            }
+        }
     }
 }
 
@@ -442,6 +556,339 @@ void deepselect_resolve_attention_plan_kernel(
     }
 }
 
+// Kernel 2b: Parallel 128-Thread Deterministic Ballot CLOCK Planner (Bit-Exact Parity with Kernel 2)
+//   - Replaces single-thread serial CLOCK victim scan with 128-thread coalesced parallel ballot harvest
+//   - Handles arbitrary T, duplicate misses, dirty evictions, prefix mirror pinning, wrap-around, and overflow
+static __global__ __launch_bounds__(128, 4)
+void deepselect_resolve_attention_plan_fast_kernel(
+    DeepSelectLayerDesc desc,
+    const int32_t* __restrict__ d_pos_ids,
+    const int32_t* __restrict__ d_sparse_blocks,
+    int32_t*       __restrict__ d_sparse_hot_slots,
+    int T, int B_budget
+) {
+    __shared__ uint32_t sh_pin_gen;
+    __shared__ int32_t  sh_any_sparse;
+    __shared__ int32_t  sh_total_lookups;
+    __shared__ int32_t  sh_warp_cnt[4];
+    __shared__ int32_t  sh_warp_off[4];
+    __shared__ int32_t  sh_n_raw_miss;
+    __shared__ int32_t  sh_n_uniq;
+    __shared__ int32_t  sh_harvested;
+    __shared__ int32_t  sh_n_ev;
+    __shared__ int32_t  sh_hand;
+    __shared__ int32_t  sh_last_taken_next;
+    __shared__ int32_t  sh_overflow;
+    __shared__ int32_t  sh_last_lane;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        uint32_t pg = (*desc.d_cur_pin_gen) + 1u;
+        if (pg == 0u) pg = 1u;
+        *desc.d_cur_pin_gen = pg;
+        sh_pin_gen = pg;
+
+        int max_pos = 0;
+        for (int t = 0; t < T; ++t) {
+            const int p = __ldg(d_pos_ids + t);
+            if (p > max_pos) max_pos = p;
+        }
+        const int any_sp = (d_sparse_blocks != nullptr && (max_pos + 1) > B_budget * 4) ? 1 : 0;
+        sh_any_sparse    = any_sp;
+        sh_total_lookups = any_sp ? (T * B_budget) : (((max_pos + 1) + 3) >> 2);
+        sh_n_raw_miss    = 0;
+        sh_n_uniq        = 0;
+        sh_harvested     = 0;
+        sh_n_ev          = 0;
+        sh_overflow      = 0;
+        int h = (desc.hot_cap > 0) ? *desc.d_clock_hand : 0;
+        if (h < 0 || h >= desc.hot_cap) h = 0;
+        sh_hand            = h;
+        sh_last_taken_next = h;
+    }
+    __syncthreads();
+
+    const uint32_t pin_gen       = sh_pin_gen;
+    const int      any_sparse    = sh_any_sparse;
+    const int      total_lookups = sh_total_lookups;
+
+    // Phase 1: 128-thread parallel coalesced hit check + ballot miss compaction
+    for (int base = 0; base < total_lookups; base += 128) {
+        const int idx = base + tid;
+        bool is_miss = false;
+        int32_t blk_id = -1;
+
+        if (idx < total_lookups) {
+            if (any_sparse != 0) {
+                const int t  = idx / B_budget;
+                const int bi = idx - t * B_budget;
+                const int pos = __ldg(d_pos_ids + t);
+                const int causal_len = (pos >= 0) ? (pos + 1) : 0;
+                const bool use_sp = (causal_len > B_budget * 4);
+                const int n_blks  = use_sp ? B_budget : ((causal_len + 3) >> 2);
+                if (bi < n_blks) {
+                    blk_id = use_sp ? __ldg(d_sparse_blocks + idx) : bi;
+                    if (blk_id < 0 || (blk_id << 2) >= causal_len || blk_id >= desc.max_blocks) {
+                        d_sparse_hot_slots[idx] = 0;
+                        blk_id = -1;
+                    }
+                }
+            } else {
+                blk_id = (idx < desc.max_blocks) ? idx : -1;
+                if (blk_id < 0) d_sparse_hot_slots[idx] = 0;
+            }
+
+            if (blk_id >= 0) {
+                const int32_t slot = __ldg(desc.d_blk_to_slot + blk_id);
+                if (slot >= 0) {
+                    d_sparse_hot_slots[idx]   = slot;
+                    desc.d_slot_ref[slot]     = 1;
+                    desc.d_slot_pin_gen[slot] = pin_gen;
+                } else {
+                    is_miss = true;
+                }
+            }
+        }
+
+        if (__syncthreads_or(is_miss)) {
+            const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, is_miss);
+            if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = sh_n_raw_miss;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sh_warp_off[w] = acc;
+                    acc += sh_warp_cnt[w];
+                }
+                sh_n_raw_miss = acc;
+            }
+            __syncthreads();
+            if (is_miss) {
+                const uint32_t lane_mask = (1u << lane) - 1u;
+                const int pos_out = sh_warp_off[warp] + __popc(wmask & lane_mask);
+                if (pos_out < desc.raw_miss_cap) {
+                    desc.d_raw_miss_idx[pos_out] = idx;
+                    desc.d_raw_miss_blk[pos_out] = blk_id;
+                } else {
+                    d_sparse_hot_slots[idx] = 0;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int raw_total = sh_n_raw_miss;
+    if (raw_total == 0) {
+        if (tid == 0) {
+            desc.d_xfer_counts[0] = 0;
+            desc.d_xfer_counts[1] = 0;
+            desc.d_xfer_counts[2] = 0;
+        }
+        return;
+    }
+
+    const int n_raw = (raw_total < desc.raw_miss_cap) ? raw_total : desc.raw_miss_cap;
+    if (tid == 0 && raw_total > desc.raw_miss_cap) sh_overflow = 1;
+
+    // Phase 2a: Deterministic ascending-m 128-thread parallel deduplication via -(m+2) sentinel
+    const int32_t init_tag = -(n_raw + 2);
+    for (int m = tid; m < n_raw; m += 128) {
+        desc.d_blk_to_slot[desc.d_raw_miss_blk[m]] = init_tag;
+    }
+    __syncthreads();
+    for (int m = tid; m < n_raw; m += 128) {
+        atomicMax(&desc.d_blk_to_slot[desc.d_raw_miss_blk[m]], -(m + 2));
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_raw; base += 128) {
+        const int m = base + tid;
+        int32_t blk_id = -1;
+        bool is_first = false;
+        if (m < n_raw) {
+            blk_id = desc.d_raw_miss_blk[m];
+            is_first = (desc.d_blk_to_slot[blk_id] == -(m + 2));
+        }
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, is_first);
+        if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = sh_n_uniq;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                sh_warp_off[w] = acc;
+                acc += sh_warp_cnt[w];
+            }
+            sh_n_uniq = acc;
+        }
+        __syncthreads();
+        if (is_first) {
+            const uint32_t lane_mask = (1u << lane) - 1u;
+            const int u = sh_warp_off[warp] + __popc(wmask & lane_mask);
+            if (u < desc.hot_cap) {
+                desc.d_miss_blk[u] = blk_id;
+            } else {
+                desc.d_blk_to_slot[blk_id] = -1;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && sh_n_uniq > desc.hot_cap) sh_overflow = 1;
+    __syncthreads();
+
+    const int hot_cap = (desc.hot_cap > 0) ? desc.hot_cap : 0;
+    const int n_uniq  = (sh_n_uniq < hot_cap) ? sh_n_uniq : hot_cap;
+    const int pm_blks = desc.prefix_mirror_blocks;
+
+    // Phase 2b: 128-Thread Parallel Vectorized CLOCK Victim Harvester (bit-exact match to serial CLOCK)
+    for (int pass = 0; pass < 2 && sh_harvested < n_uniq; ++pass) {
+        int scanned = 0;
+        while (scanned < hot_cap && sh_harvested < n_uniq) {
+            const int rem_scan  = hot_cap - scanned;
+            const int chunk     = (rem_scan < 128) ? rem_scan : 128;
+            const int base_hand = sh_hand;
+            int s = -1;
+            bool clear_ref_cand = false;
+            bool elig = false;
+
+            if (tid < chunk) {
+                const int raw_s = base_hand + tid;
+                s = (raw_s < hot_cap) ? raw_s : (raw_s - hot_cap);
+                const bool step_pin = (desc.d_slot_pin_gen[s] == pin_gen);
+                bool mir_pin = false;
+                if (!step_pin && pm_blks > 0) {
+                    const int32_t cur_blk = desc.d_slot_to_blk[s];
+                    mir_pin = (cur_blk >= 0 && cur_blk < pm_blks);
+                }
+                if (!step_pin && !mir_pin) {
+                    const uint8_t rbit = desc.d_slot_ref[s];
+                    if (pass == 0 && rbit != 0) {
+                        clear_ref_cand = true;
+                    } else {
+                        elig = true;
+                    }
+                }
+            }
+
+            const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, elig);
+            if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sh_warp_off[w] = acc;
+                    acc += sh_warp_cnt[w];
+                }
+                sh_last_lane = chunk - 1;
+            }
+            __syncthreads();
+
+            const int n_elig_chunk = sh_warp_off[3] + sh_warp_cnt[3];
+            const int need = n_uniq - sh_harvested;
+            const int take = (need < n_elig_chunk) ? need : n_elig_chunk;
+            const uint32_t lane_mask = (1u << lane) - 1u;
+            const int rank = elig ? (sh_warp_off[warp] + __popc(wmask & lane_mask)) : -1;
+            const bool taken = elig && (rank < take);
+
+            if (taken && rank == take - 1) {
+                sh_last_taken_next = (s + 1 < hot_cap) ? (s + 1) : 0;
+                if (take == need) {
+                    sh_last_lane = tid;
+                }
+            }
+            __syncthreads();
+
+            const int cutoff_lane = sh_last_lane;
+            if (clear_ref_cand && tid <= cutoff_lane) {
+                desc.d_slot_ref[s] = 0;
+            }
+
+            bool is_dirty_ev = false;
+            int32_t old_blk = -1;
+            if (taken) {
+                old_blk = desc.d_slot_to_blk[s];
+                if (old_blk >= 0) {
+                    is_dirty_ev = (desc.d_slot_dirty[s] != 0);
+                    desc.d_blk_to_slot[old_blk] = -1;
+                }
+            }
+            if (__syncthreads_or(is_dirty_ev)) {
+                const uint32_t emask = __ballot_sync(0xFFFFFFFFu, is_dirty_ev);
+                if (lane == 0) sh_warp_cnt[warp] = __popc(emask);
+                __syncthreads();
+                if (tid == 0) {
+                    int acc = sh_n_ev;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        sh_warp_off[w] = acc;
+                        acc += sh_warp_cnt[w];
+                    }
+                    sh_n_ev = acc;
+                    if (sh_n_ev > hot_cap) sh_overflow = 1;
+                }
+                __syncthreads();
+                if (is_dirty_ev) {
+                    const int ev_pos = sh_warp_off[warp] + __popc(emask & lane_mask);
+                    if (ev_pos < hot_cap) {
+                        desc.d_evict_slot[ev_pos] = s;
+                        desc.d_evict_blk[ev_pos]  = old_blk;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (taken) {
+                const int u = sh_harvested + rank;
+                const int32_t new_blk = desc.d_miss_blk[u];
+                desc.d_slot_to_blk[s]       = new_blk;
+                desc.d_blk_to_slot[new_blk] = s;
+                desc.d_slot_dirty[s]        = 0;
+                desc.d_slot_ref[s]          = 1;
+                desc.d_slot_pin_gen[s]      = pin_gen;
+                desc.d_miss_slot[u]         = s;
+            }
+            __syncthreads();
+
+            const int advance = (take == need) ? (cutoff_lane + 1) : chunk;
+            scanned += advance;
+            if (tid == 0) {
+                sh_harvested += take;
+                int nh = base_hand + advance;
+                if (nh >= hot_cap) nh -= hot_cap;
+                sh_hand = nh;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int n_done = sh_harvested;
+    if (n_done < n_uniq) {
+        if (tid == 0) sh_overflow = 1;
+        for (int u = n_done + tid; u < n_uniq; u += 128) {
+            desc.d_blk_to_slot[desc.d_miss_blk[u]] = -1;
+        }
+        __syncthreads();
+    }
+    for (int m = tid; m < n_raw; m += 128) {
+        const int32_t idx    = desc.d_raw_miss_idx[m];
+        const int32_t blk_id = desc.d_raw_miss_blk[m];
+        const int32_t s      = desc.d_blk_to_slot[blk_id];
+        d_sparse_hot_slots[idx] = (s >= 0) ? s : 0;
+    }
+    if (tid == 0) {
+        if (n_done < n_uniq) sh_hand = sh_last_taken_next;
+        *desc.d_clock_hand    = sh_hand;
+        desc.d_xfer_counts[0] = (sh_n_ev < hot_cap) ? sh_n_ev : hot_cap;
+        desc.d_xfer_counts[1] = n_done;
+        desc.d_xfer_counts[2] = sh_overflow;
+    }
+}
+
 // Kernel 3: Reset directory on GPU cleanly (1 launch, 0 CPU sync needed!)
 static __global__ __launch_bounds__(256)
 void deepselect_reset_dir_kernel(DeepSelectLayerDesc desc) {
@@ -477,7 +924,11 @@ inline void launch_deepselect_prepare_scatter(
     if (T <= 0) return;
     deepselect_prepare_scatter_plan_kernel<<<1, 128, 0, stream>>>(desc, d_pos_ids, d_scatter_phys_blk, T);
     deepselect_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
-    deepselect_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    if (resolve_fast_uva_enabled_from_env()) {
+        deepselect_uva_load_fast_kernel<<<kUvaFastCopyCtas, 128, 0, stream>>>(desc);
+    } else {
+        deepselect_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    }
 }
 
 inline void launch_deepselect_resolve_attention(
@@ -486,10 +937,17 @@ inline void launch_deepselect_resolve_attention(
     int T, int B_budget, cudaStream_t stream = nullptr
 ) {
     if (T <= 0 || B_budget <= 0) return;
-    deepselect_resolve_attention_plan_kernel<<<1, 128, 0, stream>>>(
-        desc, d_pos_ids, d_sparse_blocks, d_sparse_hot_slots, T, B_budget);
-    deepselect_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
-    deepselect_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    if (resolve_fast_uva_enabled_from_env()) {
+        deepselect_resolve_attention_plan_fast_kernel<<<1, 128, 0, stream>>>(
+            desc, d_pos_ids, d_sparse_blocks, d_sparse_hot_slots, T, B_budget);
+        deepselect_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+        deepselect_uva_load_fast_kernel<<<kUvaFastCopyCtas, 128, 0, stream>>>(desc);
+    } else {
+        deepselect_resolve_attention_plan_kernel<<<1, 128, 0, stream>>>(
+            desc, d_pos_ids, d_sparse_blocks, d_sparse_hot_slots, T, B_budget);
+        deepselect_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+        deepselect_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    }
 }
 
 // ============================================================================
@@ -751,6 +1209,89 @@ void deepselect_v2_uva_load_kernel(DeepSelectV2LayerDesc desc) {
         uva_copy_host_to_hot_blk_v2(
             desc.d_host_kv_uva, desc.d_host_sc_uva, desc.d_hot_kv, desc.d_hot_sc,
             uva_idx, blk, slot, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
+    }
+}
+
+// Adaptive-CTA non-allocating streaming (`ld.global.cs`) v2 UVA load kernel across all 6 codecs
+static __global__ __launch_bounds__(128, 8)
+void deepselect_v2_uva_load_fast_kernel(DeepSelectV2LayerDesc desc) {
+    const int n_ld = __ldg(desc.d_xfer_counts + 1);
+    if (n_ld <= 0) return;
+    const int active_ctas = (n_ld <= 128) ? static_cast<int>(gridDim.x) : kUvaCopyCtas;
+    const int bid = static_cast<int>(blockIdx.x);
+    if (bid >= active_ctas) return;
+
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int blks_per_p   = 1 << desc.page_shift;
+    const int blk_mask     = blks_per_p - 1;
+    const size_t blk_b     = static_cast<size_t>(desc.kv_blk_bytes);
+    const size_t sc_f      = static_cast<size_t>(desc.sc_floats);
+    const bool aligned16   = ((desc.kv_blk_bytes & 15) == 0);
+    const int n_u4         = desc.kv_blk_bytes >> 4;
+    const bool fast_h2_u4  = aligned16 && (desc.Hkv == 2) && (n_u4 <= 128) && (desc.sc_floats <= 128);
+
+    for (int i = bid; i < n_ld; i += active_ctas) {
+        const int slot = __ldg(desc.d_miss_slot + i);
+        const int blk  = __ldg(desc.d_miss_blk + i);
+        const int uva_idx = (desc.d_blk_to_ram_slot != nullptr)
+            ? ((blk >= 0 && blk < desc.max_blocks) ? __ldg(desc.d_blk_to_ram_slot + blk) : -1)
+            : blk;
+        if (uva_idx < 0 || uva_idx >= desc.max_blocks) continue;
+
+        const int page_id  = slot >> desc.page_shift;
+        const int blk_in_p = slot & blk_mask;
+
+        if (fast_h2_u4) {
+            const size_t src0 = static_cast<size_t>(uva_idx) * 2ULL;
+            const size_t src1 = src0 + 1ULL;
+            uint4 v0{}, v1{};
+            if (tid < n_u4) {
+                v0 = ds_ld_global_cs_u4(reinterpret_cast<const uint4*>(desc.d_host_kv_uva + src0 * blk_b) + tid);
+                v1 = ds_ld_global_cs_u4(reinterpret_cast<const uint4*>(desc.d_host_kv_uva + src1 * blk_b) + tid);
+            }
+            float sc0 = 0.0f, sc1 = 0.0f;
+            const bool do_sc = (desc.sc_floats > 0 && desc.d_hot_sc != nullptr && desc.d_host_sc_uva != nullptr && tid < desc.sc_floats);
+            if (do_sc) {
+                const size_t sc_src0 = static_cast<size_t>(blk) * 2ULL;
+                const size_t sc_src1 = sc_src0 + 1ULL;
+                sc0 = ds_ld_global_cs_f32(desc.d_host_sc_uva + sc_src0 * sc_f + tid);
+                sc1 = ds_ld_global_cs_f32(desc.d_host_sc_uva + sc_src1 * sc_f + tid);
+            }
+            const size_t dst0 = (static_cast<size_t>(page_id) * 2ULL + 0ULL) * static_cast<size_t>(blks_per_p) + static_cast<size_t>(blk_in_p);
+            const size_t dst1 = (static_cast<size_t>(page_id) * 2ULL + 1ULL) * static_cast<size_t>(blks_per_p) + static_cast<size_t>(blk_in_p);
+            if (tid < n_u4) {
+                reinterpret_cast<uint4*>(desc.d_hot_kv + dst0 * blk_b)[tid] = v0;
+                reinterpret_cast<uint4*>(desc.d_hot_kv + dst1 * blk_b)[tid] = v1;
+            }
+            if (do_sc) {
+                desc.d_hot_sc[dst0 * sc_f + tid] = sc0;
+                desc.d_hot_sc[dst1 * sc_f + tid] = sc1;
+            }
+        } else {
+            for (int h = 0; h < desc.Hkv; ++h) {
+                const size_t kv_src_bidx = static_cast<size_t>(uva_idx) * static_cast<size_t>(desc.Hkv) + static_cast<size_t>(h);
+                const size_t dst_bidx    = (static_cast<size_t>(page_id) * static_cast<size_t>(desc.Hkv) + static_cast<size_t>(h)) * static_cast<size_t>(blks_per_p) + static_cast<size_t>(blk_in_p);
+                const uint8_t* src_p     = desc.d_host_kv_uva + kv_src_bidx * blk_b;
+                uint8_t*       dst_p     = desc.d_hot_kv + dst_bidx * blk_b;
+                if (aligned16) {
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_p);
+                    uint4*       dst_u4 = reinterpret_cast<uint4*>(dst_p);
+                    for (int u = tid; u < n_u4; u += 128) {
+                        dst_u4[u] = ds_ld_global_cs_u4(src_u4 + u);
+                    }
+                } else {
+                    for (int b = tid; b < desc.kv_blk_bytes; b += 128) {
+                        dst_p[b] = src_p[b];
+                    }
+                }
+                if (desc.sc_floats > 0 && desc.d_hot_sc != nullptr && desc.d_host_sc_uva != nullptr) {
+                    const size_t sc_src_bidx = static_cast<size_t>(blk) * static_cast<size_t>(desc.Hkv) + static_cast<size_t>(h);
+                    for (int s = tid; s < desc.sc_floats; s += 128) {
+                        desc.d_hot_sc[dst_bidx * sc_f + s] = ds_ld_global_cs_f32(desc.d_host_sc_uva + sc_src_bidx * sc_f + s);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1296,6 +1837,373 @@ void deepselect_v2_prefetch_plan_kernel(
     }
 }
 
+// Parallel 128-Thread Deterministic Ballot CLOCK v2 Prefetch Planner (Bit-Exact Parity with `deepselect_v2_prefetch_plan_kernel`)
+static __global__ __launch_bounds__(128, 4)
+void deepselect_v2_prefetch_plan_fast_kernel(
+    DeepSelectV2LayerDesc desc,
+    const int32_t* __restrict__ d_selected_ids,
+    const int32_t* __restrict__ d_row_valid_k,
+    const int32_t* __restrict__ d_req_bases,
+    int32_t*       __restrict__ d_hot_slots,
+    int32_t*       __restrict__ d_prev_hot_slots,
+    int bs, int topk,
+    int stride_s, const int32_t* __restrict__ d_step_idx, int step_idx,
+    const int32_t* __restrict__ d_row_req_ids = nullptr
+) {
+    __shared__ uint32_t sh_pin_gen;
+    __shared__ int32_t  sh_warp_cnt[4];
+    __shared__ int32_t  sh_warp_off[4];
+    __shared__ int32_t  sh_n_raw_miss;
+    __shared__ int32_t  sh_n_uniq;
+    __shared__ int32_t  sh_harvested;
+    __shared__ int32_t  sh_n_ev;
+    __shared__ int32_t  sh_hand;
+    __shared__ int32_t  sh_last_taken_next;
+    __shared__ int32_t  sh_overflow;
+    __shared__ int32_t  sh_last_lane;
+    __shared__ int32_t  sh_bases[kMaxBatchV2];
+    __shared__ int32_t  sh_valid_k[kMaxBatchV2];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total_lookups = bs * topk;
+    int32_t* prev_slots = (d_prev_hot_slots != nullptr) ? d_prev_hot_slots : desc.d_prev_hot_slots;
+
+    if (ds_v2_stride_should_skip(stride_s, d_step_idx, step_idx)) {
+        if (tid == 0) {
+            desc.d_xfer_counts[0] = 0;
+            desc.d_xfer_counts[1] = 0;
+            desc.d_xfer_counts[2] = 0;
+        }
+        if (prev_slots != nullptr && d_hot_slots != nullptr && prev_slots != d_hot_slots) {
+            for (int i = tid; i < total_lookups; i += 128) {
+                d_hot_slots[i] = __ldg(prev_slots + i);
+            }
+        }
+        return;
+    }
+
+    const int32_t* bases_ptr = (d_req_bases != nullptr) ? d_req_bases : desc.d_req_bases;
+    if (tid == 0) {
+        uint32_t pg = (*desc.d_cur_pin_gen) + 1u;
+        if (pg == 0u) pg = 1u;
+        *desc.d_cur_pin_gen = pg;
+        sh_pin_gen    = pg;
+        sh_n_raw_miss = 0;
+        sh_n_uniq     = 0;
+        sh_harvested  = 0;
+        sh_n_ev       = 0;
+        sh_overflow   = 0;
+        int h = (desc.hot_cap > 0) ? *desc.d_clock_hand : 0;
+        if (h < 0 || h >= desc.hot_cap) h = 0;
+        sh_hand            = h;
+        sh_last_taken_next = h;
+    }
+    if (tid < bs && tid < kMaxBatchV2) {
+        const int32_t req_id = (d_row_req_ids != nullptr) ? __ldg(d_row_req_ids + tid) : tid;
+        if (req_id < 0) {
+            sh_bases[tid]   = 0;
+            sh_valid_k[tid] = 0;
+        } else {
+            sh_bases[tid] = (bases_ptr != nullptr) ? __ldg(bases_ptr + req_id) : 0;
+            int vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + tid) : topk;
+            if (vk < 0) vk = 0;
+            if (vk > topk) vk = topk;
+            sh_valid_k[tid] = vk;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t pin_gen   = sh_pin_gen;
+    const int      blk_shift = desc.blk_shift;
+
+    // Phase 1: 128-thread coalesced hit check + ballot miss compaction
+    for (int base_i = 0; base_i < total_lookups; base_i += 128) {
+        const int idx = base_i + tid;
+        bool is_miss = false;
+        int32_t blk_id = -1;
+
+        if (idx < total_lookups) {
+            const int b = idx / topk;
+            const int k = idx - b * topk;
+            int vk = topk;
+            int32_t req_base = 0;
+            if (b < kMaxBatchV2) {
+                vk       = sh_valid_k[b];
+                req_base = sh_bases[b];
+            } else {
+                const int32_t req_id = (d_row_req_ids != nullptr) ? __ldg(d_row_req_ids + b) : b;
+                if (req_id < 0) {
+                    vk = 0;
+                } else {
+                    vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + b) : topk;
+                    req_base = (bases_ptr != nullptr) ? __ldg(bases_ptr + req_id) : 0;
+                }
+            }
+            if (k < vk) {
+                const int32_t raw_id = __ldg(d_selected_ids + idx);
+                if (raw_id >= 0) {
+                    blk_id = req_base + (raw_id >> blk_shift);
+                    if (blk_id < 0 || blk_id >= desc.max_blocks) blk_id = -1;
+                }
+            }
+            if (blk_id >= 0) {
+                const int32_t slot = __ldg(desc.d_blk_to_slot + blk_id);
+                if (slot >= 0) {
+                    d_hot_slots[idx] = slot;
+                    if (prev_slots != nullptr && prev_slots != d_hot_slots) prev_slots[idx] = slot;
+                    desc.d_slot_ref[slot]     = 1;
+                    desc.d_slot_pin_gen[slot] = pin_gen;
+                } else {
+                    is_miss = true;
+                }
+            } else {
+                d_hot_slots[idx] = 0;
+                if (prev_slots != nullptr && prev_slots != d_hot_slots) prev_slots[idx] = 0;
+            }
+        }
+
+        if (__syncthreads_or(is_miss)) {
+            const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, is_miss);
+            if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = sh_n_raw_miss;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sh_warp_off[w] = acc;
+                    acc += sh_warp_cnt[w];
+                }
+                sh_n_raw_miss = acc;
+            }
+            __syncthreads();
+            if (is_miss) {
+                const uint32_t lane_mask = (1u << lane) - 1u;
+                const int pos_out = sh_warp_off[warp] + __popc(wmask & lane_mask);
+                if (pos_out < desc.raw_miss_cap) {
+                    desc.d_raw_miss_idx[pos_out] = idx;
+                    desc.d_raw_miss_blk[pos_out] = blk_id;
+                } else {
+                    d_hot_slots[idx] = 0;
+                    if (prev_slots != nullptr && prev_slots != d_hot_slots) prev_slots[idx] = 0;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int raw_total = sh_n_raw_miss;
+    if (raw_total == 0) {
+        if (tid == 0) {
+            desc.d_xfer_counts[0] = 0;
+            desc.d_xfer_counts[1] = 0;
+            desc.d_xfer_counts[2] = 0;
+        }
+        return;
+    }
+
+    const int n_raw = (raw_total < desc.raw_miss_cap) ? raw_total : desc.raw_miss_cap;
+    if (tid == 0 && raw_total > desc.raw_miss_cap) sh_overflow = 1;
+
+    // Phase 2a: Deterministic ascending-m 128-thread parallel deduplication (coalesces multi-token / 8-tok micro-pages!)
+    const int32_t init_tag = -(n_raw + 2);
+    for (int m = tid; m < n_raw; m += 128) {
+        desc.d_blk_to_slot[desc.d_raw_miss_blk[m]] = init_tag;
+    }
+    __syncthreads();
+    for (int m = tid; m < n_raw; m += 128) {
+        atomicMax(&desc.d_blk_to_slot[desc.d_raw_miss_blk[m]], -(m + 2));
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_raw; base += 128) {
+        const int m = base + tid;
+        int32_t blk_id = -1;
+        bool is_first = false;
+        if (m < n_raw) {
+            blk_id = desc.d_raw_miss_blk[m];
+            is_first = (desc.d_blk_to_slot[blk_id] == -(m + 2));
+        }
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, is_first);
+        if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = sh_n_uniq;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                sh_warp_off[w] = acc;
+                acc += sh_warp_cnt[w];
+            }
+            sh_n_uniq = acc;
+        }
+        __syncthreads();
+        if (is_first) {
+            const uint32_t lane_mask = (1u << lane) - 1u;
+            const int u = sh_warp_off[warp] + __popc(wmask & lane_mask);
+            if (u < desc.hot_cap) {
+                desc.d_miss_blk[u] = blk_id;
+            } else {
+                desc.d_blk_to_slot[blk_id] = -1;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && sh_n_uniq > desc.hot_cap) sh_overflow = 1;
+    __syncthreads();
+
+    const int hot_cap = (desc.hot_cap > 0) ? desc.hot_cap : 0;
+    const int n_uniq  = (sh_n_uniq < hot_cap) ? sh_n_uniq : hot_cap;
+    const int eff_mirror_blks = (bs <= 1 && d_req_bases == nullptr && d_row_req_ids == nullptr)
+        ? desc.prefix_mirror_blocks : 0;
+
+    // Phase 2b: 128-Thread Parallel Vectorized CLOCK Victim Harvester
+    for (int pass = 0; pass < 2 && sh_harvested < n_uniq; ++pass) {
+        int scanned = 0;
+        while (scanned < hot_cap && sh_harvested < n_uniq) {
+            const int rem_scan  = hot_cap - scanned;
+            const int chunk     = (rem_scan < 128) ? rem_scan : 128;
+            const int base_hand = sh_hand;
+            int s = -1;
+            bool clear_ref_cand = false;
+            bool elig = false;
+
+            if (tid < chunk) {
+                const int raw_s = base_hand + tid;
+                s = (raw_s < hot_cap) ? raw_s : (raw_s - hot_cap);
+                const bool step_pin = (desc.d_slot_pin_gen[s] == pin_gen);
+                bool mir_pin = false;
+                if (!step_pin && eff_mirror_blks > 0) {
+                    const int32_t cur_blk = desc.d_slot_to_blk[s];
+                    mir_pin = (cur_blk >= 0 && cur_blk < eff_mirror_blks);
+                }
+                if (!step_pin && !mir_pin) {
+                    const uint8_t rbit = desc.d_slot_ref[s];
+                    if (pass == 0 && rbit != 0) {
+                        clear_ref_cand = true;
+                    } else {
+                        elig = true;
+                    }
+                }
+            }
+
+            const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, elig);
+            if (lane == 0) sh_warp_cnt[warp] = __popc(wmask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sh_warp_off[w] = acc;
+                    acc += sh_warp_cnt[w];
+                }
+                sh_last_lane = chunk - 1;
+            }
+            __syncthreads();
+
+            const int n_elig_chunk = sh_warp_off[3] + sh_warp_cnt[3];
+            const int need = n_uniq - sh_harvested;
+            const int take = (need < n_elig_chunk) ? need : n_elig_chunk;
+            const uint32_t lane_mask = (1u << lane) - 1u;
+            const int rank = elig ? (sh_warp_off[warp] + __popc(wmask & lane_mask)) : -1;
+            const bool taken = elig && (rank < take);
+
+            if (taken && rank == take - 1) {
+                sh_last_taken_next = (s + 1 < hot_cap) ? (s + 1) : 0;
+                if (take == need) {
+                    sh_last_lane = tid;
+                }
+            }
+            __syncthreads();
+
+            const int cutoff_lane = sh_last_lane;
+            if (clear_ref_cand && tid <= cutoff_lane) {
+                desc.d_slot_ref[s] = 0;
+            }
+
+            bool is_dirty_ev = false;
+            int32_t old_blk = -1;
+            if (taken) {
+                old_blk = desc.d_slot_to_blk[s];
+                if (old_blk >= 0) {
+                    is_dirty_ev = (desc.d_slot_dirty[s] != 0);
+                    desc.d_blk_to_slot[old_blk] = -1;
+                }
+            }
+            if (__syncthreads_or(is_dirty_ev)) {
+                const uint32_t emask = __ballot_sync(0xFFFFFFFFu, is_dirty_ev);
+                if (lane == 0) sh_warp_cnt[warp] = __popc(emask);
+                __syncthreads();
+                if (tid == 0) {
+                    int acc = sh_n_ev;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        sh_warp_off[w] = acc;
+                        acc += sh_warp_cnt[w];
+                    }
+                    sh_n_ev = acc;
+                    if (sh_n_ev > hot_cap) sh_overflow = 1;
+                }
+                __syncthreads();
+                if (is_dirty_ev) {
+                    const int ev_pos = sh_warp_off[warp] + __popc(emask & lane_mask);
+                    if (ev_pos < hot_cap) {
+                        desc.d_evict_slot[ev_pos] = s;
+                        desc.d_evict_blk[ev_pos]  = old_blk;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (taken) {
+                const int u = sh_harvested + rank;
+                const int32_t new_blk = desc.d_miss_blk[u];
+                desc.d_slot_to_blk[s]       = new_blk;
+                desc.d_blk_to_slot[new_blk] = s;
+                desc.d_slot_dirty[s]        = 0;
+                desc.d_slot_ref[s]          = 1;
+                desc.d_slot_pin_gen[s]      = pin_gen;
+                desc.d_miss_slot[u]         = s;
+            }
+            __syncthreads();
+
+            const int advance = (take == need) ? (cutoff_lane + 1) : chunk;
+            scanned += advance;
+            if (tid == 0) {
+                sh_harvested += take;
+                int nh = base_hand + advance;
+                if (nh >= hot_cap) nh -= hot_cap;
+                sh_hand = nh;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int n_done = sh_harvested;
+    if (n_done < n_uniq) {
+        if (tid == 0) sh_overflow = 1;
+        for (int u = n_done + tid; u < n_uniq; u += 128) {
+            desc.d_blk_to_slot[desc.d_miss_blk[u]] = -1;
+        }
+        __syncthreads();
+    }
+    for (int m = tid; m < n_raw; m += 128) {
+        const int32_t idx    = desc.d_raw_miss_idx[m];
+        const int32_t blk_id = desc.d_raw_miss_blk[m];
+        const int32_t s      = desc.d_blk_to_slot[blk_id];
+        const int32_t out_s  = (s >= 0) ? s : 0;
+        d_hot_slots[idx]     = out_s;
+        if (prev_slots != nullptr && prev_slots != d_hot_slots) prev_slots[idx] = out_s;
+    }
+    if (tid == 0) {
+        if (n_done < n_uniq) sh_hand = sh_last_taken_next;
+        *desc.d_clock_hand    = sh_hand;
+        desc.d_xfer_counts[0] = (sh_n_ev < hot_cap) ? sh_n_ev : hot_cap;
+        desc.d_xfer_counts[1] = n_done;
+        desc.d_xfer_counts[2] = sh_overflow;
+    }
+}
+
 // Multi-request GPU-side scatter slot planner supporting arbitrary `tok_shift` (2: 4-tok, 3: 8-tok)
 static __global__ __launch_bounds__(128, 4)
 void deepselect_v2_prepare_scatter_plan_kernel(
@@ -1612,9 +2520,15 @@ inline void launch_deepselect_v2_prefetch_plan(
     if (bs <= 0 || topk <= 0) return;
     const int eff_stride = (stride_s_override > 0) ? stride_s_override : desc.stride_s;
     const int32_t* eff_step_ptr = (d_step_idx_override != nullptr) ? d_step_idx_override : desc.d_step_idx;
-    deepselect_v2_prefetch_plan_kernel<<<1, 128, 0, st_producer>>>(
-        desc, d_selected_ids, d_row_valid_k, d_req_bases, d_hot_slots, d_prev_hot_slots_override,
-        bs, topk, eff_stride, eff_step_ptr, step_idx, d_row_req_ids);
+    if (resolve_fast_uva_enabled_from_env()) {
+        deepselect_v2_prefetch_plan_fast_kernel<<<1, 128, 0, st_producer>>>(
+            desc, d_selected_ids, d_row_valid_k, d_req_bases, d_hot_slots, d_prev_hot_slots_override,
+            bs, topk, eff_stride, eff_step_ptr, step_idx, d_row_req_ids);
+    } else {
+        deepselect_v2_prefetch_plan_kernel<<<1, 128, 0, st_producer>>>(
+            desc, d_selected_ids, d_row_valid_k, d_req_bases, d_hot_slots, d_prev_hot_slots_override,
+            bs, topk, eff_stride, eff_step_ptr, step_idx, d_row_req_ids);
+    }
     if (run_update_price && desc.d_price != nullptr) {
         deepselect_v2_update_price_kernel<<<1, 32, 0, st_producer>>>(
             desc.d_price, desc.d_xfer_counts + 1, desc.layer_q, bs, topk, desc.io_depth,
@@ -1635,7 +2549,11 @@ inline void launch_deepselect_v2_io_async(
         cudaStreamWaitEvent(st_io, ev_reqs_ready, 0);
     }
     deepselect_v2_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, st_io>>>(desc);
-    deepselect_v2_uva_load_kernel<<<kUvaCopyCtas, 128, 0, st_io>>>(desc);
+    if (resolve_fast_uva_enabled_from_env()) {
+        deepselect_v2_uva_load_fast_kernel<<<kUvaFastCopyCtas, 128, 0, st_io>>>(desc);
+    } else {
+        deepselect_v2_uva_load_kernel<<<kUvaCopyCtas, 128, 0, st_io>>>(desc);
+    }
     if (ev_io_done != nullptr) {
         cudaEventRecord(ev_io_done, st_io);
     }
@@ -1664,7 +2582,11 @@ inline void launch_deepselect_v2_prepare_scatter(
     deepselect_v2_prepare_scatter_plan_kernel<<<1, 128, 0, stream>>>(
         desc, d_pos_ids, d_req_ids, d_req_bases, d_scatter_phys_blk, T, d_active_T);
     deepselect_v2_uva_evict_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
-    deepselect_v2_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    if (resolve_fast_uva_enabled_from_env()) {
+        deepselect_v2_uva_load_fast_kernel<<<kUvaFastCopyCtas, 128, 0, stream>>>(desc);
+    } else {
+        deepselect_v2_uva_load_kernel<<<kUvaCopyCtas, 128, 0, stream>>>(desc);
+    }
 }
 
 inline void launch_deepselect_v2_lookup_resident_slots(

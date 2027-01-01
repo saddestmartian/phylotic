@@ -325,13 +325,15 @@ extern cudaError_t exl3_mul1_gemm_batched_proj_f16(
     cudaStream_t stream, PrefillMode prefill_mode,
     const int32_t* d_active_T = nullptr);
 
+extern bool exl3_i8reg_active_for_slots(int max_slots) noexcept;
+
 extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
     __half* Y, int max_slots, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
     const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax,
-    int moe_w2_prefill_mode_ovr = -1);
+    int moe_w2_prefill_mode_ovr = -1, bool* out_amax_emitted = nullptr, bool allow_i8reg = false);
 
 extern cudaError_t exl3_moe_csr_input_had_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,

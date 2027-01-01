@@ -4343,7 +4343,8 @@ private:
     // uses ONLY `d_exl3_ws_moe_` + MoE scratch -> 100% safe to overlap on `st_moe_` || Attention!)
     void run_routed_moe_branch(
         const NemoChonkLayerW& L, int T, cudaStream_t moe_stream,
-        bool skip_latent_down = false, const int32_t* d_active_T = nullptr
+        bool skip_latent_down = false, const int32_t* d_active_T = nullptr,
+        bool allow_i8reg = false
     ) {
         using namespace nemo_launch;
 
@@ -4505,14 +4506,17 @@ private:
         }
 
         if (!n7_moe_ran) {
-        // Wave N5 Zero-VRAM / 1-Pass MoE W2 row_amax handoff (prefill T > 16 when W1 fits i8tc_bm64 PREQUANT_A):
+        // Zero-VRAM / 1-Pass MoE W2 row_amax handoff (prefill or batched-decode register-direct INT8-TC when W1 emits row_amax):
         const size_t w1_pq_need =
             align256(static_cast<size_t>(max_slots_cur) * static_cast<size_t>(latent_dim_)) +
             align256(static_cast<size_t>(max_slots_cur) * sizeof(float)) + (1ULL << 20);
-        const bool w1_emits_row_amax =
-            (T > 16) && use_fused_w1_w2_had && (d_moe_w1_row_amax_ != nullptr) && (exl3_ws_moe_bytes_ >= w1_pq_need);
-        float* const w1_out_amax = w1_emits_row_amax ? d_moe_w1_row_amax_ : nullptr;
-        const float* const w2_in_amax = w1_emits_row_amax ? d_moe_w1_row_amax_ : nullptr;
+        const bool w1_want_row_amax =
+            use_fused_w1_w2_had && (d_moe_w1_row_amax_ != nullptr) &&
+            (L.experts_w1.bits_x2 <= 10) && (L.experts_w2.bits_x2 <= 10) &&
+            ((T > 16 && max_slots_cur >= 2048 && exl3_ws_moe_bytes_ >= w1_pq_need) ||
+             (allow_i8reg && max_slots_cur <= 2048 && exl3_i8reg_active_for_slots(max_slots_cur)));
+        float* const w1_out_amax = w1_want_row_amax ? d_moe_w1_row_amax_ : nullptr;
+        bool w1_amax_emitted = false;
 
         {
             cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
@@ -4520,9 +4524,10 @@ private:
                 max_slots_cur, latent_dim_, moe_inter_, L.experts_w1.bits_x2,
                 d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                 Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, /*x_is_pre_rotated=*/false,
-                w1_next_suh, w1_out_amax, nullptr, moe_w2_prefill_mode_);
+                w1_next_suh, w1_out_amax, nullptr, moe_w2_prefill_mode_, &w1_amax_emitted, allow_i8reg);
             OPTC_CK(err);
         }
+        const float* const w2_in_amax = w1_amax_emitted ? d_moe_w1_row_amax_ : nullptr;
 
         Exl3MoeCsrDesc csr_w2 = csr_w1;
         csr_w2.tok_ids = d_iota_slots_; // d_moe_w1_out_ is already in CSR slot order!
@@ -4535,7 +4540,7 @@ private:
                     max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
                     d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                     Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/true,
-                    nullptr, nullptr, w2_in_amax, moe_w2_prefill_mode_);
+                    nullptr, nullptr, w2_in_amax, moe_w2_prefill_mode_, nullptr, allow_i8reg);
                 OPTC_CK(err);
             } else {
                 const bool use_prerot_w2 =
@@ -4549,7 +4554,7 @@ private:
                         max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
                         d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                         Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/true,
-                        nullptr, nullptr, nullptr, moe_w2_prefill_mode_);
+                        nullptr, nullptr, nullptr, moe_w2_prefill_mode_, nullptr, allow_i8reg);
                     OPTC_CK(err);
                 } else {
                     cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
@@ -4557,7 +4562,7 @@ private:
                         max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
                         d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
                         Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/false,
-                        nullptr, nullptr, nullptr, moe_w2_prefill_mode_);
+                        nullptr, nullptr, nullptr, moe_w2_prefill_mode_, nullptr, allow_i8reg);
                     OPTC_CK(err);
                 }
             }
@@ -13512,7 +13517,8 @@ private:
             if (L.ffn == FfnKind::MOE && use_moe_2stream) {
                 OPTC_CK(cudaEventRecord(ev_fork_, stream));
                 OPTC_CK(cudaStreamWaitEvent(st_moe_, ev_fork_, 0));
-                run_routed_moe_branch(L, R_total, st_moe_);
+                run_routed_moe_branch(L, R_total, st_moe_, /*skip_latent_down=*/false, /*d_active_T=*/nullptr,
+                                      /*allow_i8reg=*/is_decode && !spec_read_only);
                 OPTC_CK(cudaEventRecord(ev_join_, st_moe_));
             }
 
@@ -13835,7 +13841,8 @@ private:
                     if (use_moe_2stream) {
                         OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
                     } else {
-                        run_routed_moe_branch(L, R_total, stream);
+                        run_routed_moe_branch(L, R_total, stream, /*skip_latent_down=*/false, /*d_active_T=*/nullptr,
+                                              /*allow_i8reg=*/is_decode && !spec_read_only);
                     }
                 }
             }
