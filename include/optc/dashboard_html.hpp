@@ -589,7 +589,7 @@ const FAMILY_CLAIMS = {
   'muse-glimmer': {
     title: 'Muse-Glimmer-1.5-30B · RTX 5090 v4 Claims vs Live',
     decodeName: 'Tree-DFlash2 / c=64 Batch', decodeRef: '373–2,600 SAM · c=64 3,026',
-    ppName: 'Cold Prefill (16K / 64K K8V8)', ppRef: '18.3K / 14.8K pp/s',
+    ppName: 'Cold Prefill (16K / 64K K8V8)', ppRef: '18.4K / 15.0K pp/s',
     msrName: 'Round Time (64K / 1M NVFP4)', msrRef: '14.3 / 27.5 ms/r',
     ttftName: 'Warm TTFT (64K 2T / 1M MT)', ttftRef: '17.3 ms / 720 ms (21.2G)',
     draftLabel: 'Tree-DFlash2'
@@ -605,7 +605,7 @@ const FAMILY_CLAIMS = {
   'flash-next': {
     title: 'Qwen3.8-Flash-Next-125B · RTX 5090 v4 Claims vs Live',
     decodeName: 'EXL3 + DFlash2 / c=64 Batch', decodeRef: '415–1,069 SAM · c=64 2,159',
-    ppName: 'Cold Prefill (16K / 64K / 256K)', ppRef: '14.9K / 14.9K / 14.0K pp/s',
+    ppName: 'Cold Prefill (16K / 64K / 256K)', ppRef: '15.1K / 15.5K / 14.0K pp/s',
     msrName: 'Round Time (1K / 64K / 256K)', msrRef: '9.49 / 9.85 / 11.26 ms/r',
     ttftName: 'Warm TTFT (64K 2T / 256K MT)', ttftRef: '13.8 ms / 79.0 ms (100% hit)',
     draftLabel: 'Tree-DFlash2'
