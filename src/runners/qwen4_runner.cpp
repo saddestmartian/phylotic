@@ -10202,7 +10202,9 @@ public:
             std::vector<q4_batch::Qwen4SparsePenaltyEntry> pen_entries;
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots + 1> pen_row_offsets{};
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> pen_use_pen{};
-            pack_sparse_penalties_to_host(meta.emit_slot_id, B, pen_entries, pen_row_offsets, pen_use_pen);
+            if (any_decode_pen) {
+                pack_sparse_penalties_to_host(meta.emit_slot_id, B, pen_entries, pen_row_offsets, pen_use_pen);
+            }
 
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> dec_out{};
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> dec_lp_top_ks{};
