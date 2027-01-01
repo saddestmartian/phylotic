@@ -975,6 +975,7 @@ if(PHYLOTIC_BUILD_TESTS)
             COMMAND $<TARGET_FILE:test_tiered_moe_streaming> --cpu-only
         )
         set_tests_properties(test_tiered_moe_streaming_cpu PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_cold_kv_uva_bench tests/test_cold_kv_uva_bench.cu inner core)
         set_source_files_properties(tests/test_vram_yield_prefix_mirror.cpp PROPERTIES LANGUAGE CUDA)
         phylotic_add_cuda_test(test_vram_yield_prefix_mirror tests/test_vram_yield_prefix_mirror.cpp inner core)
         target_link_libraries(test_vram_yield_prefix_mirror PRIVATE
