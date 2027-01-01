@@ -211,19 +211,21 @@ int test_n8_p4_gdp_wy_prefill() {
         DevBuf<float>  d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size());
         DevBuf<__half> d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size());
         DevBuf<float>  d_Alog(H), d_dt(H), d_ow(H * DV), d_Sin(H * DV * DK);
-        DevBuf<uint8_t> d_ws_ref(ws_bytes), d_ws_fast(ws_bytes);
-        DevBuf<float>  d_Sout_ref(H * DV * DK), d_Sout_s2iso(H * DV * DK), d_Sout_e2e(H * DV * DK);
+        DevBuf<uint8_t> d_ws_ref(ws_bytes), d_ws_fast(ws_bytes), d_ws_e2c(ws_bytes);
+        DevBuf<float>  d_Sout_ref(H * DV * DK), d_Sout_s2iso(H * DV * DK), d_Sout_e2e(H * DV * DK), d_Sout_e2c(H * DV * DK);
         DevBuf<__half> d_out_ref(static_cast<size_t>(T) * H * DV);
         DevBuf<__half> d_out_s2iso(static_cast<size_t>(T) * H * DV);
         DevBuf<__half> d_out_e2e(static_cast<size_t>(T) * H * DV);
+        DevBuf<__half> d_out_e2c(static_cast<size_t>(T) * H * DV);
 
         d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v);
         d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
         d_Alog.h2d(h_Alog); d_dt.h2d(h_dt); d_ow.h2d(h_ow); d_Sin.h2d(h_Sin);
-        d_ws_ref.zero(); d_ws_fast.zero();
+        d_ws_ref.zero(); d_ws_fast.zero(); d_ws_e2c.zero();
 
-        const GdpPrefillWorkspaceF16 ws_r = gdp_bind_prefill_workspace_ct32_f16(d_ws_ref.ptr, T, H, DK, DV, P);
-        const GdpPrefillWorkspaceF16 ws_f = gdp_bind_prefill_workspace_ct32_f16(d_ws_fast.ptr, T, H, DK, DV, P);
+        const GdpPrefillWorkspaceF16 ws_r   = gdp_bind_prefill_workspace_ct32_f16(d_ws_ref.ptr, T, H, DK, DV, P);
+        const GdpPrefillWorkspaceF16 ws_f   = gdp_bind_prefill_workspace_ct32_f16(d_ws_fast.ptr, T, H, DK, DV, P);
+        const GdpPrefillWorkspaceF16 ws_e2c = gdp_bind_prefill_workspace_ct32_f16(d_ws_e2c.ptr, T, H, DK, DV, P);
 
         dim3 g1(nc, H);
         dim3 g2(4, H);
@@ -277,21 +279,35 @@ int test_n8_p4_gdp_wy_prefill() {
         gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<__half, __half, false><<<g2, 256, 0, nullptr>>>(
             ws_f.UT, ws_f.W, ws_f.KsT, ws_f.Qs, ws_f.QK, ws_f.U_scale, ws_f.ks_sc, ws_f.G_last,
             d_z.ptr, d_ow.ptr, d_Sin.ptr, d_Sout_e2e.ptr, d_out_e2e.ptr, T, H, nc, 1e-5f);
+        // Wave E2c-N2 (`PRE_SPLIT_QSQK=true`): exact 0-ULP pre-split BF16-hi/lo ws_Qs/ws_QK + pipelined cp.async!
+        (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<float, __half, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<__half, __half, false, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        gdp_prefill_wy_ct32_stage1_fast_kernel<float, __half, true><<<g1, 256, 0, nullptr>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_b.ptr, d_a.ptr, d_Alog.ptr, d_dt.ptr,
+            ws_e2c.UT, ws_e2c.W, ws_e2c.KsT, ws_e2c.Qs, ws_e2c.QK, ws_e2c.U_scale, ws_e2c.ks_sc, ws_e2c.G_last,
+            T, H, true, -20.0f);
+        gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<__half, __half, false, true><<<g2, 256, 0, nullptr>>>(
+            ws_e2c.UT, ws_e2c.W, ws_e2c.KsT, ws_e2c.Qs, ws_e2c.QK, ws_e2c.U_scale, ws_e2c.ks_sc, ws_e2c.G_last,
+            d_z.ptr, d_ow.ptr, d_Sin.ptr, d_Sout_e2c.ptr, d_out_e2c.ptr, T, H, nc, 1e-5f);
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        std::vector<__half> or_v, os2_v, oe2e_v;
-        std::vector<float> sr_v, ss2_v, se2e_v;
-        d_out_ref.d2h(or_v); d_out_s2iso.d2h(os2_v); d_out_e2e.d2h(oe2e_v);
-        d_Sout_ref.d2h(sr_v); d_Sout_s2iso.d2h(ss2_v); d_Sout_e2e.d2h(se2e_v);
+        std::vector<__half> or_v, os2_v, oe2e_v, oe2c_v;
+        std::vector<float> sr_v, ss2_v, se2e_v, se2c_v;
+        d_out_ref.d2h(or_v); d_out_s2iso.d2h(os2_v); d_out_e2e.d2h(oe2e_v); d_out_e2c.d2h(oe2c_v);
+        d_Sout_ref.d2h(sr_v); d_Sout_s2iso.d2h(ss2_v); d_Sout_e2e.d2h(se2e_v); d_Sout_e2c.d2h(se2c_v);
 
         auto check_exact = [&](const char* lbl, const auto& fv, const auto& rv, int d1, int d2) {
             const auto st = compare_vec(lbl, fv, rv, 0.0, d1, d2);
             if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
         };
-        check_exact("S2-iso out (ws_ref)",  os2_v,  or_v, H, DV);
-        check_exact("S2-iso S_out(ws_ref)", ss2_v,  sr_v, DV, DK);
-        check_exact("S1+S2 E2E out",        oe2e_v, or_v, H, DV);
-        check_exact("S1+S2 E2E S_out",      se2e_v, sr_v, DV, DK);
+        check_exact("S2-iso out (ws_ref)",        os2_v,  or_v, H, DV);
+        check_exact("S2-iso S_out(ws_ref)",       ss2_v,  sr_v, DV, DK);
+        check_exact("S1+S2 E2E out",              oe2e_v, or_v, H, DV);
+        check_exact("S1+S2 E2E S_out",            se2e_v, sr_v, DV, DK);
+        check_exact("E2c PRE_SPLIT_QSQK out",     oe2c_v, or_v, H, DV);
+        check_exact("E2c PRE_SPLIT_QSQK S_out",   se2c_v, sr_v, DV, DK);
     }
     return fails;
 }

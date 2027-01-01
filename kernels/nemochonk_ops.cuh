@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include "ptx_cache_hints.cuh"
 #include "qsa_defect_kv.cuh"
@@ -135,6 +136,12 @@ inline bool optc_nano_n8_gdp_wy_fast() noexcept {
     return enabled;
 }
 
+// Wave E2c-N2: 0-ULP bit-exact pre-split BF16-hi/lo `ws_Qs`/`ws_QK` + pipelined `cp.async.cg.L2::256B` in GDP Stage 2!
+inline bool optc_nano_e2c_gdp_prefetch() noexcept {
+    static const bool enabled = optc_nano_ops_env_bool_exact("OPTC_NANO_E2C_GDP_PREFETCH", true);
+    return enabled;
+}
+
 __device__ __forceinline__ float4 nemo_ld128_evict_f32x4(const float* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     float4 out;
@@ -185,6 +192,13 @@ __device__ __forceinline__ void nemo_cp_async_commit_grp() {
 __device__ __forceinline__ void nemo_cp_async_wait_all_grp() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void nemo_cp_async_wait_grp() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 #endif
 }
 
@@ -5792,15 +5806,16 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
                 const int r   = p & 15;
                 const int lc0 = (p >> 4) * 2;
                 const int c0  = n_sub + lc0, c1 = c0 + 1;
+                const int gr  = v_base + r;
+                // Wave E2c-N2b: issue UT_src + Usc_src global loads BEFORE 8-warp SMEM reduction to hide latency!
+                const float    usc = __ldg(Usc_src + gr);
+                const uint32_t u01 = __ldg(reinterpret_cast<const uint32_t*>(UT_src + gr * CL + c0));
                 float sw0 = 0.0f, sw1 = 0.0f;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
                     sw0 += sh_work.sw.part48[w][r][lc0 + 0];
                     sw1 += sh_work.sw.part48[w][r][lc0 + 1];
                 }
-                const int gr = v_base + r;
-                const float usc = Usc_src[gr];
-                const uint32_t u01 = *reinterpret_cast<const uint32_t*>(UT_src + gr * CL + c0);
                 const float u0 = static_cast<float>(static_cast<int16_t>(u01 & 0xFFFFu)) * usc;
                 const float u1 = static_cast<float>(static_cast<int16_t>(u01 >> 16))      * usc;
                 const float d0 = (c0 < L) ? (u0 - sw0) : 0.0f;
@@ -5947,21 +5962,17 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
         const int buf = chunk & 1;
         {
             const int tok1_t = tok0_t + 1;
+            // Wave E2c-N2b: issue z_gate loads BEFORE 8-warp SMEM reduction to hide latency!
+            const float z0_pre = (tok0_t < L_tok) ? to_f32(__ldg(z_gate + (static_cast<size_t>(t0 + tok0_t) * H + h) * DV + v_base + dv_loc)) : 0.0f;
+            const float z1_pre = (tok1_t < L_tok) ? to_f32(__ldg(z_gate + (static_cast<size_t>(t0 + tok1_t) * H + h) * DV + v_base + dv_loc)) : 0.0f;
             float sum0 = 0.0f, sum1 = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) {
                 sum0 += sh_work.part32[w][dv_loc][tok0_t];
                 sum1 += sh_work.part32[w][dv_loc][tok1_t];
             }
-            float u0 = 0.0f, u1 = 0.0f;
-            if (tok0_t < L_tok) {
-                const float z0 = to_f32(z_gate[(static_cast<size_t>(t0 + tok0_t) * H + h) * DV + v_base + dv_loc]);
-                u0 = sum0 * silu_f32(z0);
-            }
-            if (tok1_t < L_tok) {
-                const float z1 = to_f32(z_gate[(static_cast<size_t>(t0 + tok1_t) * H + h) * DV + v_base + dv_loc]);
-                u1 = sum1 * silu_f32(z1);
-            }
+            const float u0 = (tok0_t < L_tok) ? (sum0 * silu_f32(z0_pre)) : 0.0f;
+            const float u1 = (tok1_t < L_tok) ? (sum1 * silu_f32(z1_pre)) : 0.0f;
             sh_u[tok0_t][dv_loc] = u0;
             sh_u[tok1_t][dv_loc] = u1;
             float ss0 = u0 * u0, ss1 = u1 * u1;
@@ -6087,8 +6098,8 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel(
 #endif
 }
 
-// Wave N8-P4b: GDP WY CT=32 Stage 1 Fast Kernel (parallel 32-lane softplus/exp + 0-ULP sequential prefix scan + LDG.128.EF!)
-template <typename QkvT, typename GateT>
+// Wave N8-P4b (+ E2c-N2 optional 0-ULP pre-split BF16-hi/lo `ws_Qs`/`ws_QK`): GDP WY CT=32 Stage 1 Fast Kernel
+template <typename QkvT, typename GateT, bool PRE_SPLIT_QSQK = false>
 __global__ __launch_bounds__(256, 2)
 void gdp_prefill_wy_ct32_stage1_fast_kernel(
     const QkvT* __restrict__ q_tilde,     // [T, H, 128]
@@ -6230,6 +6241,8 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
     }
 
     float* Qs_dst = ws_Qs + ch_idx * CT * DK;
+    __nv_bfloat16* Qs_hi_dst = reinterpret_cast<__nv_bfloat16*>(Qs_dst);
+    __nv_bfloat16* Qs_lo_dst = Qs_hi_dst + CT * DK;
     for (int r = warp; r < CT; r += 8) {
         if (r < L_tok) {
             const QkvT* src = q_tilde + (static_cast<size_t>(t0 + r) * H + h) * DK;
@@ -6255,12 +6268,25 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
             *reinterpret_cast<uint2*>(&sh_aux.q.lo[r][lane * 4]) = ql;
 
             const float eg = sh_eg[r * P + (P - 1)];
-            *reinterpret_cast<float4*>(Qs_dst + r * DK + lane * 4) =
-                make_float4(q0 * eg, q1 * eg, q2 * eg, q3 * eg);
+            if constexpr (PRE_SPLIT_QSQK) {
+                uint2 qsh, qsl;
+                f32x2_to_bf16x2_hi_lo(q0 * eg, q1 * eg, qsh.x, qsl.x);
+                f32x2_to_bf16x2_hi_lo(q2 * eg, q3 * eg, qsh.y, qsl.y);
+                *reinterpret_cast<uint2*>(Qs_hi_dst + r * DK + lane * 4) = qsh;
+                *reinterpret_cast<uint2*>(Qs_lo_dst + r * DK + lane * 4) = qsl;
+            } else {
+                *reinterpret_cast<float4*>(Qs_dst + r * DK + lane * 4) =
+                    make_float4(q0 * eg, q1 * eg, q2 * eg, q3 * eg);
+            }
         } else {
             *reinterpret_cast<uint2*>(&sh_aux.q.hi[r][lane * 4]) = make_uint2(0u, 0u);
             *reinterpret_cast<uint2*>(&sh_aux.q.lo[r][lane * 4]) = make_uint2(0u, 0u);
-            *reinterpret_cast<float4*>(Qs_dst + r * DK + lane * 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if constexpr (PRE_SPLIT_QSQK) {
+                *reinterpret_cast<uint2*>(Qs_hi_dst + r * DK + lane * 4) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(Qs_lo_dst + r * DK + lane * 4) = make_uint2(0u, 0u);
+            } else {
+                *reinterpret_cast<float4*>(Qs_dst + r * DK + lane * 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
     }
     __syncthreads();
@@ -6312,8 +6338,20 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
                 const int i_q = r * P + (P - 1);
                 return (r < L_tok && j <= i_q) ? (expf(sh_G[i_q] - sh_G[j]) * (dot_raw * kGdpKsScale)) : 0.0f;
             };
-            *reinterpret_cast<float2*>(QK_dst + r0 * CL + c0) = make_float2(scale_qk(r0, c0, d0), scale_qk(r0, c1, d1));
-            *reinterpret_cast<float2*>(QK_dst + r1 * CL + c0) = make_float2(scale_qk(r1, c0, d2), scale_qk(r1, c1, d3));
+            if constexpr (PRE_SPLIT_QSQK) {
+                __nv_bfloat16* QK_hi_dst = reinterpret_cast<__nv_bfloat16*>(QK_dst);
+                __nv_bfloat16* QK_lo_dst = QK_hi_dst + CT * CL;
+                uint32_t h0, l0, h1, l1;
+                f32x2_to_bf16x2_hi_lo(scale_qk(r0, c0, d0), scale_qk(r0, c1, d1), h0, l0);
+                f32x2_to_bf16x2_hi_lo(scale_qk(r1, c0, d2), scale_qk(r1, c1, d3), h1, l1);
+                *reinterpret_cast<uint32_t*>(QK_hi_dst + r0 * CL + c0) = h0;
+                *reinterpret_cast<uint32_t*>(QK_lo_dst + r0 * CL + c0) = l0;
+                *reinterpret_cast<uint32_t*>(QK_hi_dst + r1 * CL + c0) = h1;
+                *reinterpret_cast<uint32_t*>(QK_lo_dst + r1 * CL + c0) = l1;
+            } else {
+                *reinterpret_cast<float2*>(QK_dst + r0 * CL + c0) = make_float2(scale_qk(r0, c0, d0), scale_qk(r0, c1, d1));
+                *reinterpret_cast<float2*>(QK_dst + r1 * CL + c0) = make_float2(scale_qk(r1, c0, d2), scale_qk(r1, c1, d3));
+            }
         }
     }
     __syncthreads();
@@ -6659,7 +6697,7 @@ void gdp_prefill_wy_ct32_stage1_fast_kernel(
 //   3. `Qs + QK` fused into ONE pass (`30,720 B <= 38,144 B`) -> -1 barrier/chunk + concurrent HBM latency hiding!
 //   4. `Kn` (`24 KB`) loaded via 100%-thread `cp.async` (0 idle lanes vs 25% idle!) hidden behind `sh_delta` scaling!
 //   5. Stream-coherent standard launch (no PDL/L1-const hazard across 32 consecutive GDP layers sharing `d_gdp_ws_`).
-template <typename GateT, typename OutT, bool FAST_FP16_OUT = false>
+template <typename GateT, typename OutT, bool FAST_FP16_OUT = false, bool PRE_SPLIT_QSQK = false>
 __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(256, 2)
 void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
     const int16_t* __restrict__ ws_UT,    // [nc, H, 64, 96]
@@ -6678,6 +6716,8 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
     int T, int H, int num_chunks,
     float rms_norm_eps
 ) {
+    static_assert(!(FAST_FP16_OUT && PRE_SPLIT_QSQK),
+                  "PRE_SPLIT_QSQK BF16-hi/lo workspace layout requires FAST_FP16_OUT == false");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     constexpr int CT       = 32;
     constexpr int CL       = 96;
@@ -6770,6 +6810,36 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
         nemo_cp_async_commit_grp();
     };
 
+    auto async_load_qs_plane = [&](__nv_bfloat16 (&dst)[CT][DK_PAD], const __nv_bfloat16* src) {
+        #pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx8 = tid + iter * 256;
+            const int row  = idx8 >> 4;
+            const int col  = (idx8 & 15) * 8;
+            nemo_cp_async_cg_16_256b(&dst[row][col], src + idx8 * 8);
+        }
+        nemo_cp_async_commit_grp();
+    };
+
+    auto async_load_qk_both = [&](const __nv_bfloat16* qk_hi_src, const __nv_bfloat16* qk_lo_src) {
+        #pragma unroll
+        for (int iter = 0; iter < 3; ++iter) {
+            const int p     = tid + iter * 256; // 0..767 (384 uint4 hi + 384 uint4 lo)
+            const int plane = (p >= 384) ? 1 : 0;
+            const int q     = p - plane * 384;
+            const int row   = q / 12;
+            const int col   = (q - row * 12) * 8;
+            if (plane == 0) {
+                nemo_cp_async_cg_16_256b(&sh_work.qsqk.QK.hi[row][col], qk_hi_src + q * 8);
+            } else {
+                nemo_cp_async_cg_16_256b(&sh_work.qsqk.QK.lo[row][col], qk_lo_src + q * 8);
+            }
+        }
+        nemo_cp_async_commit_grp();
+    };
+    static_assert(sizeof(sh_work.qsqk.Qs.hi) <= sizeof(sh_work.sw.W48),
+                  "Qs.hi must fit strictly inside dead W48 region disjoint from part48!");
+
     cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
 
     // Prologue: prefetch chunk 0 `W48[0]` (`12 KB`) + `sh_ks_sc` via `cp.async`!
@@ -6823,24 +6893,27 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
             }
             __syncthreads();
 
-            // `sh_work.sw.W48` is disjoint from `part48` & now dead -> prefetch `W48[1]` behind `Delta[0..47]`!
+            // `sh_work.sw.W48` is disjoint from `part48` & now dead -> prefetch `W48[1]` (sub=0) or `Qs.hi` (sub=1)!
             if (sub == 0) {
                 async_load_w48(W_src + 48 * DK);
+            } else if constexpr (PRE_SPLIT_QSQK && !FAST_FP16_OUT) {
+                async_load_qs_plane(sh_work.qsqk.Qs.hi, reinterpret_cast<const __nv_bfloat16*>(Qs_src));
             }
 
             for (int p = tid; p < DV_SLICE * 24; p += 256) {
                 const int r   = p & 15;
                 const int lc0 = (p >> 4) * 2;
                 const int c0  = n_sub + lc0, c1 = c0 + 1;
+                const int gr  = v_base + r;
+                // Wave E2c-N2b: issue UT_src + Usc_src global loads BEFORE 8-warp SMEM reduction to hide latency!
+                const float    usc = __ldg(Usc_src + gr);
+                const uint32_t u01 = __ldg(reinterpret_cast<const uint32_t*>(UT_src + gr * CL + c0));
                 float sw0 = 0.0f, sw1 = 0.0f;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
                     sw0 += sh_work.sw.part48[w][r][lc0 + 0];
                     sw1 += sh_work.sw.part48[w][r][lc0 + 1];
                 }
-                const int gr = v_base + r;
-                const float usc = Usc_src[gr];
-                const uint32_t u01 = *reinterpret_cast<const uint32_t*>(UT_src + gr * CL + c0);
                 const float u0 = static_cast<float>(static_cast<int16_t>(u01 & 0xFFFFu)) * usc;
                 const float u1 = static_cast<float>(static_cast<int16_t>(u01 >> 16))      * usc;
                 const float d0 = (c0 < L) ? (u0 - sw0) : 0.0f;
@@ -6907,26 +6980,39 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
             }
             __syncthreads();
         } else {
-            for (int idx4 = tid; idx4 < (CT * DK) / 4; idx4 += 256) {
-                const int row = idx4 >> 5;
-                const int col = (idx4 & 31) * 4;
-                load_f32x4_to_bf_hi_lo(Qs_src + idx4 * 4, &sh_work.qsqk.Qs.hi[row][col], &sh_work.qsqk.Qs.lo[row][col]);
-            }
-            if (lane < 24) {
-                #pragma unroll
-                for (int rp = 0; rp < 4; ++rp) {
-                    const int row = warp * 4 + rp;
-                    const int col = lane * 4;
-                    load_f32x4_to_bf_hi_lo(QK_src + row * CL + col, &sh_work.qsqk.QK.hi[row][col], &sh_work.qsqk.QK.lo[row][col]);
+            if constexpr (PRE_SPLIT_QSQK) {
+                const __nv_bfloat16* Qs_lo_src = reinterpret_cast<const __nv_bfloat16*>(Qs_src) + CT * DK;
+                const __nv_bfloat16* QK_hi_src = reinterpret_cast<const __nv_bfloat16*>(QK_src);
+                const __nv_bfloat16* QK_lo_src = QK_hi_src + CT * CL;
+                async_load_qs_plane(sh_work.qsqk.Qs.lo, Qs_lo_src); // group A (Qs.hi already issued during sub=1!)
+                async_load_qk_both(QK_hi_src, QK_lo_src);           // group B (overlapped with S @ Qs^T!)
+            } else {
+                for (int idx4 = tid; idx4 < (CT * DK) / 4; idx4 += 256) {
+                    const int row = idx4 >> 5;
+                    const int col = (idx4 & 31) * 4;
+                    load_f32x4_to_bf_hi_lo(Qs_src + idx4 * 4, &sh_work.qsqk.Qs.hi[row][col], &sh_work.qsqk.Qs.lo[row][col]);
                 }
+                if (lane < 24) {
+                    #pragma unroll
+                    for (int rp = 0; rp < 4; ++rp) {
+                        const int row = warp * 4 + rp;
+                        const int col = lane * 4;
+                        load_f32x4_to_bf_hi_lo(QK_src + row * CL + col, &sh_work.qsqk.QK.hi[row][col], &sh_work.qsqk.QK.lo[row][col]);
+                    }
+                }
+                __syncthreads();
             }
-            __syncthreads();
 
             uint32_t s_ah0, s_al0, s_ah1, s_al1, s_ah2, s_al2, s_ah3, s_al3;
             f32x2_to_bf16x2_hi_lo(s[0][0], s[0][1], s_ah0, s_al0);
             f32x2_to_bf16x2_hi_lo(s[0][2], s[0][3], s_ah1, s_al1);
             f32x2_to_bf16x2_hi_lo(s[1][0], s[1][1], s_ah2, s_al2);
             f32x2_to_bf16x2_hi_lo(s[1][2], s[1][3], s_ah3, s_al3);
+
+            if constexpr (PRE_SPLIT_QSQK) {
+                nemo_cp_async_wait_grp<1>();
+                __syncthreads();
+            }
 
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -6938,6 +7024,11 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
                 mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bh0, bh1);
                 mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_ah0, s_ah1, s_ah2, s_ah3, bl0, bl1);
                 mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], s_al0, s_al1, s_al2, s_al3, bh0, bh1);
+            }
+
+            if constexpr (PRE_SPLIT_QSQK) {
+                nemo_cp_async_wait_all_grp();
+                __syncthreads();
             }
 
             if (warp < 6) {
@@ -6978,21 +7069,17 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
         const int buf = chunk & 1;
         {
             const int tok1_t = tok0_t + 1;
+            // Wave E2c-N2b: issue z_gate loads BEFORE 8-warp SMEM reduction to hide latency!
+            const float z0_pre = (tok0_t < L_tok) ? to_f32(__ldg(z_gate + (static_cast<size_t>(t0 + tok0_t) * H + h) * DV + v_base + dv_loc)) : 0.0f;
+            const float z1_pre = (tok1_t < L_tok) ? to_f32(__ldg(z_gate + (static_cast<size_t>(t0 + tok1_t) * H + h) * DV + v_base + dv_loc)) : 0.0f;
             float sum0 = 0.0f, sum1 = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) {
                 sum0 += sh_work.part32[w][dv_loc][tok0_t];
                 sum1 += sh_work.part32[w][dv_loc][tok1_t];
             }
-            float u0 = 0.0f, u1 = 0.0f;
-            if (tok0_t < L_tok) {
-                const float z0 = to_f32(z_gate[(static_cast<size_t>(t0 + tok0_t) * H + h) * DV + v_base + dv_loc]);
-                u0 = sum0 * silu_f32(z0);
-            }
-            if (tok1_t < L_tok) {
-                const float z1 = to_f32(z_gate[(static_cast<size_t>(t0 + tok1_t) * H + h) * DV + v_base + dv_loc]);
-                u1 = sum1 * silu_f32(z1);
-            }
+            const float u0 = (tok0_t < L_tok) ? (sum0 * silu_f32(z0_pre)) : 0.0f;
+            const float u1 = (tok1_t < L_tok) ? (sum1 * silu_f32(z1_pre)) : 0.0f;
             sh_u[tok0_t][dv_loc] = u0;
             sh_u[tok1_t][dv_loc] = u1;
             float ss0 = u0 * u0, ss1 = u1 * u1;
@@ -7148,11 +7235,15 @@ inline void gdp_prefill_chunked(
     dim3 g1(num_chunks, H);
     if (optc_nano_n8_gdp_wy_fast() && nemo_pdl_supported()) {
         static const bool maxshared_ok = []() -> bool {
-            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT>,
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT, false>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true>,
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false>,
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             (void)cudaGetLastError();
             return true;
@@ -7163,18 +7254,29 @@ inline void gdp_prefill_chunked(
             if (!v || !*v) return false;
             return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
         }();
-        gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT><<<g1, 256, 0, stream>>>(
+        dim3 g2(4, H);
+        if (!fast_fp16 && optc_nano_e2c_gdp_prefetch()) {
+            gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT, true><<<g1, 256, 0, stream>>>(
+                q_tilde, k_tilde, v_tilde, b_raw, a_raw, A_log, dt_bias,
+                ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
+                T, H, has_decay_lower_bound, decay_lower_bound);
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false, true><<<g2, 256, 0, stream>>>(
+                ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
+                z_gate, o_norm_w, S_in, S_out, out,
+                T, H, num_chunks, rms_norm_eps);
+            return;
+        }
+        gdp_prefill_wy_ct32_stage1_fast_kernel<QkvT, GateT, false><<<g1, 256, 0, stream>>>(
             q_tilde, k_tilde, v_tilde, b_raw, a_raw, A_log, dt_bias,
             ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
             T, H, has_decay_lower_bound, decay_lower_bound);
-        dim3 g2(4, H);
         if (fast_fp16) {
-            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true><<<g2, 256, 0, stream>>>(
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, true, false><<<g2, 256, 0, stream>>>(
                 ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
                 z_gate, o_norm_w, S_in, S_out, out,
                 T, H, num_chunks, rms_norm_eps);
         } else {
-            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false><<<g2, 256, 0, stream>>>(
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel<GateT, OutT, false, false><<<g2, 256, 0, stream>>>(
                 ws.UT, ws.W, ws.KsT, ws.Qs, ws.QK, ws.U_scale, ws.ks_sc, ws.G_last,
                 z_gate, o_norm_w, S_in, S_out, out,
                 T, H, num_chunks, rms_norm_eps);

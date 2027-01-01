@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 
 namespace optc::fn_launch {
 
@@ -1212,6 +1213,154 @@ static inline cudaError_t run_fn_exl3_mxfp4_dense_single(
 // Wave F4-1: 4-warp (128-thread, 16 warps/SM) L2-hot tile-windowed `input_had_i8` kernel.
 // Eliminates the 9-step binary search over `tok_offsets[0..U]` (reads `work[t_idx]` directly!) and
 // writes compact L2-resident `X_q_win[win_tiles * BM, K]` (<= 15 MiB << 96 MiB RTX 5090 L2!).
+// Wave E4c-F1: 0-ULP Bit-Exact Fast 4-Warp Tile-Windowed Input-Had Quant (`s_suh` cached ONCE/CTA + `STG.128`!)
+// Single-bank 4-warp L2-hot windowing. Rollback: `OPTC_FN_E4C_HAD_FAST=0`, `OPTC_FN_E4C_W1_WIN_MB=0`.
+static inline bool fn_e4c_env_bool_exact(const char* name, bool def_val) noexcept {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def_val;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+        std::strcmp(s, "no") == 0 || std::strcmp(s, "NO") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0 ||
+        std::strcmp(s, "yes") == 0 || std::strcmp(s, "YES") == 0 || std::strcmp(s, "on") == 0 || std::strcmp(s, "ON") == 0) {
+        return true;
+    }
+    return def_val;
+}
+
+static inline bool fn_e4c_had_fast_enabled() noexcept {
+    static const bool v = fn_e4c_env_bool_exact("OPTC_FN_E4C_HAD_FAST", true);
+    return v;
+}
+
+static inline int fn_e4c_w1_win_mb() noexcept {
+    static const int v = []() -> int {
+        const char* s = std::getenv("OPTC_FN_E4C_W1_WIN_MB");
+        if (!s || !*s) return 36;
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+            std::strcmp(s, "no") == 0 || std::strcmp(s, "NO") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) {
+            return 15;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(s, &end, 10);
+        if (end == s || *end != '\0') return 36;
+        if (parsed <= 0) return 15;
+        return (parsed > 64) ? 64 : static_cast<int>(parsed);
+    }();
+    return v;
+}
+
+template <int BM>
+static __global__ __launch_bounds__(128)
+void fn_exl3_moe_input_had_i8_tile_win_fast_kernel(
+    const __half*                          __restrict__ X,
+    kernels::exl3::Exl3ExpertWeights                    weights,
+    kernels::exl3::Exl3MoeCsrDesc                       csr,
+    const int32_t*                         __restrict__ d_total_tiles,
+    const kernels::exl3::detail::MoeTileWork* __restrict__ work,
+    int8_t*                                __restrict__ X_q_win,
+    float*                                 __restrict__ row_scales,
+    const int                                           tile_beg,
+    const int                                           K
+) {
+    using namespace kernels::exl3;
+    using namespace kernels::exl3::detail;
+    constexpr int kCtasPerTile = BM / 4;
+
+    pdl_wait();
+    const int local_t = static_cast<int>(blockIdx.x) / kCtasPerTile;
+    const int t_idx   = tile_beg + local_t;
+    if (t_idx >= *d_total_tiles) {
+        pdl_trigger();
+        return;
+    }
+
+    const MoeTileWork tw = work[t_idx];
+    const int p_start = csr.tok_offsets[0];
+    const int off0    = csr.tok_offsets[tw.u];
+    const int off1    = csr.tok_offsets[tw.u + 1];
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int r       = (static_cast<int>(blockIdx.x) % kCtasPerTile) * 4 + warp;
+    const int p       = off0 + tw.m_off + r;
+
+    extern __shared__ __align__(16) half s_xh_dyn[];
+    half* const sh_w   = s_xh_dyn + static_cast<size_t>(warp) * K;
+    half* const sh_suh = s_xh_dyn + static_cast<size_t>(4) * K;
+
+    const int e = csr.active_exp[tw.u];
+    const half* const suh_e = get_expert_suh(weights, e, K);
+    const bool has_suh = (suh_e != nullptr);
+    if (has_suh) {
+        // Cooperatively cache expert `suh_e[0..K-1]` ONCE for all 4 warps BEFORE per-warp exit!
+        const int k_u4 = K >> 3;
+        const uint4* const suh_u4 = reinterpret_cast<const uint4*>(suh_e);
+        uint4* const dst_suh_u4   = reinterpret_cast<uint4*>(sh_suh);
+        for (int c = tid; c < k_u4; c += 128) {
+            dst_suh_u4[c] = __ldg(suh_u4 + c);
+        }
+        __syncthreads();
+    }
+
+    if (p >= off1) {
+        pdl_trigger();
+        return;
+    }
+
+    const int n_ch    = K >> 7;
+    const int k_u16   = K >> 4;
+    const int local_p = p - p_start;
+    const int tok = (csr.tok_ids != nullptr) ? csr.tok_ids[p] : p;
+    const half* const x_row = X + static_cast<size_t>(tok) * K;
+
+    half2 hmax_v = __float2half2_rn(0.0f);
+    for (int ch = 0; ch < n_ch; ++ch) {
+        float v0, v1, v2, v3;
+        load4_f32(x_row + ch * 128, lane, v0, v1, v2, v3);
+        if (has_suh) {
+            const uint2 sraw = reinterpret_cast<const uint2*>(sh_suh + ch * 128)[lane];
+            const float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sraw.x));
+            const float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sraw.y));
+            v0 *= s01.x; v1 *= s01.y; v2 *= s23.x; v3 *= s23.y;
+        }
+        had_128_warp_f32(v0, v1, v2, v3, lane, kHad128Scale);
+        const half2 h01 = __floats2half2_rn(v0, v1);
+        const half2 h23 = __floats2half2_rn(v2, v3);
+        hmax_v = __hmax2(hmax_v, __habs2(h01));
+        hmax_v = __hmax2(hmax_v, __habs2(h23));
+        uint2 raw2;
+        raw2.x = *reinterpret_cast<const uint32_t*>(&h01);
+        raw2.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(sh_w + ch * 128)[lane] = raw2;
+    }
+    float am = fmaxf(__low2float(hmax_v), __high2float(hmax_v));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    __syncwarp();
+
+    if (lane == 0) row_scales[local_p] = am * (1.0f / 127.0f);
+    const float inv_sc = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    const int dst_row = local_t * BM + r;
+    const uint4* const sh_u4 = reinterpret_cast<const uint4*>(sh_w);
+    uint4* const dst_u4 = reinterpret_cast<uint4*>(X_q_win + static_cast<size_t>(dst_row) * K);
+    for (int c = lane; c < k_u16; c += 32) {
+        const uint4 r0 = sh_u4[c * 2 + 0];
+        const uint4 r1 = sh_u4[c * 2 + 1];
+        uint4 q4;
+        q4.x = quant4_h2_to_i8_u32(r0.x, r0.y, inv_sc, true);
+        q4.y = quant4_h2_to_i8_u32(r0.z, r0.w, inv_sc, true);
+        q4.z = quant4_h2_to_i8_u32(r1.x, r1.y, inv_sc, true);
+        q4.w = quant4_h2_to_i8_u32(r1.z, r1.w, inv_sc, true);
+        dst_u4[c] = q4;
+    }
+    pdl_trigger();
+}
+
 // Strictly respects Dead-End #40 (single-bank 4-warp, NEVER 2-warp dual_win, NEVER 100 MiB unwindowed!).
 template <int BM>
 static __global__ __launch_bounds__(128)
@@ -2085,8 +2234,11 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
                 const size_t overhead = wl64_bytes + sc64_bytes;
                 const size_t tile_xq  = static_cast<size_t>(kBM64) * static_cast<size_t>(K);
                 const int    ws_wt    = (ws_rem > overhead + tile_xq) ? static_cast<int>((ws_rem - overhead) / tile_xq) : 0;
-                const int    l2_wt    = (std::max)(1, static_cast<int>((15ULL << 20) / tile_xq)); // <= 15 MiB L2-hot!
+                const size_t win_cap_b = static_cast<size_t>(fn_e4c_w1_win_mb()) << 20;
+                const int    l2_wt    = (std::max)(1, static_cast<int>(win_cap_b / tile_xq));
                 const int    win_wt   = (std::min)(max_tiles64, (std::min)(ws_wt, l2_wt));
+                const size_t fast_smem = i8_smem + static_cast<size_t>(K) * sizeof(__half);
+                const bool   use_fast_had = fn_e4c_had_fast_enabled() && ((K & 127) == 0) && (fast_smem <= 49152ULL);
                 if (win_wt >= 16) {
                     int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws_base);
                     auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(ws_base + 16ULL);
@@ -2126,10 +2278,15 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
                     for (int tb = 0; tb < max_tiles64; tb += win_wt) {
                         const int cur_wt = (std::min)(win_wt, max_tiles64 - tb);
                         const dim3 hgrid(cur_wt * (kBM64 / 4));
-                        cudaError_t eq1 = kernels::exl3::detail::launch_exl3_kernel(
-                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
-                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
-                            X, g, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        cudaError_t eq1 = use_fast_had
+                            ? kernels::exl3::detail::launch_exl3_kernel(
+                                  enable_pdl, hgrid, dim3(128), fast_smem, stream,
+                                  fn_exl3_moe_input_had_i8_tile_win_fast_kernel<kBM64>,
+                                  X, g, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K)
+                            : kernels::exl3::detail::launch_exl3_kernel(
+                                  enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                                  fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+                                  X, g, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
                         if (eq1 != cudaSuccess) return eq1;
 
                         cudaError_t eg1 = launch_bm64(
@@ -2137,10 +2294,15 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
                             kernels::exl3::detail::Exl3PostHadDesc{}, nullptr, cur_wt, tb);
                         if (eg1 != cudaSuccess) return eg1;
 
-                        cudaError_t eq2 = kernels::exl3::detail::launch_exl3_kernel(
-                            enable_pdl, hgrid, dim3(128), i8_smem, stream,
-                            fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
-                            X, u, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
+                        cudaError_t eq2 = use_fast_had
+                            ? kernels::exl3::detail::launch_exl3_kernel(
+                                  enable_pdl, hgrid, dim3(128), fast_smem, stream,
+                                  fn_exl3_moe_input_had_i8_tile_win_fast_kernel<kBM64>,
+                                  X, u, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K)
+                            : kernels::exl3::detail::launch_exl3_kernel(
+                                  enable_pdl, hgrid, dim3(128), i8_smem, stream,
+                                  fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+                                  X, u, c, d_total_tiles, d_work, x_q_win, scale_buf, tb, K);
                         if (eq2 != cudaSuccess) return eq2;
 
                         cudaError_t eg2 = post_had.enabled
@@ -2891,6 +3053,43 @@ void rank1_add_f16_interleaved_gate_inplace(
     fn_rank1_add_f16_interleaved_gate_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
         x_in, qg_out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
         num_tokens, K, num_heads, head_dim, x_row_stride, out_row_stride);
+}
+
+cudaError_t exl3_moe_input_had_tile_win_bm64_f16(
+    const __half* X, const Exl3ExpertWeightsPod& ew, const Exl3MoeCsrDescPod& csr,
+    int8_t* X_q_win, float* row_scales,
+    void* ws, size_t ws_bytes,
+    int max_slots, int K, bool use_fast, cudaStream_t stream
+) {
+    if (csr.max_active <= 0 || max_slots <= 0 || K <= 0 || (K & 127) != 0) return cudaErrorInvalidValue;
+    const auto w = to_exl3_ew(ew);
+    const auto c = to_exl3_csr(csr);
+    constexpr int kBM64 = 64;
+    const int max_tiles64 = c.max_active + (max_slots / kBM64);
+    const size_t wl_bytes = (16ULL + static_cast<size_t>(max_tiles64) * sizeof(kernels::exl3::detail::MoeTileWork) + 255ULL) & ~255ULL;
+    if (ws == nullptr || ws_bytes < wl_bytes) return cudaErrorInvalidValue;
+    int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws);
+    auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(reinterpret_cast<uint8_t*>(ws) + 16ULL);
+    cudaError_t ew_err = kernels::exl3::detail::launch_exl3_kernel(
+        false, dim3(1), dim3(512), 0, stream,
+        kernels::exl3::detail::build_moe_tile_worklist_kernel<kBM64>,
+        c, d_total_tiles, d_work, max_tiles64, static_cast<float*>(nullptr),
+        static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+    if (ew_err != cudaSuccess) return ew_err;
+    const size_t i8_smem   = 4ULL * static_cast<size_t>(K) * sizeof(__half);
+    const size_t fast_smem = i8_smem + static_cast<size_t>(K) * sizeof(__half);
+    const dim3 hgrid(static_cast<unsigned>(max_tiles64 * (kBM64 / 4)));
+    if (use_fast) {
+        if (fast_smem > 49152ULL) return cudaErrorInvalidValue;
+        return kernels::exl3::detail::launch_exl3_kernel(
+            false, hgrid, dim3(128), fast_smem, stream,
+            fn_exl3_moe_input_had_i8_tile_win_fast_kernel<kBM64>,
+            X, w, c, d_total_tiles, d_work, X_q_win, row_scales, 0, K);
+    }
+    return kernels::exl3::detail::launch_exl3_kernel(
+        false, hgrid, dim3(128), i8_smem, stream,
+        fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+        X, w, c, d_total_tiles, d_work, X_q_win, row_scales, 0, K);
 }
 
 } // namespace optc::fn_launch
