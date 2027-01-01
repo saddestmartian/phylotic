@@ -15,6 +15,7 @@
 #include "optc/batch_scheduler.hpp"
 #include "optc/chat_template.hpp"
 #include "optc/thinkingless.hpp"
+#include "optc/mid_edit_heal.hpp"
 #include "optc/container.hpp"
 #include "optc/http_server.hpp"
 #include "optc/model_metadata.hpp"
@@ -965,6 +966,30 @@ static bool init_env_defaults(ServerConfig& cfg) {
         }
         cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
     }
+    if (const std::string env_meh = get_env_str("OPTC_MID_EDIT_HEAL"); !env_meh.empty()) {
+        cfg.mid_edit_heal_enabled = mid_edit::parse_env_bool_strict(env_meh.c_str(), false);
+        cfg.mid_edit_heal_enabled_explicit = true;
+    }
+    if (const std::string env_meb = get_env_str("OPTC_MID_EDIT_HEAL_BUF"); !env_meb.empty()) {
+        int32_t v = 0;
+        if (!mid_edit::parse_nonneg_int_strict(env_meb.c_str(), v) || v > 4096) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_MID_EDIT_HEAL_BUF '%s' (expected integer in [0..4096])\n",
+                    env_meb.c_str());
+            return false;
+        }
+        cfg.mid_edit_heal_buf = v;
+        cfg.mid_edit_heal_buf_explicit = true;
+    }
+    if (const std::string env_mes = get_env_str("OPTC_MID_EDIT_HEAL_STRIDE"); !env_mes.empty()) {
+        int32_t v = 4096;
+        if (!mid_edit::parse_nonneg_int_strict(env_mes.c_str(), v) || v < 512 || v > 32768) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_MID_EDIT_HEAL_STRIDE '%s' (expected integer in [512..32768])\n",
+                    env_mes.c_str());
+            return false;
+        }
+        cfg.mid_edit_heal_stride = v;
+        cfg.mid_edit_heal_stride_explicit = true;
+    }
     return true;
 }
 
@@ -1043,6 +1068,11 @@ static void print_cli_usage(const char* prog) {
         "  --thinkingless-scale <float>   Default Rank-1 steering scale (default: 1.0; 0.0 = bit-exact no-op; env: OPTC_THINKINGLESS_SCALE)\n"
         "  --thinkingless-effort-gate <high|xhigh|always>\n"
         "                                 Effort gate for Thinkingless steering (default: high; env: OPTC_THINKINGLESS_EFFORT_GATE)\n"
+        "  --mid-edit-heal / --no-mid-edit-heal\n"
+        "                                 Opt-in approximate mid-context edit spliced prefix healing for hybrid GDN+QSA models\n"
+        "                                 (default: OFF; disabled on dense-attention models; env: OPTC_MID_EDIT_HEAL=1)\n"
+        "  --mid-edit-heal-buf <int>      Extra post-edit healing buffer tokens H in [0..4096] (default: 0; env: OPTC_MID_EDIT_HEAL_BUF)\n"
+        "  --mid-edit-heal-stride <int>   Periodic recurrent checkpoint stride in [512..32768] (default: 4096; env: OPTC_MID_EDIT_HEAL_STRIDE)\n"
         "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
         "  --loop-dir <dir>               Recurrent-depth loop adapter directory (`--loop-depth 1..3`)\n"
         "  --loop-gate [off|auto|dynamic] Elastic multi-tier loop gate (`--loop-gate-tau`, `--loop-gate-tau3`, `--loop-gate-target`, `--loop-gate-target3`)\n"
@@ -1077,7 +1107,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) { cfg.loop_gate_mode = ascii_lower_str(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--loop-gate-tau") == 0) {
             double v = 0.0;
-            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v) || !std::isfinite(static_cast<float>(v))) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau (expected finite float)\n");
                 return false;
             }
@@ -1086,7 +1116,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         if (std::strcmp(argv[i], "--loop-gate-tau3") == 0) {
             double v = 0.0;
-            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v) || !std::isfinite(static_cast<float>(v))) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau3 (expected finite float)\n");
                 return false;
             }
@@ -1096,7 +1126,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         if (std::strcmp(argv[i], "--loop-gate-target") == 0) {
             double v = 0.0;
-            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v) || !std::isfinite(static_cast<float>(v))) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target (expected finite float)\n");
                 return false;
             }
@@ -1105,7 +1135,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         if (std::strcmp(argv[i], "--loop-gate-target3") == 0) {
             double v = 0.0;
-            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v) || !std::isfinite(static_cast<float>(v))) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target3 (expected finite float)\n");
                 return false;
             }
@@ -1116,6 +1146,44 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         if (std::strcmp(argv[i], "--no-loop-self-draft") == 0) { cfg.loop_self_draft = false; continue; }
         if (std::strcmp(argv[i], "--loop-self-draft-k") == 0 && i + 1 < argc) {
             cfg.loop_self_draft_k = (std::max)(2, (std::min)(8, std::atoi(argv[++i])));
+            continue;
+        }
+        if (std::strcmp(argv[i], "--mid-edit-heal") == 0) {
+            cfg.mid_edit_heal_enabled = true;
+            cfg.mid_edit_heal_enabled_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--no-mid-edit-heal") == 0) {
+            cfg.mid_edit_heal_enabled = false;
+            cfg.mid_edit_heal_enabled_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--mid-edit-heal-buf") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --mid-edit-heal-buf requires a non-negative integer in [0..4096]\n");
+                return false;
+            }
+            int32_t v = 0;
+            if (!mid_edit::parse_nonneg_int_strict(argv[++i], v) || v > 4096) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --mid-edit-heal-buf '%s' (expected integer in [0..4096])\n", argv[i]);
+                return false;
+            }
+            cfg.mid_edit_heal_buf = v;
+            cfg.mid_edit_heal_buf_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--mid-edit-heal-stride") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --mid-edit-heal-stride requires an integer in [512..32768]\n");
+                return false;
+            }
+            int32_t v = 0;
+            if (!mid_edit::parse_nonneg_int_strict(argv[++i], v) || v < 512 || v > 32768) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --mid-edit-heal-stride '%s' (expected integer in [512..32768])\n", argv[i]);
+                return false;
+            }
+            cfg.mid_edit_heal_stride = v;
+            cfg.mid_edit_heal_stride_explicit = true;
             continue;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
@@ -2569,6 +2637,12 @@ private:
         next_cfg.thinkingless_scale_explicit = base_cfg.thinkingless_scale_explicit;
         next_cfg.thinkingless_effort_gate = base_cfg.thinkingless_effort_gate;
         next_cfg.thinkingless_effort_gate_explicit = base_cfg.thinkingless_effort_gate_explicit;
+        next_cfg.mid_edit_heal_enabled = base_cfg.mid_edit_heal_enabled;
+        next_cfg.mid_edit_heal_enabled_explicit = base_cfg.mid_edit_heal_enabled_explicit;
+        next_cfg.mid_edit_heal_buf = base_cfg.mid_edit_heal_buf;
+        next_cfg.mid_edit_heal_buf_explicit = base_cfg.mid_edit_heal_buf_explicit;
+        next_cfg.mid_edit_heal_stride = base_cfg.mid_edit_heal_stride;
+        next_cfg.mid_edit_heal_stride_explicit = base_cfg.mid_edit_heal_stride_explicit;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
         if (!target.ple_path.empty()) {

@@ -353,6 +353,14 @@ struct ServerConfig {
     bool    moe_min_rel_w_explicit   = false;
     bool    moe_min_k_explicit       = false;
     bool    moe_prune_min_t_explicit = false;
+
+    // Opt-in Approximate Mid-Context Edit Spliced Prefix Healing (hybrid GDN+QSA models; default OFF -> 0% tax)
+    bool    mid_edit_heal_enabled          = false;
+    bool    mid_edit_heal_enabled_explicit = false;
+    int32_t mid_edit_heal_buf              = 0;    // Post-edit healing buffer H in [0..4096] (multiple of 16)
+    bool    mid_edit_heal_buf_explicit     = false;
+    int32_t mid_edit_heal_stride           = 4096; // Periodic recurrent checkpoint stride in [512..32768] (multiple of 512)
+    bool    mid_edit_heal_stride_explicit  = false;
 };
 
 // Synchronizes `ServerConfig::requested_kv_mode` and all 5 backward-compat KV booleans cleanly.

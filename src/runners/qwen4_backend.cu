@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -1056,7 +1057,70 @@ std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t
     }
 }
 
-EngineProxy::~EngineProxy() { delete raw; }
+namespace {
+
+struct Qwen4MidEditCkpt {
+    int32_t cur_pos = 0;
+    std::vector<float> gdn_S;
+    std::vector<__nv_bfloat16> gdn_conv;
+    std::vector<__nv_bfloat16> fo_k;
+    std::vector<__nv_bfloat16> fo_v;
+    std::vector<float> fo_dec;
+    std::vector<float> fo_beta;
+    std::vector<__nv_bfloat16> ple_conv;
+    std::vector<float> router_ema;
+    optc::PleNgramHistory ple_history{};
+};
+
+struct Qwen4MidEditBank {
+    uint64_t kv_generation = 0ULL;
+    uint64_t steering_salt = 0ULL;
+    bool     committed     = false;
+    std::vector<int32_t> live_tokens;
+    std::map<int32_t, Qwen4MidEditCkpt> ckpts;
+};
+
+std::mutex& mid_edit_bank_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const OptcEngine*, std::unique_ptr<Qwen4MidEditBank>>& mid_edit_bank_table() {
+    static std::unordered_map<const OptcEngine*, std::unique_ptr<Qwen4MidEditBank>> tbl;
+    return tbl;
+}
+
+Qwen4MidEditBank& mid_edit_bank_get_or_create(const OptcEngine* raw) {
+    std::lock_guard<std::mutex> lk(mid_edit_bank_mutex());
+    auto& ptr = mid_edit_bank_table()[raw];
+    if (!ptr) ptr = std::make_unique<Qwen4MidEditBank>();
+    return *ptr;
+}
+
+Qwen4MidEditBank* mid_edit_bank_find(const OptcEngine* raw) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(mid_edit_bank_mutex());
+        auto& tbl = mid_edit_bank_table();
+        auto it = tbl.find(raw);
+        return (it != tbl.end()) ? it->second.get() : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void mid_edit_free_for_raw(const OptcEngine* raw) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(mid_edit_bank_mutex());
+        mid_edit_bank_table().erase(raw);
+    } catch (...) {}
+}
+
+} // namespace
+
+EngineProxy::~EngineProxy() {
+    mid_edit_free_for_raw(raw);
+    delete raw;
+}
 
 void EngineProxy::set_solospec_adapter(SoloSpecProxy* sp) noexcept {
     raw->solospec_adapter = sp ? sp->raw : nullptr;
@@ -1226,6 +1290,270 @@ bool EngineProxy::extract_custom_taps_bf16(
     std::vector<uint16_t>& out_hidden_bf16,
     std::string& err_out) {
     return raw->extract_custom_taps_bf16(token_ids, anchor_positions, tap_layers_vec, tap_mode, out_taps_bf16, out_hidden_bf16, err_out);
+}
+
+
+bool EngineProxy::mid_edit_supported() const noexcept {
+    if (!raw) return false;
+    if (raw->cold_kv_enabled || raw->use_lsa_indexer || raw->loop_enabled() || raw->kv_retrieve_stride > 1) return false;
+    if (raw->lastkv_enabled() || raw->qsa_k4v4_tail_pages > 0) return false;
+    if (raw->k4v4_only_kv || raw->defect_only_kv || raw->nvfp4_only_kv || raw->k6v4_only_kv) return false;
+    const bool has_bf16_kv = !raw->qsa_K_pages.empty() && raw->qsa_K_pages[0] != nullptr;
+    const bool has_k8v8_kv = !raw->qsa_KV_k8v8.empty() && raw->qsa_KV_k8v8[0] != nullptr;
+    return (has_bf16_kv || has_k8v8_kv) && raw->gdn_S_all != nullptr && !raw->gdn_S.empty();
+}
+
+size_t EngineProxy::mid_edit_ckpt_bytes() const noexcept {
+    if (!raw) return 0ULL;
+    const auto& s = raw->rt.shape;
+    const size_t n_gdn = raw->gdn_S.size();
+    size_t b = 0ULL;
+    b += n_gdn * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * static_cast<size_t>(s.gdn_head_dim) * sizeof(float);
+    b += n_gdn * static_cast<size_t>(2 * s.gdn_k_heads + s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * 3ULL * sizeof(__nv_bfloat16);
+    if (raw->fo_gdn_K_all) {
+        b += n_gdn * 16ULL * static_cast<size_t>(s.gdn_k_heads) * static_cast<size_t>(s.gdn_head_dim) * sizeof(__nv_bfloat16);
+        b += n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * sizeof(__nv_bfloat16);
+        b += n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads) * 2ULL * sizeof(float);
+    }
+    if (raw->dPleConvState) {
+        b += static_cast<size_t>(4 * s.hidden_size) * 12ULL * sizeof(__nv_bfloat16);
+    }
+    if (raw->has_causal_ema_router() && raw->d_router_ema_state) {
+        b += static_cast<size_t>(s.n_layers) * static_cast<size_t>(s.n_experts) * sizeof(float);
+    }
+    return b;
+}
+
+void EngineProxy::mid_edit_clear() noexcept {
+    if (auto* bank = mid_edit_bank_find(raw)) {
+        bank->committed     = false;
+        bank->kv_generation = 0ULL;
+        bank->steering_salt = 0ULL;
+        bank->live_tokens.clear();
+        bank->ckpts.clear();
+    }
+}
+
+void EngineProxy::mid_edit_erase_range(int32_t gt_pos, int32_t le_pos) noexcept {
+    if (auto* bank = mid_edit_bank_find(raw)) {
+        for (auto it = bank->ckpts.begin(); it != bank->ckpts.end(); ) {
+            if (it->first > gt_pos && it->first <= le_pos) {
+                it = bank->ckpts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+bool EngineProxy::mid_edit_capture_ckpt(size_t max_ram_mb, int32_t pinned_pos) {
+    if (!mid_edit_supported()) return false;
+    const int32_t pos = raw->cur_pos;
+    if (pos <= 0 || (pos % 16) != 0) return false;
+
+    const size_t per_b = mid_edit_ckpt_bytes();
+    const size_t cap_b = max_ram_mb * 1024ULL * 1024ULL;
+    if (per_b == 0ULL || cap_b < per_b) return false;
+    const size_t max_ckpts = cap_b / per_b;
+
+    auto& bank = mid_edit_bank_get_or_create(raw);
+    const bool already_exists = (bank.ckpts.find(pos) != bank.ckpts.end());
+    if (!already_exists) {
+        // Enforce host RAM budget BEFORE allocating/inserting, never evicting pinned_pos.
+        while (bank.ckpts.size() >= max_ckpts) {
+            auto victim = bank.ckpts.end();
+            int32_t best_span = (std::numeric_limits<int32_t>::max)();
+            if (bank.ckpts.size() > 2ULL) {
+                auto end_minus_1 = std::prev(bank.ckpts.end());
+                for (auto it = std::next(bank.ckpts.begin()); it != end_minus_1; ++it) {
+                    if (it->first == pinned_pos) continue;
+                    const int32_t span = std::next(it)->first - std::prev(it)->first;
+                    if (span < best_span) {
+                        best_span = span;
+                        victim = it;
+                    }
+                }
+            }
+            if (victim == bank.ckpts.end()) {
+                for (auto it = bank.ckpts.begin(); it != bank.ckpts.end(); ++it) {
+                    if (it->first != pinned_pos) {
+                        victim = it;
+                        break;
+                    }
+                }
+            }
+            if (victim == bank.ckpts.end()) {
+                return false;
+            }
+            bank.ckpts.erase(victim);
+        }
+    }
+
+    const auto& s = raw->rt.shape;
+    const size_t n_gdn     = raw->gdn_S.size();
+    const size_t gdn_s_tot = n_gdn * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t gdn_c_tot = n_gdn * static_cast<size_t>(2 * s.gdn_k_heads + s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * 3ULL;
+    const size_t fo_k_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_k_heads) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t fo_v_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t fo_d_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads);
+    const size_t ple_c_tot = static_cast<size_t>(4 * s.hidden_size) * 12ULL;
+    const size_t ema_tot   = static_cast<size_t>(s.n_layers) * static_cast<size_t>(s.n_experts);
+
+    raw->wait_pending_commit_on(raw->st_main);
+    raw->sync_pending_prefill_ple_io();
+    OPTC_CK(cudaStreamSynchronize(raw->st_main));
+
+    Qwen4MidEditCkpt ck;
+    ck.cur_pos     = pos;
+    ck.ple_history = raw->ple_history;
+    if (gdn_s_tot > 0 && raw->gdn_S_all) {
+        ck.gdn_S.resize(gdn_s_tot);
+        OPTC_CK(cudaMemcpy(ck.gdn_S.data(), raw->gdn_S_all, gdn_s_tot * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    if (gdn_c_tot > 0 && raw->gdn_conv_all) {
+        ck.gdn_conv.resize(gdn_c_tot);
+        OPTC_CK(cudaMemcpy(ck.gdn_conv.data(), raw->gdn_conv_all, gdn_c_tot * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    }
+    if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+        ck.fo_k.resize(fo_k_tot);
+        ck.fo_v.resize(fo_v_tot);
+        ck.fo_dec.resize(fo_d_tot);
+        ck.fo_beta.resize(fo_d_tot);
+        OPTC_CK(cudaMemcpy(ck.fo_k.data(),    raw->fo_gdn_K_all,    fo_k_tot * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        OPTC_CK(cudaMemcpy(ck.fo_v.data(),    raw->fo_gdn_V_all,    fo_v_tot * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        OPTC_CK(cudaMemcpy(ck.fo_dec.data(),  raw->fo_gdn_dec_all,  fo_d_tot * sizeof(float),         cudaMemcpyDeviceToHost));
+        OPTC_CK(cudaMemcpy(ck.fo_beta.data(), raw->fo_gdn_beta_all, fo_d_tot * sizeof(float),         cudaMemcpyDeviceToHost));
+    }
+    if (raw->dPleConvState && ple_c_tot > 0) {
+        ck.ple_conv.resize(ple_c_tot);
+        OPTC_CK(cudaMemcpy(ck.ple_conv.data(), raw->dPleConvState, ple_c_tot * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    }
+    if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0) {
+        ck.router_ema.resize(ema_tot);
+        OPTC_CK(cudaMemcpy(ck.router_ema.data(), raw->d_router_ema_state, ema_tot * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+
+    bank.ckpts[pos] = std::move(ck);
+    return true;
+}
+
+void EngineProxy::mid_edit_commit_session(const std::vector<int32_t>& tokens, uint64_t steering_salt) {
+    if (!mid_edit_supported()) return;
+    auto& bank = mid_edit_bank_get_or_create(raw);
+    const int32_t n_tok = static_cast<int32_t>(tokens.size());
+    for (auto it = bank.ckpts.begin(); it != bank.ckpts.end(); ) {
+        if (it->first > n_tok) it = bank.ckpts.erase(it);
+        else ++it;
+    }
+    bank.live_tokens   = tokens;
+    bank.steering_salt = steering_salt;
+    bank.kv_generation = raw->inplace_prefix_generation();
+    bank.committed     = (bank.kv_generation != 0ULL && !bank.live_tokens.empty());
+}
+
+bool EngineProxy::mid_edit_query_bank(
+    uint64_t steering_salt,
+    std::vector<int32_t>& out_old_tokens,
+    std::vector<int32_t>& out_ckpt_positions) const
+{
+    out_old_tokens.clear();
+    out_ckpt_positions.clear();
+    if (!mid_edit_supported()) return false;
+    const auto* bank = mid_edit_bank_find(raw);
+    if (!bank || !bank->committed || bank->live_tokens.empty()) return false;
+    if (bank->steering_salt != steering_salt) return false;
+    if (bank->kv_generation == 0ULL || bank->kv_generation != raw->inplace_prefix_generation()) return false;
+
+    out_old_tokens = bank->live_tokens;
+    out_ckpt_positions.reserve(bank->ckpts.size() + 1);
+    out_ckpt_positions.push_back(0); // Implicit zero-state checkpoint at position 0 (0 B RAM)
+    for (const auto& kv : bank->ckpts) {
+        out_ckpt_positions.push_back(kv.first);
+    }
+    return true;
+}
+
+bool EngineProxy::mid_edit_restore_ckpt(int32_t ckpt_pos) {
+    if (!mid_edit_supported() || ckpt_pos < 0 || (ckpt_pos % 16) != 0) return false;
+
+    const auto& s = raw->rt.shape;
+    const size_t n_gdn     = raw->gdn_S.size();
+    const size_t gdn_s_tot = n_gdn * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t gdn_c_tot = n_gdn * static_cast<size_t>(2 * s.gdn_k_heads + s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * 3ULL;
+    const size_t fo_k_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_k_heads) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t fo_v_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim);
+    const size_t fo_d_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads);
+    const size_t ple_c_tot = static_cast<size_t>(4 * s.hidden_size) * 12ULL;
+    const size_t ema_tot   = static_cast<size_t>(s.n_layers) * static_cast<size_t>(s.n_experts);
+
+    const Qwen4MidEditCkpt* ck_ptr = nullptr;
+    if (ckpt_pos > 0) {
+        const auto* bank = mid_edit_bank_find(raw);
+        if (!bank) return false;
+        auto it = bank->ckpts.find(ckpt_pos);
+        if (it == bank->ckpts.end()) return false;
+        const Qwen4MidEditCkpt& ck = it->second;
+        if (ck.cur_pos != ckpt_pos) return false;
+        if (gdn_s_tot > 0 && raw->gdn_S_all && ck.gdn_S.size() != gdn_s_tot) return false;
+        if (gdn_c_tot > 0 && raw->gdn_conv_all && ck.gdn_conv.size() != gdn_c_tot) return false;
+        if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+            if (ck.fo_k.size() != fo_k_tot || ck.fo_v.size() != fo_v_tot ||
+                ck.fo_dec.size() != fo_d_tot || ck.fo_beta.size() != fo_d_tot) return false;
+        }
+        if (raw->dPleConvState && ple_c_tot > 0 && ck.ple_conv.size() != ple_c_tot) return false;
+        if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0 && ck.router_ema.size() != ema_tot) return false;
+        ck_ptr = &ck;
+    }
+
+    raw->wait_pending_commit_on(raw->st_main);
+    raw->sync_pending_prefill_ple_io();
+    raw->invalidate_anchor_ple_prefetch();
+    raw->invalidate_inplace_prefix();
+
+    if (ckpt_pos == 0) {
+        if (gdn_s_tot > 0 && raw->gdn_S_all) OPTC_CK(cudaMemsetAsync(raw->gdn_S_all, 0, gdn_s_tot * sizeof(float), raw->st_main));
+        if (gdn_c_tot > 0 && raw->gdn_conv_all) OPTC_CK(cudaMemsetAsync(raw->gdn_conv_all, 0, gdn_c_tot * sizeof(__nv_bfloat16), raw->st_main));
+        if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+            OPTC_CK(cudaMemsetAsync(raw->fo_gdn_K_all,    0, fo_k_tot * sizeof(__nv_bfloat16), raw->st_main));
+            OPTC_CK(cudaMemsetAsync(raw->fo_gdn_V_all,    0, fo_v_tot * sizeof(__nv_bfloat16), raw->st_main));
+            OPTC_CK(cudaMemsetAsync(raw->fo_gdn_dec_all,  0, fo_d_tot * sizeof(float),         raw->st_main));
+            OPTC_CK(cudaMemsetAsync(raw->fo_gdn_beta_all, 0, fo_d_tot * sizeof(float),         raw->st_main));
+        }
+        if (raw->dPleConvState && ple_c_tot > 0) OPTC_CK(cudaMemsetAsync(raw->dPleConvState, 0, ple_c_tot * sizeof(__nv_bfloat16), raw->st_main));
+        if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0) {
+            OPTC_CK(cudaMemsetAsync(raw->d_router_ema_state, 0, ema_tot * sizeof(float), raw->st_main));
+        }
+        raw->cur_pos = 0;
+        const int32_t ple_eos = (raw->host_ple && raw->host_ple->is_loaded()) ? raw->host_ple->params().eos : kQwen4EosToken;
+        raw->ple_history = optc::PleNgramHistory::start(ple_eos);
+        OPTC_CK(cudaStreamSynchronize(raw->st_main));
+        return true;
+    }
+
+    const Qwen4MidEditCkpt& ck = *ck_ptr;
+    if (gdn_s_tot > 0 && raw->gdn_S_all) {
+        OPTC_CK(cudaMemcpyAsync(raw->gdn_S_all, ck.gdn_S.data(), gdn_s_tot * sizeof(float), cudaMemcpyHostToDevice, raw->st_main));
+    }
+    if (gdn_c_tot > 0 && raw->gdn_conv_all) {
+        OPTC_CK(cudaMemcpyAsync(raw->gdn_conv_all, ck.gdn_conv.data(), gdn_c_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+    }
+    if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_K_all,    ck.fo_k.data(),    fo_k_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_V_all,    ck.fo_v.data(),    fo_v_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_dec_all,  ck.fo_dec.data(),  fo_d_tot * sizeof(float),         cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_beta_all, ck.fo_beta.data(), fo_d_tot * sizeof(float),         cudaMemcpyHostToDevice, raw->st_main));
+    }
+    if (raw->dPleConvState && ple_c_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->dPleConvState, ck.ple_conv.data(), ple_c_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+    }
+    if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->d_router_ema_state, ck.router_ema.data(), ema_tot * sizeof(float), cudaMemcpyHostToDevice, raw->st_main));
+    }
+    raw->cur_pos     = ck.cur_pos;
+    raw->ple_history = ck.ple_history;
+    raw->note_kv_high_water(ck.cur_pos);
+    OPTC_CK(cudaStreamSynchronize(raw->st_main));
+    return true;
 }
 void EngineProxy::store_release_u64_host(uint64_t* p, uint64_t v) noexcept { OptcEngine::store_release_u64_host(p, v); }
 void EngineProxy::invalidate_inplace_prefix() noexcept { raw->invalidate_inplace_prefix(); }

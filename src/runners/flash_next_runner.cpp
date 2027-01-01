@@ -1384,6 +1384,11 @@ public:
         if (!cfg_.thinkingless_path.empty()) {
             load_thinkingless_adapter_locked();
         }
+        if (cfg_.mid_edit_heal_enabled) {
+            std::fprintf(stderr,
+                "[FLASH-NEXT] Note: --mid-edit-heal is not yet wired for Flash-Next (GDN+QSA parity path pending); "
+                "using exact prefix cache.\n");
+        }
 
         std::printf(
             "[FLASH-NEXT] Ready in %.1f ms | %dL (%d GDN + %d QSA) H=%d V=%d E=%d top-%d | "
