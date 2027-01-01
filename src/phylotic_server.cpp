@@ -1044,6 +1044,9 @@ static void print_cli_usage(const char* prog) {
         "  --thinkingless-effort-gate <high|xhigh|always>\n"
         "                                 Effort gate for Thinkingless steering (default: high; env: OPTC_THINKINGLESS_EFFORT_GATE)\n"
         "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
+        "  --loop-dir <dir>               Recurrent-depth loop adapter directory (`--loop-depth 1..3`)\n"
+        "  --loop-gate [off|auto|dynamic] Elastic multi-tier loop gate (`--loop-gate-tau`, `--loop-gate-tau3`, `--loop-gate-target`, `--loop-gate-target3`)\n"
+        "  --loop-self-draft              Lossless Pass-1 self-drafting speculative depth when no drafter is loaded (`--loop-self-draft-k 2..8`)\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
         exe, exe, exe);
@@ -1060,6 +1063,61 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     }
 
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--loop-dir") == 0 && i + 1 < argc) { cfg.loop_dir = argv[++i]; continue; }
+        if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
+            cfg.loop_depth = (std::max)(1, (std::min)(3, std::atoi(argv[++i])));
+            cfg.loop_depth_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') cfg.loop_gate = ascii_lower_str(argv[++i]);
+            else cfg.loop_gate = "dynamic";
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) { cfg.loop_gate_mode = ascii_lower_str(argv[++i]); continue; }
+        if (std::strcmp(argv[i], "--loop-gate-tau") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_tau = static_cast<float>(v);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-tau3") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-tau3 (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_tau3 = static_cast<float>(v);
+            cfg.loop_gate_tau3_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-target") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_target = static_cast<float>(v);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-gate-target3") == 0) {
+            double v = 0.0;
+            if (i + 1 >= argc || !parse_strict_double(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-gate-target3 (expected finite float)\n");
+                return false;
+            }
+            cfg.loop_gate_target3 = static_cast<float>(v);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--loop-self-draft") == 0) { cfg.loop_self_draft = true; continue; }
+        if (std::strcmp(argv[i], "--no-loop-self-draft") == 0) { cfg.loop_self_draft = false; continue; }
+        if (std::strcmp(argv[i], "--loop-self-draft-k") == 0 && i + 1 < argc) {
+            cfg.loop_self_draft_k = (std::max)(2, (std::min)(8, std::atoi(argv[++i])));
+            continue;
+        }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_cli_usage(argc > 0 ? argv[0] : "phylotic-server");
             opts.show_help = true;
@@ -1322,21 +1380,6 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         else if (std::strcmp(argv[i], "--answer-room") == 0 && i + 1 < argc) cfg.answer_room_mode = argv[++i];
         else if (std::strcmp(argv[i], "--thinking-loop-tokens") == 0 && i + 1 < argc) cfg.thinking_loop_tokens = (std::max)(0, std::atoi(argv[++i]));
-        else if (std::strcmp(argv[i], "--loop-dir") == 0 && i + 1 < argc) cfg.loop_dir = argv[++i];
-        else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
-            cfg.loop_depth = (std::max)(1, (std::min)(3, std::atoi(argv[++i])));
-            cfg.loop_depth_explicit = true;
-        }
-        else if (std::strcmp(argv[i], "--loop-gate") == 0) {
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                cfg.loop_gate = ascii_lower_str(argv[++i]);
-            } else {
-                cfg.loop_gate = "dynamic";
-            }
-        }
-        else if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) cfg.loop_gate_mode = ascii_lower_str(argv[++i]);
-        else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
-        else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--moe-topp") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "[OPTC-SERVER] Error: --moe-topp requires a finite float in (0.0, 1.0]\n");
@@ -2645,10 +2688,15 @@ private:
         next_cfg.loop_dir            = base_cfg.loop_dir;
         next_cfg.loop_depth          = base_cfg.loop_depth;
         next_cfg.loop_depth_explicit = base_cfg.loop_depth_explicit;
-        next_cfg.loop_gate           = base_cfg.loop_gate;
-        next_cfg.loop_gate_mode      = base_cfg.loop_gate_mode;
-        next_cfg.loop_gate_tau       = base_cfg.loop_gate_tau;
-        next_cfg.loop_gate_target    = base_cfg.loop_gate_target;
+        next_cfg.loop_gate               = base_cfg.loop_gate;
+        next_cfg.loop_gate_mode          = base_cfg.loop_gate_mode;
+        next_cfg.loop_gate_tau           = base_cfg.loop_gate_tau;
+        next_cfg.loop_gate_tau3          = base_cfg.loop_gate_tau3;
+        next_cfg.loop_gate_tau3_explicit = base_cfg.loop_gate_tau3_explicit;
+        next_cfg.loop_gate_target        = base_cfg.loop_gate_target;
+        next_cfg.loop_gate_target3       = base_cfg.loop_gate_target3;
+        next_cfg.loop_self_draft         = base_cfg.loop_self_draft;
+        next_cfg.loop_self_draft_k       = base_cfg.loop_self_draft_k;
         // Propagate generic non-runner, non-vision sections; keep vision_section_path empty
         // on model switch unless explicitly requested (and validated against target hidden_size).
         for (const auto& kv : base_cfg.sections) {
