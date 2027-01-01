@@ -9401,18 +9401,39 @@ void moe_mxf4_down_cpasync_splitm_kernel(
 //   - Processes up to 32 tokens per expert tile in ONE weight pass of Wg/Wu/Wd!
 //   - Dynamic 8-row skip predicates (`has_m1/has_m2/has_m3`) skip unused MMAs & loads on cold experts.
 //   - Eliminates 2x weight reloads on all cnt in 17..32 experts and halves reloads on cnt in 33..64!
-//   - 0-ULP bit-exact vs TM=16 splitm (`OutSlots` deterministic FP32 reduce); 0 B spills; 100% CUDA-Graph safe.
+//   - `SINGLE_ACC=false`: 0-ULP bit-exact vs TM=16 splitm (`OutSlots` deterministic FP32 reduce).
+//   - `SINGLE_ACC=true` (Phase 2 D1c, batched decode `17 <= T <= 64`): folds residual term `0.0625 * lo`
+//     into the single FP32 accumulator (130->87 / 112->85 regs, 5 CTAs/SM, ~3.4e-8 rel_L2); 0 B spills; CUDA-Graph safe.
 // ============================================================================
-inline bool optc_d1c_moe_single_acc() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("OPTC_QWEN4_D1C_MOE_ROUTER");
-        if (!v || !*v) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') && (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') && (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return false;
-        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') && (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return false;
-        if ((v[0] == 'n' || v[0] == 'N') && (v[1] == 'o' || v[1] == 'O') && v[2] == '\0') return false;
+#ifndef OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+#define OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+inline bool optc_d1c_parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return default_val;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+    const char* end = e;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const char* tail = end;
+    while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+    if (end == e || *tail != '\0') return default_val;
+    const size_t len = static_cast<size_t>(end - e);
+    auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = e[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
         return true;
-    }();
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return true;
+    return default_val;
+}
+#endif
+
+inline bool optc_d1c_moe_single_acc() noexcept {
+    static const bool enabled = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_MOE_ROUTER", true);
     return enabled;
 }
 

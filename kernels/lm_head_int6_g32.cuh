@@ -2982,24 +2982,40 @@ inline void launch_lm_head_int6_g32_tc_batch_impl(
     }
 }
 
-inline bool optc_d1c_lmhead64() noexcept {
-    static const bool v = []() -> bool {
-        const char* e = std::getenv("OPTC_QWEN4_D1C_LMHEAD64");
-        if (!e || !*e) return true;
-        if (e[0] == '0' && e[1] == '\0') return false;
-        if ((e[0] == 'f' || e[0] == 'F') && (e[1] == 'a' || e[1] == 'A') && (e[2] == 'l' || e[2] == 'L') && (e[3] == 's' || e[3] == 'S') && (e[4] == 'e' || e[4] == 'E') && e[5] == '\0') return false;
-        if ((e[0] == 'o' || e[0] == 'O') && (e[1] == 'f' || e[1] == 'F') && (e[2] == 'f' || e[2] == 'F') && e[3] == '\0') return false;
-        if ((e[0] == 'n' || e[0] == 'N') && (e[1] == 'o' || e[1] == 'O') && e[2] == '\0') return false;
+#ifndef OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+#define OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+inline bool optc_d1c_parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return default_val;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+    const char* end = e;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const char* tail = end;
+    while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+    if (end == e || *tail != '\0') return default_val;
+    const size_t len = static_cast<size_t>(end - e);
+    auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = e[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
         return true;
-    }();
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return true;
+    return default_val;
+}
+#endif
+
+inline bool optc_d1c_lmhead64() noexcept {
+    static const bool v = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_LMHEAD64", true);
     return v;
 }
 
-// Phase 2 D1c: Single-Pass `T=32/64` BK=256 INT6-g32 LM Head (`WRITE_LOGITS=true`)
-//   - Eliminates 2x weight reload (826 MiB -> 413 MiB) at c=64 and old v5 BK=128 fallback at c=32!
-//   - T_MAX=32: double-buffered sm_x (33.8 KiB <= 48 KiB), 2 CTAs/SM, 0 B spills.
-//   - T_MAX=64: single-stage sm_x (33.3 KiB <= 48 KiB) + 1-step-ahead register weight prefetch +
-//     2-half sh_ep[32][128] (16 KiB unioned) -> 33.3 KiB SMEM, 2 CTAs/SM, 0 B spills, 0-ULP exact!
+// Phase 2 D1c: Single-Pass `T=17..32` BK=256 INT6-g32 LM Head (`WRITE_LOGITS=true`)
+//   - Double-buffered sm_x (33.8 KiB <= 48 KiB), 2 CTAs/SM, 0 B spills, requires `H % 256 == 0`.
 template <int T_MAX>
 __global__ void __launch_bounds__(256, 2)
 lm_head_int6_g32_y4_prefetch_bk256_b64_kernel(
@@ -3012,11 +3028,11 @@ lm_head_int6_g32_y4_prefetch_bk256_b64_kernel(
     int H,
     int T_act
 ) {
-    static_assert(T_MAX == 32 || T_MAX == 64, "T_MAX must be 32 or 64");
+    static_assert(T_MAX == 32, "lm_head_int6_g32_y4_prefetch_bk256_b64_kernel supports T_MAX == 32");
     constexpr int NWARPS   = 8;
     constexpr int BM_CTA   = NWARPS * 16; // 128 vocab rows / CTA
     constexpr int N_TILES  = T_MAX / 8;
-    constexpr int X_STAGES = (T_MAX <= 32) ? 2 : 1;
+    constexpr int X_STAGES = 2;
     constexpr int EP_ROWS  = 32;
 
     const int tid  = threadIdx.x;
@@ -3211,40 +3227,8 @@ lm_head_int6_g32_y4_prefetch_bk256_b64_kernel(
     }
 }
 
-// Phase 2 D1c Iter-2: Double-Buffered BK=128 Single-Pass `T=64` INT6-g32 LM Head (`WRITE_LOGITS=true`)
-//   - 2-stage `sm_x[2][2][4][65][4]` (33.3 KiB <= 48 KiB SMEM) -> ONLY 1 barrier/step, 100% overlapped
-//     W prefetch + sm_x load + MMA, HALF the weight-prefetch regs vs BK=256!
-__device__ __forceinline__ void lmh_v3_tc_load_x128_satf_b64(
-    const __nv_bfloat16* __restrict__ H_in,
-    uint2 (&sm_x_buf)[2][4][65][4],
-    int k_base,
-    int H,
-    int T_act,
-    int tid
-) {
-    constexpr int TOTAL_U4 = 64 * 16; // 64 tokens x 16 uint4s (128 BF16) = 1024 -> 4 iters/thread
-    #pragma unroll
-    for (int idx = tid; idx < TOTAL_U4; idx += 256) {
-        const int t   = idx >> 4; // 0..63
-        const int c   = idx & 15; // 0..15
-        const int p   = c >> 2;   // 0..3
-        const int sub = c & 3;    // 0..3
-        uint2 u0 = make_uint2(0u, 0u);
-        uint2 u1 = make_uint2(0u, 0u);
-        if (t < T_act) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
-                H_in + static_cast<size_t>(t) * H + k_base + c * 8));
-            u0.x = lmh_v3_bf16x2_to_f16x2_satf_u32(raw.x);
-            u0.y = lmh_v3_bf16x2_to_f16x2_satf_u32(raw.y);
-            u1.x = lmh_v3_bf16x2_to_f16x2_satf_u32(raw.z);
-            u1.y = lmh_v3_bf16x2_to_f16x2_satf_u32(raw.w);
-        }
-        sm_x_buf[0][sub][t][p] = u0;
-        sm_x_buf[1][sub][t][p] = u1;
-    }
-}
-
 // Phase 2 D1c Iter-4: 4-Warp (128T, 3 CTAs/SM = 510 CTAs!) 2-Stage Streaming BK=128 LM Head for T=33..64
+//   - Loads 16 `__half` scales (= 512 K-cols) per 4-step group -> caller MUST enforce `(H >= 512) && ((H % 512) == 0)`!
 template <int N_THREADS = 128>
 __device__ __forceinline__ void lmh_v3_tc_load_x128_satf_b64_4w(
     const __nv_bfloat16* __restrict__ H_in,
@@ -3483,23 +3467,28 @@ inline void launch_lm_head_int6_g32_tc_batch(
     int off = 0;
     const bool use_d1c_b64 = optc_d1c_lmhead64() && (out_logits != nullptr) && (out_tok == nullptr)
                           && (block_max_val == nullptr) && (H >= 256) && ((H % 256) == 0);
+    const bool bk128_h_ok  = (H >= 512) && ((H % 512) == 0);
     while (off < T) {
         const int rem = T - off;
         if (use_d1c_b64 && rem > 16) {
-            const int chunk = (rem >= 64) ? 64 : rem;
-            const __nv_bfloat16* hs = H_in + static_cast<size_t>(off) * H;
-            float* ls = out_logits + static_cast<size_t>(off) * V;
-            if (chunk <= 32) {
-                const int row_tiles = (V + 127) / 128;
-                const int n_blocks = (row_tiles < 340) ? ((row_tiles > 0) ? row_tiles : 1) : 340;
-                lm_head_int6_g32_y4_prefetch_bk256_b64_kernel<32><<<n_blocks, 256, 0, stream>>>(
-                    hs, W_qlo, W_qhi, W_sc, ls, V, H, chunk);
-            } else {
+            if (rem > 32 && bk128_h_ok) {
+                const int chunk = (rem >= 64) ? 64 : rem;
+                const __nv_bfloat16* hs = H_in + static_cast<size_t>(off) * H;
+                float* ls = out_logits + static_cast<size_t>(off) * V;
                 const int row_tiles = (V + 63) / 64;
                 const int n_blocks = (row_tiles < 510) ? ((row_tiles > 0) ? row_tiles : 1) : 510;
                 lm_head_int6_g32_y4_prefetch_bk128_b64_kernel<<<n_blocks, 128, 0, stream>>>(
                     hs, W_qlo, W_qhi, W_sc, ls, V, H, chunk);
+                off += chunk;
+                continue;
             }
+            const int chunk = (rem >= 32) ? 32 : rem;
+            const __nv_bfloat16* hs = H_in + static_cast<size_t>(off) * H;
+            float* ls = out_logits + static_cast<size_t>(off) * V;
+            const int row_tiles = (V + 127) / 128;
+            const int n_blocks = (row_tiles < 340) ? ((row_tiles > 0) ? row_tiles : 1) : 340;
+            lm_head_int6_g32_y4_prefetch_bk256_b64_kernel<32><<<n_blocks, 256, 0, stream>>>(
+                hs, W_qlo, W_qhi, W_sc, ls, V, H, chunk);
             off += chunk;
             continue;
         }

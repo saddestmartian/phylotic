@@ -4787,10 +4787,28 @@ __device__ __forceinline__ uint32_t decode_e2m1x2_h2scale_to_bf16x2_u32(uint32_t
 inline int optc_d1c_dense_nvfp4_mode() noexcept {
     static const int v = []() -> int {
         const char* e = std::getenv("OPTC_QWEN4_D1C_DENSE_NVFP4");
-        if (!e || !*e) return 1;
-        char* end = nullptr;
-        const long val = std::strtol(e, &end, 10);
-        if (end != e && *end == '\0' && (val >= 0L && val <= 2L)) return static_cast<int>(val);
+        if (!e) return 1;
+        while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+        const char* end = e;
+        while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+        const char* tail = end;
+        while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+        if (end == e || *tail != '\0') return 1;
+        const size_t len = static_cast<size_t>(end - e);
+        auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+            if (len != n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                char c = e[i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (c != lit[i]) return false;
+            }
+            return true;
+        };
+        if (eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return 0;
+        if (eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return 1;
+        char* num_end = nullptr;
+        const long val = std::strtol(e, &num_end, 10);
+        if (num_end == end && (val >= 0L && val <= 2L)) return static_cast<int>(val);
         return 1;
     }();
     return v;
@@ -4888,11 +4906,11 @@ void quant_bf16_to_mxf4_2t_vec_kernel(
     X_s1_lo[gid] = (ar > 0.0f) ? fp8_lo.__x : static_cast<uint8_t>(0);
 }
 
-// Phase 2 D1c Iter-4: Coalesced BK=256 2-Stage cp.async Pre-Quantized 2-Term MXF4 TC (`m16n8k64`)
+// Phase 2 D1c Iter-4/6: Coalesced BK=256 2-Stage cp.async Pre-Quantized 2-Term MXF4 TC (`m16n8k64`)
 //   - 8 threads/row x 16B = FULL 128-BYTE COALESCED HBM cache-line loads on W_q4 (0x HBM amplification!)
 //   - 16B uint4 streaming loads on W_s1 (4x wider scale fetches!)
-//   - 2-stage double-buffered W (`cp.async.cg.16.stream` L2::evict_first) overlapped across all 32 MMAs!
-//   - 27.0 KiB SMEM @ T=64 (3 CTAs/SM = 510 CTAs/wave!), ~80 regs, 0 B spills!
+//   - 2-stage double-buffered W (`cp.async.cg.16.stream` L2::evict_first) + full-BK256 L2-hot X_q4 load!
+//   - 36.0 KiB SMEM @ T=64 (2 CTAs/SM = 340 CTAs/wave) / 27.0 KiB @ T=32 (3 CTAs/SM = 510 CTAs/wave), 0 B spills!
 // Blackwell sm_120a safe cp.async.cg.16 with L2::256B.L2::cache_hint:
 // Materializes `saddr` into a regular GPR (`+r`) so CUDA 13.2 ptxas never folds `[R+UR]` into `LDGSTS`!
 __device__ __forceinline__ void mxf4_bk256_cp_async_cg_16_stream(void* smem_dst, const void* gmem_src, uint64_t l2_pol) {
@@ -5955,7 +5973,10 @@ inline void launch_mxf4_dense_linear_impl(
          (T > 16 && T <= 32 && (splitk_y_part == nullptr || splitk_done_ctr == nullptr) &&
           optc_use_mxf4_dense_bf16_act() && optc_use_mxf4_bf16act_batched()))) {
         const int d1c_dense_mode = optc_d1c_dense_nvfp4_mode();
-        if (allow_d1c_b64 && d1c_dense_mode == 1 && T > 32 && T <= 64 && (K % 256 == 0) && splitk_y_part != nullptr) {
+        // Scratch contract: `splitk_y_part` holds Split-K partials `[n_tiles, sk, T, 64]` FP32 (<= 1,048,576 floats
+        // at T<=64, n_tiles*sk<=256) followed by 256B-aligned PreQ-2T X buffers (`2*(T*K/8) + 2*(T*K/16)` u32/u8,
+        // <= 81,920 floats at T<=64, K<=4096) — fits inside `dDenseSplitK_main/aux` (`>= 1,179,648` floats).
+        if (allow_d1c_b64 && d1c_dense_mode == 1 && X_bf16 != nullptr && T > 32 && T <= 64 && (K % 256 == 0) && splitk_y_part != nullptr) {
             const auto* W_u32 = reinterpret_cast<const uint32_t*>(W_q4);
             const int n_tiles = (N + 63) / 64;
             int sk = 1;
@@ -5981,7 +6002,7 @@ inline void launch_mxf4_dense_linear_impl(
                 (sk > 1) ? splitk_y_part : nullptr, (sk > 1) ? splitk_done_ctr : nullptr, T, N, K);
             return;
         }
-        if (allow_d1c_b64 && d1c_dense_mode == 2 && optc_use_mxf4_dense_bf16_act() && T > 32 && T <= 64) {
+        if (allow_d1c_b64 && d1c_dense_mode == 2 && X_bf16 != nullptr && optc_use_mxf4_dense_bf16_act() && T > 32 && T <= 64) {
             const auto* W_u32 = reinterpret_cast<const uint32_t*>(W_q4);
             const int n_tiles = (N + 63) / 64;
             if (n_tiles >= 128) {

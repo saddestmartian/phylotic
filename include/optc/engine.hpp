@@ -25827,7 +25827,7 @@ public:
         //   seg0 = [Embed + L0..ple_layer_idx)   -> flushed immediately via cudaStreamQuery; overlaps CPU DF11 PLE gather + H2D!
         //   seg1 = [ple_layer_idx..ple+6)        -> flushed immediately via cudaStreamQuery; runs ~1.4-2.1 ms on GPU!
         //   seg2 = [ple+6..n_layers + LM Head]   -> WDDM cudaGraphLaunch (~0.6 ms CPU) hides 100% behind seg1!
-        const bool d1c_pipe_env = optc_env_bool("OPTC_QWEN4_D1C_HOST_PIPE", true);
+        const bool d1c_pipe_env = kernels::optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_HOST_PIPE", true);
         if (d1c_pipe_env && (B >= 32)) {
             if (st_ple_batch_ == nullptr) {
                 if (cudaStreamCreateWithFlags(&st_ple_batch_, cudaStreamNonBlocking) != cudaSuccess) {
@@ -25854,7 +25854,24 @@ public:
             auto cap_seg = [&](int l_beg, int l_end, bool do_embed, bool do_head) -> cudaGraphExec_t {
                 cudaGraph_t g = nullptr;
                 cudaGraphExec_t ex = nullptr;
+                struct CaptureGuard {
+                    cudaStream_t st;
+                    bool active = false;
+                    cudaGraph_t* g_ptr = nullptr;
+                    ~CaptureGuard() {
+                        if (active) {
+                            cudaGraph_t g_abort = nullptr;
+                            (void)cudaStreamEndCapture(st, &g_abort);
+                            if (g_abort) (void)cudaGraphDestroy(g_abort);
+                        }
+                        if (g_ptr && *g_ptr) {
+                            (void)cudaGraphDestroy(*g_ptr);
+                            *g_ptr = nullptr;
+                        }
+                    }
+                } cap_guard{st_main, false, &g};
                 OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+                cap_guard.active = true;
                 enqueue_batched_core_body(
                     B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
                     kv_desc, slab, kv_mode, fixed_pen,
@@ -25865,16 +25882,38 @@ public:
                     , nullptr, 0, nullptr, 0, nullptr,
                     l_beg, l_end, do_embed, do_head, /*skip_penalties=*/false);
                 OPTC_CK(cudaStreamEndCapture(st_main, &g));
+                cap_guard.active = false;
                 OPTC_CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
                 OPTC_CK(cudaGraphDestroy(g));
+                g = nullptr;
                 return ex;
             };
-            auto& g3 = batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)];
-            g3.seg0    = cap_seg(0, split1, true, false);
-            g3.seg1    = cap_seg(split1, split2, false, false);
-            g3.seg2    = cap_seg(split2, rt.shape.n_layers, false, true);
-            g3.is_3seg = true;
+            cudaGraphExec_t exec0 = nullptr;
+            cudaGraphExec_t exec1 = nullptr;
+            cudaGraphExec_t exec2 = nullptr;
+            struct Exec3Guard {
+                cudaGraphExec_t* e0;
+                cudaGraphExec_t* e1;
+                cudaGraphExec_t* e2;
+                bool committed = false;
+                ~Exec3Guard() {
+                    if (!committed) {
+                        if (*e0) { (void)cudaGraphExecDestroy(*e0); *e0 = nullptr; }
+                        if (*e1) { (void)cudaGraphExecDestroy(*e1); *e1 = nullptr; }
+                        if (*e2) { (void)cudaGraphExecDestroy(*e2); *e2 = nullptr; }
+                    }
+                }
+            } exec_guard{&exec0, &exec1, &exec2, false};
+            exec0 = cap_seg(0, split1, true, false);
+            exec1 = cap_seg(split1, split2, false, false);
+            exec2 = cap_seg(split2, rt.shape.n_layers, false, true);
             OPTC_CK(cudaStreamSynchronize(st_main));
+            auto& g3 = batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)];
+            g3.seg0    = exec0;
+            g3.seg1    = exec1;
+            g3.seg2    = exec2;
+            g3.is_3seg = true;
+            exec_guard.committed = true;
             return;
         }
 

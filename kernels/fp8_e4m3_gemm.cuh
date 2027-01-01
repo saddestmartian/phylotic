@@ -3871,16 +3871,35 @@ inline void launch_fp8_e4m3_gemm_prefill(
 //   - Replaces 16-CTA (`N=1024`) and 32-CTA (`N=2048`) prefill launches on 170 SMs with 128-256 CTAs!
 //   - 4 warps (128T), 3-stage cp.async, 18 KiB SMEM (5 CTAs/SM!), self-resetting turnstile on `splitk_done`.
 //   - Fits 100% inside existing `dDenseSplitK_main/aux` (SK * T * N <= 262,144 <= 327,680 floats; 0 extra VRAM!).
-inline bool optc_d1c_fp8_sk() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("OPTC_QWEN4_D1C_FP8_SK");
-        if (!v || !*v) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') && (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') && (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return false;
-        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') && (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return false;
-        if ((v[0] == 'n' || v[0] == 'N') && (v[1] == 'o' || v[1] == 'O') && v[2] == '\0') return false;
+#ifndef OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+#define OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+inline bool optc_d1c_parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return default_val;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+    const char* end = e;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const char* tail = end;
+    while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+    if (end == e || *tail != '\0') return default_val;
+    const size_t len = static_cast<size_t>(end - e);
+    auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = e[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
         return true;
-    }();
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return true;
+    return default_val;
+}
+#endif
+
+inline bool optc_d1c_fp8_sk() noexcept {
+    static const bool enabled = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_FP8_SK", true);
     return enabled;
 }
 
@@ -11998,15 +12017,7 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
 }
 
 inline bool optc_d1c_hc_batch64() noexcept {
-    static const bool v = []() -> bool {
-        const char* e = std::getenv("OPTC_QWEN4_D1C_HC_BATCH64");
-        if (!e || !*e) return true;
-        if (e[0] == '0' && e[1] == '\0') return false;
-        if ((e[0] == 'f' || e[0] == 'F') && (e[1] == 'a' || e[1] == 'A') && (e[2] == 'l' || e[2] == 'L') && (e[3] == 's' || e[3] == 'S') && (e[4] == 'e' || e[4] == 'E') && e[5] == '\0') return false;
-        if ((e[0] == 'o' || e[0] == 'O') && (e[1] == 'f' || e[1] == 'F') && (e[2] == 'f' || e[2] == 'F') && e[3] == '\0') return false;
-        if ((e[0] == 'n' || e[0] == 'N') && (e[1] == 'o' || e[1] == 'O') && e[2] == '\0') return false;
-        return true;
-    }();
+    static const bool v = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_HC_BATCH64", true);
     return v;
 }
 
@@ -12361,7 +12372,13 @@ void hc_down_r32_sk16_preq_fp8_b64_kernel(
     if (tid == 0) {
         const uint32_t prev = atomicAdd(&sk_done[r_blk], 1u);
         sh_is_last = (prev + 1u == static_cast<uint32_t>(SK)) ? 1 : 0;
-        if (sh_is_last) sk_done[r_blk] = 0u;
+        if (sh_is_last) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(&sk_done[r_blk]), "r"(0u) : "memory");
+#else
+            sk_done[r_blk] = 0u;
+#endif
+        }
     }
     __syncthreads();
     if (!sh_is_last) return;

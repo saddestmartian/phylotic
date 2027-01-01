@@ -1947,16 +1947,35 @@ void router_t1_gemv_128cta_kernel(
 //       XOR-swizzled 0-bank-conflict ldmatrix, 0-bank-conflict sm_red, deterministic SK=4 L2 reduce -> logits[T, E].
 //     - When FUSED == true: 32-way lock-free turnstile -> last retiring CTA executes exact Softmax + Top-K +
 //       O(1) `sh_tok_mask[256]` `__popc` CSR compaction in the SAME kernel launch!
-inline bool optc_d1c_moe_router() noexcept {
-    static const bool v = []() -> bool {
-        const char* e = std::getenv("OPTC_QWEN4_D1C_MOE_ROUTER");
-        if (!e || !*e) return true;
-        if (e[0] == '0' && e[1] == '\0') return false;
-        if ((e[0] == 'f' || e[0] == 'F') && (e[1] == 'a' || e[1] == 'A') && (e[2] == 'l' || e[2] == 'L') && (e[3] == 's' || e[3] == 'S') && (e[4] == 'e' || e[4] == 'E') && e[5] == '\0') return false;
-        if ((e[0] == 'o' || e[0] == 'O') && (e[1] == 'f' || e[1] == 'F') && (e[2] == 'f' || e[2] == 'F') && e[3] == '\0') return false;
-        if ((e[0] == 'n' || e[0] == 'N') && (e[1] == 'o' || e[1] == 'O') && e[2] == '\0') return false;
+#ifndef OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+#define OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+inline bool optc_d1c_parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return default_val;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+    const char* end = e;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const char* tail = end;
+    while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+    if (end == e || *tail != '\0') return default_val;
+    const size_t len = static_cast<size_t>(end - e);
+    auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = e[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
         return true;
-    }();
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return true;
+    return default_val;
+}
+#endif
+
+inline bool optc_d1c_moe_router() noexcept {
+    static const bool v = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_MOE_ROUTER", true);
     return v;
 }
 
@@ -1977,6 +1996,7 @@ void router_gemm_tc_small_kernel(
     int T, int H, int E, int K, int SK
 ) {
     static_assert(MT == 16 || MT == 32 || MT == 64, "router_gemm_tc_small_kernel supports MT in {16, 32, 64}");
+    static_assert(!FUSED || MT <= 32, "router_gemm_tc_small_kernel FUSED path requires MT <= 32 (sh.s sized for 32 tokens)");
     constexpr int M_TILES = MT / 16;
     constexpr int STAGES  = (MT == 16) ? 3 : 2;
 
