@@ -1204,4 +1204,37 @@ extern void stride_patch_tail_blk(
     int T, int sblk_stride, int topk_blk,
     int stride_s, const int32_t* d_step_idx, cudaStream_t stream);
 
+// Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering (0% disabled, scale==0 bit-exact no-op)
+extern void rank1_add_f16_inplace(
+    const __half* x_in, __half* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream);
+
+extern void rank1_add_bf16_to_f16_inplace(
+    const __nv_bfloat16* x_in, __half* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream);
+
+extern void rank1_add_f16_to_bf16_inplace(
+    const __half* x_in, __nv_bfloat16* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream);
+
+extern void rank1_add_f16_interleaved_gate_inplace(
+    const __half* x_in, __half* qg_out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int num_heads, int head_dim,
+    int64_t x_row_stride, int64_t out_row_stride,
+    cudaStream_t stream);
+
 } // namespace optc::fn_launch

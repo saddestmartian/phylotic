@@ -626,6 +626,10 @@ inline int32_t optc_batch_spec_max_slots(int32_t cap_default = 8) noexcept {
 inline int32_t optc_batch_spec_effective_max_slots(const BatchCapabilities& caps) noexcept {
     const BatchSpecEnvMode mode = optc_batch_spec_env_mode();
     const int32_t hw_cap = (caps.batch_spec_max_slots > 0) ? caps.batch_spec_max_slots : 8;
+    const int32_t env_override = detail::batch_spec_parse_nonneg_env_int("OPTC_BATCH_SPEC_MAX_SLOTS");
+    if (mode == BatchSpecEnvMode::Auto && caps.batch_spec_auto_max_slots == 1 && env_override <= 0) {
+        return 1;
+    }
     int32_t base = hw_cap;
     if (mode == BatchSpecEnvMode::Auto && caps.batch_spec_auto_max_slots > 0) {
         base = (std::min)(base, caps.batch_spec_auto_max_slots);
@@ -899,6 +903,14 @@ public:
     // Minimum physical VMM bytes currently pinned by active (non-evictable) KV pages.
     // Prevents new dynamic slab commits from colliding with pinned high-index KV pages.
     virtual size_t batch_pinned_kv_bytes() const noexcept { return 0; }
+
+    // Opt-in Elastic Desktop VRAM Yielding (`--auto-vram-yield`):
+    // Reclaims idle runner-owned solo VMM KV / scratch up to `target_reclaim_bytes` while
+    // zero requests are active. Implementations must never block an active request (use
+    // `try_lock` + active-slot checks), must synchronize GPU streams before unmapping,
+    // invalidate any live/in-place VRAM prefix state referencing unmapped pages, reset
+    // cached committed-page watermarks, and preserve host-RAM / pinned prefix caches.
+    virtual size_t yield_idle_vram_for_pressure(size_t /*target_reclaim_bytes*/) { return 0; }
 
     // Opt-in Stage-1 `[5 x H]` hidden-state tap & target `embed_tokens` extraction
     // (exposed ONLY when `--enable-tap-extract` is set on the server CLI).

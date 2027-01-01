@@ -1442,6 +1442,9 @@ void EngineProxy::destroy_batch_graphs() noexcept {
 size_t EngineProxy::trim_solo_vmm_kv_to_zero() noexcept {
     return raw->trim_solo_vmm_kv_to_zero();
 }
+size_t EngineProxy::yield_solo_vmm_kv(size_t target_reclaim_bytes) noexcept {
+    return raw->yield_solo_vmm_kv(target_reclaim_bytes);
+}
 
 void EngineProxy::set_vmm_growth_guard(std::function<bool(size_t)> guard) {
     raw->set_vmm_growth_guard(std::move(guard));

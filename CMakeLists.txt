@@ -894,6 +894,7 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         phylotic_add_cuda_test(test_qwen4_batch_cold_kv tests/test_qwen4_batch_cold_kv.cu inner qwen4)
         target_sources(test_qwen4_batch_cold_kv PRIVATE src/runners/qwen4_batch_kernels.cu)
+        phylotic_add_cuda_test(test_qwen4_topk_1pass tests/test_qwen4_topk_1pass.cu inner qwen4)
     endif()
 
     if(_scope_muse)
