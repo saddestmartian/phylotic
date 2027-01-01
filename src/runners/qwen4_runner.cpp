@@ -8,6 +8,7 @@
 #include "optc/chat_template.hpp"
 #include "optc/disk_kv_cache.hpp"
 #include "optc/json_mini.hpp"
+#include "optc/loop_policy.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/paged_kv_pool.hpp"
@@ -2011,7 +2012,9 @@ public:
             }
 
             if (use_loop) {
-                engine->set_loop_gate_config(cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target);
+                engine->set_loop_gate_config(
+                    cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target,
+                    cfg_.loop_gate_tau3, cfg_.loop_gate_tau3_explicit, cfg_.loop_gate_target3);
                 engine->load_loop_adapter(loop_dir, loop_depth);
             }
             {
@@ -2867,14 +2870,33 @@ public:
                           : (drafter ? drafter->arch.c_str()
                                      : (solospec ? "solospec_m3" : "none")));
         const auto loop_sum_h = engine ? engine->loop_adapter_summary() : LoopAdapterSummary{};
-        char hbuf[1792];
+        {
+            const bool has_any_drafter = (drafter_dmtp != nullptr || drafter_v3 != nullptr || drafter != nullptr || solospec != nullptr);
+            LoopSelfDraftConfig sd_cfg{};
+            sd_cfg.enabled = cfg_.loop_self_draft && engine && engine->loop_enabled() && !engine->loop_gate_enabled() && !has_any_drafter;
+            sd_cfg.draft_k = cfg_.loop_self_draft_k;
+            loop_self_draft_ctrl_.configure(sd_cfg);
+            if (cfg_.loop_self_draft) {
+                if (sd_cfg.enabled) {
+                    printf("[OPTC-SERVER] LoopSelfDraft: ENABLED (K=%d, depth=%d, TVD=0 lossless prefix-reuse verify, 0 drafter weights)\n",
+                           loop_self_draft_ctrl_.config().draft_k, engine->loop_depth);
+                } else {
+                    printf("[OPTC-SERVER] LoopSelfDraft: auto-disabled (drafter=%d loop_enabled=%d loop_gate=%d)\n",
+                           has_any_drafter ? 1 : 0, (engine && engine->loop_enabled()) ? 1 : 0,
+                           (engine && engine->loop_gate_enabled()) ? 1 : 0);
+                }
+            }
+        }
+        char hbuf[2048];
         std::snprintf(hbuf, sizeof(hbuf),
             "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
             "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
             "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
             "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
             "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d,"
-            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\",\"loop_gate_tau\":%.4f,\"loop_gate_target\":%.4f,"
+            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\","
+            "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f,\"loop_gate_target\":%.4f,\"loop_gate_target3\":%.4f,"
+            "\"loop_self_draft\":%s,\"loop_self_draft_k\":%d,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2898,7 +2920,11 @@ public:
             json_escape(loop_sum_h.gate_policy).c_str(),
             json_escape(loop_sum_h.gate_mode).c_str(),
             loop_sum_h.gate_tau,
+            loop_sum_h.gate_tau3,
             loop_sum_h.gate_target,
+            loop_sum_h.gate_target3,
+            loop_self_draft_ctrl_.config().enabled ? "true" : "false",
+            loop_self_draft_ctrl_.config().draft_k,
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
@@ -3037,6 +3063,50 @@ public:
                 rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
                 rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
             out += rb;
+        }
+        if (engine && engine->loop_gate_enabled()) {
+            q4::LoopGateStatsProxy lgs{};
+            {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                lgs = last_loop_gate_stats_;
+            }
+            char lgb[512];
+            std::snprintf(lgb, sizeof(lgb),
+                ",\"loop_gate_total_tokens\":%llu,\"loop_gate_pass2_tokens\":%llu,\"loop_gate_pass2_rate\":%.4f,"
+                "\"loop_gate_pass3_tokens\":%llu,\"loop_gate_pass3_rate\":%.4f,\"loop_gate_avg_passes\":%.4f,"
+                "\"loop_gate_fast_skips\":%llu,\"loop_gate_pass3_fast_skips\":%llu,\"loop_gate_batch_calls\":%llu,"
+                "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f",
+                static_cast<unsigned long long>(lgs.total_tokens),
+                static_cast<unsigned long long>(lgs.pass2_tokens),
+                lgs.pass2_rate(),
+                static_cast<unsigned long long>(lgs.pass3_tokens),
+                lgs.pass3_rate(),
+                lgs.avg_passes(engine->loop_depth),
+                static_cast<unsigned long long>(lgs.batch_fast_skips),
+                static_cast<unsigned long long>(lgs.pass3_fast_skips),
+                static_cast<unsigned long long>(lgs.batch_calls),
+                lgs.current_tau,
+                lgs.current_tau3);
+            out += lgb;
+        }
+        if (loop_self_draft_ctrl_.config().enabled) {
+            LoopSelfDraftStats sds{};
+            {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                sds = last_loop_self_draft_stats_;
+            }
+            char sdb[384];
+            std::snprintf(sdb, sizeof(sdb),
+                ",\"loop_self_draft_rounds\":%llu,\"loop_self_draft_drafted\":%llu,"
+                "\"loop_self_draft_accepted\":%llu,\"loop_self_draft_emitted\":%llu,"
+                "\"loop_self_draft_accept_rate\":%.4f,\"loop_self_draft_emit_per_round\":%.3f",
+                static_cast<unsigned long long>(sds.rounds),
+                static_cast<unsigned long long>(sds.drafted),
+                static_cast<unsigned long long>(sds.accepted),
+                static_cast<unsigned long long>(sds.emitted),
+                sds.accept_rate(),
+                sds.emit_per_round());
+            out += sdb;
         }
         return out;
     }
@@ -3331,6 +3401,9 @@ public:
             engine->set_solo_thinkingless_state(req_tl_scale, req_steering_salt);
             if (engine && engine->sticky_router_telemetry_active() && engine->sticky_router_telemetry_per_req()) {
                 engine->reset_router_telemetry();
+            }
+            if (loop_self_draft_ctrl_.config().enabled) {
+                loop_self_draft_ctrl_.reset_sequence();
             }
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
@@ -8101,6 +8174,47 @@ public:
                             rem_think = std::max(0, think_budget - st.completion_tokens);
                         }
                         const int chain_steps = std::min({rem_gen, rem_ctx, rem_think});
+                        const bool can_self_draft_now = loop_self_draft_ctrl_.config().enabled
+                                                     && !req.logprobs
+                                                     && !has_fsm
+                                                     && !stop_filter.active()
+                                                     && (chain_steps >= kLoopSelfDraftMinK)
+                                                     && engine->can_run_loop_self_draft_greedy();
+                        if (can_self_draft_now) {
+                            const int eff_sd_k = loop_self_draft_ctrl_.select_k(chain_steps);
+                            if (eff_sd_k >= kLoopSelfDraftMinK) {
+                                std::vector<int32_t> sd_emitted;
+                                int sd_acc = 0;
+                                engine->run_loop_self_draft_round_greedy(next_tok, eff_sd_k, sd_emitted, sd_acc, eos0_, eos1_);
+                                const int n_em = static_cast<int>(sd_emitted.size());
+                                loop_self_draft_ctrl_.observe_round(eff_sd_k, sd_acc, n_em);
+                                st.spec_rounds   += 1;
+                                st.spec_drafted  += eff_sd_k;
+                                st.spec_accepted += sd_acc;
+                                st.spec_emitted  += n_em;
+                                for (int e = 0; e + 1 < n_em; ++e) {
+                                    const int32_t tk = sd_emitted[static_cast<size_t>(e)];
+                                    ++st.completion_tokens;
+                                    hooks_.emit_tokens(1);
+                                    gen_ids.push_back(tk);
+                                    solo_emitted_ids.push_back(tk);
+                                    engine->record_generated_tokens(&tk, 1);
+                                    if (req.stream) {
+                                        std::string piece = tok.decode_stream_piece(tk, utf8_carry);
+                                        if (!piece.empty() && !cb(piece)) { client_ok = false; break; }
+                                    }
+                                    check_think_closed(tk);
+                                }
+                                if (n_em > 0) {
+                                    next_tok = sd_emitted.back();
+                                }
+                                continue;
+                            } else {
+                                loop_self_draft_ctrl_.note_paused_step();
+                                next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
+                                continue;
+                            }
+                        }
                         const bool can_chain_now = !req.logprobs
                                                 && !has_fsm
                                                 && engine->can_run_decode_chain_t1()
@@ -8412,6 +8526,17 @@ public:
                            rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
                            rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
                 }
+            }
+            if (engine && engine->loop_gate_enabled()) {
+                const auto lgs = engine->loop_gate_stats();
+                {
+                    std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                    last_loop_gate_stats_ = lgs;
+                }
+            }
+            if (loop_self_draft_ctrl_.config().enabled) {
+                std::lock_guard<std::mutex> llk(loop_tel_mu_);
+                last_loop_self_draft_stats_ = loop_self_draft_ctrl_.stats();
             }
             fflush(stdout);
             return st;
@@ -11536,6 +11661,10 @@ private:
     std::string health_extra_json_;
     mutable std::mutex router_tel_mu_;
     q4::StickyRouterTelemetrySummary last_router_telemetry_{};
+    mutable std::mutex loop_tel_mu_;
+    q4::LoopGateStatsProxy last_loop_gate_stats_{};
+    LoopSelfDraftController loop_self_draft_ctrl_{};
+    LoopSelfDraftStats last_loop_self_draft_stats_{};
     LiveTelemetryHooks hooks_;
 
     // Config mirrors matching original local names in Qwen4 hot paths

@@ -795,6 +795,333 @@ void test_pass0_to_pass1_mirror_kernels() {
     std::printf("[PASS] test_pass0_to_pass1_mirror_kernels (GDN spec trace + QSA K8V8/idx + DEFECT DKM1 codebook re-encode mirror)\n");
 }
 
+// Test 5: 3-Tier Elastic Gate (Pass-1 -> Pass-2 -> Pass-3) FP64 parity:
+//   - Cross-pass routing churn (`cross_pass_ref = 1`, Pass-1 experts vs saved Pass-0 `batch_exp`),
+//   - Pass-0 -> Pass-1 convergence delta `||dX_p1 - d_s_prev|| / ||d_s_prev||`,
+//   - `draft_p1` auto-clear + stage-2 forwarding (`draft_p1_stage2`),
+//   - `tau3` PI update & 6-counter telemetry accuracy!
+void test_3tier_elastic_gate_fp64_parity() {
+    constexpr int T = 4;
+    constexpr int K = 8;
+    constexpr int kSlots = 4;
+    constexpr int kW = optc::kLoopStreamWidth;
+
+    std::mt19937 rng(20270101u);
+    std::uniform_real_distribution<float> ubf(-1.2f, 1.2f);
+
+    std::vector<int32_t> h_prev(kSlots * K, 0);
+    std::vector<std::vector<int32_t>> h_p0_exp(kSlots, std::vector<int32_t>(T * K));
+    std::vector<std::vector<float>>   h_p0_w(kSlots, std::vector<float>(T * K));
+    std::vector<std::vector<int32_t>> h_p1_exp(kSlots, std::vector<int32_t>(T * K));
+    std::vector<std::vector<float>>   h_p1_w(kSlots, std::vector<float>(T * K));
+
+    for (int s = 0; s < kSlots; ++s) {
+        for (int k = 0; k < K; ++k) h_prev[s * K + k] = k;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                h_p0_exp[s][t * K + k] = (s * 16 + t * 8 + k) % 128;
+                h_p0_w[s][t * K + k]   = 1.0f / static_cast<float>(K); // high entropy in Pass 0
+                // t=0,2 converge in Pass 1 (same experts as Pass 0, peaked weights); t=1,3 churn all 8 experts!
+                if (t == 0 || t == 2) {
+                    h_p1_exp[s][t * K + k] = h_p0_exp[s][t * K + k];
+                    h_p1_w[s][t * K + k]   = (k == 0) ? 0.97f : (0.03f / 7.0f);
+                } else {
+                    h_p1_exp[s][t * K + k] = (h_p0_exp[s][t * K + k] + 64) % 128;
+                    h_p1_w[s][t * K + k]   = 1.0f / static_cast<float>(K);
+                }
+            }
+        }
+    }
+
+    std::vector<uint16_t> h_anc(T * kW), h_p0(T * kW), h_p1(T * kW);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < kW; ++i) {
+            const float a = ubf(rng);
+            const float p0 = a + 0.5f * ubf(rng);
+            const float conv_d = (t == 0 || t == 2) ? 0.01f * ubf(rng) : 0.9f * ubf(rng);
+            h_anc[t * kW + i] = optc::loop_detail::f32_to_bf16_rn_host(a);
+            h_p0[t * kW + i]  = optc::loop_detail::f32_to_bf16_rn_host(p0);
+            h_p1[t * kW + i]  = optc::loop_detail::f32_to_bf16_rn_host(p0 + conv_d);
+        }
+    }
+    std::vector<float> h_dp1 = {0.95f, 0.20f, 0.92f, 0.15f};
+
+    int32_t *d_prev = nullptr, *d_bexp = nullptr, *d_re = nullptr, *d_kh2 = nullptr, *d_kh3 = nullptr;
+    float *d_rw = nullptr, *d_hsum = nullptr, *d_nsum = nullptr, *d_dp1 = nullptr, *d_dp1_s2 = nullptr;
+    float *d_sc2 = nullptr, *d_sc3 = nullptr, *d_tau2 = nullptr, *d_tau3 = nullptr;
+    uint8_t *d_m2 = nullptr, *d_m3 = nullptr;
+    uint64_t *d_stats = nullptr;
+    __nv_bfloat16 *d_anc = nullptr, *d_p0 = nullptr, *d_p1 = nullptr;
+
+    ck(cudaMalloc(&d_prev,   kSlots * K * sizeof(int32_t)), "m prev");
+    ck(cudaMalloc(&d_bexp,   kSlots * T * K * sizeof(int32_t)), "m bexp");
+    ck(cudaMalloc(&d_re,     T * K * sizeof(int32_t)), "m re");
+    ck(cudaMalloc(&d_rw,     T * K * sizeof(float)), "m rw");
+    ck(cudaMalloc(&d_hsum,   T * sizeof(float)), "m hsum");
+    ck(cudaMalloc(&d_nsum,   T * sizeof(float)), "m nsum");
+    ck(cudaMalloc(&d_dp1,    T * sizeof(float)), "m dp1");
+    ck(cudaMalloc(&d_dp1_s2, T * sizeof(float)), "m dp1_s2");
+    ck(cudaMalloc(&d_sc2,    T * sizeof(float)), "m sc2");
+    ck(cudaMalloc(&d_sc3,    T * sizeof(float)), "m sc3");
+    ck(cudaMalloc(&d_m2,     T * sizeof(uint8_t)), "m m2");
+    ck(cudaMalloc(&d_m3,     T * sizeof(uint8_t)), "m m3");
+    ck(cudaMalloc(&d_kh2,    sizeof(int32_t)), "m kh2");
+    ck(cudaMalloc(&d_kh3,    sizeof(int32_t)), "m kh3");
+    ck(cudaMalloc(&d_tau2,   sizeof(float)), "m tau2");
+    ck(cudaMalloc(&d_tau3,   sizeof(float)), "m tau3");
+    ck(cudaMalloc(&d_stats,  6 * sizeof(uint64_t)), "m stats");
+    ck(cudaMalloc(&d_anc,    T * kW * sizeof(__nv_bfloat16)), "m anc");
+    ck(cudaMalloc(&d_p0,     T * kW * sizeof(__nv_bfloat16)), "m p0");
+    ck(cudaMalloc(&d_p1,     T * kW * sizeof(__nv_bfloat16)), "m p1");
+
+    ck(cudaMemcpy(d_prev, h_prev.data(), kSlots * K * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d prev");
+    ck(cudaMemcpy(d_dp1,  h_dp1.data(),  T * sizeof(float), cudaMemcpyHostToDevice), "h2d dp1");
+    ck(cudaMemcpy(d_anc,  h_anc.data(),  h_anc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d anc");
+    ck(cudaMemcpy(d_p0,   h_p0.data(),   h_p0.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d p0");
+    ck(cudaMemcpy(d_p1,   h_p1.data(),   h_p1.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d p1");
+    ck(cudaMemset(d_stats, 0, 6 * sizeof(uint64_t)), "zero stats");
+    const float tau2 = 0.25f, tau3 = 0.60f;
+    ck(cudaMemcpy(d_tau2, &tau2, sizeof(float), cudaMemcpyHostToDevice), "h2d tau2");
+    ck(cudaMemcpy(d_tau3, &tau3, sizeof(float), cudaMemcpyHostToDevice), "h2d tau3");
+
+    // Stage 1 (Pass 0): accumulate + eval Gate 1 (forwards dp1 -> dp1_s2 and auto-clears dp1)
+    for (int s = 0; s < kSlots; ++s) {
+        ck(cudaMemcpy(d_re, h_p0_exp[s].data(), T * K * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d p0e");
+        ck(cudaMemcpy(d_rw, h_p0_w[s].data(),   T * K * sizeof(float),   cudaMemcpyHostToDevice), "h2d p0w");
+        optc::loop_kernels::loop_gate_accum_router_kernel<<<T, 32>>>(
+            d_re, d_rw, d_prev, d_bexp, d_hsum, d_nsum, T, K, s, T, 0, /*cross_pass_ref=*/0);
+    }
+    optc::loop_kernels::loop_gate_eval_and_set_cond_kernel<<<1, 256>>>(
+        d_p0, d_anc, d_hsum, d_nsum, d_dp1, d_sc2, d_m2, d_kh2, d_tau2, d_stats,
+        T, kSlots, 0, 0.45f, 0.25f, 0.30f, 0.15f, -1.0f, 0.02f, 0, 0, 0, d_dp1_s2);
+
+    // Stage 2 (Pass 1): accumulate with cross_pass_ref=1 (churn vs Pass-0 batch_exp) + eval Gate 2
+    for (int s = 0; s < kSlots; ++s) {
+        ck(cudaMemcpy(d_re, h_p1_exp[s].data(), T * K * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d p1e");
+        ck(cudaMemcpy(d_rw, h_p1_w[s].data(),   T * K * sizeof(float),   cudaMemcpyHostToDevice), "h2d p1w");
+        optc::loop_kernels::loop_gate_accum_router_kernel<<<T, 32>>>(
+            d_re, d_rw, d_prev, d_bexp, d_hsum, d_nsum, T, K, s, T, 0, /*cross_pass_ref=*/1);
+    }
+    optc::loop_kernels::loop_gate_eval_pass3_and_set_cond_kernel<<<1, 256>>>(
+        d_p1, d_p0, d_hsum, d_nsum, d_dp1_s2, d_sc3, d_m3, d_kh3, d_tau3, d_stats,
+        T, kSlots, 0, 0.45f, 0.25f, 0.30f, 0.15f, 0.15f, 0.04f, 0);
+    ck(cudaDeviceSynchronize(), "sync 3tier");
+
+    std::vector<float> h_dp1_after(T), h_dp1_s2_after(T), h_sc3(T);
+    std::vector<uint8_t> h_m3(T);
+    int32_t h_kh3 = -1;
+    float h_tau3_after = 0.0f;
+    uint64_t h_stats[6] = {};
+    ck(cudaMemcpy(h_dp1_after.data(),    d_dp1,    T * sizeof(float), cudaMemcpyDeviceToHost), "d2h dp1");
+    ck(cudaMemcpy(h_dp1_s2_after.data(), d_dp1_s2, T * sizeof(float), cudaMemcpyDeviceToHost), "d2h dp1_s2");
+    ck(cudaMemcpy(h_sc3.data(),          d_sc3,    T * sizeof(float), cudaMemcpyDeviceToHost), "d2h sc3");
+    ck(cudaMemcpy(h_m3.data(),           d_m3,     T * sizeof(uint8_t), cudaMemcpyDeviceToHost), "d2h m3");
+    ck(cudaMemcpy(&h_kh3,                d_kh3,    sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h kh3");
+    ck(cudaMemcpy(&h_tau3_after,         d_tau3,   sizeof(float), cudaMemcpyDeviceToHost), "d2h tau3");
+    ck(cudaMemcpy(h_stats,               d_stats,  6 * sizeof(uint64_t), cudaMemcpyDeviceToHost), "d2h stats");
+
+    for (int t = 0; t < T; ++t) {
+        CHECK_TRUE(h_dp1_after[t] == -1.0f, "dp1[%d] not auto-cleared", t);
+        CHECK_TRUE(std::fabs(h_dp1_s2_after[t] - h_dp1[t]) < 1e-6f, "dp1_s2[%d] forward mismatch", t);
+    }
+    CHECK_TRUE(h_m3[0] == 0u && h_m3[2] == 0u, "converged t=0,2 should skip Pass-3, got %u,%u (scores %.3f, %.3f)",
+               h_m3[0], h_m3[2], h_sc3[0], h_sc3[2]);
+    CHECK_TRUE(h_m3[1] == 1u && h_m3[3] == 1u, "churning t=1,3 should run Pass-3, got %u,%u (scores %.3f, %.3f)",
+               h_m3[1], h_m3[3], h_sc3[1], h_sc3[3]);
+    CHECK_TRUE(h_kh3 == 2, "expected k_hard_p3 == 2, got %d", h_kh3);
+    const float exp_tau3 = std::min(0.98f, std::max(0.05f, tau3 + 0.04f * (1.0f - 0.15f)));
+    CHECK_TRUE(std::fabs(h_tau3_after - exp_tau3) < 1e-5f, "tau3 PI mismatch: got %.6f exp %.6f", h_tau3_after, exp_tau3);
+    CHECK_TRUE(h_stats[0] == T && h_stats[4] == 2ULL && h_stats[5] == 0ULL,
+               "3-tier stats mismatch: total=%llu p3=%llu p3_skips=%llu",
+               static_cast<unsigned long long>(h_stats[0]),
+               static_cast<unsigned long long>(h_stats[4]),
+               static_cast<unsigned long long>(h_stats[5]));
+
+    cudaFree(d_prev); cudaFree(d_bexp); cudaFree(d_re); cudaFree(d_rw);
+    cudaFree(d_hsum); cudaFree(d_nsum); cudaFree(d_dp1); cudaFree(d_dp1_s2);
+    cudaFree(d_sc2); cudaFree(d_sc3); cudaFree(d_m2); cudaFree(d_m3);
+    cudaFree(d_kh2); cudaFree(d_kh3); cudaFree(d_tau2); cudaFree(d_tau3);
+    cudaFree(d_stats); cudaFree(d_anc); cudaFree(d_p0); cudaFree(d_p1);
+    optc::LoopGateConfig gcfg_cond{};
+    gcfg_cond.target_rate  = 0.25f;
+    gcfg_cond.target_rate3 = 0.08f;
+    CHECK_TRUE(std::fabs(gcfg_cond.effective_cond_target_rate3() - 0.32f) < 1e-5f,
+               "conditional target3 mismatch: got %.6f exp 0.32", gcfg_cond.effective_cond_target_rate3());
+    std::printf("[PASS] test_3tier_elastic_gate_fp64_parity (cross-pass churn + R_conv + dp1_s2 + tau3 PI + Bayes cond target3 + 6-counter stats)\n");
+}
+
+// Test 6: Single static CUDA Graph with 4 flat sibling `cudaGraphCondTypeIf` nodes (3-tier elastic exit):
+//   - Launch 1 (Easy):     ONLY mr0 fires (`p2=0, p3=0, mr1=0, mr0=1`)
+//   - Launch 2 (Moderate): ONLY p2 + mr1 fire (`p2=1, p3=0, mr1=1, mr0=0`)
+//   - Launch 3 (Hard):     ONLY p2 + p3 fire (`p2=1, p3=1, mr1=0, mr0=0`)
+void test_3tier_cuda_graph_conditional_branching() {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    constexpr int T = 4;
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "stream 3t");
+
+    float *d_hsum = nullptr, *d_nsum = nullptr, *d_sc2 = nullptr, *d_sc3 = nullptr;
+    float *d_tau2 = nullptr, *d_tau3 = nullptr;
+    uint8_t *d_m2 = nullptr, *d_m3 = nullptr;
+    int32_t *d_cnt = nullptr; // [4]: p2, p3, mr1, mr0
+    ck(cudaMalloc(&d_hsum, T * sizeof(float)), "m hsum");
+    ck(cudaMalloc(&d_nsum, T * sizeof(float)), "m nsum");
+    ck(cudaMalloc(&d_sc2,  T * sizeof(float)), "m sc2");
+    ck(cudaMalloc(&d_sc3,  T * sizeof(float)), "m sc3");
+    ck(cudaMalloc(&d_m2,   T * sizeof(uint8_t)), "m m2");
+    ck(cudaMalloc(&d_m3,   T * sizeof(uint8_t)), "m m3");
+    ck(cudaMalloc(&d_tau2, sizeof(float)), "m tau2");
+    ck(cudaMalloc(&d_tau3, sizeof(float)), "m tau3");
+    ck(cudaMalloc(&d_cnt,  4 * sizeof(int32_t)), "m cnt");
+
+    std::vector<float> h_val(T, 2.0f); // avg = 0.5 across 4 layers
+    ck(cudaMemcpy(d_hsum, h_val.data(), T * sizeof(float), cudaMemcpyHostToDevice), "h2d h");
+    ck(cudaMemcpy(d_nsum, h_val.data(), T * sizeof(float), cudaMemcpyHostToDevice), "h2d n");
+
+    cudaGraph_t root_g = nullptr;
+    ck(cudaGraphCreate(&root_g, 0), "gc 3t");
+    cudaGraphConditionalHandle h_p2 = 0, h_p3 = 0, h_mr1 = 0, h_mr0 = 0;
+    ck(cudaGraphConditionalHandleCreate(&h_p2,  root_g, 0u, cudaGraphCondAssignDefault), "h p2");
+    ck(cudaGraphConditionalHandleCreate(&h_p3,  root_g, 0u, cudaGraphCondAssignDefault), "h p3");
+    ck(cudaGraphConditionalHandleCreate(&h_mr1, root_g, 0u, cudaGraphCondAssignDefault), "h mr1");
+    ck(cudaGraphConditionalHandleCreate(&h_mr0, root_g, 0u, cudaGraphCondAssignDefault), "h mr0");
+
+    cudaGraph_t cap_out = nullptr;
+    ck(cudaStreamBeginCaptureToGraph(st, root_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal), "bcap 3t");
+    optc::loop_kernels::loop_gate_eval_and_set_cond_kernel<<<1, 256, 0, st>>>(
+        nullptr, nullptr, d_hsum, d_nsum, nullptr, d_sc2, d_m2, nullptr, d_tau2, nullptr,
+        T, 4, 1, 0.5f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 1, h_p2, h_mr0, nullptr, 1, h_p3, h_mr1);
+
+    cudaStreamCaptureStatus cs{};
+    cudaGraph_t cg = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    const cudaGraphEdgeData* ed = nullptr;
+    size_t nd = 0;
+    ck(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, &ed, &nd), "capinfo 3t");
+    cudaStreamCaptureMode saved = cudaStreamCaptureModeRelaxed;
+    ck(cudaThreadExchangeStreamCaptureMode(&saved), "relax 3t");
+
+    auto add_if = [&](cudaGraphConditionalHandle h, const cudaGraphNode_t* d, const cudaGraphEdgeData* e, size_t n,
+                      cudaGraphNode_t& node_out, cudaGraph_t& body_out) {
+        cudaGraphNodeParams np{};
+        std::memset(&np, 0, sizeof(np));
+        np.type = cudaGraphNodeTypeConditional;
+        np.conditional.handle = h;
+        np.conditional.type = cudaGraphCondTypeIf;
+        np.conditional.size = 1;
+        ck(cudaGraphAddNode(&node_out, cg, d, e, n, &np), "add if 3t");
+        body_out = np.conditional.phGraph_out[0];
+    };
+    cudaGraphNode_t n_p2 = nullptr, n_p3 = nullptr, n_mr1 = nullptr, n_mr0 = nullptr;
+    cudaGraph_t g_p2 = nullptr, g_p3 = nullptr, g_mr1 = nullptr, g_mr0 = nullptr;
+    add_if(h_p2,  deps,   ed,      nd, n_p2,  g_p2);
+    add_if(h_p3,  &n_p2,  nullptr, 1,  n_p3,  g_p3);
+    add_if(h_mr1, &n_p3,  nullptr, 1,  n_mr1, g_mr1);
+    add_if(h_mr0, &n_mr1, nullptr, 1,  n_mr0, g_mr0);
+    ck(cudaThreadExchangeStreamCaptureMode(&saved), "restore 3t");
+    ck(cudaStreamUpdateCaptureDependencies(st, &n_mr0, nullptr, 1, cudaStreamSetCaptureDependencies), "upd 3t");
+    ck(cudaStreamEndCapture(st, &cap_out), "ecap root 3t");
+
+    // Populate Pass-2 body (increments cnt[0] and evaluates Gate 2 -> sets h_p3 / h_mr1)
+    ck(cudaStreamBeginCaptureToGraph(st, g_p2, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal), "cap p2");
+    inc_counter_kernel<<<1, 1, 0, st>>>(d_cnt + 0, 1);
+    optc::loop_kernels::loop_gate_eval_pass3_and_set_cond_kernel<<<1, 256, 0, st>>>(
+        nullptr, nullptr, d_hsum, d_nsum, nullptr, d_sc3, d_m3, nullptr, d_tau3, nullptr,
+        T, 4, 1, 0.5f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 1, h_p3, h_mr1);
+    ck(cudaStreamEndCapture(st, &cap_out), "ecap p2");
+
+    // Populate Pass-3 body (increments cnt[1])
+    ck(cudaStreamBeginCaptureToGraph(st, g_p3, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal), "cap p3");
+    inc_counter_kernel<<<1, 1, 0, st>>>(d_cnt + 1, 1);
+    ck(cudaStreamEndCapture(st, &cap_out), "ecap p3");
+
+    // Populate Mirror P1->P2 body (increments cnt[2])
+    ck(cudaStreamBeginCaptureToGraph(st, g_mr1, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal), "cap mr1");
+    inc_counter_kernel<<<1, 1, 0, st>>>(d_cnt + 2, 1);
+    ck(cudaStreamEndCapture(st, &cap_out), "ecap mr1");
+
+    // Populate Mirror P0->All body (increments cnt[3])
+    ck(cudaStreamBeginCaptureToGraph(st, g_mr0, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal), "cap mr0");
+    inc_counter_kernel<<<1, 1, 0, st>>>(d_cnt + 3, 1);
+    ck(cudaStreamEndCapture(st, &cap_out), "ecap mr0");
+
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0), "inst 3t");
+
+    auto run_case = [&](float t2, float t3, int e0, int e1, int e2, int e3, const char* label) {
+        ck(cudaMemsetAsync(d_cnt, 0, 4 * sizeof(int32_t), st), "zero cnt");
+        ck(cudaMemcpyAsync(d_tau2, &t2, sizeof(float), cudaMemcpyHostToDevice, st), "t2");
+        ck(cudaMemcpyAsync(d_tau3, &t3, sizeof(float), cudaMemcpyHostToDevice, st), "t3");
+        ck(cudaGraphLaunch(exec, st), "launch 3t");
+        int32_t c[4] = {};
+        ck(cudaMemcpyAsync(c, d_cnt, sizeof(c), cudaMemcpyDeviceToHost, st), "d2h cnt");
+        ck(cudaStreamSynchronize(st), "sync 3t");
+        CHECK_TRUE(c[0] == e0 && c[1] == e1 && c[2] == e2 && c[3] == e3,
+                   "3-tier graph %s mismatch: got [%d,%d,%d,%d] exp [%d,%d,%d,%d]",
+                   label, c[0], c[1], c[2], c[3], e0, e1, e2, e3);
+    };
+    run_case(0.90f, 0.20f, 0, 0, 0, 1, "Tier1-Easy");
+    run_case(0.20f, 0.90f, 1, 0, 1, 0, "Tier2-Moderate");
+    run_case(0.20f, 0.20f, 1, 1, 0, 0, "Tier3-Hard");
+    run_case(0.90f, 0.20f, 0, 0, 0, 1, "Tier1-Easy-Again");
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(root_g);
+    cudaStreamDestroy(st);
+    cudaFree(d_hsum); cudaFree(d_nsum); cudaFree(d_sc2); cudaFree(d_sc3);
+    cudaFree(d_m2); cudaFree(d_m3); cudaFree(d_tau2); cudaFree(d_tau3); cudaFree(d_cnt);
+    std::printf("[PASS] test_3tier_cuda_graph_conditional_branching (4-sibling flat If: Easy/Moderate/Hard/Easy on 1 static graph)\n");
+#else
+    std::printf("[SKIP] test_3tier_cuda_graph_conditional_branching (CUDA < 12.4)\n");
+#endif
+}
+
+// Test 7: Generic LoopSelfDraftController + GPU self-draft stash/unpack kernels bit-exact parity
+void test_loop_self_draft_controller_and_kernels() {
+    optc::LoopSelfDraftConfig cfg{};
+    cfg.enabled = true;
+    cfg.draft_k = 6;
+    cfg.adaptive_k = true;
+    cfg.min_accept_ratio = 0.45f;
+    cfg.ema_alpha = 0.50f;
+    cfg.pause_steps = 3;
+    optc::LoopSelfDraftController ctrl(cfg);
+
+    CHECK_TRUE(ctrl.select_k(20) == 6, "initial select_k expected 6");
+    ctrl.observe_round(6, 6, 6);
+    CHECK_TRUE(ctrl.stats().rounds == 1 && ctrl.stats().accepted == 6 && ctrl.select_k(20) == 6, "high-accept round");
+
+    // Drive EMA below min_accept_ratio -> shrink K -> pause -> recover after 3 paused steps
+    for (int i = 0; i < 6; ++i) ctrl.observe_round(ctrl.current_k(), 0, 1);
+    CHECK_TRUE(ctrl.is_paused() && ctrl.select_k(20) == 0, "expected low-accept pause");
+    for (int i = 0; i < 3; ++i) ctrl.note_paused_step();
+    CHECK_TRUE(!ctrl.is_paused() && ctrl.select_k(20) >= 2, "expected recovery after pause_steps");
+
+    // Verify optc_sd_save_bf16_at_step_kernel bit-exact across K=4 steps
+    constexpr int K = 4;
+    constexpr int elems = 2048;
+    std::vector<uint16_t> h_src(K * elems);
+    for (int i = 0; i < K * elems; ++i) h_src[i] = static_cast<uint16_t>((i * 29 + 7) & 0xFFFFu);
+    __nv_bfloat16 *d_src = nullptr, *d_dst = nullptr;
+    int32_t* d_step = nullptr;
+    ck(cudaMalloc(&d_src, elems * sizeof(uint16_t)), "m sd_src");
+    ck(cudaMalloc(&d_dst, K * elems * sizeof(uint16_t)), "m sd_dst");
+    ck(cudaMalloc(&d_step, sizeof(int32_t)), "m sd_step");
+    for (int s = 0; s < K; ++s) {
+        ck(cudaMemcpy(d_src, h_src.data() + s * elems, elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d sd_src");
+        ck(cudaMemcpy(d_step, &s, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d sd_step");
+        optc::optc_sd_save_bf16_at_step_kernel<<<((elems >> 3) + 255) / 256, 256>>>(d_dst, d_src, d_step, elems);
+    }
+    ck(cudaDeviceSynchronize(), "sync sd_save");
+    std::vector<uint16_t> h_dst(K * elems, 0);
+    ck(cudaMemcpy(h_dst.data(), d_dst, K * elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h sd_dst");
+    for (int i = 0; i < K * elems; ++i) {
+        CHECK_TRUE(h_dst[i] == h_src[i], "sd_save_bf16 mismatch at %d", i);
+    }
+    cudaFree(d_src); cudaFree(d_dst); cudaFree(d_step);
+    std::printf("[PASS] test_loop_self_draft_controller_and_kernels (LoopSelfDraftController + GPU stash parity)\n");
+}
+
 } // namespace
 
 int main() {
@@ -802,6 +1129,9 @@ int main() {
     test_cuda_graph_conditional_branching();
     test_edge_case_invariants();
     test_pass0_to_pass1_mirror_kernels();
-    std::printf("[ALL PASS] Track B Rank 1 (B5) Dynamic Loop-2 Gate verification succeeded!\n");
+    test_3tier_elastic_gate_fp64_parity();
+    test_3tier_cuda_graph_conditional_branching();
+    test_loop_self_draft_controller_and_kernels();
+    std::printf("[ALL PASS] Multi-Tier Elastic Loop Gate & Self-Drafting verification succeeded (7/7)!\n");
     return 0;
 }

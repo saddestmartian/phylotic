@@ -307,10 +307,15 @@ struct ServerConfig {
     std::string loop_dir;
     int loop_depth = 1;
     bool loop_depth_explicit = false;
-    std::string loop_gate = "off";       // "off" | "auto" | "dynamic" (Track B B5)
+    std::string loop_gate = "off";       // "off" | "auto" | "dynamic"
     std::string loop_gate_mode = "hybrid"; // "hybrid" | "router" | "draft-conf"
     float loop_gate_tau = 0.55f;
+    float loop_gate_tau3 = 0.52f;
+    bool  loop_gate_tau3_explicit = false;
     float loop_gate_target = -1.0f;      // <= 0 disables online PI target rate
+    float loop_gate_target3 = -1.0f;     // <= 0 auto-derives when loop_gate_target > 0
+    bool  loop_self_draft = false;       // Zero-VRAM Pass-1 self-drafting (auto-off when drafter attached)
+    int   loop_self_draft_k = 6;         // Pass-1 self-draft length K in [2..8]
     std::string model_id_override;
     std::string kv_cache_dir;
     size_t kv_cache_max_gb = 32;

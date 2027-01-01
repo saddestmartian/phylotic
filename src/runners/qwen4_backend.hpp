@@ -596,7 +596,9 @@ struct LoopAdapterSummary {
     std::string gate_policy = "off";
     std::string gate_mode = "hybrid";
     float gate_tau = 0.55f;
+    float gate_tau3 = 0.52f;
     float gate_target = -1.0f;
+    float gate_target3 = -1.0f;
 };
 
 struct LoopGateStatsProxy {
@@ -604,9 +606,21 @@ struct LoopGateStatsProxy {
     uint64_t pass2_tokens = 0;
     uint64_t batch_fast_skips = 0;
     uint64_t batch_calls = 0;
+    uint64_t pass3_tokens = 0;
+    uint64_t pass3_fast_skips = 0;
     float current_tau = 0.55f;
+    float current_tau3 = 0.52f;
     double pass2_rate() const noexcept {
         return (total_tokens > 0ULL) ? (static_cast<double>(pass2_tokens) / static_cast<double>(total_tokens)) : 0.0;
+    }
+    double pass3_rate() const noexcept {
+        return (total_tokens > 0ULL) ? (static_cast<double>(pass3_tokens) / static_cast<double>(total_tokens)) : 0.0;
+    }
+    double avg_passes(int loop_depth = 2) const noexcept {
+        if (total_tokens == 0ULL || loop_depth <= 1) return static_cast<double>(loop_depth > 1 ? loop_depth : 1);
+        double p = 1.0 + pass2_rate();
+        if (loop_depth >= 3) p += pass3_rate();
+        return p;
     }
 };
 
@@ -767,12 +781,16 @@ struct EngineProxy {
     bool has_causal_ema_router() const noexcept;
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
-    void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate);
+    void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate,
+                              float tau3 = 0.52f, bool tau3_explicit = false, float target_rate3 = -1.0f);
     bool loop_gate_enabled() const noexcept;
     LoopGateStatsProxy loop_gate_stats() const;
     void reset_loop_gate_stats();
     void set_loop_gate_draft_p1_from_dists(const float* probs_base, int stride_floats, int dist_k, int n_drafts, int T_verify, cudaStream_t st = nullptr);
     void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr);
+    bool can_run_loop_self_draft_greedy() const noexcept;
+    void run_loop_self_draft_round_greedy(int32_t anchor_tok, int K, std::vector<int32_t>& out_emitted, int& out_n_acc,
+                                          int32_t eos0 = -1, int32_t eos1 = -1);
     void set_moe_prune_config(const MoeRouterPruneConfigProxy& cfg);
     MoeRouterPruneConfigProxy moe_prune_config() const noexcept;
     bool sticky_router_telemetry_active() const noexcept;
