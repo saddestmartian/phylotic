@@ -738,10 +738,14 @@ int main(int argc, char** argv) {
                 CK(cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize));
                 REQUIRE(cur_lim >= live_w.persist_bytes, "device persist limit not raised");
             }
-            // Verify stream window cleared on scope exit
+            // Verify stream window AND device persisting-L2 set-aside are both cleared on scope exit
+            // (so subsequent prefill / batch GEMMs immediately recover full L2 cache capacity).
             cudaStreamAttrValue st_attr{};
             CK(cudaStreamGetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &st_attr));
             REQUIRE(st_attr.accessPolicyWindow.num_bytes == 0, "ScopedL2PersistWindow failed to clear stream window");
+            size_t scope_exit_lim = 12345;
+            CK(cudaDeviceGetLimit(&scope_exit_lim, cudaLimitPersistingL2CacheSize));
+            REQUIRE(scope_exit_lim == 0ULL, "ScopedL2PersistWindow must restore cudaLimitPersistingL2CacheSize to 0 on exit");
 
             // Verify capture-mode safety: set_stream_window must refuse cleanly during capture
             cudaGraph_t cap_g = nullptr;
