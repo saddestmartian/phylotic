@@ -2859,3 +2859,54 @@ bool dmtp_wide_draft_batched(
 }
 
 } // namespace optc::q4
+
+// Shared ODR-safe host wrappers for Blackwell FP8 dense GEMM & argmax/sampler kernels
+// so sibling CUDA runner TUs (e.g. `inkling2_runner.cu`) reuse `qwen4_backend.cu.obj`
+// without re-instantiating `optc::kernels::*` `__global__` symbols (`LNK2005`).
+namespace optc::shared_fp8_sampler {
+
+void fp8_e4m3_gemm_decode(
+    const __nv_bfloat16* X, const uint8_t* W_fp8, const float* W_sc, __nv_bfloat16* Y,
+    int T, int N, int K, cudaStream_t stream)
+{
+    optc::kernels::launch_fp8_e4m3_gemm_decode(X, W_fp8, W_sc, Y, T, N, K, stream, nullptr, nullptr);
+}
+
+void fp8_e4m3_gemm_prefill(
+    const __nv_bfloat16* X, const uint8_t* W_fp8, const float* W_sc, __nv_bfloat16* Y,
+    int T, int N, int K, cudaStream_t stream, uint8_t* x_fp8, float* x_sc, bool x_already_fp8)
+{
+    optc::kernels::launch_fp8_e4m3_gemm_prefill(X, W_fp8, W_sc, Y, T, N, K, stream, x_fp8, x_sc, x_already_fp8);
+}
+
+void argmax_248k(
+    const float* logits, float* blk_val, int32_t* blk_idx, int32_t* out_tok,
+    int T, int V, cudaStream_t stream)
+{
+    optc::kernels::launch_argmax_248k(logits, blk_val, blk_idx, out_tok, T, V, stream);
+}
+
+void verify_greedy_spec(
+    const int32_t* target_argmax, const int32_t* verify_toks,
+    int32_t* accept_toks, int32_t* n_accept, int B, cudaStream_t stream)
+{
+    optc::kernels::launch_verify_greedy_spec(target_argmax, verify_toks, accept_toks, n_accept, B, stream);
+}
+
+void sample_radix_topk64(
+    const float* logits, float* blk_val, int32_t* blk_idx, const int32_t* pos_ids, int32_t* out_tok,
+    int T, int V, int top_k, float temperature, float top_p, float min_p, uint64_t seed,
+    cudaStream_t stream, const int32_t* token_counts,
+    float presence_penalty, float frequency_penalty, float repetition_penalty)
+{
+    optc::kernels::launch_sample_radix_topk64(
+        logits, blk_val, blk_idx, pos_ids, out_tok,
+        T, V, top_k, temperature, top_p, min_p, seed, stream,
+        token_counts, nullptr, presence_penalty, frequency_penalty, 0, repetition_penalty);
+}
+
+void increment_token_counts(int32_t* counts, const int32_t* tok, int n, int V, cudaStream_t stream) {
+    optc::kernels::increment_token_counts_kernel<<<1, 1, 0, stream>>>(counts, tok, n, V);
+}
+
+} // namespace optc::shared_fp8_sampler

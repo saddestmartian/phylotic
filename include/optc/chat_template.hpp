@@ -2374,6 +2374,352 @@ private:
     ChatTemplateTags tags_;
 };
 
+class Inkling2ChatTemplate final : public IChatTemplate {
+public:
+    Inkling2ChatTemplate() {
+        tags_.think_open = "<|content_thinking|>";
+        tags_.think_close = "<|end_message|>";
+        tags_.tool_open = "<|content_invoke_tool_json|>";
+        tags_.tool_close = "<|end_message|>";
+        tags_.supports_thinking = true;
+    }
+
+    const char* name() const noexcept override { return "inkling2"; }
+    const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    std::string_view image_placeholder_token() const noexcept override { return "<|unused_200054|>"; }
+
+    std::string format_prompt(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {}) const override
+    {
+        return format_prompt_with_options(msgs, enable_thinking, tools_json, {}, true);
+    }
+
+    std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view reasoning_effort = {},
+        bool preserve_thinking = true) const override
+    {
+        std::string out;
+        out.reserve(512);
+
+        // Emit tool declarations if present
+        auto append_escaped_inkling2 = [](std::string& dst, std::string_view src) {
+            size_t pos = 0;
+            const size_t n = src.size();
+            while (pos < n) {
+                const size_t hit = src.find("<|", pos);
+                if (hit == std::string_view::npos) {
+                    dst.append(src.data() + pos, n - pos);
+                    break;
+                }
+                if (hit > pos) dst.append(src.data() + pos, hit - pos);
+                dst.append("< |", 3);
+                pos = hit + 2;
+            }
+        };
+        auto append_json_escaped = [](std::string& dst, std::string_view src) {
+            for (unsigned char ch : src) {
+                if (ch == '"') dst += "\\\"";
+                else if (ch == '\\') dst += "\\\\";
+                else if (ch == '\n') dst += "\\n";
+                else if (ch == '\r') dst += "\\r";
+                else if (ch == '\t') dst += "\\t";
+                else if (ch >= 0x20) dst.push_back(static_cast<char>(ch));
+            }
+        };
+
+        if (!tools_json.empty()) {
+            out += "<|message_system|>tool_declare<|content_xml|>[";
+            for (size_t i = 0; i < tools_json.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                append_escaped_inkling2(out, tools_json[i]);
+            }
+            out += "]<|end_message|>";
+        }
+
+        auto emit_effort = [&]() {
+            std::string eff = "0.9";
+            if (!enable_thinking) {
+                eff = "0";
+            } else if (!reasoning_effort.empty()) {
+                if (reasoning_effort == "none") eff = "0";
+                else if (reasoning_effort == "minimal") eff = "0.1";
+                else if (reasoning_effort == "low") eff = "0.2";
+                else if (reasoning_effort == "medium") eff = "0.7";
+                else if (reasoning_effort == "high") eff = "0.9";
+                else if (reasoning_effort == "xhigh" || reasoning_effort == "max") eff = "0.99";
+                else {
+                    // Allowlist numeric effort strings like "0.5" (reject control tokens / injection)
+                    bool ok_num = !reasoning_effort.empty() && reasoning_effort.size() <= 8;
+                    int dots = 0;
+                    for (char c : reasoning_effort) {
+                        if (c == '.') { if (++dots > 1) { ok_num = false; break; } }
+                        else if (c < '0' || c > '9') { ok_num = false; break; }
+                    }
+                    if (ok_num) eff = std::string(reasoning_effort);
+                }
+            }
+            out += "<|message_system|><|content_text|>Thinking effort level: ";
+            out += eff;
+            out += "<|end_message|>";
+        };
+
+        bool effort_emitted = false;
+        for (const auto& m : msgs) {
+            if (!effort_emitted && m.role != "system") {
+                emit_effort();
+                effort_emitted = true;
+            }
+            std::string rtok = "<|message_user|>";
+            if (m.role == "system") rtok = "<|message_system|>";
+            else if (m.role == "assistant") rtok = "<|message_model|>";
+            else if (m.role == "tool") rtok = "<|message_tool|>";
+
+            if (m.role == "assistant" && preserve_thinking && !m.reasoning_content.empty()) {
+                out += rtok;
+                out += "<|content_thinking|>";
+                append_escaped_inkling2(out, m.reasoning_content);
+                out += "<|end_message|>";
+            }
+            if (!m.content.empty() || !(m.role == "assistant" && (!m.tool_calls.empty() || !m.reasoning_content.empty()))) {
+                out += rtok;
+                out += "<|content_text|>";
+                append_escaped_inkling2(out, m.content);
+                out += "<|end_message|>";
+            }
+            if (m.role == "assistant" && !m.tool_calls.empty()) {
+                for (const auto& tc : m.tool_calls) {
+                    out += "<|message_model|>";
+                    append_escaped_inkling2(out, tc.name);
+                    out += "<|content_invoke_tool_json|>{\"name\":\"";
+                    append_json_escaped(out, tc.name);
+                    out += "\",\"args\":";
+                    append_escaped_inkling2(out, tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+                    out += "}<|end_message|>";
+                }
+            }
+            if (m.role == "assistant") {
+                out += "<|content_model_end_sampling|>";
+            }
+        }
+        if (!effort_emitted) {
+            emit_effort();
+        }
+        out += "<|message_model|>";
+        out += enable_thinking ? "<|content_thinking|>" : "<|content_text|>";
+        return out;
+    }
+
+    bool parse_tool_calls(
+        const std::string& text,
+        std::string& clean_text,
+        std::vector<ToolCallSpec>& out_calls) const override
+    {
+        out_calls.clear();
+        const std::string_view inv_tag = "<|content_invoke_tool_json|>";
+        const std::string_view end_tag = "<|end_message|>";
+        const std::string_view mdl_tag = "<|message_model|>";
+        if (text.find(inv_tag) == std::string::npos) {
+            clean_text = text;
+            return false;
+        }
+        clean_text.clear();
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const size_t inv = text.find(inv_tag, pos);
+            if (inv == std::string::npos) {
+                clean_text.append(text, pos, std::string::npos);
+                break;
+            }
+            // Optional `<|message_model|><name>` prefix right before invoke tag
+            size_t prefix_start = inv;
+            std::string fallback_name;
+            const size_t mdl = text.rfind(mdl_tag, inv);
+            if (mdl != std::string::npos && mdl >= pos && (inv - mdl) <= 160) {
+                prefix_start = mdl;
+                fallback_name = text.substr(mdl + mdl_tag.size(), inv - (mdl + mdl_tag.size()));
+            }
+            if (prefix_start > pos) {
+                clean_text.append(text, pos, prefix_start - pos);
+            }
+            const size_t json_start = inv + inv_tag.size();
+            const size_t end_p = text.find(end_tag, json_start);
+            const size_t json_end = (end_p == std::string::npos) ? text.size() : end_p;
+            const std::string payload = text.substr(json_start, json_end - json_start);
+
+            ToolCallSpec tc;
+            tc.name = fallback_name;
+            tc.arguments_json = "{}";
+            // Extract `"name":"..."` and `"args":{...}` if present
+            const size_t nk = payload.find("\"name\"");
+            if (nk != std::string::npos) {
+                const size_t q1 = payload.find('"', payload.find(':', nk) + 1);
+                if (q1 != std::string::npos) {
+                    size_t q2 = q1 + 1;
+                    while (q2 < payload.size() && payload[q2] != '"') {
+                        if (payload[q2] == '\\' && q2 + 1 < payload.size()) ++q2;
+                        ++q2;
+                    }
+                    if (q2 < payload.size()) tc.name = payload.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
+            const size_t ak = payload.find("\"args\"");
+            if (ak != std::string::npos) {
+                size_t a_start = payload.find(':', ak);
+                if (a_start != std::string::npos) {
+                    ++a_start;
+                    while (a_start < payload.size() && (payload[a_start] == ' ' || payload[a_start] == '\t')) ++a_start;
+                    size_t a_end = payload.size();
+                    while (a_end > a_start && (payload[a_end - 1] == '}' || payload[a_end - 1] == ' ' || payload[a_end - 1] == '\n')) {
+                        if (payload[a_end - 1] == '}') { --a_end; break; }
+                        --a_end;
+                    }
+                    if (a_end > a_start) tc.arguments_json = payload.substr(a_start, a_end - a_start);
+                }
+            }
+            if (!tc.name.empty()) {
+                out_calls.push_back(std::move(tc));
+            }
+            pos = (end_p == std::string::npos) ? text.size() : (end_p + end_tag.size());
+        }
+        return !out_calls.empty();
+    }
+
+    std::string format_tool_call(const ToolCallSpec& tc) const override {
+        std::string esc_name;
+        for (unsigned char ch : tc.name) {
+            if (ch == '"') esc_name += "\\\"";
+            else if (ch == '\\') esc_name += "\\\\";
+            else if (ch >= 0x20) esc_name.push_back(static_cast<char>(ch));
+        }
+        return "<|message_model|>" + tc.name + "<|content_invoke_tool_json|>{\"name\":\"" +
+               esc_name + "\",\"args\":" + (tc.arguments_json.empty() ? "{}" : tc.arguments_json) +
+               "}<|end_message|>";
+    }
+
+    bool split_response(
+        bool req_enable_thinking,
+        const std::string& full,
+        const std::string& /*finish_reason*/,
+        SplitResponseResult& out) const override
+    {
+        out = SplitResponseResult{};
+        const std::string_view txt_tag = "<|content_text|>";
+        auto strip_special = [&](std::string s) {
+            for (std::string_view tok : {
+                "<|content_model_end_sampling|>", "<|content_invoke_tool_json|>",
+                "<|content_thinking|>", "<|message_system|>", "<|message_model|>",
+                "<|message_user|>", "<|message_tool|>", "<|content_text|>", "<|end_message|>"
+            }) {
+                size_t p = 0;
+                while ((p = s.find(tok, p)) != std::string::npos) s.erase(p, tok.size());
+            }
+            return s;
+        };
+        if (req_enable_thinking) {
+            const size_t tpos = full.find(txt_tag);
+            if (tpos != std::string::npos) {
+                out.reasoning = strip_special(full.substr(0, tpos));
+                out.content   = strip_special(full.substr(tpos + txt_tag.size()));
+            } else {
+                // Length-truncated mid-thinking: matches Inkling2StreamSplitter::finish()
+                out.reasoning = strip_special(full);
+            }
+            return true;
+        }
+        out.content = strip_special(full);
+        return true;
+    }
+
+    std::unique_ptr<IResponseStreamSplitter> create_stream_splitter(bool req_enable_thinking) const override {
+        class Inkling2StreamSplitter final : public IResponseStreamSplitter {
+        public:
+            explicit Inkling2StreamSplitter(bool thinking) : in_think_(thinking) {}
+
+            bool push(
+                const std::string& piece,
+                const std::function<bool(const std::string&)>& on_think,
+                const std::function<bool()>& on_think_end,
+                const std::function<bool(const std::string&)>& on_content) override
+            {
+                // Longest Inkling-2 control token is `<|content_model_end_sampling|>` (30 bytes).
+                constexpr size_t kHoldbackBytes = 32;
+                buf_ += piece;
+                while (!buf_.empty()) {
+                    if (in_think_) {
+                        const size_t p = buf_.find("<|content_text|>");
+                        if (p != std::string::npos) {
+                            std::string chunk = buf_.substr(0, p);
+                            strip_ctrl(chunk);
+                            if (!chunk.empty() && !on_think(chunk)) return false;
+                            buf_.erase(0, p + 16);
+                            in_think_ = false;
+                            if (!on_think_end()) return false;
+                            continue;
+                        }
+                        if (buf_.size() > kHoldbackBytes) {
+                            std::string emit = buf_.substr(0, buf_.size() - kHoldbackBytes);
+                            buf_.erase(0, buf_.size() - kHoldbackBytes);
+                            strip_ctrl(emit);
+                            if (!emit.empty() && !on_think(emit)) return false;
+                        }
+                        break;
+                    } else {
+                        if (buf_.size() > kHoldbackBytes) {
+                            std::string emit = buf_.substr(0, buf_.size() - kHoldbackBytes);
+                            buf_.erase(0, buf_.size() - kHoldbackBytes);
+                            strip_ctrl(emit);
+                            if (!emit.empty() && !on_content(emit)) return false;
+                        }
+                        break;
+                    }
+                }
+                return true;
+            }
+
+            bool finish(
+                const std::function<bool(const std::string&)>& on_think,
+                const std::function<bool(const std::string&)>& on_content,
+                std::vector<ToolCallSpec>& out_calls) override
+            {
+                out_calls.clear();
+                strip_ctrl(buf_);
+                if (!buf_.empty()) {
+                    if (in_think_) {
+                        if (!on_think(buf_)) return false;
+                    } else {
+                        if (!on_content(buf_)) return false;
+                    }
+                }
+                buf_.clear();
+                return true;
+            }
+
+        private:
+            static void strip_ctrl(std::string& s) {
+                for (std::string_view tok : {
+                    "<|content_model_end_sampling|>", "<|content_invoke_tool_json|>",
+                    "<|content_thinking|>", "<|message_system|>", "<|message_model|>",
+                    "<|message_user|>", "<|message_tool|>", "<|content_text|>", "<|end_message|>"
+                }) {
+                    size_t p = 0;
+                    while ((p = s.find(tok, p)) != std::string::npos) s.erase(p, tok.size());
+                }
+            }
+            bool in_think_ = false;
+            std::string buf_;
+        };
+        return std::make_unique<Inkling2StreamSplitter>(req_enable_thinking);
+    }
+
+private:
+    ChatTemplateTags tags_;
+};
+
 inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::string& name) {
     if (name.empty() || name == "qwen4") {
         return std::make_shared<Qwen4ChatTemplate>();
@@ -2386,6 +2732,9 @@ inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::stri
     }
     if (name == "mistral_tekken" || name == "nemochonk") {
         return std::make_shared<MistralChatTemplate>();
+    }
+    if (name == "inkling2" || name == "inkling2_loop") {
+        return std::make_shared<Inkling2ChatTemplate>();
     }
     if (name == "plain") {
         return std::make_shared<PlainChatTemplate>();

@@ -66,6 +66,7 @@ public:
         if (key == "dense_hybrid")         { out = ArchFamily::DENSE_HYBRID;         return true; }
         if (key == "nemochonk_latent_moe") { out = ArchFamily::NEMOCHONK_LATENT_MOE; return true; }
         if (key == "flash_next_exl3")      { out = ArchFamily::FLASH_NEXT_EXL3;      return true; }
+        if (key == "inkling2_loop")        { out = ArchFamily::INKLING2_LOOP;        return true; }
         return false;
     }
 
