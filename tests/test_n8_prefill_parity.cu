@@ -1,11 +1,32 @@
-// Wave N8 L1 GPU Parity Test (`tests/test_n8_prefill_parity.cu`)
-// Direct element-by-element A/B verification of the shipped Wave N8 ops kernels (`kernels/nemochonk_ops.cuh`):
-//   1. `N8-P4` `gdp_prefill_wy_ct32_stage1_fast_kernel` & `stage2_dv4_cluster_fast_kernel` vs legacy (36 checks, exact `0.0` tol!)
-//   2. `N8-D1` `wide_residual_write_then_read_rmsnorm` `HAS_ACTIVE_T` propagation (`d_active_T < T_cap`, exact `0.0` tol!)
-//   3. `N8-D3` `gdp_decode_fused_tree_dvsplit_nocluster_fused_fast_kernel` (`TB_MAX=8`) vs legacy (`TB_MAX=4`, exact `0.0` tol!)
-// Never exits early — runs all 3 suites and prints exact max_abs, rel_l2, and worst mismatch coordinates.
+// Nano Prefill & Steering L1 GPU Parity Test (`tests/test_n8_prefill_parity.cu`)
+// Direct element-by-element A/B verification of Nano ops and inline steering kernels:
+//   1. GDP WY prefill fast stage1 & stage2_dv4_cluster vs baseline (36 checks, exact 0.0 tol)
+//   2. WideResidual write+read RMSNorm `HAS_ACTIVE_T` propagation (`d_active_T < T_cap`, exact 0.0 tol)
+//   3. GDP fused tree decode (`TB_MAX=8`) vs baseline (`TB_MAX=4`, exact 0.0 tol)
+//   4. 256T ldmatrix + FP32 P@V K8V8 Flash-MQA prefill vs baseline (VRAM dense/sparse, Hq<16, Cold-KV linear/mapped/sparse, exact 0.0 tol)
+//   5. Inline FP16 Rank-1 steering kernel (scale=0 bit-exact no-op, per-row mixed scales, d_active_T, strided out_col_offset)
+// Never exits early — runs all 5 suites and prints exact max_abs, rel_l2, and worst mismatch coordinates.
 
 #include "nemochonk_ops.cuh"
+#include "nemochonk_rank1_f16.cuh"
+
+namespace optc::nemo_launch {
+extern void launch_n8_nope_mqa_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, bool use_fast, cudaStream_t stream);
+
+extern void launch_n8_cold_kv_v2_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const uint8_t* d_hot_kv, const float* d_hot_sc,
+    const int32_t* d_blk_to_slot, int max_blocks,
+    const int32_t* pos_ids, const int32_t* sparse_idx,
+    int topk, __half* out,
+    int T, int Hq, float scale, bool use_fast, cudaStream_t stream);
+} // namespace optc::nemo_launch
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -454,6 +475,245 @@ int test_n8_d3_gdp_decode_fast() {
     return fails;
 }
 
+int test_nope_mqa_prefill_k8v8_fast() {
+    printf("\n=== [4/5] 256T ldmatrix + FP32 P@V K8V8 Flash-MQA prefill vs 128T baseline ===\n");
+    int fails = 0;
+    constexpr int D  = 256;
+    constexpr float scale = 1.0f / 16.0f;
+    uint32_t rng = 0x99AABBCCu;
+
+    // (A) VRAM paged K8V8: dense T=16, 36, 64, 512, partial Hq=8, AND sparse kv_len=2560, topk=2048 (exact 0.0 tol!)
+    struct Case { int T; int Hq; int base_pos; int kv_len; int topk; bool sparse; const char* name; };
+    std::vector<Case> cases = {
+        {16,  16, 0,    16,   2048, false, "VRAM dense T=16 Hq=16"},
+        {36,  16, 0,    36,   2048, false, "VRAM dense T=36 Hq=16"},
+        {36,   8, 0,    36,   2048, false, "VRAM dense T=36 Hq=8 (Hq<16)"},
+        {64,  16, 100,  164,  2048, false, "VRAM dense T=64 pos+100"},
+        {512, 16, 0,    512,  2048, false, "VRAM dense T=512"},
+        {64,  16, 2496, 2560, 2048, true,  "VRAM sparse T=64 kv=2560 topk=2048"},
+    };
+    for (const auto& c : cases) {
+        const int num_pages = (c.kv_len + 511) / 512;
+        std::vector<__half> h_Q(static_cast<size_t>(c.T) * c.Hq * D);
+        std::vector<int8_t> h_K(static_cast<size_t>(num_pages) * 512 * D);
+        std::vector<int8_t> h_V(static_cast<size_t>(num_pages) * 512 * D);
+        std::vector<float>  h_Ks(static_cast<size_t>(num_pages) * 512);
+        std::vector<float>  h_Vs(static_cast<size_t>(num_pages) * 512);
+        std::vector<int32_t> h_pt(num_pages);
+        std::vector<int32_t> h_pos(c.T);
+        for (auto& x : h_Q)  x = __float2half_rn(rand_sym(rng, 1.5f));
+        for (auto& x : h_K)  x = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 256u) - 128);
+        for (auto& x : h_V)  x = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 256u) - 128);
+        for (auto& x : h_Ks) x = 0.005f + std::fabs(rand_sym(rng, 0.03f));
+        for (auto& x : h_Vs) x = 0.005f + std::fabs(rand_sym(rng, 0.03f));
+        for (int p = 0; p < num_pages; ++p) h_pt[p] = (num_pages - 1 - p);
+        for (int t = 0; t < c.T; ++t) h_pos[t] = c.base_pos + t;
+
+        std::vector<int32_t> h_sp;
+        if (c.sparse) {
+            h_sp.resize(static_cast<size_t>(c.T) * c.topk);
+            for (int t = 0; t < c.T; ++t) {
+                const int clen = h_pos[t] + 1;
+                for (int k = 0; k < c.topk; ++k) {
+                    h_sp[static_cast<size_t>(t) * c.topk + k] = (k * 37 + t * 13) % clen;
+                }
+            }
+        }
+
+        DevBuf<__half> d_Q(h_Q.size()), d_out_r(h_Q.size()), d_out_f(h_Q.size());
+        DevBuf<int8_t> d_K(h_K.size()), d_V(h_V.size());
+        DevBuf<float>  d_Ks(h_Ks.size()), d_Vs(h_Vs.size());
+        DevBuf<int32_t> d_pt(h_pt.size()), d_pos(h_pos.size()), d_sp(h_sp.size());
+        d_Q.h2d(h_Q); d_K.h2d(h_K); d_V.h2d(h_V); d_Ks.h2d(h_Ks); d_Vs.h2d(h_Vs);
+        d_pt.h2d(h_pt); d_pos.h2d(h_pos);
+        if (c.sparse) d_sp.h2d(h_sp);
+        d_out_r.zero(); d_out_f.zero();
+
+        optc::nemo_launch::launch_n8_nope_mqa_prefill_k8v8_parity_ab(
+            d_Q.ptr, d_K.ptr, d_V.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos.ptr,
+            c.sparse ? d_sp.ptr : nullptr, c.topk, d_out_r.ptr, c.T, c.Hq, scale, false, nullptr);
+        optc::nemo_launch::launch_n8_nope_mqa_prefill_k8v8_parity_ab(
+            d_Q.ptr, d_K.ptr, d_V.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos.ptr,
+            c.sparse ? d_sp.ptr : nullptr, c.topk, d_out_f.ptr, c.T, c.Hq, scale, true, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> out_r, out_f;
+        d_out_r.d2h(out_r); d_out_f.d2h(out_f);
+        auto st = compare_vec(c.name, out_f, out_r, 0.0, c.Hq, D);
+        if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+    }
+
+    // (B) Cold-KV 8-tok micro-page linear, mapped dense, AND mapped sparse (exact 0.0 tol!)
+    struct ColdCase { int T; int base_pos; int kv_len; int topk; bool mapped; bool sparse; const char* name; };
+    std::vector<ColdCase> cold_cases = {
+        {64,  0,    64,   2048, false, false, "Cold-KV linear T=64"},
+        {512, 0,    512,  2048, true,  false, "Cold-KV mapped T=512"},
+        {64,  2496, 2560, 2048, true,  true,  "Cold-KV mapped sparse T=64 kv=2560"},
+    };
+    constexpr int Hq_cold = 16;
+    for (const auto& c : cold_cases) {
+        const int max_blks = (c.kv_len + 7) / 8;
+        std::vector<__half>  h_Q(static_cast<size_t>(c.T) * Hq_cold * D);
+        std::vector<uint8_t> h_kv(static_cast<size_t>(max_blks) * 4096);
+        std::vector<float>   h_sc(static_cast<size_t>(max_blks) * 16);
+        std::vector<int32_t> h_b2s(max_blks), h_pos(c.T);
+        for (auto& x : h_Q)  x = __float2half_rn(rand_sym(rng, 1.5f));
+        for (auto& x : h_kv) x = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+        for (auto& x : h_sc) x = 0.005f + std::fabs(rand_sym(rng, 0.03f));
+        for (int b = 0; b < max_blks; ++b) h_b2s[b] = (max_blks - 1 - b);
+        for (int t = 0; t < c.T; ++t) h_pos[t] = c.base_pos + t;
+
+        std::vector<int32_t> h_sp;
+        if (c.sparse) {
+            h_sp.resize(static_cast<size_t>(c.T) * c.topk);
+            for (int t = 0; t < c.T; ++t) {
+                const int clen = h_pos[t] + 1;
+                for (int k = 0; k < c.topk; ++k) {
+                    h_sp[static_cast<size_t>(t) * c.topk + k] = (k * 41 + t * 17) % clen;
+                }
+            }
+        }
+
+        DevBuf<__half>  d_Q(h_Q.size()), d_out_r(h_Q.size()), d_out_f(h_Q.size());
+        DevBuf<uint8_t> d_kv(h_kv.size());
+        DevBuf<float>   d_sc(h_sc.size());
+        DevBuf<int32_t> d_b2s(h_b2s.size()), d_pos(h_pos.size()), d_sp(h_sp.size());
+        d_Q.h2d(h_Q); d_kv.h2d(h_kv); d_sc.h2d(h_sc); d_b2s.h2d(h_b2s); d_pos.h2d(h_pos);
+        if (c.sparse) d_sp.h2d(h_sp);
+        d_out_r.zero(); d_out_f.zero();
+
+        const int32_t* b2s_ptr = c.mapped ? d_b2s.ptr : nullptr;
+        const int32_t* sp_ptr  = c.sparse ? d_sp.ptr  : nullptr;
+        optc::nemo_launch::launch_n8_cold_kv_v2_prefill_k8v8_parity_ab(
+            d_Q.ptr, d_kv.ptr, d_sc.ptr, b2s_ptr, max_blks, d_pos.ptr,
+            sp_ptr, c.topk, d_out_r.ptr, c.T, Hq_cold, scale, false, nullptr);
+        optc::nemo_launch::launch_n8_cold_kv_v2_prefill_k8v8_parity_ab(
+            d_Q.ptr, d_kv.ptr, d_sc.ptr, b2s_ptr, max_blks, d_pos.ptr,
+            sp_ptr, c.topk, d_out_f.ptr, c.T, Hq_cold, scale, true, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> out_r, out_f;
+        d_out_r.d2h(out_r); d_out_f.d2h(out_f);
+        auto st = compare_vec(c.name, out_f, out_r, 0.0, Hq_cold, D);
+        if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+    }
+    return fails;
+}
+
+int test_nano_rank1_f16_steering() {
+    printf("\n=== [5/5] Inline FP16 Rank-1 steering kernel (scale=0 bit-exact + CPU oracle + d_active_T + strided) ===\n");
+    int fails = 0;
+    constexpr int T = 8, K = 1536, N = 3072;
+    uint32_t rng = 0x51525354u;
+
+    std::vector<__half> h_x(static_cast<size_t>(T) * K);
+    std::vector<__half> h_o_init(static_cast<size_t>(T) * N);
+    std::vector<float>  h_a(K), h_b(N);
+    for (auto& x : h_x)      x = __float2half_rn(rand_sym(rng, 1.5f));
+    for (auto& x : h_o_init) x = __float2half_rn(rand_sym(rng, 2.0f));
+    for (auto& x : h_a)      x = rand_sym(rng, 0.05f);
+    for (auto& x : h_b)      x = rand_sym(rng, 0.5f);
+
+    DevBuf<__half> d_x(h_x.size()), d_o(h_o_init.size());
+    DevBuf<float>  d_a(h_a.size()), d_b(h_b.size()), d_sscale(1), d_rscales(T);
+    d_x.h2d(h_x); d_a.h2d(h_a); d_b.h2d(h_b);
+
+    // (A) scale == 0.0f via device scalar -> 100% bit-exact no-op
+    d_o.h2d(h_o_init);
+    d_sscale.h2d(std::vector<float>{0.0f});
+    launch_nemo_rank1_add_f16_inplace_inline(
+        d_x.ptr, d_o.ptr, d_a.ptr, d_b.ptr, nullptr, d_sscale.ptr, 0.0f,
+        T, K, N, K, N, 0, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<__half> h_o_zero;
+    d_o.d2h(h_o_zero);
+    {
+        auto st = compare_vec("Rank1-f16 scale=0 bit-exact", h_o_zero, h_o_init, 0.0, 1, N);
+        if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+    }
+
+    // (B) Per-row mixed scales [0, 1.0, -0.5, 0, 0.75, 0, 1.25, -1.0] vs FP32 CPU oracle,
+    //     with strict 0.0 bit-exact assertion on zero-scale rows {0, 3, 5}!
+    std::vector<float> h_rs = {0.0f, 1.0f, -0.5f, 0.0f, 0.75f, 0.0f, 1.25f, -1.0f};
+    d_o.h2d(h_o_init);
+    d_rscales.h2d(h_rs);
+    launch_nemo_rank1_add_f16_inplace_inline(
+        d_x.ptr, d_o.ptr, d_a.ptr, d_b.ptr, d_rscales.ptr, nullptr, 0.0f,
+        T, K, N, K, N, 0, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<__half> h_o_gpu, h_o_ref(h_o_init);
+    d_o.d2h(h_o_gpu);
+    for (int r = 0; r < T; ++r) {
+        if (h_rs[static_cast<size_t>(r)] == 0.0f) continue;
+        double dot = 0.0;
+        for (int c = 0; c < K; ++c) {
+            dot += static_cast<double>(__half2float(h_x[static_cast<size_t>(r) * K + c])) * static_cast<double>(h_a[c]);
+        }
+        const float coeff = static_cast<float>(dot) * h_rs[static_cast<size_t>(r)];
+        for (int c = 0; c < N; ++c) {
+            const float v = __half2float(h_o_init[static_cast<size_t>(r) * N + c]) + coeff * h_b[c];
+            h_o_ref[static_cast<size_t>(r) * N + c] = __float2half_rn(v);
+        }
+    }
+    std::vector<__half> zero_rows_gpu, zero_rows_init;
+    for (int r : {0, 3, 5}) {
+        zero_rows_gpu.insert(zero_rows_gpu.end(), h_o_gpu.begin() + r * N, h_o_gpu.begin() + (r + 1) * N);
+        zero_rows_init.insert(zero_rows_init.end(), h_o_init.begin() + r * N, h_o_init.begin() + (r + 1) * N);
+    }
+    {
+        auto st = compare_vec("Rank1-f16 zero-scale rows bit-exact", zero_rows_gpu, zero_rows_init, 0.0, 1, N);
+        if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+    }
+    {
+        auto st = compare_vec("Rank1-f16 per-row mixed scales", h_o_gpu, h_o_ref, 2e-3, 1, N);
+        if (st.n_nan > 0 || st.max_abs > 2e-3) ++fails;
+    }
+
+    // (C) Dynamic `d_active_T = 3 < T = 8` + non-zero strided `out_col_offset = 1024`, `N_slice = 1536`
+    constexpr int N_slice = 1536, col_off = 1024, active_t = 3;
+    DevBuf<int32_t> d_act_t(1);
+    d_act_t.h2d(std::vector<int32_t>{active_t});
+    d_sscale.h2d(std::vector<float>{0.75f});
+    d_o.h2d(h_o_init);
+    launch_nemo_rank1_add_f16_inplace_inline(
+        d_x.ptr, d_o.ptr, d_a.ptr, d_b.ptr, nullptr, d_sscale.ptr, 0.0f,
+        T, K, N_slice, K, N, col_off, nullptr, d_act_t.ptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<__half> h_o_act, h_o_act_ref(h_o_init);
+    d_o.d2h(h_o_act);
+    for (int r = 0; r < active_t; ++r) {
+        double dot = 0.0;
+        for (int c = 0; c < K; ++c) {
+            dot += static_cast<double>(__half2float(h_x[static_cast<size_t>(r) * K + c])) * static_cast<double>(h_a[c]);
+        }
+        const float coeff = static_cast<float>(dot) * 0.75f;
+        for (int c = 0; c < N_slice; ++c) {
+            const size_t idx = static_cast<size_t>(r) * N + col_off + c;
+            h_o_act_ref[idx] = __float2half_rn(__half2float(h_o_init[idx]) + coeff * h_b[c]);
+        }
+    }
+    // Untouched prefix/suffix columns on active rows and all rows >= active_t MUST be 0.0 bit-exact!
+    std::vector<__half> untouched_gpu, untouched_init;
+    for (int r = 0; r < T; ++r) {
+        for (int c = 0; c < N; ++c) {
+            const bool inside = (r < active_t) && (c >= col_off) && (c < col_off + N_slice);
+            if (!inside) {
+                untouched_gpu.push_back(h_o_act[static_cast<size_t>(r) * N + c]);
+                untouched_init.push_back(h_o_init[static_cast<size_t>(r) * N + c]);
+            }
+        }
+    }
+    {
+        auto st = compare_vec("Rank1-f16 active_T+stride untouched", untouched_gpu, untouched_init, 0.0, 1, 1);
+        if (st.n_nan > 0 || st.max_abs > 0.0) ++fails;
+    }
+    {
+        auto st = compare_vec("Rank1-f16 active_T+stride active", h_o_act, h_o_act_ref, 2e-3, 1, N);
+        if (st.n_nan > 0 || st.max_abs > 2e-3) ++fails;
+    }
+    return fails;
+}
+
 } // anonymous namespace
 
 int main() {
@@ -462,6 +722,8 @@ int main() {
     fails += test_n8_p4_gdp_wy_prefill();
     fails += test_n8_d1_active_t_propagation();
     fails += test_n8_d3_gdp_decode_fast();
+    fails += test_nope_mqa_prefill_k8v8_fast();
+    fails += test_nano_rank1_f16_steering();
     printf("\n=== SUMMARY: total_failed_checks = %d ===\n", fails);
     return (fails == 0) ? 0 : 1;
 }

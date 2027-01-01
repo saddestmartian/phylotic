@@ -1311,7 +1311,7 @@ public:
     const ElasticVramYieldController& vram_yield_controller() const noexcept { return vram_yield_ctrl_; }
 
     // Direct between-request elastic yield hook for external controllers (e.g. `phylotic-server`).
-    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) {
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
         return on_elastic_vram_yield(target_reclaim_bytes);
     }
 

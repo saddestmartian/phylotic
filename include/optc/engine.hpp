@@ -4472,18 +4472,34 @@ public:
 
     // Phase 3: Trim all solo VMM QSA KV backing to 0 bytes (called after Slot[0] migration on c=1 -> c=2 promote!).
     size_t trim_solo_vmm_kv_to_zero() noexcept {
-        if (!vmm_kv_active_) return 0;
+        return yield_solo_vmm_kv((std::numeric_limits<size_t>::max)());
+    }
+
+    // Opt-in Elastic Desktop VRAM Yielding (`--auto-vram-yield`): reclaim solo VMM QSA KV up to
+    // `target_reclaim_bytes` while idle, syncing streams & invalidating live/in-place VRAM prefix state
+    // (preserving host-RAM `prefix_cache`!).
+    size_t yield_solo_vmm_kv(size_t target_reclaim_bytes) noexcept {
+        if (!vmm_kv_active_ || target_reclaim_bytes == 0ULL) return 0ULL;
+        if (vmm_kv_committed_bytes() == 0ULL) return 0ULL;
         wait_prefix_d2h_host_nothrow();
         if (st_main) (void)cudaStreamSynchronize(st_main);
-        size_t freed = 0;
-        for (auto& a : vmm_qsa_k_bf16_) freed += a.trim_to(0);
-        for (auto& a : vmm_qsa_v_bf16_) freed += a.trim_to(0);
-        for (auto& a : vmm_qsa_kv_)     freed += a.trim_to(0);
-        for (auto& a : vmm_qsa_sc_)     freed += a.trim_to(0);
-        vmm_committed_pages_ = 0;
-        kv_high_water_pos_   = 0;
-        kv_ever_zeroed_      = false;
-        invalidate_inplace_prefix();
+        size_t freed = 0ULL;
+        auto reclaim_vec = [&](std::vector<VmmLazyKvArena>& vec) noexcept {
+            for (auto& a : vec) {
+                if (freed >= target_reclaim_bytes) break;
+                freed += a.yield_to_reclaimed_bytes(0ULL, target_reclaim_bytes - freed);
+            }
+        };
+        reclaim_vec(vmm_qsa_k_bf16_);
+        reclaim_vec(vmm_qsa_v_bf16_);
+        reclaim_vec(vmm_qsa_kv_);
+        reclaim_vec(vmm_qsa_sc_);
+        if (freed > 0ULL) {
+            vmm_committed_pages_ = 0;
+            kv_high_water_pos_   = 0;
+            kv_ever_zeroed_      = false;
+            invalidate_inplace_prefix();
+        }
         return freed;
     }
 

@@ -909,6 +909,7 @@ struct EngineProxy {
     void init_batch_engine_scratch();
     void destroy_batch_graphs() noexcept;
     size_t trim_solo_vmm_kv_to_zero() noexcept;
+    size_t yield_solo_vmm_kv(size_t target_reclaim_bytes) noexcept;
     void set_vmm_growth_guard(std::function<bool(size_t)> guard);
     void signal_chain_promote_cancel() noexcept;
     void clear_chain_promote_cancel() noexcept;

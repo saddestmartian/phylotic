@@ -1300,4 +1300,43 @@ extern optc::fast_boot::FastBootStats overlapped_boot_wait_streaming(
     OverlappedBootLoaderHandle* handle);
 #endif
 
+// ============================================================================
+// K8V8 Flash-MQA Prefill L1 Parity Test Helpers (`nemochonk_ops_kernels.cu`)
+// ============================================================================
+extern void launch_n8_nope_mqa_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, bool use_fast, cudaStream_t stream);
+
+extern void launch_n8_cold_kv_v2_prefill_k8v8_parity_ab(
+    const __half* Q,
+    const uint8_t* d_hot_kv, const float* d_hot_sc,
+    const int32_t* d_blk_to_slot, int max_blocks,
+    const int32_t* pos_ids, const int32_t* sparse_idx,
+    int topk, __half* out,
+    int T, int Hq, float scale, bool use_fast, cudaStream_t stream);
+
+// ============================================================================
+// Zero-Tax Inline FP16 Rank-1 Steering (`nemochonk_gemm_kernels.cu`)
+// ============================================================================
+extern void launch_nemo_rank1_add_f16_inplace(
+    const __half*  x_in,
+    __half*        out_io,
+    const float*   a_vec,
+    const float*   b_vec,
+    const float*   d_row_scales,
+    const float*   d_scalar_scale,
+    float          host_scale,
+    int            num_tokens,
+    int            K,
+    int            N,
+    int64_t        x_row_stride,
+    int64_t        out_row_stride,
+    int64_t        out_col_offset,
+    cudaStream_t   stream = nullptr,
+    const int32_t* d_active_T = nullptr);
+
 } // namespace optc::nemo_launch

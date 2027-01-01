@@ -463,6 +463,17 @@ static void test_adaptive_policy_and_env() {
             CHECK(compute_adaptive_batch_spec_k(qwen_caps, 6, 0) == 3);
             CHECK(compute_adaptive_batch_spec_k(qwen_caps, 7, 0) == 0);
         }
+        {
+            BatchCapabilities single_auto_caps = caps;
+            single_auto_caps.batch_spec_auto_max_slots = 1;
+            ScopedEnv a("OPTC_BATCH_SPEC", "");
+            ScopedEnv ms("OPTC_BATCH_SPEC_MAX_SLOTS", "");
+            CHECK(optc_batch_spec_effective_max_slots(single_auto_caps) == 1);
+            CHECK(compute_adaptive_batch_spec_k(single_auto_caps, 1, 0) == 7);
+            CHECK(compute_adaptive_batch_spec_k(single_auto_caps, 2, 0) == 0);
+            ScopedEnv on("OPTC_BATCH_SPEC", "on");
+            CHECK(optc_batch_spec_effective_max_slots(single_auto_caps) == 8);
+        }
     }
 
     // OPTC_BATCH_SPEC_MAX_SLOTS clamped to [2..32]; effective max slots also bounded by caps.batch_spec_max_slots

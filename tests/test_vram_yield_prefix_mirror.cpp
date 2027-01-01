@@ -626,8 +626,107 @@ void test_suite2_gpu_vmm_pinned_prefix_and_lock_order() {
         CHECK(kit.match_longest(tmp_toks).matched_tokens == 0);
     }
 
+    // 2e. Multi-GiB VA solo VmmLazyKvArena registry yield + active guard + clean re-materialize + 0 B leak
+    {
+        const size_t used_before = query_used_vram_bytes();
+        std::atomic<bool> solo_active{true};
+        std::atomic<size_t> cb_reclaimed_total{0ULL};
+        std::atomic<int> cb_invocations{0};
+
+        // Reserve 4 x 512 MiB = 2.0 GiB VA across solo arenas; commit 4 x 8 MiB = 32 MiB physical VRAM
+        std::vector<VmmLazyKvArena> solo_arenas(4);
+        for (size_t i = 0; i < solo_arenas.size(); ++i) {
+            CHECK(solo_arenas[i].reserve(512ULL * kMiB, 0));
+            CHECK(solo_arenas[i].is_vmm_active());
+            solo_arenas[i].set_max_segment_bytes(4ULL * kMiB);
+            solo_arenas[i].set_idle_yield_enabled(
+                true,
+                [&](size_t got) {
+                    cb_reclaimed_total.fetch_add(got, std::memory_order_release);
+                    cb_invocations.fetch_add(1, std::memory_order_release);
+                },
+                [&]() -> bool {
+                    return !solo_active.load(std::memory_order_acquire);
+                });
+            CHECK(solo_arenas[i].ensure_committed(8ULL * kMiB));
+            vy_write_u64_kernel<<<64, 256>>>(
+                solo_arenas[i].data_as<uint64_t>(), 0, (8ULL * kMiB) / sizeof(uint64_t), 0xE500ULL + i);
+        }
+        CK_CUDA(cudaDeviceSynchronize());
+
+        // While active, VmmIdleYieldRegistry MUST NOT reclaim solo arenas (0 B!)
+        CHECK(VmmIdleYieldRegistry::instance().total_reclaimable_idle_bytes(true) == 0ULL);
+        CHECK(VmmIdleYieldRegistry::instance().yield_all_idle(64ULL * kMiB, true) == 0ULL);
+        CHECK(cb_invocations.load(std::memory_order_acquire) == 0);
+
+        // Transition to IDLE -> partial yield reclaims 16 MiB, full yield reclaims remaining 16 MiB -> 0 B committed!
+        solo_active.store(false, std::memory_order_release);
+        CHECK(VmmIdleYieldRegistry::instance().total_reclaimable_idle_bytes(true) == 32ULL * kMiB);
+        const size_t part_rec = VmmIdleYieldRegistry::instance().yield_all_idle(16ULL * kMiB, true);
+        CHECK(part_rec == 16ULL * kMiB);
+        const size_t rest_rec = VmmIdleYieldRegistry::instance().yield_all_idle(64ULL * kMiB, true);
+        CHECK(rest_rec == 16ULL * kMiB);
+        CHECK(cb_reclaimed_total.load(std::memory_order_acquire) == 32ULL * kMiB);
+        CHECK(cb_invocations.load(std::memory_order_acquire) >= 4);
+        for (const auto& a : solo_arenas) {
+            CHECK(a.committed_bytes() == 0ULL);
+        }
+
+        // Next solo request transparently re-materializes physical VRAM, writes & verifies bit-exact!
+        solo_active.store(true, std::memory_order_release);
+        for (size_t i = 0; i < solo_arenas.size(); ++i) {
+            CHECK(solo_arenas[i].ensure_committed(8ULL * kMiB));
+            vy_write_u64_kernel<<<64, 256>>>(
+                solo_arenas[i].data_as<uint64_t>(), 0, (8ULL * kMiB) / sizeof(uint64_t), 0xF600ULL + i);
+            CK_CUDA(cudaMemset(d_err, 0, sizeof(unsigned long long)));
+            vy_verify_u64_kernel<<<64, 256>>>(
+                solo_arenas[i].data_as<uint64_t>(), 0, (8ULL * kMiB) / sizeof(uint64_t), 0xF600ULL + i, d_err);
+            CK_CUDA(cudaDeviceSynchronize());
+            unsigned long long h_err = 99;
+            CK_CUDA(cudaMemcpy(&h_err, d_err, sizeof(h_err), cudaMemcpyDeviceToHost));
+            CHECK(h_err == 0ULL);
+        }
+
+        // Verify individual move-construct, move-assign onto a live registered arena,
+        // automatic destructor unregister, and 0 B VRAM leak!
+        {
+            VmmLazyKvArena moved_one(std::move(solo_arenas[0]));
+            CHECK(!solo_arenas[0].is_valid());
+            CHECK(moved_one.is_valid());
+            CHECK(moved_one.committed_bytes() == 8ULL * kMiB);
+
+            VmmLazyKvArena live_dst;
+            CHECK(live_dst.reserve(64ULL * kMiB, 0));
+            live_dst.set_max_segment_bytes(4ULL * kMiB);
+            live_dst.set_idle_yield_enabled(
+                true,
+                [&](size_t got) {
+                    cb_reclaimed_total.fetch_add(got, std::memory_order_release);
+                    cb_invocations.fetch_add(1, std::memory_order_release);
+                },
+                [&]() -> bool {
+                    return !solo_active.load(std::memory_order_acquire);
+                });
+            CHECK(live_dst.ensure_committed(4ULL * kMiB));
+            // Move-assign onto an already-live registered arena (must unregister & release old backing cleanly)
+            live_dst = std::move(moved_one);
+            CHECK(!moved_one.is_valid());
+            CHECK(live_dst.is_valid());
+            CHECK(live_dst.committed_bytes() == 8ULL * kMiB);
+
+            std::vector<VmmLazyKvArena> moved_rest = std::move(solo_arenas);
+            solo_active.store(false, std::memory_order_release);
+            CHECK(VmmIdleYieldRegistry::instance().total_reclaimable_idle_bytes(true) == 32ULL * kMiB);
+            CHECK(VmmIdleYieldRegistry::instance().yield_all_idle(64ULL * kMiB, true) == 32ULL * kMiB);
+        }
+        CHECK(VmmIdleYieldRegistry::instance().total_reclaimable_idle_bytes(true) == 0ULL);
+        CK_CUDA(cudaDeviceSynchronize());
+        const int64_t delta = static_cast<int64_t>(query_used_vram_bytes()) - static_cast<int64_t>(used_before);
+        CHECK(delta <= static_cast<int64_t>(2ULL * kMiB));
+    }
+
     CK_CUDA(cudaFree(d_err));
-    std::printf("[PASS] Suite 2/4: GPU VMM Pinned-Prefix Protection, Zero-Leak Refill & AB-BA Stress\n");
+    std::printf("[PASS] Suite 2/4: GPU VMM Pinned-Prefix Protection, Solo Arena Yield & AB-BA Stress\n");
 }
 
 // ============================================================================
@@ -635,7 +734,10 @@ void test_suite2_gpu_vmm_pinned_prefix_and_lock_order() {
 // ============================================================================
 class MockYieldBatchRunner final : public IModelRunner {
 public:
-    explicit MockYieldBatchRunner(VmmPagedBlockPool* pool) : pool_(pool) {}
+    explicit MockYieldBatchRunner(VmmPagedBlockPool* pool) : pool_(pool) {
+        CHECK(solo_arena_.reserve(64ULL * kMiB, 0));
+        solo_arena_.set_max_segment_bytes(4ULL * kMiB);
+    }
 
     RunnerInfo info() const override {
         RunnerInfo ri;
@@ -647,11 +749,12 @@ public:
     }
 
     GenerateStats generate(const GenerateRequest& req, TokenCallback cb) override {
-        // Allocate 2 temporary pages during solo request and release on exit (leaving committed VMM tail!)
+        // Allocate 2 temporary pool pages + commit 8 MiB solo VMM arena (simulating long-ctx solo KV!)
         std::vector<int32_t> pages;
         if (pool_) {
             CHECK(pool_->alloc_pages_for_slot(0, 2, pages));
         }
+        CHECK(solo_arena_.ensure_committed(8ULL * kMiB));
         GenerateStats st;
         st.prompt_tokens     = 8;
         st.completion_tokens = 1;
@@ -662,6 +765,14 @@ public:
         }
         return st;
     }
+
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
+        if (target_reclaim_bytes == 0ULL || solo_arena_.committed_bytes() == 0ULL) return 0ULL;
+        CK_CUDA(cudaDeviceSynchronize());
+        return solo_arena_.yield_to_reclaimed_bytes(0ULL, target_reclaim_bytes);
+    }
+
+    size_t solo_committed_bytes() const noexcept { return solo_arena_.committed_bytes(); }
 
     std::string telemetry_extra_json() const override { return ""; }
     void clear_caches_and_reset_sampling() override {}
@@ -730,6 +841,7 @@ public:
 
 private:
     VmmPagedBlockPool* pool_ = nullptr;
+    VmmLazyKvArena     solo_arena_{};
 };
 
 void test_suite3_batch_scheduler_live_idle_yield() {
@@ -754,6 +866,8 @@ void test_suite3_batch_scheduler_live_idle_yield() {
     CHECK(pool.stats().pinned_cached_pages == 1);
     CHECK(pool.stats().committed_bytes == 2ULL * kMiB);
 
+    MockYieldBatchRunner runner(&pool);
+
     ElasticVramYieldConfig ycfg;
     ycfg.enabled       = true;
     ycfg.reserve_mb    = 1024;
@@ -766,14 +880,17 @@ void test_suite3_batch_scheduler_live_idle_yield() {
         return true;
     });
     std::atomic<int> idle_yield_calls{0};
-    ctrl.register_target("sched_pool_yield", VramYieldPriority::kIdleVmmSlabs, [&](size_t deficit) -> size_t {
+    IModelRunner* runner_iface = &runner;
+    ctrl.register_target("sched_pool_and_solo_yield", VramYieldPriority::kIdleVmmSlabs, [&](size_t deficit) -> size_t {
         CK_CUDA(cudaDeviceSynchronize());
-        const size_t got = VmmIdleYieldRegistry::instance().yield_all_idle(deficit, true);
+        size_t got = VmmIdleYieldRegistry::instance().yield_all_idle(deficit, true);
+        if (got < deficit && runner_iface) {
+            got += runner_iface->yield_idle_vram_for_pressure(deficit - got);
+        }
         idle_yield_calls.fetch_add(1, std::memory_order_release);
         return got;
     });
 
-    MockYieldBatchRunner runner(&pool);
     BatchSchedulerConfig bcfg;
     bcfg.max_slots = 4;
     BatchScheduler sched(&runner, bcfg);
@@ -797,11 +914,12 @@ void test_suite3_batch_scheduler_live_idle_yield() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     CHECK(idle_yield_calls.load(std::memory_order_acquire) >= 1);
-    // Unpinned pages 1..2 reclaimed cleanly; pinned page 0 (2 MiB) 100% protected!
+    // Unpinned pages 1..2 + 8 MiB solo arena reclaimed cleanly; pinned page 0 (2 MiB) 100% protected!
     CHECK(pool.stats().committed_bytes == 2ULL * kMiB);
     CHECK(pool.stats().pinned_cached_pages == 1);
+    CHECK(runner.solo_committed_bytes() == 0ULL);
 
-    // Also verify a 2nd request after yield transparently re-commits and yields cleanly on IDLE!
+    // Also verify a 2nd request after yield transparently re-commits solo arena and yields cleanly on IDLE!
     const int calls_before = idle_yield_calls.load(std::memory_order_acquire);
     RequestProgress prog2;
     const auto out_solo2 = sched.execute_request(
@@ -813,6 +931,7 @@ void test_suite3_batch_scheduler_live_idle_yield() {
     CHECK(idle_yield_calls.load(std::memory_order_acquire) > calls_before);
     CHECK(pool.stats().committed_bytes == 2ULL * kMiB);
     CHECK(pool.stats().pinned_cached_pages == 1);
+    CHECK(runner.solo_committed_bytes() == 0ULL);
 
     sched.stop();
     pool.reset();

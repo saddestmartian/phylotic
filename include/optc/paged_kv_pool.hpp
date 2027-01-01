@@ -171,6 +171,14 @@ public:
         slabs_.erase(std::remove(slabs_.begin(), slabs_.end(), s), slabs_.end());
     }
 
+    void register_solo_arena(VmmLazyKvArena* a) {
+        VmmSoloArenaRegistry::instance().register_arena(a);
+    }
+
+    void unregister_solo_arena(VmmLazyKvArena* a) noexcept {
+        VmmSoloArenaRegistry::instance().unregister_arena(a);
+    }
+
     size_t total_reclaimable_idle_bytes(bool include_unpinned_cow_prefixes = true) const;
     size_t yield_all_idle(
         size_t target_reclaim_bytes = (std::numeric_limits<size_t>::max)(),
@@ -1987,18 +1995,21 @@ private:
 };
 
 inline size_t VmmIdleYieldRegistry::total_reclaimable_idle_bytes(bool include_unpinned_cow_prefixes) const {
-    std::lock_guard<std::mutex> lk(mu_);
     size_t total = 0ULL;
-    for (const auto* s : slabs_) {
-        if (s && s->is_valid()) {
-            total += s->reclaimable_idle_vmm_bytes(/*require_zero_active=*/true);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto* s : slabs_) {
+            if (s && s->is_valid()) {
+                total += s->reclaimable_idle_vmm_bytes(/*require_zero_active=*/true);
+            }
+        }
+        for (const auto* p : pools_) {
+            if (p && p->is_valid()) {
+                total += p->reclaimable_idle_vmm_bytes(include_unpinned_cow_prefixes, /*require_zero_active=*/true);
+            }
         }
     }
-    for (const auto* p : pools_) {
-        if (p && p->is_valid()) {
-            total += p->reclaimable_idle_vmm_bytes(include_unpinned_cow_prefixes, /*require_zero_active=*/true);
-        }
-    }
+    total += VmmSoloArenaRegistry::instance().total_reclaimable_idle_bytes();
     return total;
 }
 
@@ -2007,33 +2018,38 @@ inline size_t VmmIdleYieldRegistry::yield_all_idle(
     bool evict_unpinned_cow_prefixes
 ) {
     if (target_reclaim_bytes == 0ULL) return 0ULL;
-    std::lock_guard<std::mutex> lk(mu_);
     size_t reclaimed = 0ULL;
-    for (auto* s : slabs_) {
-        if (reclaimed >= target_reclaim_bytes) break;
-        if (s && s->is_valid()) {
-            reclaimed += s->yield_idle_vram(target_reclaim_bytes - reclaimed, /*require_zero_active=*/true);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto* s : slabs_) {
+            if (reclaimed >= target_reclaim_bytes) break;
+            if (s && s->is_valid()) {
+                reclaimed += s->yield_idle_vram(target_reclaim_bytes - reclaimed, /*require_zero_active=*/true);
+            }
         }
-    }
-    for (auto* p : pools_) {
-        if (reclaimed >= target_reclaim_bytes) break;
-        if (p && p->is_valid()) {
-            reclaimed += p->yield_idle_vram(
-                target_reclaim_bytes - reclaimed,
-                /*evict_unpinned_cow_prefixes=*/false,
-                /*require_zero_active=*/true);
-        }
-    }
-    if (evict_unpinned_cow_prefixes && reclaimed < target_reclaim_bytes) {
         for (auto* p : pools_) {
             if (reclaimed >= target_reclaim_bytes) break;
             if (p && p->is_valid()) {
                 reclaimed += p->yield_idle_vram(
                     target_reclaim_bytes - reclaimed,
-                    /*evict_unpinned_cow_prefixes=*/true,
+                    /*evict_unpinned_cow_prefixes=*/false,
                     /*require_zero_active=*/true);
             }
         }
+        if (evict_unpinned_cow_prefixes && reclaimed < target_reclaim_bytes) {
+            for (auto* p : pools_) {
+                if (reclaimed >= target_reclaim_bytes) break;
+                if (p && p->is_valid()) {
+                    reclaimed += p->yield_idle_vram(
+                        target_reclaim_bytes - reclaimed,
+                        /*evict_unpinned_cow_prefixes=*/true,
+                        /*require_zero_active=*/true);
+                }
+            }
+        }
+    }
+    if (reclaimed < target_reclaim_bytes) {
+        reclaimed += VmmSoloArenaRegistry::instance().yield_all_idle(target_reclaim_bytes - reclaimed);
     }
     return reclaimed;
 }

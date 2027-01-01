@@ -3020,7 +3020,7 @@ private:
                     return;
                 }
                 text_to_tok = tmpl ? tmpl->format_prompt_with_options(
-                                         tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json, {}, tmp_req.preserve_thinking)
+                                         tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json, tmp_req.reasoning_effort, tmp_req.preserve_thinking)
                                    : std::string{};
             } else {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Expected 'content' (string), 'prompt' (string), or 'messages' (array)\"}");

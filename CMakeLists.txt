@@ -894,6 +894,7 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         phylotic_add_cuda_test(test_qwen4_batch_cold_kv tests/test_qwen4_batch_cold_kv.cu inner qwen4)
         target_sources(test_qwen4_batch_cold_kv PRIVATE src/runners/qwen4_batch_kernels.cu)
+        phylotic_add_cuda_test(test_qwen4_topk_1pass tests/test_qwen4_topk_1pass.cu inner qwen4)
     endif()
 
     if(_scope_muse)
@@ -910,6 +911,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_nvfp4_tma_m6 tests/test_nvfp4_tma_m6.cu outer muse)
         phylotic_add_cuda_test(test_muse_nvfp4_kv tests/test_muse_nvfp4_kv.cu outer muse)
         phylotic_add_cuda_test(test_muse_batch_parity tests/test_muse_batch_parity.cu inner muse)
+        phylotic_add_cuda_test(test_muse_t32_m2_parity tests/test_muse_t32_m2_parity.cu inner muse)
     endif()
 
     if(_scope_nano)
@@ -923,6 +925,9 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/nemochonk_batch_kernels.cu
         )
         phylotic_add_cuda_test(test_n8_prefill_parity tests/test_n8_prefill_parity.cu inner nano)
+        target_sources(test_n8_prefill_parity PRIVATE
+            src/runners/nemochonk_ops_kernels.cu
+        )
     endif()
 
     if(_scope_flash_next)

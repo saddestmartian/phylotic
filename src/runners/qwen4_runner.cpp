@@ -3094,6 +3094,26 @@ public:
         engine->sample_repetition_penalty = 1.0f;
     }
 
+    size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
+        if (target_reclaim_bytes == 0ULL) return 0ULL;
+        std::unique_lock<std::mutex> lk(eng_mu, std::try_to_lock);
+        if (!lk.owns_lock() || !engine || solo_promoted_pending_) return 0ULL;
+        for (int s = 0; s < batch_max_slots_configured_; ++s) {
+            if (batch_slots_[static_cast<size_t>(s)].active) return 0ULL;
+        }
+        if (drafter_dmtp) {
+            drafter_dmtp->sync_ckpt_host();
+        }
+        const size_t reclaimed = engine->yield_solo_vmm_kv(target_reclaim_bytes);
+        if (reclaimed > 0ULL) {
+            inplace_dmtp_prefix.valid = false;
+            inplace_dmtp_prefix.entry.reset();
+            inplace_dmtp_prethink_prefix.valid = false;
+            inplace_dmtp_prethink_prefix.entry.reset();
+        }
+        return reclaimed;
+    }
+
     RunnerDiagnostics diagnostics() override {
         RunnerDiagnostics d;
         std::lock_guard<std::mutex> lk(eng_mu);

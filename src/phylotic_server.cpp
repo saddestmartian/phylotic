@@ -1882,12 +1882,14 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
         }
         if (has_parsed_meta && !cfg.thinkingless_path.empty() &&
             parsed_meta.shape.arch_family != ArchFamily::DENSE_HYBRID &&
-            parsed_meta.shape.arch_family != ArchFamily::QWEN4_EXP)
+            parsed_meta.shape.arch_family != ArchFamily::QWEN4_EXP &&
+            parsed_meta.shape.arch_family != ArchFamily::FLASH_NEXT_EXL3 &&
+            parsed_meta.shape.arch_family != ArchFamily::NEMOCHONK_LATENT_MOE)
         {
             throw std::invalid_argument(
                 std::string("--thinkingless is not yet supported on architecture '") +
                 arch_family_name(parsed_meta.shape.arch_family) +
-                "' (currently supported on dense_hybrid and qwen4_exp)");
+                "' (supported on dense_hybrid, qwen4_exp, flash_next_exl3, and nemochonk_latent_moe)");
         }
     }
 
@@ -2027,9 +2029,7 @@ public:
                 }
 #endif
                 if (reclaimed < deficit_bytes && bundle_.runner) {
-                    if (auto* rb = dynamic_cast<RunnerBase*>(bundle_.runner.get())) {
-                        reclaimed += rb->yield_idle_vram_for_pressure(deficit_bytes - reclaimed);
-                    }
+                    reclaimed += bundle_.runner->yield_idle_vram_for_pressure(deficit_bytes - reclaimed);
                 }
                 return reclaimed;
             });

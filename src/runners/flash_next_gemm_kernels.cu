@@ -7,6 +7,7 @@
 #include "exl3_mul1_gemm.cuh"
 #include "mxfp4_ue8m0_ops.cuh"
 #include "dflash2_drafter.cuh"
+#include "rank1_steering.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -2472,5 +2473,424 @@ void tree_spec_while_epilogue(
         while_handle, is_while, if_draft_handle, use_if_draft);
 }
 #endif
+
+// ============================================================================
+// Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering
+// Mirrors `kernels/rank1_steering.cuh` for Flash-Next FP16 / BF16->FP16 / FP16->BF16
+// activations (36 B static SMEM, 0 B spills, 0 B stack, scale==0 bit-exact no-op).
+// ============================================================================
+namespace {
+
+union alignas(16) FnHalfx8 {
+    uint4  raw;
+    __half v[8];
+};
+
+union alignas(16) FnBf16x8 {
+    uint4         raw;
+    __nv_bfloat16 v[8];
+};
+
+static __global__ void __launch_bounds__(256, 4)
+fn_rank1_add_f16_inplace_kernel(
+    const __half* __restrict__ x_in,
+    __half*       __restrict__ out_io,
+    const float*  __restrict__ a_vec,
+    const float*  __restrict__ b_vec,
+    const float*  __restrict__ d_row_scales,
+    const float*  __restrict__ d_scalar_scale,
+    float                      host_scale,
+    int                        num_tokens,
+    int                        K,
+    int                        N,
+    int64_t                    x_row_stride,
+    int64_t                    out_row_stride,
+    int64_t                    out_col_offset)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_tokens) return;
+
+    const float scale = (d_row_scales != nullptr)
+        ? d_row_scales[row]
+        : ((d_scalar_scale != nullptr) ? d_scalar_scale[0] : host_scale);
+    if (scale == 0.0f) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    __shared__ float sh_warp[8];
+    __shared__ float sh_coeff;
+
+    const __half* x_row = x_in + static_cast<int64_t>(row) * x_row_stride;
+    float dot = 0.0f;
+    for (int col = tid * 8; col < K; col += 256 * 8) {
+        FnHalfx8 xv;
+        xv.raw = *reinterpret_cast<const uint4*>(x_row + col);
+        const float4 a_lo = *reinterpret_cast<const float4*>(a_vec + col);
+        const float4 a_hi = *reinterpret_cast<const float4*>(a_vec + col + 4);
+        dot = fmaf(__half2float(xv.v[0]), a_lo.x, dot);
+        dot = fmaf(__half2float(xv.v[1]), a_lo.y, dot);
+        dot = fmaf(__half2float(xv.v[2]), a_lo.z, dot);
+        dot = fmaf(__half2float(xv.v[3]), a_lo.w, dot);
+        dot = fmaf(__half2float(xv.v[4]), a_hi.x, dot);
+        dot = fmaf(__half2float(xv.v[5]), a_hi.y, dot);
+        dot = fmaf(__half2float(xv.v[6]), a_hi.z, dot);
+        dot = fmaf(__half2float(xv.v[7]), a_hi.w, dot);
+    }
+
+    dot = kernels::rank1_detail::warp_reduce_sum(dot);
+    if (lane_id == 0) sh_warp[warp_id] = dot;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float partial = (lane_id < 8) ? sh_warp[lane_id] : 0.0f;
+        const float total   = kernels::rank1_detail::warp_reduce_sum(partial);
+        if (lane_id == 0) sh_coeff = total * scale;
+    }
+    __syncthreads();
+
+    const float coeff = sh_coeff;
+    if (coeff == 0.0f) return;
+
+    __half* o_row = out_io + static_cast<int64_t>(row) * out_row_stride + out_col_offset;
+    for (int col = tid * 8; col < N; col += 256 * 8) {
+        FnHalfx8 ov;
+        ov.raw = *reinterpret_cast<const uint4*>(o_row + col);
+        const float4 b_lo = *reinterpret_cast<const float4*>(b_vec + col);
+        const float4 b_hi = *reinterpret_cast<const float4*>(b_vec + col + 4);
+        ov.v[0] = __float2half_rn(__fadd_rn(__half2float(ov.v[0]), __fmul_rn(coeff, b_lo.x)));
+        ov.v[1] = __float2half_rn(__fadd_rn(__half2float(ov.v[1]), __fmul_rn(coeff, b_lo.y)));
+        ov.v[2] = __float2half_rn(__fadd_rn(__half2float(ov.v[2]), __fmul_rn(coeff, b_lo.z)));
+        ov.v[3] = __float2half_rn(__fadd_rn(__half2float(ov.v[3]), __fmul_rn(coeff, b_lo.w)));
+        ov.v[4] = __float2half_rn(__fadd_rn(__half2float(ov.v[4]), __fmul_rn(coeff, b_hi.x)));
+        ov.v[5] = __float2half_rn(__fadd_rn(__half2float(ov.v[5]), __fmul_rn(coeff, b_hi.y)));
+        ov.v[6] = __float2half_rn(__fadd_rn(__half2float(ov.v[6]), __fmul_rn(coeff, b_hi.z)));
+        ov.v[7] = __float2half_rn(__fadd_rn(__half2float(ov.v[7]), __fmul_rn(coeff, b_hi.w)));
+        *reinterpret_cast<uint4*>(o_row + col) = ov.raw;
+    }
+}
+
+static __global__ void __launch_bounds__(256, 4)
+fn_rank1_add_bf16_to_f16_inplace_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    __half*              __restrict__ out_io,
+    const float*         __restrict__ a_vec,
+    const float*         __restrict__ b_vec,
+    const float*         __restrict__ d_row_scales,
+    const float*         __restrict__ d_scalar_scale,
+    float                             host_scale,
+    int                               num_tokens,
+    int                               K,
+    int                               N,
+    int64_t                           x_row_stride,
+    int64_t                           out_row_stride,
+    int64_t                           out_col_offset)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_tokens) return;
+
+    const float scale = (d_row_scales != nullptr)
+        ? d_row_scales[row]
+        : ((d_scalar_scale != nullptr) ? d_scalar_scale[0] : host_scale);
+    if (scale == 0.0f) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    __shared__ float sh_warp[8];
+    __shared__ float sh_coeff;
+
+    const __nv_bfloat16* x_row = x_in + static_cast<int64_t>(row) * x_row_stride;
+    float dot = 0.0f;
+    for (int col = tid * 8; col < K; col += 256 * 8) {
+        FnBf16x8 xv;
+        xv.raw = *reinterpret_cast<const uint4*>(x_row + col);
+        const float4 a_lo = *reinterpret_cast<const float4*>(a_vec + col);
+        const float4 a_hi = *reinterpret_cast<const float4*>(a_vec + col + 4);
+        dot = fmaf(__bfloat162float(xv.v[0]), a_lo.x, dot);
+        dot = fmaf(__bfloat162float(xv.v[1]), a_lo.y, dot);
+        dot = fmaf(__bfloat162float(xv.v[2]), a_lo.z, dot);
+        dot = fmaf(__bfloat162float(xv.v[3]), a_lo.w, dot);
+        dot = fmaf(__bfloat162float(xv.v[4]), a_hi.x, dot);
+        dot = fmaf(__bfloat162float(xv.v[5]), a_hi.y, dot);
+        dot = fmaf(__bfloat162float(xv.v[6]), a_hi.z, dot);
+        dot = fmaf(__bfloat162float(xv.v[7]), a_hi.w, dot);
+    }
+
+    dot = kernels::rank1_detail::warp_reduce_sum(dot);
+    if (lane_id == 0) sh_warp[warp_id] = dot;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float partial = (lane_id < 8) ? sh_warp[lane_id] : 0.0f;
+        const float total   = kernels::rank1_detail::warp_reduce_sum(partial);
+        if (lane_id == 0) sh_coeff = total * scale;
+    }
+    __syncthreads();
+
+    const float coeff = sh_coeff;
+    if (coeff == 0.0f) return;
+
+    __half* o_row = out_io + static_cast<int64_t>(row) * out_row_stride + out_col_offset;
+    for (int col = tid * 8; col < N; col += 256 * 8) {
+        FnHalfx8 ov;
+        ov.raw = *reinterpret_cast<const uint4*>(o_row + col);
+        const float4 b_lo = *reinterpret_cast<const float4*>(b_vec + col);
+        const float4 b_hi = *reinterpret_cast<const float4*>(b_vec + col + 4);
+        ov.v[0] = __float2half_rn(__fadd_rn(__half2float(ov.v[0]), __fmul_rn(coeff, b_lo.x)));
+        ov.v[1] = __float2half_rn(__fadd_rn(__half2float(ov.v[1]), __fmul_rn(coeff, b_lo.y)));
+        ov.v[2] = __float2half_rn(__fadd_rn(__half2float(ov.v[2]), __fmul_rn(coeff, b_lo.z)));
+        ov.v[3] = __float2half_rn(__fadd_rn(__half2float(ov.v[3]), __fmul_rn(coeff, b_lo.w)));
+        ov.v[4] = __float2half_rn(__fadd_rn(__half2float(ov.v[4]), __fmul_rn(coeff, b_hi.x)));
+        ov.v[5] = __float2half_rn(__fadd_rn(__half2float(ov.v[5]), __fmul_rn(coeff, b_hi.y)));
+        ov.v[6] = __float2half_rn(__fadd_rn(__half2float(ov.v[6]), __fmul_rn(coeff, b_hi.z)));
+        ov.v[7] = __float2half_rn(__fadd_rn(__half2float(ov.v[7]), __fmul_rn(coeff, b_hi.w)));
+        *reinterpret_cast<uint4*>(o_row + col) = ov.raw;
+    }
+}
+
+static __global__ void __launch_bounds__(256, 4)
+fn_rank1_add_f16_to_bf16_inplace_kernel(
+    const __half*  __restrict__ x_in,
+    __nv_bfloat16* __restrict__ out_io,
+    const float*   __restrict__ a_vec,
+    const float*   __restrict__ b_vec,
+    const float*   __restrict__ d_row_scales,
+    const float*   __restrict__ d_scalar_scale,
+    float                       host_scale,
+    int                         num_tokens,
+    int                         K,
+    int                         N,
+    int64_t                     x_row_stride,
+    int64_t                     out_row_stride,
+    int64_t                     out_col_offset)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_tokens) return;
+
+    const float scale = (d_row_scales != nullptr)
+        ? d_row_scales[row]
+        : ((d_scalar_scale != nullptr) ? d_scalar_scale[0] : host_scale);
+    if (scale == 0.0f) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    __shared__ float sh_warp[8];
+    __shared__ float sh_coeff;
+
+    const __half* x_row = x_in + static_cast<int64_t>(row) * x_row_stride;
+    float dot = 0.0f;
+    for (int col = tid * 8; col < K; col += 256 * 8) {
+        FnHalfx8 xv;
+        xv.raw = *reinterpret_cast<const uint4*>(x_row + col);
+        const float4 a_lo = *reinterpret_cast<const float4*>(a_vec + col);
+        const float4 a_hi = *reinterpret_cast<const float4*>(a_vec + col + 4);
+        dot = fmaf(__half2float(xv.v[0]), a_lo.x, dot);
+        dot = fmaf(__half2float(xv.v[1]), a_lo.y, dot);
+        dot = fmaf(__half2float(xv.v[2]), a_lo.z, dot);
+        dot = fmaf(__half2float(xv.v[3]), a_lo.w, dot);
+        dot = fmaf(__half2float(xv.v[4]), a_hi.x, dot);
+        dot = fmaf(__half2float(xv.v[5]), a_hi.y, dot);
+        dot = fmaf(__half2float(xv.v[6]), a_hi.z, dot);
+        dot = fmaf(__half2float(xv.v[7]), a_hi.w, dot);
+    }
+
+    dot = kernels::rank1_detail::warp_reduce_sum(dot);
+    if (lane_id == 0) sh_warp[warp_id] = dot;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float partial = (lane_id < 8) ? sh_warp[lane_id] : 0.0f;
+        const float total   = kernels::rank1_detail::warp_reduce_sum(partial);
+        if (lane_id == 0) sh_coeff = total * scale;
+    }
+    __syncthreads();
+
+    const float coeff = sh_coeff;
+    if (coeff == 0.0f) return;
+
+    __nv_bfloat16* o_row = out_io + static_cast<int64_t>(row) * out_row_stride + out_col_offset;
+    for (int col = tid * 8; col < N; col += 256 * 8) {
+        FnBf16x8 ov;
+        ov.raw = *reinterpret_cast<const uint4*>(o_row + col);
+        const float4 b_lo = *reinterpret_cast<const float4*>(b_vec + col);
+        const float4 b_hi = *reinterpret_cast<const float4*>(b_vec + col + 4);
+        ov.v[0] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[0]), __fmul_rn(coeff, b_lo.x)));
+        ov.v[1] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[1]), __fmul_rn(coeff, b_lo.y)));
+        ov.v[2] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[2]), __fmul_rn(coeff, b_lo.z)));
+        ov.v[3] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[3]), __fmul_rn(coeff, b_lo.w)));
+        ov.v[4] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[4]), __fmul_rn(coeff, b_hi.x)));
+        ov.v[5] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[5]), __fmul_rn(coeff, b_hi.y)));
+        ov.v[6] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[6]), __fmul_rn(coeff, b_hi.z)));
+        ov.v[7] = __float2bfloat16(__fadd_rn(__bfloat162float(ov.v[7]), __fmul_rn(coeff, b_hi.w)));
+        *reinterpret_cast<uint4*>(o_row + col) = ov.raw;
+    }
+}
+
+static __global__ void __launch_bounds__(256, 4)
+fn_rank1_add_f16_interleaved_gate_inplace_kernel(
+    const __half* __restrict__ x_in,
+    __half*       __restrict__ qg_out_io,
+    const float*  __restrict__ a_vec,
+    const float*  __restrict__ b_vec,
+    const float*  __restrict__ d_row_scales,
+    const float*  __restrict__ d_scalar_scale,
+    float                      host_scale,
+    int                        num_tokens,
+    int                        K,
+    int                        num_heads,
+    int                        head_dim,
+    int64_t                    x_row_stride,
+    int64_t                    out_row_stride)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_tokens) return;
+
+    const float scale = (d_row_scales != nullptr)
+        ? d_row_scales[row]
+        : ((d_scalar_scale != nullptr) ? d_scalar_scale[0] : host_scale);
+    if (scale == 0.0f) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    __shared__ float sh_warp[8];
+    __shared__ float sh_coeff;
+
+    const __half* x_row = x_in + static_cast<int64_t>(row) * x_row_stride;
+    float dot = 0.0f;
+    for (int col = tid * 8; col < K; col += 256 * 8) {
+        FnHalfx8 xv;
+        xv.raw = *reinterpret_cast<const uint4*>(x_row + col);
+        const float4 a_lo = *reinterpret_cast<const float4*>(a_vec + col);
+        const float4 a_hi = *reinterpret_cast<const float4*>(a_vec + col + 4);
+        dot = fmaf(__half2float(xv.v[0]), a_lo.x, dot);
+        dot = fmaf(__half2float(xv.v[1]), a_lo.y, dot);
+        dot = fmaf(__half2float(xv.v[2]), a_lo.z, dot);
+        dot = fmaf(__half2float(xv.v[3]), a_lo.w, dot);
+        dot = fmaf(__half2float(xv.v[4]), a_hi.x, dot);
+        dot = fmaf(__half2float(xv.v[5]), a_hi.y, dot);
+        dot = fmaf(__half2float(xv.v[6]), a_hi.z, dot);
+        dot = fmaf(__half2float(xv.v[7]), a_hi.w, dot);
+    }
+
+    dot = kernels::rank1_detail::warp_reduce_sum(dot);
+    if (lane_id == 0) sh_warp[warp_id] = dot;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float partial = (lane_id < 8) ? sh_warp[lane_id] : 0.0f;
+        const float total   = kernels::rank1_detail::warp_reduce_sum(partial);
+        if (lane_id == 0) sh_coeff = total * scale;
+    }
+    __syncthreads();
+
+    const float coeff = sh_coeff;
+    if (coeff == 0.0f) return;
+
+    const int N = num_heads * head_dim;
+    __half* o_row = qg_out_io + static_cast<int64_t>(row) * out_row_stride;
+    for (int col = tid * 8; col < N; col += 256 * 8) {
+        const int h       = col / head_dim;
+        const int in_h    = col - h * head_dim;
+        const int dst_col = h * (2 * head_dim) + head_dim + in_h;
+        FnHalfx8 ov;
+        ov.raw = *reinterpret_cast<const uint4*>(o_row + dst_col);
+        const float4 b_lo = *reinterpret_cast<const float4*>(b_vec + col);
+        const float4 b_hi = *reinterpret_cast<const float4*>(b_vec + col + 4);
+        ov.v[0] = __float2half_rn(__fadd_rn(__half2float(ov.v[0]), __fmul_rn(coeff, b_lo.x)));
+        ov.v[1] = __float2half_rn(__fadd_rn(__half2float(ov.v[1]), __fmul_rn(coeff, b_lo.y)));
+        ov.v[2] = __float2half_rn(__fadd_rn(__half2float(ov.v[2]), __fmul_rn(coeff, b_lo.z)));
+        ov.v[3] = __float2half_rn(__fadd_rn(__half2float(ov.v[3]), __fmul_rn(coeff, b_lo.w)));
+        ov.v[4] = __float2half_rn(__fadd_rn(__half2float(ov.v[4]), __fmul_rn(coeff, b_hi.x)));
+        ov.v[5] = __float2half_rn(__fadd_rn(__half2float(ov.v[5]), __fmul_rn(coeff, b_hi.y)));
+        ov.v[6] = __float2half_rn(__fadd_rn(__half2float(ov.v[6]), __fmul_rn(coeff, b_hi.z)));
+        ov.v[7] = __float2half_rn(__fadd_rn(__half2float(ov.v[7]), __fmul_rn(coeff, b_hi.w)));
+        *reinterpret_cast<uint4*>(o_row + dst_col) = ov.raw;
+    }
+}
+
+} // namespace
+
+void rank1_add_f16_inplace(
+    const __half* x_in, __half* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || K <= 0 || N <= 0 || a_vec == nullptr || b_vec == nullptr) return;
+    if ((K & 7) != 0 || (N & 7) != 0 || (out_col_offset & 7) != 0 ||
+        (x_row_stride & 7) != 0 || (out_row_stride & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(a_vec) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(b_vec) & 15u) != 0) return;
+    if (d_row_scales == nullptr && d_scalar_scale == nullptr && host_scale == 0.0f) return;
+    fn_rank1_add_f16_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
+        x_in, out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, N, x_row_stride, out_row_stride, out_col_offset);
+}
+
+void rank1_add_bf16_to_f16_inplace(
+    const __nv_bfloat16* x_in, __half* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || K <= 0 || N <= 0 || a_vec == nullptr || b_vec == nullptr) return;
+    if ((K & 7) != 0 || (N & 7) != 0 || (out_col_offset & 7) != 0 ||
+        (x_row_stride & 7) != 0 || (out_row_stride & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(a_vec) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(b_vec) & 15u) != 0) return;
+    if (d_row_scales == nullptr && d_scalar_scale == nullptr && host_scale == 0.0f) return;
+    fn_rank1_add_bf16_to_f16_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
+        x_in, out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, N, x_row_stride, out_row_stride, out_col_offset);
+}
+
+void rank1_add_f16_to_bf16_inplace(
+    const __half* x_in, __nv_bfloat16* out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int N,
+    int64_t x_row_stride, int64_t out_row_stride, int64_t out_col_offset,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || K <= 0 || N <= 0 || a_vec == nullptr || b_vec == nullptr) return;
+    if ((K & 7) != 0 || (N & 7) != 0 || (out_col_offset & 7) != 0 ||
+        (x_row_stride & 7) != 0 || (out_row_stride & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(a_vec) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(b_vec) & 15u) != 0) return;
+    if (d_row_scales == nullptr && d_scalar_scale == nullptr && host_scale == 0.0f) return;
+    fn_rank1_add_f16_to_bf16_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
+        x_in, out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, N, x_row_stride, out_row_stride, out_col_offset);
+}
+
+void rank1_add_f16_interleaved_gate_inplace(
+    const __half* x_in, __half* qg_out_io,
+    const float* a_vec, const float* b_vec,
+    const float* d_row_scales, const float* d_scalar_scale, float host_scale,
+    int num_tokens, int K, int num_heads, int head_dim,
+    int64_t x_row_stride, int64_t out_row_stride,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0 || K <= 0 || num_heads <= 0 || head_dim <= 0 || a_vec == nullptr || b_vec == nullptr) return;
+    if ((K & 7) != 0 || (head_dim & 7) != 0 ||
+        (x_row_stride & 7) != 0 || (out_row_stride & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(a_vec) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(b_vec) & 15u) != 0) return;
+    if (d_row_scales == nullptr && d_scalar_scale == nullptr && host_scale == 0.0f) return;
+    fn_rank1_add_f16_interleaved_gate_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
+        x_in, qg_out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
+        num_tokens, K, num_heads, head_dim, x_row_stride, out_row_stride);
+}
 
 } // namespace optc::fn_launch

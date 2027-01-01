@@ -4,6 +4,7 @@
 // (100% disjoint from `dense_hybrid_attn_kernels.cu` -> zero LNK2005!).
 
 #include "dense_hybrid_launchers.hpp"
+#include "dense_hybrid_t32_m2.cuh"
 #include "dflash2_drafter.cuh"
 #include "nvfp4_dense_gemm.cuh"
 #include "rank1_steering.cuh"
@@ -1845,6 +1846,10 @@ bool optc_use_muse_t16_m2() noexcept {
     return kernels::optc_use_muse_t16_m2();
 }
 
+bool optc_muse_single_pass_t32_active() noexcept {
+    return kernels::optc_muse_single_pass_t32_active();
+}
+
 bool optc_muse_dflash_pdl() noexcept {
     return kernels::optc_muse_dflash_pdl();
 }
@@ -2305,6 +2310,15 @@ void launch_nvfp4_dense_linear(
     bool x_is_prequantized,
     bool is_mlp_1term)
 {
+    if (T >= 17 && T <= 32 && !is_mlp_1term && !x_is_prequantized &&
+        kernels::optc_muse_single_pass_t32_active()) {
+        if (kernels::launch_nvfp4_t32_m2(
+                X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                splitk_y_part, splitk_done_ctr,
+                kernels::optc_use_muse_t1_pdl(), stream)) {
+            return;
+        }
+    }
     if (is_mlp_1term && T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0 &&
         kernels::optc_use_muse_prefill_m6_1t()) {
         if (try_launch_muse_m8_tma_1t_2s(
