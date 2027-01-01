@@ -2982,14 +2982,22 @@ cudaError_t exl3_mul1_gemm_batched_proj_f16(
         X, items, n_copy, T, K, workspace, workspace_bytes, stream, to_exl3_prefill_mode(prefill_mode));
 }
 
+bool exl3_i8reg_active_for_slots(int max_slots) noexcept {
+    const auto& ctrl = kernels::exl3::dispatch_control();
+    if (!kernels::exl3::detail::optc_exl3_i8reg_enabled(ctrl.moe_i8reg_mode)) return false;
+    const int min_slots = kernels::exl3::detail::optc_exl3_i8reg_min_slots(ctrl.moe_i8reg_min_slots);
+    return (max_slots >= min_slots && max_slots <= 2048);
+}
+
 cudaError_t exl3_mul1_moe_csr_gemm_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
     __half* Y, int max_slots, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
     const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax,
-    int moe_w2_prefill_mode_ovr
+    int moe_w2_prefill_mode_ovr, bool* out_amax_emitted, bool allow_i8reg
 ) {
+    if (out_amax_emitted != nullptr) *out_amax_emitted = false;
     const auto w_k   = to_exl3_expert_weights(weights);
     const auto csr_k = to_exl3_moe_csr(csr);
     kernels::exl3::Exl3ExpertWeights next_k{};
@@ -3084,9 +3092,11 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
                     if (eq != cudaSuccess) return eq;
 
                     const dim3 grid(static_cast<unsigned>(N >> 7), static_cast<unsigned>(max_tiles), 1);
-                    return post_had.enabled
+                    cudaError_t eg = post_had.enabled
                         ? launch_bm64_pq(std::true_type{},  x_q_buf, scale_buf, d_total_tiles, d_work, grid, -1)
                         : launch_bm64_pq(std::false_type{}, x_q_buf, scale_buf, d_total_tiles, d_work, grid, -1);
+                    if (eg == cudaSuccess && out_amax_emitted != nullptr) *out_amax_emitted = (out_row_amax != nullptr);
+                    return eg;
                 }
 
                 // Case 2 (W2): L2-streaming LDG.256.EF + STG.128 + zero-VIMNMX tile-windowed quantizer (capped at 64 tiles = 16 MiB L2-hot!)
@@ -3128,6 +3138,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
                                 : launch_bm64_pq(std::false_type{}, x_q_win, scale_buf, d_total_tiles, d_work, grid, tb);
                             if (eg != cudaSuccess) return eg;
                         }
+                        if (out_amax_emitted != nullptr) *out_amax_emitted = (out_row_amax != nullptr);
                         return cudaSuccess;
                     }
                 }
@@ -3139,7 +3150,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
         X, w_k, csr_k, Y, max_slots, K, N, bits_x2,
         workspace, workspace_bytes, stream,
         to_exl3_epilogue(epilogue), epilogue_param, x_is_pre_rotated,
-        next_ptr, out_row_amax, in_row_amax, moe_w2_prefill_mode_ovr);
+        next_ptr, out_row_amax, in_row_amax, moe_w2_prefill_mode_ovr, out_amax_emitted, allow_i8reg);
 }
 
 cudaError_t exl3_moe_csr_input_had_f16(
