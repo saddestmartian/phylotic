@@ -9025,6 +9025,22 @@ struct MoeRouterPrunePod {
     }
 };
 
+struct SparsePrefillMoePod {
+    int32_t      mode         = 0;
+    int32_t      k_low        = 4;
+    float        tau          = 0.75f;
+    float        beta_tau     = -1.0f;
+    int32_t      bulk_beg     = 0;
+    int32_t      bulk_end     = 0;
+    float        inv_bulk_len = 0.0f;
+    const float* beta_score   = nullptr;
+    const float* beta_sum     = nullptr;
+
+    __host__ __device__ inline bool active(int K) const noexcept {
+        return (mode > 0) && (bulk_end > bulk_beg) && (k_low >= 1) && (k_low < K);
+    }
+};
+
 struct Exl3StickyRouterAccum {
     uint64_t sample_count;        // Total (forward, layer) invocations recorded
     uint64_t sum_tokens;          // Total active tokens T_eff recorded
@@ -10107,6 +10123,103 @@ void nemochonk_router_topk_prefill_kernel(
     nemo_pdl_trigger();
 }
 
+// Opt-in Prefill-Only Adaptive Sparse-MoE Router Top-K Kernel (0 B spills, 56 regs, PDL).
+// Strictly invoked only when `sparse_pp.active(K)` is true during long-context prefill.
+template <RouterMode MODE>
+__global__ __launch_bounds__(256, 2)
+void nemochonk_router_topk_prefill_sparse_kernel(
+    const float* __restrict__ logits,        // [T, E] FP32
+    const float* __restrict__ router_biases, // optional [E] FP32
+    int32_t* __restrict__ raw_exp,           // [T * K]
+    float* __restrict__ raw_w,               // [T * K]
+    int32_t* __restrict__ expert_counts,     // optional [E]
+    int T, int E, int K, float routed_scale,
+    const int32_t* __restrict__ d_active_T,
+    MoeRouterPrunePod prune,
+    SparsePrefillMoePod sparse_pp
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int t    = static_cast<int>(blockIdx.x) * 8 + warp;
+    nemo_pdl_wait();
+    if (t >= T) {
+        nemo_pdl_trigger();
+        return;
+    }
+
+    int eff_T = T;
+    if (d_active_T != nullptr) {
+        eff_T = __ldg(d_active_T);
+        if (eff_T < 1) eff_T = 1;
+        if (eff_T > T) eff_T = T;
+    }
+    if (t >= eff_T) {
+        if (lane < K) {
+            const int idx = t * K + lane;
+            raw_exp[idx] = -1;
+            raw_w[idx]   = 0.0f;
+        }
+        nemo_pdl_trigger();
+        return;
+    }
+
+    MoeRouterPrunePod eff_prune = prune;
+    bool do_prune = false;
+    if (t >= sparse_pp.bulk_beg && t < sparse_pp.bulk_end) {
+        if (sparse_pp.mode == 1) {
+            eff_prune.topp      = 0.0f;
+            eff_prune.min_rel_w = 0.0f;
+            eff_prune.min_k     = sparse_pp.k_low;
+            eff_prune.min_t     = 1;
+            do_prune            = true;
+        } else if (sparse_pp.mode == 2) {
+            eff_prune.topp      = sparse_pp.tau;
+            eff_prune.min_rel_w = 0.0f;
+            eff_prune.min_k     = sparse_pp.k_low;
+            eff_prune.min_t     = 1;
+            do_prune            = true;
+        } else if ((sparse_pp.mode == 3 || sparse_pp.mode == 4) && sparse_pp.beta_score != nullptr) {
+            const float b_t = __ldg(sparse_pp.beta_score + t);
+            float thr = sparse_pp.beta_tau;
+            if (thr < 0.0f) {
+                const float b_mean = (sparse_pp.beta_sum != nullptr)
+                    ? (__ldg(sparse_pp.beta_sum) * sparse_pp.inv_bulk_len)
+                    : 0.5f;
+                thr = (-thr) * b_mean;
+            }
+            if (isfinite(b_t) && isfinite(thr) && (b_t < thr)) {
+                eff_prune.topp      = (sparse_pp.mode == 3) ? 0.0f : sparse_pp.tau;
+                eff_prune.min_rel_w = 0.0f;
+                eff_prune.min_k     = sparse_pp.k_low;
+                eff_prune.min_t     = 1;
+                do_prune            = true;
+            }
+        } else if (sparse_pp.mode == 4) {
+            eff_prune.topp      = sparse_pp.tau;
+            eff_prune.min_rel_w = 0.0f;
+            eff_prune.min_k     = sparse_pp.k_low;
+            eff_prune.min_t     = 1;
+            do_prune            = true;
+        }
+    }
+
+    int32_t my_e = 0;
+    float   my_w = 0.0f;
+    router_warp_select_topk_e512<MODE, true>(
+        logits + static_cast<size_t>(t) * E, router_biases, E, K, routed_scale, lane, my_e, my_w,
+        eff_prune, do_prune);
+
+    if (lane < K) {
+        const int idx = t * K + lane;
+        raw_exp[idx] = my_e;
+        raw_w[idx]   = my_w;
+        if (expert_counts != nullptr && my_e >= 0 && my_e < E) {
+            atomicAdd(&expert_counts[my_e], 1);
+        }
+    }
+    nemo_pdl_trigger();
+}
+
 // Wave N5: Self-contained 1-CTA SMEM-histogram + CSR prefix scan from L2-hot `raw_exp` (ZERO cudaMemsetAsync!).
 static __global__ __launch_bounds__(512)
 void nemochonk_router_csr_hist_scan_kernel(
@@ -10796,7 +10909,8 @@ inline void nemochonk_router_topk_csr(
     float routed_scale = 3.16f,
     cudaStream_t stream = nullptr,
     const int32_t* d_active_T = nullptr,
-    MoeRouterPrunePod prune = {}
+    MoeRouterPrunePod prune = {},
+    SparsePrefillMoePod sparse_pp = {}
 ) {
     float* logits = reinterpret_cast<float*>(workspace);
     int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E);
@@ -10993,7 +11107,12 @@ inline void nemochonk_router_topk_csr(
         const int g_topk = (T + 7) / 8;
         const int total  = T * K;
         if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
-            if (prune_on) {
+            if (sparse_pp.active(K)) {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_sparse_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
+                    logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune, sparse_pp);
+            } else if (prune_on) {
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, true>,
@@ -11005,7 +11124,12 @@ inline void nemochonk_router_topk_csr(
                     logits, router_biases, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune);
             }
         } else {
-            if (prune_on) {
+            if (sparse_pp.active(K)) {
+                nemo_launch_pdl(
+                    dim3(g_topk), dim3(256), 0, stream,
+                    nemochonk_router_topk_prefill_sparse_kernel<RouterMode::SOFTMAX_TOPK>,
+                    logits, nullptr, raw_exp, raw_w, static_cast<int32_t*>(nullptr), T, E, K, routed_scale, d_active_T, prune, sparse_pp);
+            } else if (prune_on) {
                 nemo_launch_pdl(
                     dim3(g_topk), dim3(256), 0, stream,
                     nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,

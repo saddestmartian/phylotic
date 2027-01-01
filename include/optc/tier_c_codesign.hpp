@@ -455,5 +455,294 @@ inline void launch_sticky_router_telemetry_accum(
 }
 #endif // __CUDACC__
 
+// ============================================================================
+// Opt-In Prefill-Only Adaptive Sparse-MoE Routing (`OPTC_SPARSE_PP_MOE`)
+//   Strictly opt-in (default OFF = 0, zero overhead when disabled).
+//   Applies ONLY to interior bulk prompt tokens `[sink .. prompt_len - tail)`
+//   during long-context prefill (NEVER decode, NEVER spec verify, NEVER sink/tail).
+//   Modes:
+//     0 = OFF
+//     1 = uniform      : drop bulk tokens from top-K -> k_low (renormalized)
+//     2 = router_conc  : dynamic Top-P probability mass `tau` with floor `k_low`
+//     3 = gdn_beta     : drop bulk tokens with low GDN update-gate `beta_t` to `k_low`
+//     4 = hybrid       : protect high `beta_t` tokens; apply `router_conc` to low `beta_t`
+// ============================================================================
+
+#ifdef __CUDACC__
+#define OPTC_SPARSE_PP_HD __host__ __device__
+#else
+#define OPTC_SPARSE_PP_HD
+#endif
+
+struct SparsePrefillMoePod {
+    int32_t      mode         = 0;       // 0=off, 1=uniform, 2=router_conc, 3=gdn_beta, 4=hybrid
+    int32_t      k_low        = 4;       // reduced K floor for pruned bulk tokens
+    float        tau          = 0.75f;   // router cumulative probability mass threshold (0, 1]
+    float        beta_tau     = -1.20f;  // >0: absolute beta threshold; <0: (-beta_tau) * chunk_mean_beta
+    int32_t      bulk_beg     = 0;       // chunk-local inclusive start of prunable bulk range
+    int32_t      bulk_end     = 0;       // chunk-local exclusive end of prunable bulk range
+    float        inv_bulk_len = 0.0f;    // 1.0f / max(1, bulk_end - bulk_beg)
+    const float* beta_score   = nullptr; // optional [T] per-token GDN beta magnitude
+    const float* beta_sum     = nullptr; // optional [1] sum of beta_score over [bulk_beg, bulk_end)
+
+    OPTC_SPARSE_PP_HD inline bool active(int K) const noexcept {
+        return (mode >= 1 && mode <= 4) && (bulk_end > bulk_beg) && (inv_bulk_len > 0.0f)
+            && (k_low >= 1) && (k_low < K);
+    }
+};
+
+struct SparsePrefillMoeConfig {
+    int32_t mode        = 0;      // 0=off (default), 1=uniform, 2=router_conc, 3=gdn_beta, 4=hybrid
+    int32_t k_low       = 4;      // reduced K floor
+    float   tau         = 0.75f;  // router_conc Top-P mass threshold
+    float   beta_tau    = -1.20f; // >0 absolute, <0 relative multiplier vs chunk mean
+    int32_t sink_tokens = 512;    // protected prefix sink tokens [0..sink)
+    int32_t tail_tokens = 2048;   // protected suffix query/tail tokens [prompt_len-tail..prompt_len)
+    int32_t min_prompt  = 4096;   // minimum total prompt length to activate
+    int32_t layer_min   = 0;      // inclusive first eligible layer
+    int32_t layer_max   = 0;      // <0 => n_layers + layer_max; 0 => n_layers; >0 => literal exclusive cap
+    int32_t qsa_policy  = -1;     // -1=auto, 0=full_k_on_qsa, 1=reuse_prev_gdn_beta, 2=router_conc_on_qsa
+
+    inline bool enabled() const noexcept { return mode >= 1 && mode <= 4; }
+    inline bool uses_beta() const noexcept { return mode == 3 || mode == 4; }
+
+    inline bool layer_eligible(int layer_idx, int n_layers) const noexcept {
+        if (!enabled() || layer_idx < 0 || layer_idx >= n_layers) return false;
+        const int eff_max = (layer_max < 0) ? (n_layers + layer_max)
+                          : ((layer_max == 0 || layer_max > n_layers) ? n_layers : layer_max);
+        return (layer_idx >= layer_min) && (layer_idx < eff_max);
+    }
+
+    inline int effective_qsa_policy() const noexcept {
+        if (qsa_policy >= 0 && qsa_policy <= 2) return qsa_policy;
+        if (mode == 3) return 1; // gdn_beta: reuse preceding GDN layer's beta salience on QSA layers
+        if (mode == 4) return 2; // hybrid: use router_conc on QSA layers
+        return 2;
+    }
+
+    inline bool chunk_bulk_range(
+        int chunk_pos_beg, int T, int total_prompt_len,
+        int& out_bulk_beg, int& out_bulk_end
+    ) const noexcept {
+        out_bulk_beg = 0;
+        out_bulk_end = 0;
+        if (!enabled() || chunk_pos_beg < 0 || T <= 0 || total_prompt_len < min_prompt) return false;
+        const int prot_end = total_prompt_len - tail_tokens;
+        if (prot_end <= sink_tokens) return false;
+        const int b0 = (sink_tokens > chunk_pos_beg) ? (sink_tokens - chunk_pos_beg) : 0;
+        const int b1 = (prot_end - chunk_pos_beg < T) ? (prot_end - chunk_pos_beg) : T;
+        if (b1 <= b0) return false;
+        out_bulk_beg = b0;
+        out_bulk_end = b1;
+        return true;
+    }
+
+    inline SparsePrefillMoePod build_pod(
+        int layer_idx, int n_layers, bool is_gdn_layer, int K,
+        int chunk_pos_beg, int T, int total_prompt_len,
+        const float* d_beta_score, const float* d_beta_sum, bool beta_valid
+    ) const noexcept {
+        SparsePrefillMoePod pod{};
+        if (!layer_eligible(layer_idx, n_layers)) return pod;
+        int b0 = 0, b1 = 0;
+        if (!chunk_bulk_range(chunk_pos_beg, T, total_prompt_len, b0, b1)) return pod;
+        if (k_low < 1 || k_low >= K) return pod;
+
+        int eff_mode = mode;
+        const float* eff_bscore = nullptr;
+        const float* eff_bsum   = nullptr;
+        if (mode == 3 || mode == 4) {
+            if (is_gdn_layer && beta_valid && d_beta_score != nullptr) {
+                eff_bscore = d_beta_score;
+                eff_bsum   = d_beta_sum;
+            } else if (!is_gdn_layer) {
+                const int qp = effective_qsa_policy();
+                if (qp == 0) {
+                    return pod; // keep full K on QSA layers
+                } else if (qp == 1 && beta_valid && d_beta_score != nullptr) {
+                    eff_bscore = d_beta_score;
+                    eff_bsum   = d_beta_sum;
+                } else {
+                    eff_mode = 2; // router_conc fallback on QSA layers
+                }
+            } else {
+                // GDN layer requested beta but beta buffer unavailable -> fail closed to full K
+                return pod;
+            }
+        }
+
+        pod.mode         = eff_mode;
+        pod.k_low        = k_low;
+        pod.tau          = tau;
+        pod.beta_tau     = beta_tau;
+        pod.bulk_beg     = b0;
+        pod.bulk_end     = b1;
+        pod.inv_bulk_len = 1.0f / static_cast<float>(b1 - b0);
+        pod.beta_score   = eff_bscore;
+        pod.beta_sum     = eff_bsum;
+        return pod;
+    }
+};
+
+#undef OPTC_SPARSE_PP_HD
+
+namespace detail {
+
+inline bool ascii_ieq_span(const char* beg, const char* end, const char* lit) noexcept {
+    while (beg < end && *lit != '\0') {
+        char a = *beg++;
+        char b = *lit++;
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return (beg == end) && (*lit == '\0');
+}
+
+inline int32_t parse_sparse_pp_mode_str(const char* raw) noexcept {
+    if (raw == nullptr) return 0;
+    const char* b = raw;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    if (b == e) return 0;
+
+    if (ascii_ieq_span(b, e, "0") || ascii_ieq_span(b, e, "off") ||
+        ascii_ieq_span(b, e, "false") || ascii_ieq_span(b, e, "no")) {
+        return 0;
+    }
+    if (ascii_ieq_span(b, e, "1") || ascii_ieq_span(b, e, "uniform")) return 1;
+    if (ascii_ieq_span(b, e, "2") || ascii_ieq_span(b, e, "router_conc") || ascii_ieq_span(b, e, "rconc")) return 2;
+    if (ascii_ieq_span(b, e, "3") || ascii_ieq_span(b, e, "gdn_beta") || ascii_ieq_span(b, e, "beta")) return 3;
+    if (ascii_ieq_span(b, e, "4") || ascii_ieq_span(b, e, "hybrid")) return 4;
+    return 0; // fail closed on unrecognized strings
+}
+
+} // namespace detail
+
+inline SparsePrefillMoeConfig sparse_prefill_moe_config_from_env() noexcept {
+    SparsePrefillMoeConfig cfg;
+    cfg.mode = detail::parse_sparse_pp_mode_str(std::getenv("OPTC_SPARSE_PP_MOE"));
+    if (!cfg.enabled()) return cfg;
+
+    int32_t iv = 0;
+    float   fv = 0.0f;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_K_LOW", iv) && iv >= 1 && iv <= 16) cfg.k_low = iv;
+    if (detail::parse_env_float_strict("OPTC_SPARSE_PP_TAU", fv) && std::isfinite(fv) && fv > 0.0f && fv <= 1.0f) cfg.tau = fv;
+    if (detail::parse_env_float_strict("OPTC_SPARSE_PP_BETA_TAU", fv) && std::isfinite(fv) && fv != 0.0f && fv >= -10.0f && fv <= 1.0f) cfg.beta_tau = fv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_SINK", iv) && iv >= 0 && iv <= 65536) cfg.sink_tokens = iv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_TAIL", iv) && iv >= 0 && iv <= 65536) cfg.tail_tokens = iv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_MIN_PROMPT", iv) && iv >= 64) cfg.min_prompt = iv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_LAYER_MIN", iv) && iv >= 0 && iv <= 256) cfg.layer_min = iv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_LAYER_MAX", iv) && iv >= -256 && iv <= 256) cfg.layer_max = iv;
+    if (detail::parse_env_int32_strict("OPTC_SPARSE_PP_QSA_POLICY", iv) && iv >= -1 && iv <= 2) cfg.qsa_policy = iv;
+    return cfg;
+}
+
+#ifdef __CUDACC__
+// Reduces per-head GDN update gate `beta[tc, Hv]` -> per-token mean magnitude `beta_score[t_off + i]`
+// and accumulates bulk-range sum into `beta_sum[0]` (zero SMEM, 0 B spills, <2 us @ T=16384).
+static __global__ __launch_bounds__(256, 4)
+void sparse_pp_reduce_gdn_beta_kernel(
+    const float* __restrict__ beta,       // [tc, Hv]
+    float*       __restrict__ beta_score, // [T_chunk] (writes at t_off + i)
+    float*       __restrict__ beta_sum,   // [1] optional bulk-range accumulator
+    int tc, int Hv, int t_off, int bulk_beg, int bulk_end
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    float contrib = 0.0f;
+    if (i < tc) {
+        const float* row = beta + static_cast<size_t>(i) * Hv;
+        float s = 0.0f;
+        for (int h = 0; h < Hv; ++h) {
+            const float v = __ldg(row + h);
+            s += isfinite(v) ? v : 0.0f;
+        }
+        const float mean_v = (Hv > 0) ? (s / static_cast<float>(Hv)) : 0.0f;
+        const int tg = t_off + i;
+        beta_score[tg] = mean_v;
+        if (tg >= bulk_beg && tg < bulk_end) {
+            contrib = mean_v;
+        }
+    }
+    if (beta_sum != nullptr) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            contrib += __shfl_down_sync(0xffffffffu, contrib, o);
+        }
+        if (lane == 0 && contrib != 0.0f) {
+            atomicAdd(beta_sum, contrib);
+        }
+    }
+}
+
+inline void launch_sparse_pp_reduce_gdn_beta(
+    const float* beta,
+    float* beta_score,
+    float* beta_sum,
+    int tc, int Hv, int t_off, int bulk_beg, int bulk_end,
+    bool reset_sum,
+    cudaStream_t stream = nullptr
+) {
+    if (beta == nullptr || beta_score == nullptr || tc <= 0 || Hv <= 0) return;
+    if (reset_sum && beta_sum != nullptr) {
+        cudaMemsetAsync(beta_sum, 0, sizeof(float), stream);
+    }
+    const int blocks = (tc + 255) >> 8;
+    sparse_pp_reduce_gdn_beta_kernel<<<blocks, 256, 0, stream>>>(
+        beta, beta_score, beta_sum, tc, Hv, t_off, bulk_beg, bulk_end);
+}
+
+struct SparsePrefillStatsAccum {
+    uint64_t invocations;
+    uint64_t sum_active_slots;
+    uint64_t sum_nominal_slots;
+    uint64_t sum_bulk_tokens;
+    uint64_t sum_total_tokens;
+};
+
+static __global__ void sparse_pp_stats_accum_kernel(
+    const int32_t* __restrict__ d_U_active,
+    const int32_t* __restrict__ tok_offsets,
+    int32_t T, int32_t K, int32_t bulk_tokens,
+    SparsePrefillStatsAccum* __restrict__ accum
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t U = (d_U_active != nullptr) ? *d_U_active : 0;
+        const int32_t active_slots = (U >= 0 && tok_offsets != nullptr) ? tok_offsets[U] : 0;
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->invocations), 1ULL);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_active_slots),
+                  static_cast<unsigned long long>(active_slots > 0 ? active_slots : 0));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_nominal_slots),
+                  static_cast<unsigned long long>(T) * static_cast<unsigned long long>(K));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_bulk_tokens),
+                  static_cast<unsigned long long>(bulk_tokens > 0 ? bulk_tokens : 0));
+        atomicAdd(reinterpret_cast<unsigned long long*>(&accum->sum_total_tokens),
+                  static_cast<unsigned long long>(T > 0 ? T : 0));
+    }
+}
+
+inline void launch_sparse_pp_stats_accum(
+    const int32_t* d_U_active,
+    const int32_t* tok_offsets,
+    int32_t T, int32_t K, int32_t bulk_tokens,
+    SparsePrefillStatsAccum* accum,
+    cudaStream_t stream = nullptr
+) {
+    if (accum == nullptr || d_U_active == nullptr || tok_offsets == nullptr || T <= 0 || K <= 0) return;
+    sparse_pp_stats_accum_kernel<<<1, 1, 0, stream>>>(d_U_active, tok_offsets, T, K, bulk_tokens, accum);
+}
+#endif // __CUDACC__
+
+inline bool sparse_prefill_stats_enabled() noexcept {
+    static const bool en = []() -> bool {
+        const char* v = std::getenv("OPTC_SPARSE_PP_STATS");
+        return (v != nullptr && v[0] != '\0' && v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N');
+    }();
+    return en;
+}
+
 } // namespace tier_c
 } // namespace optc

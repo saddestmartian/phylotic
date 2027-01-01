@@ -2552,7 +2552,7 @@ cudaError_t router_topk_csr(
     int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active, int32_t* d_active_exp,
     int32_t* d_tok_offsets, int32_t* d_tok_ids, float* d_tok_weights, int32_t* d_slot_map,
     int T, int H, int E, int top_k, cudaStream_t stream,
-    const int32_t* d_active_T, MoeRouterPrunePod prune
+    const int32_t* d_active_T, MoeRouterPrunePod prune, SparsePrefillMoePod sparse_pp
 ) {
     using namespace kernels::flash_next;
     using namespace kernels::nemochonk;
@@ -2648,7 +2648,21 @@ cudaError_t router_topk_csr(
     } else {
         const int g_topk = (T + 7) / 8;
         const int total  = T * top_k;
-        if (prune_on) {
+        const kernels::nemochonk::SparsePrefillMoePod nm_sp{
+            sparse_pp.mode, sparse_pp.k_low, sparse_pp.tau, sparse_pp.beta_tau,
+            sparse_pp.bulk_beg, sparse_pp.bulk_end, sparse_pp.inv_bulk_len,
+            sparse_pp.beta_score, sparse_pp.beta_sum
+        };
+        static_assert(sizeof(SparsePrefillMoePod) == sizeof(optc::tier_c::SparsePrefillMoePod),
+                      "fn_launch::SparsePrefillMoePod ABI mismatch");
+        const bool sparse_on = nm_sp.active(top_k);
+        if (sparse_on) {
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_sparse_kernel<RouterMode::SOFTMAX_TOPK>,
+                logits, nullptr, d_raw_exp, d_raw_w, static_cast<int32_t*>(nullptr),
+                T, E, top_k, 1.0f, d_active_T, nm_p, nm_sp);
+        } else if (prune_on) {
             nemo_launch_pdl(
                 dim3(g_topk), dim3(256), 0, stream,
                 nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK, true>,
@@ -2672,6 +2686,27 @@ cudaError_t router_topk_csr(
             total, top_k);
     }
     return cudaSuccess;
+}
+
+void sparse_pp_reduce_gdn_beta(
+    const float* beta, float* beta_score, float* beta_sum,
+    int tc, int Hv, int t_off, int bulk_beg, int bulk_end,
+    bool reset_sum, cudaStream_t stream
+) {
+    optc::tier_c::launch_sparse_pp_reduce_gdn_beta(
+        beta, beta_score, beta_sum, tc, Hv, t_off, bulk_beg, bulk_end, reset_sum, stream);
+}
+
+void sparse_pp_stats_accum(
+    const int32_t* d_U_active, const int32_t* tok_offsets,
+    int32_t T, int32_t K, int32_t bulk_tokens,
+    SparsePrefillStatsAccumPod* accum, cudaStream_t stream
+) {
+    static_assert(sizeof(SparsePrefillStatsAccumPod) == sizeof(optc::tier_c::SparsePrefillStatsAccum),
+                  "SparsePrefillStatsAccumPod ABI mismatch");
+    optc::tier_c::launch_sparse_pp_stats_accum(
+        d_U_active, tok_offsets, T, K, bulk_tokens,
+        reinterpret_cast<optc::tier_c::SparsePrefillStatsAccum*>(accum), stream);
 }
 
 void exl3_sticky_router_accum(
