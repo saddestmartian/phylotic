@@ -402,10 +402,23 @@ inline bool optc_nemo_n7_dsa_fp16_scores() noexcept {
     return enabled;
 }
 
-// N7-4: 3-Stage cp.async FP16-TC prefill GEMMs for Router (64x64), GDP beta+decay (16x96), DSA triple (64x64)!
+// N7-4 (+ E2c): 3-Stage cp.async FP16-TC prefill GEMMs for Router (bit0=1), GDP beta+decay (bit1=2), DSA triple (bit2=4)!
+// Env `OPTC_NANO_N7_SMALL_PROJ_PF`: 0/f/n = OFF rollback, 1/t/y = all 7, or explicit bitmask 2..7 (default 7).
+inline int optc_nemo_n7_small_proj_pf_mask() noexcept {
+    static const int mask = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_N7_SMALL_PROJ_PF");
+        if (!v || !*v) return 7;
+        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 7;
+        const int parsed = std::atoi(v);
+        if (parsed <= 0) return 0;
+        if (parsed == 1) return 7;
+        return parsed & 7;
+    }();
+    return mask;
+}
 inline bool optc_nemo_n7_small_proj_pf() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_SMALL_PROJ_PF", false);
-    return enabled;
+    return optc_nemo_n7_small_proj_pf_mask() != 0;
 }
 
 // N7-5a: 0-bit exact DFlash-2 dead-ring-overwrite pruning during multi-chunk prefill!
@@ -4479,7 +4492,7 @@ private:
 
         const int  rtr_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
         const bool use_async_router = !skip_latent_down && ((optc_nemo_async_router_mask() & rtr_bit) != 0);
-        const bool use_n7_router_pf = (T > 16) && optc_nemo_n7_small_proj_pf();
+        const bool use_n7_router_pf = (T >= 256) && ((optc_nemo_n7_small_proj_pf_mask() & 1) != 0);
         const __half* router_x = skip_latent_down ? d_x_norm_ : d_alt_resid_;
 
         if (use_async_router) {
@@ -4920,7 +4933,7 @@ private:
                                 nt, H_, gdp_h_ * gdp_dv_, H_, gdp_h_ * gdp_dv_, 0, stream);
                         }
 
-                        if (nt > 16 && optc_nemo_n7_small_proj_pf()) {
+                        if (nt >= 256 && ((optc_nemo_n7_small_proj_pf_mask() & 2) != 0)) {
                             launch_n7_small_fp16_proj_dual_pf(
                                 x_sub,
                                 L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
@@ -4996,7 +5009,7 @@ private:
                     }
 
                     // Lever #5 / Wave N7-4b: Fused dual small_proj (`beta + decay` in 1 launch!)
-                    if (T > 16 && optc_nemo_n7_small_proj_pf()) {
+                    if (T >= 256 && ((optc_nemo_n7_small_proj_pf_mask() & 2) != 0)) {
                         launch_n7_small_fp16_proj_dual_pf(
                             d_x_norm_,
                             L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
@@ -5124,7 +5137,7 @@ private:
                 // DSA Lightning Indexer: LayerNorm -> fused triple (`wq_b + wk + weights`) -> K_idx scatter (UNCONDITIONAL!)
                 dsa_layernorm(
                     d_x_norm_, L.idx_q_in_norm_w, L.idx_q_in_norm_b, d_idx_x_, T, H_, dsa_norm_eps_, dsa_st);
-                if (T > 16 && optc_nemo_n7_small_proj_pf()) {
+                if (T >= 256 && ((optc_nemo_n7_small_proj_pf_mask() & 4) != 0)) {
                     launch_n7_small_fp16_proj_triple_pf(
                         d_idx_x_,
                         L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
