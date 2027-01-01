@@ -42,7 +42,7 @@
 
 - **Exact `TVD=0` speed** — On-policy fine-tuned `5L` drafters, `SAM K=63`, and Grammar-Collapsed JSON speculation push up to **`1,462 t/s`** single-stream, **`2,600 t/s`** on code edits, and **`3.3×–11.0×`** on constrained `json_schema` output (`c=1..8`) with mathematically identical output distributions (exact Leviathan rejection sampling).
 - **Extreme single-GPU context** — **`2.09M`** GPU-resident tokens on one `32 GB` RTX 5090 (`2-Bit Compact KV`, **`613 t/s`**), **`1M` in `21.2 GiB`** (`NVFP4` KV, fits `24 GB`), **`1M` Cold-KV** across all four flagship families, plus cross-layer `10×` KV sharing (`LastKV`).
-- **Drop-in production server** — OpenAI & Anthropic APIs, multimodal vision (`Muse`, `Pixtral`, `Qwen-VL`), continuous batching up to `c=64` (**`4,374 t/s`** steady), `<80 ms` NVMe Disk KV, `51 ms` mid-context edit healing (`64K`), effort-gated Thinkingless steering (`-32%` reasoning tokens), 3-tier elastic loop & zero-VRAM self-drafting, and elastic desktop VRAM yielding (`--auto-vram-yield`).
+- **Drop-in production server** — OpenAI & Anthropic APIs, multimodal vision (`Muse`, `Pixtral`, `Qwen-VL`), continuous batching up to `c=64` (**`4,991 t/s`** steady, **`5,178 t/s`** peak), `<80 ms` NVMe Disk KV, `51 ms` mid-context edit healing (`64K`), effort-gated Thinkingless steering (`-32%` reasoning tokens), 3-tier elastic loop & cross-pass KV collapse (`1M` looped context), zero-VRAM self-drafting, and elastic desktop VRAM yielding (`--auto-vram-yield`).
 - **Zero-dependency binary** — One static C++20/CUDA executable (`WS2_32.dll + KERNEL32.dll` only on Windows), `1.5–5.5 s` cold boot via `.jane`, and a 1-command Hugging Face / EXL3 converter.
 
 ---
@@ -56,8 +56,8 @@ All four flagship packs ship **Uncensored** by default (with Stock variants pres
 <br />
 
 - **Architecture:** `35B / A3B` `256E` MoE (`30 GDN / 10 QSA`), co-tuned `NVFP4 + FP8` + lossless `DFloat11` / Zipf-hot PLE (`2.76 GiB` host RAM), unified `5L DMTP B=16` drafter, persisting L2 recurrent-state window.
-- **Highlights:** `1,461.9 t/s` peak (`c=1`), `2,088.7 t/s` code-edit `SAM`, **`4,374.4 t/s`** steady at `c=64` (`64/64` slots, `24.55 GiB`), **`2.09M`** GPU-resident context at **`612.7 t/s`** in `29.01 GiB`, `31.2 ms` 2-turn warm TTFT at `64K`, **`11.0×`** solo / **`2.15×`** `c=8` `TVD=0` JSON.
-- **Vision & Modes:** Supports `Qwen-VL` vision (`--section vision=...`), `1M K8V8` Cold-KV (`+114–163%` prefill), opt-in `51 ms` `64K` mid-context edit healing (`--mid-edit-heal`), 3-tier elastic loop (`--loop-gate`, `+40–43%`), and zero-VRAM Pass-1 self-drafting (`--loop-self-draft`, `+29%`).
+- **Highlights:** `1,461.9 t/s` peak (`c=1`), `2,088.7 t/s` code-edit `SAM`, **`4,990.5 t/s`** steady at `c=64` (`5,178 t/s` cold peak, `64/64` slots, `24.62 GiB`), **`2.09M`** GPU-resident context at **`612.7 t/s`** in `29.01 GiB`, `31.2 ms` 2-turn warm TTFT at `64K`, **`11.0×`** solo / **`2.15×`** `c=8` `TVD=0` JSON.
+- **Vision & Modes:** Supports `Qwen-VL` vision (`--section vision=...`), `1M K8V8` Cold-KV (`+114–163%` prefill), opt-in `51 ms` `64K` mid-context edit healing (`--mid-edit-heal`), 3-tier elastic loop (`--loop-gate`, `+40–43%`), cross-pass KV collapse (`--loop-kv-collapse`, unlocks `1M` looped context at `-0.41%` better PPL), and zero-VRAM Pass-1 self-drafting (`--loop-self-draft`, `+29%`).
 - **Repositories:** [`saddestmartian/Qwen4-35B-A3B-MDD`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD) &middot; [`Qwen4-35B-A3B-MDD-DMTP`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP) &middot; [Model Card](huggingface/Qwen4-35B-A3B-MDD/README.md)
 
 ```bash
@@ -69,7 +69,7 @@ phylotic run --model-preset qwen4 --preset 2m --open-ui      # 2.09M 2-Bit Compa
 </details>
 
 <details>
-<summary><img src="docs/assets/icons/icon_nano.svg" width="20" align="absmiddle" /> &nbsp;<strong>Mistral 5 Nano 95B</strong> &nbsp;&mdash;&nbsp; <code>678 t/s</code> mean &middot; <code>21.0K pp/s</code> &middot; <code>1M</code> context &middot; <code>135/154</code> (#1) &nbsp;<code>UNCENSORED</code></summary>
+<summary><img src="docs/assets/icons/icon_nano.svg" width="20" align="absmiddle" /> &nbsp;<strong>Mistral 5 Nano 95B</strong> &nbsp;&mdash;&nbsp; <code>678 t/s</code> mean &middot; <code>21.9K / 21.2K pp/s</code> &middot; <code>1M</code> context &middot; <code>135/154</code> (#1) &nbsp;<code>UNCENSORED</code></summary>
 <br />
 
 - **Architecture:** `95B / A7B` `512E` Latent-MoE (`32 GDP / 8 Sparse MQA`), native `EXL3 2.12 bpw` + on-policy `5L Tree-DFlash2` + `0-ULP` Tensor-Core Flash-MQA prefill + `c>=24` INT8-TC EXL3 decode.
@@ -172,8 +172,8 @@ All numbers measured on **`1× NVIDIA RTX 5090 32 GB`** (`sm_120a`, Windows 11, 
 
 | Model (Default `TVD=0`) | Short `c=1` | Code Edit (`SAM`) | `64K` Prefill | Max Context | Peak Batch | `154`-Item |
 |---|---:|---:|---:|---|---:|---:|
-| **Qwen4-35B-A3B-MDD** | **`1,021 t/s`** | `2,089 t/s` | **`68.7K pp/s`** | **`2.09M`** *(2-Bit KV, `613 t/s`)* | **`4,374 t/s`** *(c=64)* | `128/154` |
-| **Mistral 5 Nano 95B** | `678 t/s` | `1,525 t/s` | `20.4K pp/s` | **`1M`** *(K4V4 / Cold)* | `2,966 t/s` *(c=16)* | **`135/154`** |
+| **Qwen4-35B-A3B-MDD** | **`1,021 t/s`** | `2,089 t/s` | **`68.7K pp/s`** | **`2.09M`** *(2-Bit KV, `613 t/s`)* | **`4,991 t/s`** *(c=64; `5,178` pk)* | `128/154` |
+| **Mistral 5 Nano 95B** | `678 t/s` | `1,525 t/s` | `21.2K pp/s` | **`1M`** *(K4V4 / Cold)* | `2,966 t/s` *(c=16)* | **`135/154`** |
 | **Muse-Glimmer-1.5-30B** | `373 t/s` | **`2,600 t/s`** | `14.8K pp/s` | **`1M`** *(`21.2 GiB` NVFP4)* | `3,026 t/s` *(c=64)* | `126/154` |
 | **Flash-Next 125B** | `415 t/s` | `1,069 t/s` | `14.9K pp/s` | **`1M`** *(Cold-KV `13.2K pp/s`)* | `2,159 t/s` *(c=64)* | `123/154` |
 
@@ -260,7 +260,7 @@ Every `phylotic-server` embeds a zero-dependency real-time dashboard at `http://
 
 - **GPUs:** `RTX 5090 32 GB` (primary, all 4 models verified up to `2.09M`), `RTX 5090 24 GB Laptop` (`--24gb`; Muse `1M` in `21.19 GiB`, Qwen4 `256K` in `22.99 GiB`), `RTX PRO 6000 96 GB` (same binary, full `1M+` lossless `K8V8`).
 - **Dev Builds:** `powershell -ExecutionPolicy Bypass -File scripts\dev_build.ps1 -Preset ninja-release -InnerOnly -RunTests` (or `cmake --preset ninja-release && cmake --build --preset ninja-release && ctest --preset inner` on Linux). Build-time `scripts/check_ptxas_gate.py` enforces `0 B` register spills and `0` `[R+UR]` SASS traps across all runners.
-- **Key Flags:** `--kv-mode <bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>`, `--preset <32gb|1m|2m|24gb>`, `--section vision=<path>`, `--cold-kv-prefetch`, `--kv-retrieve-stride 2`, `--kv-cache-dir <dir>`, `--max-slots <1..64>`, `--thinkingless <adapter.safetensors>`, `--loop-gate`, `--loop-self-draft`, `--mid-edit-heal`, `--auto-vram-yield`, `--sam` / `--no-sam`. See [`docs/REFERENCE.md`](docs/REFERENCE.md) for all flags and runtime overrides.
+- **Key Flags:** `--kv-mode <bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>`, `--preset <32gb|1m|2m|24gb>`, `--section vision=<path>`, `--cold-kv-prefetch`, `--kv-retrieve-stride 2`, `--kv-cache-dir <dir>`, `--max-slots <1..64>`, `--thinkingless <adapter.safetensors>`, `--loop-gate`, `--loop-self-draft`, `--loop-kv-collapse <off|pass0|pass_last>`, `--mid-edit-heal`, `--auto-vram-yield`, `--sam` / `--no-sam`. See [`docs/REFERENCE.md`](docs/REFERENCE.md) for all flags and runtime overrides.
 
 </details>
 
