@@ -670,6 +670,7 @@ if(PHYLOTIC_BUILD_TESTS)
 
         # Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0) CPU/Packer/GPU tests
         phylotic_add_cpu_test(test_mxfp4_ue8m0_cpu tests/test_mxfp4_ue8m0_cpu.cpp inner core)
+        phylotic_add_cpu_test(test_sparse_prefill_moe tests/test_sparse_prefill_moe.cpp inner core)
         add_test(NAME py_pack_mxfp4_jane_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_mxfp4_jane.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -980,6 +981,7 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/flash_next_ops_kernels.cu
             src/runners/flash_next_batch_kernels.cu
         )
+        phylotic_add_cuda_test(test_sparse_prefill_moe_gpu tests/test_sparse_prefill_moe_gpu.cu inner flash_next)
     endif()
 
     if(_scope_nano OR _scope_flash_next)
@@ -1280,20 +1282,6 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         list(APPEND _phylotic_inner_build_targets test_batch_spec_l2)
     endif()
-
-    # Pure-CPU unit test for opt-in prefill-only adaptive sparse-MoE routing policy
-    add_executable(test_sparse_prefill_moe tests/test_sparse_prefill_moe.cpp)
-    target_include_directories(test_sparse_prefill_moe PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CUDAToolkit_INCLUDE_DIRS}
-    )
-    target_compile_options(test_sparse_prefill_moe PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /UNDEBUG>
-        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
-    )
-    add_test(NAME test_sparse_prefill_moe COMMAND $<TARGET_FILE:test_sparse_prefill_moe>)
-    set_tests_properties(test_sparse_prefill_moe PROPERTIES LABELS "inner;core;cpu")
-    list(APPEND _phylotic_inner_build_targets test_sparse_prefill_moe)
 
     # Fast inner-loop build target: builds phylotic-server + inner test executables only
     add_custom_target(phylotic-inner DEPENDS ${_phylotic_inner_build_targets})

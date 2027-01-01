@@ -1095,11 +1095,14 @@ public:
         }
         sparse_pp_cfg_ = optc::tier_c::sparse_prefill_moe_config_from_env();
         if (sparse_pp_cfg_.enabled()) {
+            const int eff_lmax = (sparse_pp_cfg_.layer_max < 0)
+                ? (n_layers_ + sparse_pp_cfg_.layer_max)
+                : ((sparse_pp_cfg_.layer_max == 0 || sparse_pp_cfg_.layer_max > n_layers_) ? n_layers_ : sparse_pp_cfg_.layer_max);
             fprintf(stderr,
                     "[FLASH-NEXT] Prefill-only adaptive sparse MoE enabled: mode=%d k_low=%d tau=%.3f beta_tau=%.3f sink=%d tail=%d min_prompt=%d layers=[%d,%d) qsa_policy=%d\n",
                     sparse_pp_cfg_.mode, sparse_pp_cfg_.k_low, sparse_pp_cfg_.tau, sparse_pp_cfg_.beta_tau,
                     sparse_pp_cfg_.sink_tokens, sparse_pp_cfg_.tail_tokens, sparse_pp_cfg_.min_prompt,
-                    sparse_pp_cfg_.layer_min, sparse_pp_cfg_.layer_max, sparse_pp_cfg_.qsa_policy);
+                    sparse_pp_cfg_.layer_min, eff_lmax, sparse_pp_cfg_.qsa_policy);
             if (optc::tier_c::sparse_prefill_stats_enabled()) {
                 OPTC_CK(cudaMalloc(&d_sparse_pp_stats_, sizeof(fn_launch::SparsePrefillStatsAccumPod)));
                 OPTC_CK(cudaMemset(d_sparse_pp_stats_, 0, sizeof(fn_launch::SparsePrefillStatsAccumPod)));
@@ -1480,9 +1483,10 @@ public:
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
         if (h_ple_io_)        cudaFreeHost(h_ple_io_);
         if (d_sticky_accum_)             cudaFree(d_sticky_accum_);
-        if (d_sparse_beta_score_)        cudaFree(d_sparse_beta_score_);
-        if (d_sparse_beta_sum_)          cudaFree(d_sparse_beta_sum_);
-        if (d_sparse_pp_stats_)          cudaFree(d_sparse_pp_stats_);
+        if (d_sparse_beta_score_)        { cudaFree(d_sparse_beta_score_); d_sparse_beta_score_ = nullptr; }
+        if (d_sparse_beta_sum_)          { cudaFree(d_sparse_beta_sum_);   d_sparse_beta_sum_   = nullptr; }
+        sparse_beta_cap_ = 0;
+        if (d_sparse_pp_stats_)          { cudaFree(d_sparse_pp_stats_);   d_sparse_pp_stats_   = nullptr; }
         if (d_tl_vecs_)                  cudaFree(d_tl_vecs_);
         if (d_tl_solo_scale_)            cudaFree(d_tl_solo_scale_);
         if (d_tl_batch_row_scales_)      cudaFree(d_tl_batch_row_scales_);
@@ -4084,7 +4088,10 @@ private:
 
         bool need_attn_hc_read    = true;
         bool fused_final_collapse = false;
-        const int sparse_chunk_pos_beg = (prefill_kv_len >= T) ? (prefill_kv_len - T) : 0;
+        const bool sparse_pp_fwd_allowed = !is_spec_verify && !is_tree_verify && (prefill_kv_len >= T)
+            && sparse_pp_cfg_.enabled() && (T > 16)
+            && (active_prefill_prompt_len_ >= sparse_pp_cfg_.min_prompt);
+        const int sparse_chunk_pos_beg = sparse_pp_fwd_allowed ? (prefill_kv_len - T) : 0;
         bool sparse_beta_valid_in_chunk = false;
 
         for (int l = eff_l_beg; l < eff_l_end; ++l) {
@@ -4175,10 +4182,13 @@ private:
                     fn_launch::gdn_ab_gate(
                         d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, tc, gdn_hv_, stream);
 
-                    if (!is_spec_verify && !is_tree_verify && sparse_pp_cfg_.uses_beta() && T > 16
-                        && active_prefill_prompt_len_ >= sparse_pp_cfg_.min_prompt) {
+                    if (sparse_pp_fwd_allowed && sparse_pp_cfg_.uses_beta()) {
+                        const bool need_beta_here = sparse_pp_cfg_.layer_eligible(l, n_layers_)
+                            || ((l + 1 < eff_l_end) && layers_[static_cast<size_t>(l + 1)].is_qsa
+                                && sparse_pp_cfg_.effective_qsa_policy() == 1
+                                && sparse_pp_cfg_.layer_eligible(l + 1, n_layers_));
                         int b0 = 0, b1 = 0;
-                        if (sparse_pp_cfg_.chunk_bulk_range(sparse_chunk_pos_beg, T, active_prefill_prompt_len_, b0, b1)) {
+                        if (need_beta_here && sparse_pp_cfg_.chunk_bulk_range(sparse_chunk_pos_beg, T, active_prefill_prompt_len_, b0, b1)) {
                             ensure_sparse_beta_buf(T);
                             fn_launch::sparse_pp_reduce_gdn_beta(
                                 beta_dst, d_sparse_beta_score_, d_sparse_beta_sum_,
@@ -4891,8 +4901,7 @@ private:
             const int32_t* moe_active_T = (tree_dedc_active_fwd || tree_tau_can_prune_fwd)
                                               ? &d_tree_plan_->size : nullptr;
             fn_launch::SparsePrefillMoePod sparse_pp_pod{};
-            if (!is_spec_verify && !is_tree_verify && sparse_pp_cfg_.enabled() && T > 16
-                && active_prefill_prompt_len_ >= sparse_pp_cfg_.min_prompt) {
+            if (sparse_pp_fwd_allowed) {
                 const auto p = sparse_pp_cfg_.build_pod(
                     l, n_layers_, !L.is_qsa, top_k_,
                     sparse_chunk_pos_beg, T, active_prefill_prompt_len_,
@@ -16628,6 +16637,10 @@ private:
                 r->active_prefill_prompt_len_ = total_len;
             }
         }
+        ActivePrefillLenGuard(const ActivePrefillLenGuard&) = delete;
+        ActivePrefillLenGuard& operator=(const ActivePrefillLenGuard&) = delete;
+        ActivePrefillLenGuard(ActivePrefillLenGuard&&) = delete;
+        ActivePrefillLenGuard& operator=(ActivePrefillLenGuard&&) = delete;
         ~ActivePrefillLenGuard() noexcept {
             if (r != nullptr) r->active_prefill_prompt_len_ = prev_len;
         }
@@ -16640,6 +16653,7 @@ private:
         }
         if (d_sparse_beta_score_ != nullptr) { cudaFree(d_sparse_beta_score_); d_sparse_beta_score_ = nullptr; }
         if (d_sparse_beta_sum_ != nullptr)   { cudaFree(d_sparse_beta_sum_);   d_sparse_beta_sum_   = nullptr; }
+        sparse_beta_cap_ = 0;
         OPTC_CK(cudaMalloc(&d_sparse_beta_score_, static_cast<size_t>(T) * sizeof(float)));
         OPTC_CK(cudaMalloc(&d_sparse_beta_sum_, sizeof(float)));
         sparse_beta_cap_ = T;

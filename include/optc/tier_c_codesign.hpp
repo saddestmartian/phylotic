@@ -11,7 +11,9 @@
 //        conditional predicates (`cudaGraphSetConditional`-compatible).
 // ============================================================================
 
+#ifdef __CUDACC__
 #include <cuda_runtime.h>
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -487,7 +489,7 @@ struct SparsePrefillMoePod {
 
     OPTC_SPARSE_PP_HD inline bool active(int K) const noexcept {
         return (mode >= 1 && mode <= 4) && (bulk_end > bulk_beg) && (inv_bulk_len > 0.0f)
-            && (k_low >= 1) && (k_low < K);
+            && (k_low >= 1) && (k_low < K) && (K <= 16);
     }
 };
 
@@ -654,17 +656,31 @@ void sparse_pp_reduce_gdn_beta_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     float contrib = 0.0f;
     if (i < tc) {
-        const float* row = beta + static_cast<size_t>(i) * Hv;
-        float s = 0.0f;
-        for (int h = 0; h < Hv; ++h) {
-            const float v = __ldg(row + h);
-            s += isfinite(v) ? v : 0.0f;
-        }
-        const float mean_v = (Hv > 0) ? (s / static_cast<float>(Hv)) : 0.0f;
         const int tg = t_off + i;
-        beta_score[tg] = mean_v;
-        if (tg >= bulk_beg && tg < bulk_end) {
-            contrib = mean_v;
+        if (Hv <= 0) {
+            beta_score[tg] = __int_as_float(0x7fc00000);
+        } else {
+            const float* row = beta + static_cast<size_t>(i) * Hv;
+            float s = 0.0f;
+            bool any_nf = false;
+            for (int h = 0; h < Hv; ++h) {
+                const float v = __ldg(row + h);
+                if (!isfinite(v)) {
+                    any_nf = true;
+                } else {
+                    s += v;
+                }
+            }
+            if (any_nf || !isfinite(s)) {
+                // Fail closed: mark token NaN so router keeps full K, and exclude from bulk mean sum.
+                beta_score[tg] = __int_as_float(0x7fc00000);
+            } else {
+                const float mean_v = s / static_cast<float>(Hv);
+                beta_score[tg] = mean_v;
+                if (tg >= bulk_beg && tg < bulk_end) {
+                    contrib = mean_v;
+                }
+            }
         }
     }
     if (beta_sum != nullptr) {
@@ -736,11 +752,23 @@ inline void launch_sparse_pp_stats_accum(
 }
 #endif // __CUDACC__
 
+namespace detail {
+
+inline bool parse_sparse_pp_bool_str(const char* raw) noexcept {
+    if (raw == nullptr) return false;
+    const char* b = raw;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    return ascii_ieq_span(b, e, "1") || ascii_ieq_span(b, e, "true")
+        || ascii_ieq_span(b, e, "on") || ascii_ieq_span(b, e, "yes");
+}
+
+} // namespace detail
+
 inline bool sparse_prefill_stats_enabled() noexcept {
-    static const bool en = []() -> bool {
-        const char* v = std::getenv("OPTC_SPARSE_PP_STATS");
-        return (v != nullptr && v[0] != '\0' && v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N');
-    }();
+    static const bool en = detail::parse_sparse_pp_bool_str(std::getenv("OPTC_SPARSE_PP_STATS"));
     return en;
 }
 

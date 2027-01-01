@@ -65,6 +65,49 @@ static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_rel_w) == off
 static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_k)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_k));
 static_assert(offsetof(kernels::flash_next::MoeRouterPrunePod, min_t)     == offsetof(optc::tier_c::MoeRouterPruneConfig, min_t));
 
+static_assert(std::is_standard_layout_v<SparsePrefillMoePod>);
+static_assert(std::is_standard_layout_v<optc::tier_c::SparsePrefillMoePod>);
+static_assert(std::is_standard_layout_v<kernels::nemochonk::SparsePrefillMoePod>);
+static_assert(sizeof(SparsePrefillMoePod) == sizeof(optc::tier_c::SparsePrefillMoePod),
+              "fn_launch::SparsePrefillMoePod size mismatch vs tier_c::SparsePrefillMoePod");
+static_assert(alignof(SparsePrefillMoePod) == alignof(optc::tier_c::SparsePrefillMoePod),
+              "fn_launch::SparsePrefillMoePod align mismatch vs tier_c::SparsePrefillMoePod");
+static_assert(offsetof(SparsePrefillMoePod, mode)         == offsetof(optc::tier_c::SparsePrefillMoePod, mode));
+static_assert(offsetof(SparsePrefillMoePod, k_low)        == offsetof(optc::tier_c::SparsePrefillMoePod, k_low));
+static_assert(offsetof(SparsePrefillMoePod, tau)          == offsetof(optc::tier_c::SparsePrefillMoePod, tau));
+static_assert(offsetof(SparsePrefillMoePod, beta_tau)     == offsetof(optc::tier_c::SparsePrefillMoePod, beta_tau));
+static_assert(offsetof(SparsePrefillMoePod, bulk_beg)     == offsetof(optc::tier_c::SparsePrefillMoePod, bulk_beg));
+static_assert(offsetof(SparsePrefillMoePod, bulk_end)     == offsetof(optc::tier_c::SparsePrefillMoePod, bulk_end));
+static_assert(offsetof(SparsePrefillMoePod, inv_bulk_len) == offsetof(optc::tier_c::SparsePrefillMoePod, inv_bulk_len));
+static_assert(offsetof(SparsePrefillMoePod, beta_score)   == offsetof(optc::tier_c::SparsePrefillMoePod, beta_score));
+static_assert(offsetof(SparsePrefillMoePod, beta_sum)     == offsetof(optc::tier_c::SparsePrefillMoePod, beta_sum));
+
+static_assert(sizeof(SparsePrefillMoePod) == sizeof(kernels::nemochonk::SparsePrefillMoePod),
+              "fn_launch::SparsePrefillMoePod size mismatch vs nemochonk::SparsePrefillMoePod");
+static_assert(alignof(SparsePrefillMoePod) == alignof(kernels::nemochonk::SparsePrefillMoePod),
+              "fn_launch::SparsePrefillMoePod align mismatch vs nemochonk::SparsePrefillMoePod");
+static_assert(offsetof(SparsePrefillMoePod, mode)         == offsetof(kernels::nemochonk::SparsePrefillMoePod, mode));
+static_assert(offsetof(SparsePrefillMoePod, k_low)        == offsetof(kernels::nemochonk::SparsePrefillMoePod, k_low));
+static_assert(offsetof(SparsePrefillMoePod, tau)          == offsetof(kernels::nemochonk::SparsePrefillMoePod, tau));
+static_assert(offsetof(SparsePrefillMoePod, beta_tau)     == offsetof(kernels::nemochonk::SparsePrefillMoePod, beta_tau));
+static_assert(offsetof(SparsePrefillMoePod, bulk_beg)     == offsetof(kernels::nemochonk::SparsePrefillMoePod, bulk_beg));
+static_assert(offsetof(SparsePrefillMoePod, bulk_end)     == offsetof(kernels::nemochonk::SparsePrefillMoePod, bulk_end));
+static_assert(offsetof(SparsePrefillMoePod, inv_bulk_len) == offsetof(kernels::nemochonk::SparsePrefillMoePod, inv_bulk_len));
+static_assert(offsetof(SparsePrefillMoePod, beta_score)   == offsetof(kernels::nemochonk::SparsePrefillMoePod, beta_score));
+static_assert(offsetof(SparsePrefillMoePod, beta_sum)     == offsetof(kernels::nemochonk::SparsePrefillMoePod, beta_sum));
+
+static_assert(std::is_standard_layout_v<SparsePrefillStatsAccumPod>);
+static_assert(std::is_standard_layout_v<optc::tier_c::SparsePrefillStatsAccum>);
+static_assert(sizeof(SparsePrefillStatsAccumPod) == sizeof(optc::tier_c::SparsePrefillStatsAccum),
+              "fn_launch::SparsePrefillStatsAccumPod size mismatch vs tier_c::SparsePrefillStatsAccum");
+static_assert(alignof(SparsePrefillStatsAccumPod) == alignof(optc::tier_c::SparsePrefillStatsAccum),
+              "fn_launch::SparsePrefillStatsAccumPod align mismatch vs tier_c::SparsePrefillStatsAccum");
+static_assert(offsetof(SparsePrefillStatsAccumPod, invocations)       == offsetof(optc::tier_c::SparsePrefillStatsAccum, invocations));
+static_assert(offsetof(SparsePrefillStatsAccumPod, sum_active_slots)  == offsetof(optc::tier_c::SparsePrefillStatsAccum, sum_active_slots));
+static_assert(offsetof(SparsePrefillStatsAccumPod, sum_nominal_slots) == offsetof(optc::tier_c::SparsePrefillStatsAccum, sum_nominal_slots));
+static_assert(offsetof(SparsePrefillStatsAccumPod, sum_bulk_tokens)   == offsetof(optc::tier_c::SparsePrefillStatsAccum, sum_bulk_tokens));
+static_assert(offsetof(SparsePrefillStatsAccumPod, sum_total_tokens)  == offsetof(optc::tier_c::SparsePrefillStatsAccum, sum_total_tokens));
+
 static_assert(sizeof(Exl3StickyRouterAccumPod) == sizeof(optc::tier_c::StickyRouterAccum),
               "fn_launch::Exl3StickyRouterAccumPod size mismatch vs tier_c::StickyRouterAccum");
 static_assert(offsetof(Exl3StickyRouterAccumPod, sample_count)       == offsetof(optc::tier_c::StickyRouterAccum, sample_count));
@@ -2653,8 +2696,6 @@ cudaError_t router_topk_csr(
             sparse_pp.bulk_beg, sparse_pp.bulk_end, sparse_pp.inv_bulk_len,
             sparse_pp.beta_score, sparse_pp.beta_sum
         };
-        static_assert(sizeof(SparsePrefillMoePod) == sizeof(optc::tier_c::SparsePrefillMoePod),
-                      "fn_launch::SparsePrefillMoePod ABI mismatch");
         const bool sparse_on = nm_sp.active(top_k);
         if (sparse_on) {
             nemo_launch_pdl(

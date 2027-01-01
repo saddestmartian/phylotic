@@ -39,6 +39,7 @@ void clear_sparse_pp_env() {
     set_env_var("OPTC_SPARSE_PP_LAYER_MIN", "");
     set_env_var("OPTC_SPARSE_PP_LAYER_MAX", "");
     set_env_var("OPTC_SPARSE_PP_QSA_POLICY", "");
+    set_env_var("OPTC_SPARSE_PP_STATS", "");
 }
 
 void test_mode_parsing_fail_closed() {
@@ -104,6 +105,22 @@ void test_env_validation_and_defaults() {
         const auto cfg = optc::tier_c::sparse_prefill_moe_config_from_env();
         CHECK(std::fabs(cfg.beta_tau - (-1.20f)) < 1e-6f, "Inf beta_tau rejected");
     }
+
+    // Strict fail-closed stats flag parsing
+    using optc::tier_c::detail::parse_sparse_pp_bool_str;
+    CHECK(!parse_sparse_pp_bool_str(nullptr), "nullptr stats -> false");
+    CHECK(!parse_sparse_pp_bool_str(""), "empty stats -> false");
+    CHECK(!parse_sparse_pp_bool_str("0"), "0 stats -> false");
+    CHECK(!parse_sparse_pp_bool_str("false"), "false stats -> false");
+    CHECK(!parse_sparse_pp_bool_str("off"), "off stats -> false");
+    CHECK(!parse_sparse_pp_bool_str("banana"), "garbage stats -> false");
+    CHECK(!parse_sparse_pp_bool_str("2"), "numeric 2 stats -> false");
+    CHECK(parse_sparse_pp_bool_str(" 1 "), "trimmed 1 stats -> true");
+    CHECK(parse_sparse_pp_bool_str("True"), "True stats -> true");
+    CHECK(parse_sparse_pp_bool_str(" ON "), "ON stats -> true");
+    CHECK(parse_sparse_pp_bool_str("yes"), "yes stats -> true");
+    set_env_var("OPTC_SPARSE_PP_STATS", "");
+    CHECK(!optc::tier_c::sparse_prefill_stats_enabled(), "default unset stats -> false");
     clear_sparse_pp_env();
 }
 
@@ -156,6 +173,7 @@ void test_layer_and_pod_policies() {
     auto p_gdn = cfg.build_pod(10, 48, /*is_gdn=*/true, 10, 4096, 4096, 60000, &dummy_score, &dummy_sum, true);
     CHECK(p_gdn.active(10) && p_gdn.mode == 3 && p_gdn.bulk_beg == 0 && p_gdn.bulk_end == 4096, "GDN pod active");
     CHECK(!p_gdn.active(4), "k_low >= K disables pruning");
+    CHECK(!p_gdn.active(17), "K > 16 fails closed");
 
     // QSA layer with auto qsa_policy (1 = reuse prev GDN beta)
     auto p_qsa_reuse = cfg.build_pod(11, 48, /*is_gdn=*/false, 10, 4096, 4096, 60000, &dummy_score, &dummy_sum, true);

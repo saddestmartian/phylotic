@@ -257,7 +257,7 @@ struct SparsePrefillMoePod {
     int32_t      mode         = 0;
     int32_t      k_low        = 4;
     float        tau          = 0.75f;
-    float        beta_tau     = -1.0f;
+    float        beta_tau     = -1.20f;
     int32_t      bulk_beg     = 0;
     int32_t      bulk_end     = 0;
     float        inv_bulk_len = 0.0f;

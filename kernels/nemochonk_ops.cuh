@@ -9029,7 +9029,7 @@ struct SparsePrefillMoePod {
     int32_t      mode         = 0;
     int32_t      k_low        = 4;
     float        tau          = 0.75f;
-    float        beta_tau     = -1.0f;
+    float        beta_tau     = -1.20f;
     int32_t      bulk_beg     = 0;
     int32_t      bulk_end     = 0;
     float        inv_bulk_len = 0.0f;
@@ -9037,7 +9037,8 @@ struct SparsePrefillMoePod {
     const float* beta_sum     = nullptr;
 
     __host__ __device__ inline bool active(int K) const noexcept {
-        return (mode > 0) && (bulk_end > bulk_beg) && (k_low >= 1) && (k_low < K);
+        return (mode >= 1 && mode <= 4) && (bulk_end > bulk_beg) && (inv_bulk_len > 0.0f)
+            && (k_low >= 1) && (k_low < K) && (K <= 16);
     }
 };
 
