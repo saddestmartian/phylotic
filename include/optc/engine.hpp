@@ -3105,7 +3105,8 @@ inline void launch_router_topk_sort_t64(
     const kernels::MoeSplitMTileTable* splitm = nullptr,
     bool* wrote_splitm_out = nullptr,
     int* wrote_tile_m_out = nullptr,
-    const tier_c::MoeRouterPruneConfig* prune = nullptr
+    const tier_c::MoeRouterPruneConfig* prune = nullptr,
+    bool allow_d1c_t64 = false
 ) {
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = false;
     if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 0;
@@ -3163,18 +3164,24 @@ inline void launch_router_topk_sort_t64(
         const int n_k_tot = H >> 7;
         const int sk      = (n_k_tot >= 4) ? 4 : 1;
         const dim3 grid(static_cast<unsigned int>(E >> 3), static_cast<unsigned int>(sk));
-        for (int off = 0; off < T; off += 32) {
-            const int cnt = std::min(32, T - off);
-            const __nv_bfloat16* xp = X + static_cast<size_t>(off) * H;
-            float* lp = logits_scratch + static_cast<size_t>(off) * E;
-            if (cnt <= 16) {
-                kernels::router_gemm_tc_small_kernel<16, false><<<grid, 128, 0, stream>>>(
-                    xp, W_gate, lp, nullptr, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, nullptr, nullptr, cnt, H, E, K, sk);
-            } else {
-                kernels::router_gemm_tc_small_kernel<32, false><<<grid, 128, 0, stream>>>(
-                    xp, W_gate, lp, nullptr, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, nullptr, nullptr, cnt, H, E, K, sk);
+        if (allow_d1c_t64 && kernels::optc_d1c_moe_router() && T > 32 && T <= 64 && E <= 256) {
+            kernels::router_gemm_tc_small_kernel<64, false><<<grid, 128, 0, stream>>>(
+                X, W_gate, logits_scratch, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, T, H, E, K, sk);
+        } else {
+            for (int off = 0; off < T; off += 32) {
+                const int cnt = std::min(32, T - off);
+                const __nv_bfloat16* xp = X + static_cast<size_t>(off) * H;
+                float* lp = logits_scratch + static_cast<size_t>(off) * E;
+                if (cnt <= 16) {
+                    kernels::router_gemm_tc_small_kernel<16, false><<<grid, 128, 0, stream>>>(
+                        xp, W_gate, lp, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, cnt, H, E, K, sk);
+                } else {
+                    kernels::router_gemm_tc_small_kernel<32, false><<<grid, 128, 0, stream>>>(
+                        xp, W_gate, lp, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, cnt, H, E, K, sk);
+                }
             }
         }
     } else {
@@ -3985,6 +3992,16 @@ public:
     q4_batch::Qwen4SoloQsaLayerSrc*             d_solo_qsa_layer_srcs_         = nullptr;
     size_t                                      d_solo_qsa_layer_srcs_cap_     = 0;
     std::array<cudaGraphExec_t, q4_batch::kQwen4BatchNumBuckets> batch_decode_graphs_{};
+    // Phase 2 D1c (`OPTC_QWEN4_D1C_HOST_PIPE`): 3-segment pipelined decode CUDA Graphs (seg0 [Embed+L0] ||
+    // CPU host DF11 PLE gather + async H2D -> seg1 [L1..L6] || WDDM cudaGraphLaunch(seg2 [L7..L39+LMHead])!)
+    struct BatchDecodeGraph3Seg {
+        cudaGraphExec_t seg0    = nullptr;
+        cudaGraphExec_t seg1    = nullptr;
+        cudaGraphExec_t seg2    = nullptr;
+        bool            is_3seg = false;
+    };
+    std::array<BatchDecodeGraph3Seg, q4_batch::kQwen4BatchNumBuckets> batch_decode_graphs_3seg_{};
+    bool                                                              in_d1c_batched_decode_ = false;
     // Track D1b (`OPTC_QWEN4_BATCH_SPEC_GRAPH`): 2-segment verify (`pre_ple` + `post_ple`) + commit CUDA Graphs (`c=2..64`, `T<=512`)!
     struct BatchSpecVerifyGraphPair {
         cudaGraphExec_t pre_ple  = nullptr; // Embed + Layer 0 (overlaps CPU host DF11 PLE gather + async H2D!)
@@ -11608,7 +11625,7 @@ public:
             kernels::launch_fp8_e4m3_dense_linear(
                 x_src, w.fp8, w.fp8_sc, y, T, w.N, w.K, st,
                 dDenseSplitK_main, fp8_sk_done, canonical_prefix_invariant,
-                xf, xs, /*x_already_fp8=*/x_already_q8);
+                xf, xs, /*x_already_fp8=*/x_already_q8, nullptr, in_d1c_batched_decode_);
             return;
         }
         if (w.is_nvfp4()) {
@@ -11617,7 +11634,8 @@ public:
                 x_src, w.q4, w.s1, w.s2, y, T, w.N, w.K, st,
                 rt.scratch.mxf4_x_q4_main, rt.scratch.mxf4_x_s1_main, x_already_mxf4,
                 rt.scratch.mxf4_splitk_main, rt.scratch.mxf4_done_main,
-                /*decode_two_term=*/(!mxf4_dense_1t || mxf4_dense_decode_2t), canonical_prefix_invariant);
+                /*decode_two_term=*/(!mxf4_dense_1t || mxf4_dense_decode_2t), canonical_prefix_invariant,
+                /*allow_d1c_b64=*/in_d1c_batched_decode_);
             return;
         }
         if (use_w2_t1_dense && T == 1 && !canonical_prefix_invariant && !w.is_int8() && w.K >= 2048) {
@@ -11676,7 +11694,7 @@ public:
         const __nv_bfloat16* xrot, const H64Int6WeightView& w, __nv_bfloat16* y,
         int T, cudaStream_t st, int8_t* pq8, float* psc, bool x_already_q8 = false,
         const __nv_bfloat16* x_bf16 = nullptr, bool x_already_mxf4 = false,
-        bool use_main_mxf4_x = false
+        bool use_main_mxf4_x = false, bool allow_fp8_small_n_sk = true
     ) {
         if (w.is_fp8()) {
             const __nv_bfloat16* x_src = (x_bf16 != nullptr) ? x_bf16 : xrot;
@@ -11686,7 +11704,7 @@ public:
             kernels::launch_fp8_e4m3_dense_linear(
                 x_src, w.fp8, w.fp8_sc, y, T, w.N, w.K, st,
                 dDenseSplitK_aux, fp8_sk_done, canonical_prefix_invariant,
-                xf, xs, /*x_already_fp8=*/x_already_q8);
+                xf, xs, /*x_already_fp8=*/x_already_q8, nullptr, in_d1c_batched_decode_ && allow_fp8_small_n_sk);
             return;
         }
         if (w.is_nvfp4()) {
@@ -11697,7 +11715,8 @@ public:
                 x_src, w.q4, w.s1, w.s2, y, T, w.N, w.K, st,
                 xq4, xs1, x_already_mxf4,
                 rt.scratch.mxf4_splitk_aux, rt.scratch.mxf4_done_aux,
-                /*decode_two_term=*/(!mxf4_dense_1t || mxf4_dense_decode_2t), canonical_prefix_invariant);
+                /*decode_two_term=*/(!mxf4_dense_1t || mxf4_dense_decode_2t), canonical_prefix_invariant,
+                /*allow_d1c_b64=*/in_d1c_batched_decode_);
             return;
         }
         if (use_w2_t1_dense && T == 1 && !canonical_prefix_invariant && !w.is_int8() && w.K >= 2048) {
@@ -11920,7 +11939,8 @@ public:
                         emit_mxf4 ? y_mxf4_q4_dst : nullptr,
                         emit_mxf4 ? y_mxf4_s1_dst : nullptr,
                         -1, -1, -1, -1,
-                        fp8_fuses_deferred_moe ? deferred_moe_wb->precomputed_gsh : nullptr);
+                        fp8_fuses_deferred_moe ? deferred_moe_wb->precomputed_gsh : nullptr,
+                        in_d1c_batched_decode_);
                 }
                 out_inj_ptr = inj_dst;
                 return emit_fp8 || emit_mxf4;
@@ -12206,7 +12226,10 @@ public:
                         dHcNorm, dHcDown, nullptr, dY, nullptr,
                         T_fin, H, R, st_main,
                         reinterpret_cast<float*>(dHcGate), canonical_prefix_invariant,
-                        dHcSplitkDone, hc_prefill_done_ptr);
+                        dHcSplitkDone, hc_prefill_done_ptr,
+                        nullptr, nullptr, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        -1, nullptr, nullptr, -1, -1, -1, -1, nullptr,
+                        in_d1c_batched_decode_);
                 }
                 return;
             }
@@ -12502,7 +12525,8 @@ public:
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, H, s.n_experts, K, st_main, ema_ptr,
-                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m, prune_ptr);
+                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m, prune_ptr,
+                    in_d1c_batched_decode_);
             } else if (prune_ptr != nullptr || T <= 16 || (use_w5d_fast_t32 && kernels::optc_use_w5b2_router() && T <= 32)) {
                 kernels::launch_router_topk_sort(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
@@ -12550,24 +12574,30 @@ public:
                     T, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
                     /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
                     /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32,
-                    eff_tile_m);
+                    eff_tile_m, /*allow_d1c_single_acc=*/in_d1c_batched_decode_);
             }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (!is_static_mlp) {
-                kernels::launch_moe_deterministic_reduce_f32_to_f32(
-                    dec_out_slots_f32, rt.scratch.tok_slot_map,
-                    rt.scratch.moe_mxf4_dec_ws.y_f32, T, K, H, st_main);
-                if (allow_defer_moe_wb && out_deferred_wb != nullptr) {
-                    out_deferred_wb->moe_y_f32  = rt.scratch.moe_mxf4_dec_ws.y_f32;
-                    out_deferred_wb->moe_y_bf16 = nullptr;
-                    out_deferred_wb->shared_out = dY_sh;
-                    out_deferred_wb->mlp_x_in   = dY_in;
-                    out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
-                    out_deferred_wb->prev_inj   = mlp_inj_ptr;
+                if (in_d1c_batched_decode_ && kernels::optc_d1c_moe_router() && !(allow_defer_moe_wb && out_deferred_wb != nullptr) && ((H & 3) == 0)) {
+                    kernels::moe_det_reduce_f32_shared_hc_wb_kernel<<<dim3(T, 4), 128, 0, st_main>>>(
+                        dec_out_slots_f32, rt.scratch.tok_slot_map, dY_sh, dY_in,
+                        lw.shared_expert_gate, mlp_inj_ptr, dX, T, K, H);
                 } else {
-                    kernels::moe_f32_shared_hc_wb_kernel<false><<<dim3(T, 4), 128, 0, st_main>>>(
-                        rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
-                        lw.shared_expert_gate, mlp_inj_ptr, dX, T, H);
+                    kernels::launch_moe_deterministic_reduce_f32_to_f32(
+                        dec_out_slots_f32, rt.scratch.tok_slot_map,
+                        rt.scratch.moe_mxf4_dec_ws.y_f32, T, K, H, st_main);
+                    if (allow_defer_moe_wb && out_deferred_wb != nullptr) {
+                        out_deferred_wb->moe_y_f32  = rt.scratch.moe_mxf4_dec_ws.y_f32;
+                        out_deferred_wb->moe_y_bf16 = nullptr;
+                        out_deferred_wb->shared_out = dY_sh;
+                        out_deferred_wb->mlp_x_in   = dY_in;
+                        out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
+                        out_deferred_wb->prev_inj   = mlp_inj_ptr;
+                    } else {
+                        kernels::moe_f32_shared_hc_wb_kernel<false><<<dim3(T, 4), 128, 0, st_main>>>(
+                            rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
+                            lw.shared_expert_gate, mlp_inj_ptr, dX, T, H);
+                    }
                 }
             } else {
                 kernels::launch_moe_deterministic_reduce_f32_to_bf16(
@@ -15488,7 +15518,7 @@ public:
                         T, s.shared_intermediate, lw.shared_gate_up.K, aux_st);
                     launch_dense_aux_prerot(dSw_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, false, dSw_s, false);
                 } else {
-                launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4);
+                launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, /*allow_fp8_small_n_sk=*/!(T >= 17 && T <= 64));
                 if (lw.shared_down.is_nvfp4()) {
                     launch_shared_down_nvfp4(lw.shared_down, T, aux_st, pq8_aux, psc_aux);
                 } else if (lw.shared_down.is_fp8()) {
@@ -23779,6 +23809,12 @@ public:
                 g = nullptr;
             }
         }
+        for (auto& g3 : batch_decode_graphs_3seg_) {
+            if (g3.seg0 != nullptr) { cudaGraphExecDestroy(g3.seg0); g3.seg0 = nullptr; }
+            if (g3.seg1 != nullptr) { cudaGraphExecDestroy(g3.seg1); g3.seg1 = nullptr; }
+            if (g3.seg2 != nullptr) { cudaGraphExecDestroy(g3.seg2); g3.seg2 = nullptr; }
+            g3.is_3seg = false;
+        }
         destroy_batch_spec_graphs();
         batch_graph_kv_pool_base_ = nullptr;
         batch_graph_block_tables_ = nullptr;
@@ -24562,6 +24598,12 @@ public:
         if (lastkv_enabled()) {
             throw std::runtime_error("OptcEngine::enqueue_batched_core_body: LastKV cross-layer sharing uses solo VMM path");
         }
+        struct D1cBatchedDecodeGuard {
+            bool& flag;
+            bool  prev;
+            D1cBatchedDecodeGuard(bool& f, bool v) noexcept : flag(f), prev(f) { flag = v; }
+            ~D1cBatchedDecodeGuard() noexcept { flag = prev; }
+        } d1c_b64_guard(in_d1c_batched_decode_, is_decode && !canonical_prefix_invariant && (T >= 17) && (T <= 64));
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
         const int C_k   = s.gdn_k_heads * s.gdn_head_dim;
@@ -24593,7 +24635,10 @@ public:
         const bool use_dual = !(single_stream_t1 && T == 1);
         cudaStream_t aux_st = use_dual ? st_aux : st_main;
         const bool short_pf_y1 = (!is_decode) && use_short_prefill_y1 && !canonical_prefix_invariant;
-        uint32_t* hc_prefill_done = (!is_decode && use_w2_prefill && (use_tc_prefill || short_pf_y1) && T >= 32 && !canonical_prefix_invariant)
+        const bool d1c_hc_b64_ok = is_decode && kernels::optc_d1c_hc_batch64()
+                                && (T >= 17) && (T <= 64) && !canonical_prefix_invariant;
+        uint32_t* hc_prefill_done = (((!is_decode && use_w2_prefill && (use_tc_prefill || short_pf_y1) && T >= 32)
+                                      || d1c_hc_b64_ok) && !canonical_prefix_invariant)
                                   ? dHcPrefillDone : nullptr;
 
         // 0) Token Embedding -> 4-Stream HC Residual
@@ -25518,7 +25563,7 @@ public:
                     T, s.shared_intermediate, lw.shared_gate_up.K, aux_st);
                 launch_dense_aux_prerot(dSw_s, lw.shared_down, dY_sh, T, aux_st, pq8_aux, psc_aux, false, dSw_s, false);
             } else {
-                launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4);
+                launch_dense_aux_prerot(dAttnRot, lw.shared_gate_up, dTmp_s, T, aux_st, pq8_aux, psc_aux, mlp_x_preq_fp8, dY_in, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, lw.shared_gate_up.is_nvfp4() && mlp_x_is_mxf4, /*allow_fp8_small_n_sk=*/!(T >= 17 && T <= 64));
                 if (lw.shared_down.is_nvfp4()) {
                     launch_shared_down_nvfp4(lw.shared_down, T, aux_st, pq8_aux, psc_aux);
                 } else if (lw.shared_down.is_fp8()) {
@@ -25653,7 +25698,7 @@ public:
                 d_batch_emit_x_, n_emit, H, st_main);
             dX_final = d_batch_emit_x_;
         }
-        launch_final_hc_step(dX_final, n_emit, nullptr, is_decode && fast_spec_t && (n_emit > 16));
+        launch_final_hc_step(dX_final, n_emit, d1c_hc_b64_ok ? dHcPrefillDone : nullptr, is_decode && fast_spec_t && (n_emit > 16));
 
         if (capture_taps && dTapBuf != nullptr && tap_mode_attn_gr && T <= tap_buf_cap && n_emit == T) {
             const size_t tap_bytes = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
@@ -25745,7 +25790,8 @@ public:
             batch_graph_gdn_s_fp16_   = slab.gdn_s_fp16;
             batch_graph_cold_kv_ptr_  = batch_cold_kv_.get();
         }
-        if (batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr) return;
+        if (batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr ||
+            batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)].is_3seg) return;
 
         const int B = q4_batch::kQwen4BatchBuckets[bucket_idx];
         wait_pending_commit_on(st_main);
@@ -25776,6 +25822,100 @@ public:
         fixed_pen.entries     = d_batch_pen_entries_;
         fixed_pen.row_offsets = d_batch_pen_row_offsets_;
         fixed_pen.use_pen     = d_batch_pen_use_pen_;
+
+        // Phase 2 D1c (`OPTC_QWEN4_D1C_HOST_PIPE`): 3-segment pipelined decode graph for B >= 32!
+        //   seg0 = [Embed + L0..ple_layer_idx)   -> flushed immediately via cudaStreamQuery; overlaps CPU DF11 PLE gather + H2D!
+        //   seg1 = [ple_layer_idx..ple+6)        -> flushed immediately via cudaStreamQuery; runs ~1.4-2.1 ms on GPU!
+        //   seg2 = [ple+6..n_layers + LM Head]   -> WDDM cudaGraphLaunch (~0.6 ms CPU) hides 100% behind seg1!
+        const bool d1c_pipe_env = kernels::optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_HOST_PIPE", true);
+        if (d1c_pipe_env && (B >= 32)) {
+            if (st_ple_batch_ == nullptr) {
+                if (cudaStreamCreateWithFlags(&st_ple_batch_, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    st_ple_batch_ = nullptr;
+                }
+            }
+            if (ev_batch_ple_ready_ == nullptr) {
+                if (cudaEventCreateWithFlags(&ev_batch_ple_ready_, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    ev_batch_ple_ready_ = nullptr;
+                }
+            }
+        }
+        const bool want_3seg = d1c_pipe_env
+                            && (B >= 32)
+                            && !cold_kv_enabled && (kv_retrieve_stride <= 1) && !has_batch_cold_kv()
+                            && (rt.shape.ple_layer_idx > 0)
+                            && (rt.shape.ple_layer_idx + 6 < rt.shape.n_layers)
+                            && (st_ple_batch_ != nullptr) && (ev_batch_ple_ready_ != nullptr);
+        if (want_3seg) {
+            const int split1 = rt.shape.ple_layer_idx;
+            const int split2 = split1 + 6;
+            auto cap_seg = [&](int l_beg, int l_end, bool do_embed, bool do_head) -> cudaGraphExec_t {
+                cudaGraph_t g = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                struct CaptureGuard {
+                    cudaStream_t st;
+                    bool active = false;
+                    cudaGraph_t* g_ptr = nullptr;
+                    ~CaptureGuard() {
+                        if (active) {
+                            cudaGraph_t g_abort = nullptr;
+                            (void)cudaStreamEndCapture(st, &g_abort);
+                            if (g_abort) (void)cudaGraphDestroy(g_abort);
+                        }
+                        if (g_ptr && *g_ptr) {
+                            (void)cudaGraphDestroy(*g_ptr);
+                            *g_ptr = nullptr;
+                        }
+                    }
+                } cap_guard{st_main, false, &g};
+                OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+                cap_guard.active = true;
+                enqueue_batched_core_body(
+                    B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                    kv_desc, slab, kv_mode, fixed_pen,
+                    /*single_seq_slot_ptr=*/nullptr, /*spec_read_only=*/false, /*capture_taps=*/false
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                    , nullptr, nullptr
+#endif
+                    , nullptr, 0, nullptr, 0, nullptr,
+                    l_beg, l_end, do_embed, do_head, /*skip_penalties=*/false);
+                OPTC_CK(cudaStreamEndCapture(st_main, &g));
+                cap_guard.active = false;
+                OPTC_CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+                OPTC_CK(cudaGraphDestroy(g));
+                g = nullptr;
+                return ex;
+            };
+            cudaGraphExec_t exec0 = nullptr;
+            cudaGraphExec_t exec1 = nullptr;
+            cudaGraphExec_t exec2 = nullptr;
+            struct Exec3Guard {
+                cudaGraphExec_t* e0;
+                cudaGraphExec_t* e1;
+                cudaGraphExec_t* e2;
+                bool committed = false;
+                ~Exec3Guard() {
+                    if (!committed) {
+                        if (*e0) { (void)cudaGraphExecDestroy(*e0); *e0 = nullptr; }
+                        if (*e1) { (void)cudaGraphExecDestroy(*e1); *e1 = nullptr; }
+                        if (*e2) { (void)cudaGraphExecDestroy(*e2); *e2 = nullptr; }
+                    }
+                }
+            } exec_guard{&exec0, &exec1, &exec2, false};
+            exec0 = cap_seg(0, split1, true, false);
+            exec1 = cap_seg(split1, split2, false, false);
+            exec2 = cap_seg(split2, rt.shape.n_layers, false, true);
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            auto& g3 = batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)];
+            g3.seg0    = exec0;
+            g3.seg1    = exec1;
+            g3.seg2    = exec2;
+            g3.is_3seg = true;
+            exec_guard.committed = true;
+            return;
+        }
 
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -26255,34 +26395,68 @@ public:
         const bool pen_overflow = upload_batch_sparse_penalties(
             B, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen, penalties);
 
-        if (ple.enabled && ple.embed_table == nullptr && host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
-            const size_t tok_bytes = host_ple->token_bytes();
-            const int32_t eos_id   = host_ple->params().eos;
-            for (int r = 0; r < B; ++r) {
-                const int32_t sid = meta.row_to_slot[r];
-                uint8_t* dst = h_ple_raw_pinned + static_cast<size_t>(r) * tok_bytes;
-                if (sid >= 0 && slot_ple_histories != nullptr) {
-                    host_ple->gather_tokens(flat_toks + r, 1, slot_ple_histories[sid], dst);
-                    slot_ple_histories[sid] = slot_ple_histories[sid].advanced(flat_toks + r, 1, eos_id);
-                } else {
-                    std::memset(dst, 0, tok_bytes);
-                }
-            }
-            OPTC_CK(cudaMemcpyAsync(dPleRaw, h_ple_raw_pinned, static_cast<size_t>(B) * tok_bytes,
-                                    cudaMemcpyHostToDevice, st_main));
-        }
+        const bool have_host_ple = ple.enabled && ple.embed_table == nullptr
+                                && host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw;
+        const bool launch_3seg = use_graph && !pen_overflow && (bucket_idx >= 0)
+                              && batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)].is_3seg;
 
-        if (use_graph && !pen_overflow && batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr) {
-            OPTC_CK(cudaGraphLaunch(batch_decode_graphs_[static_cast<size_t>(bucket_idx)], st_main));
+        if (launch_3seg) {
+            const auto& g3 = batch_decode_graphs_3seg_[static_cast<size_t>(bucket_idx)];
+            // Kick off Embed + Layer 0 IMMEDIATELY and flush WDDM queue so GPU runs L0 while CPU gathers DF11 PLE!
+            OPTC_CK(cudaGraphLaunch(g3.seg0, st_main));
+            (void)cudaStreamQuery(st_main);
+            if (have_host_ple) {
+                const size_t tok_bytes = host_ple->token_bytes();
+                const int32_t eos_id   = host_ple->params().eos;
+                for (int r = 0; r < B; ++r) {
+                    const int32_t sid = meta.row_to_slot[r];
+                    uint8_t* dst = h_ple_raw_pinned + static_cast<size_t>(r) * tok_bytes;
+                    if (sid >= 0 && slot_ple_histories != nullptr) {
+                        host_ple->gather_tokens(flat_toks + r, 1, slot_ple_histories[sid], dst);
+                        slot_ple_histories[sid] = slot_ple_histories[sid].advanced(flat_toks + r, 1, eos_id);
+                    } else {
+                        std::memset(dst, 0, tok_bytes);
+                    }
+                }
+                OPTC_CK(cudaMemcpyAsync(dPleRaw, h_ple_raw_pinned, static_cast<size_t>(B) * tok_bytes,
+                                        cudaMemcpyHostToDevice, st_ple_batch_));
+                OPTC_CK(cudaEventRecord(ev_batch_ple_ready_, st_ple_batch_));
+                OPTC_CK(cudaStreamWaitEvent(st_main, ev_batch_ple_ready_, 0));
+            }
+            // Launch L1..L6 and flush WDDM queue so GPU executes ~1.5 ms while CPU submits seg2 (L7..L39 + LM Head)!
+            OPTC_CK(cudaGraphLaunch(g3.seg1, st_main));
+            (void)cudaStreamQuery(st_main);
+            OPTC_CK(cudaGraphLaunch(g3.seg2, st_main));
         } else {
-            enqueue_batched_core_body(B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
-                                      kv_desc, slab, kv_mode, penalties,
-                                      /*single_seq_slot_ptr=*/nullptr, /*spec_read_only=*/false, /*capture_taps=*/false
+            if (have_host_ple) {
+                const size_t tok_bytes = host_ple->token_bytes();
+                const int32_t eos_id   = host_ple->params().eos;
+                for (int r = 0; r < B; ++r) {
+                    const int32_t sid = meta.row_to_slot[r];
+                    uint8_t* dst = h_ple_raw_pinned + static_cast<size_t>(r) * tok_bytes;
+                    if (sid >= 0 && slot_ple_histories != nullptr) {
+                        host_ple->gather_tokens(flat_toks + r, 1, slot_ple_histories[sid], dst);
+                        slot_ple_histories[sid] = slot_ple_histories[sid].advanced(flat_toks + r, 1, eos_id);
+                    } else {
+                        std::memset(dst, 0, tok_bytes);
+                    }
+                }
+                OPTC_CK(cudaMemcpyAsync(dPleRaw, h_ple_raw_pinned, static_cast<size_t>(B) * tok_bytes,
+                                        cudaMemcpyHostToDevice, st_main));
+            }
+
+            if (use_graph && !pen_overflow && batch_decode_graphs_[static_cast<size_t>(bucket_idx)] != nullptr) {
+                OPTC_CK(cudaGraphLaunch(batch_decode_graphs_[static_cast<size_t>(bucket_idx)], st_main));
+            } else {
+                enqueue_batched_core_body(B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                                          kv_desc, slab, kv_mode, penalties,
+                                          /*single_seq_slot_ptr=*/nullptr, /*spec_read_only=*/false, /*capture_taps=*/false
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-                                      , nullptr, nullptr
+                                          , nullptr, nullptr
 #endif
-                                      , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash
-                                      , d_fsm_masks, fsm_mask_stride, d_fsm_active);
+                                          , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash
+                                          , d_fsm_masks, fsm_mask_stride, d_fsm_active);
+            }
         }
 
         if (any_lp) {

@@ -534,7 +534,7 @@ __device__ __forceinline__ float w5b2_ldcg_f32(const float* ptr) {
 static __device__ unsigned int g_w5b2_t1_done = 0u;
 static __device__ unsigned int g_w5b2_sk_done[32];
 static __device__ unsigned int g_w5b2_tc_done = 0u;
-static __device__ float        g_w5b2_sk_partials[32 * 4 * 32 * 8]; // [32 n_tiles, 4 sk, 32 T, 8 E]
+static __device__ float        g_w5b2_sk_partials[32 * 4 * 64 * 8]; // [32 n_tiles, 4 sk, 64 T, 8 E]
 
 // 1a) T == 1 Fused 1-Launch Turnstile Router (128 CTAs x 256T, L2::evict_first, 1 __syncthreads(), 0 spills!)
 template <bool SORT_ACTIVE_EXP, bool PRUNE_EN = false>
@@ -1947,8 +1947,40 @@ void router_t1_gemv_128cta_kernel(
 //       XOR-swizzled 0-bank-conflict ldmatrix, 0-bank-conflict sm_red, deterministic SK=4 L2 reduce -> logits[T, E].
 //     - When FUSED == true: 32-way lock-free turnstile -> last retiring CTA executes exact Softmax + Top-K +
 //       O(1) `sh_tok_mask[256]` `__popc` CSR compaction in the SAME kernel launch!
+#ifndef OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+#define OPTC_D1C_ENV_PARSE_HELPER_DEFINED
+inline bool optc_d1c_parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return default_val;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') ++e;
+    const char* end = e;
+    while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') ++end;
+    const char* tail = end;
+    while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') ++tail;
+    if (end == e || *tail != '\0') return default_val;
+    const size_t len = static_cast<size_t>(end - e);
+    auto eq_ci = [&](const char* lit, size_t n) noexcept -> bool {
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = e[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
+        return true;
+    };
+    if (eq_ci("0", 1) || eq_ci("false", 5) || eq_ci("off", 3) || eq_ci("no", 2) || eq_ci("f", 1) || eq_ci("n", 1)) return false;
+    if (eq_ci("1", 1) || eq_ci("true", 4)  || eq_ci("on", 2)  || eq_ci("yes", 3) || eq_ci("t", 1) || eq_ci("y", 1)) return true;
+    return default_val;
+}
+#endif
+
+inline bool optc_d1c_moe_router() noexcept {
+    static const bool v = optc_d1c_parse_env_bool("OPTC_QWEN4_D1C_MOE_ROUTER", true);
+    return v;
+}
+
 template <int MT, bool FUSED>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, (MT <= 32) ? 4 : 2)
 void router_gemm_tc_small_kernel(
     const __nv_bfloat16* __restrict__ X,            // [T, H] BF16
     const __nv_bfloat16* __restrict__ W_gate,       // [E, H] BF16
@@ -1963,7 +1995,8 @@ void router_gemm_tc_small_kernel(
     int32_t*             __restrict__ tok_slot_map, // [T * K] (used if FUSED)
     int T, int H, int E, int K, int SK
 ) {
-    static_assert(MT == 16 || MT == 32, "router_gemm_tc_small_kernel supports MT in {16, 32}");
+    static_assert(MT == 16 || MT == 32 || MT == 64, "router_gemm_tc_small_kernel supports MT in {16, 32, 64}");
+    static_assert(!FUSED || MT <= 32, "router_gemm_tc_small_kernel FUSED path requires MT <= 32 (sh.s sized for 32 tokens)");
     constexpr int M_TILES = MT / 16;
     constexpr int STAGES  = (MT == 16) ? 3 : 2;
 
