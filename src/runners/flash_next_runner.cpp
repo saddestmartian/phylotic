@@ -26,6 +26,7 @@
 #include "optc/hydra_drafter_runtime.hpp"
 #include "optc/tier_c_codesign.hpp"
 #include "optc/thinkingless.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include "flash_next_launchers.hpp"
 #include "flash_next_batch_launchers.hpp"
@@ -1674,6 +1675,9 @@ public:
                 (void)qsa_kv_pool_.trim_unused_vmm_tail();
             }
             recycle_all_cow_gdn_cache_locked();
+        }
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_lines();
         }
     }
 
@@ -8473,6 +8477,19 @@ public:
         auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
         hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
+
+        // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+        // activates only when `gdn_bytes <= MaxPersistingL2CacheSize` (auto-skips 108 MiB on 60 MiB GPUs).
+        optc::l2::ScopedL2PersistWindow l2_persist_guard;
+        if (optc::l2::persist_window_enabled() && d_gdn_S_all_ != nullptr) {
+            const size_t gdn_bytes = static_cast<size_t>(solo_slab_info_.n_gdn_layers) *
+                                     solo_slab_info_.gdn_s_layer_bytes;
+            if (gdn_bytes > 0) {
+                l2_persist_guard.activate(
+                    st_main_,
+                    optc::l2::make_hot_state_window(d_gdn_S_all_, gdn_bytes, cudaAccessPropertyStreaming));
+            }
+        }
 
         // GPU-side fence for any async DFlash-2 ring H2D before decode/snapshot touches rings
         fence_pending_dflash_restore_on_main_locked();

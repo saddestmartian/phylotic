@@ -49,6 +49,7 @@
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
 #include "optc/hydra_drafter_runtime.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include "nemochonk_launchers.hpp"
 #include "nemochonk_batch_launchers.hpp"
@@ -2215,6 +2216,9 @@ public:
         } else {
             sync_hydra_h0_to_main_locked();
             OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_lines();
         }
     }
 
@@ -9773,6 +9777,17 @@ public:
         auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
         hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
+
+        // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+        // pins contiguous solo GDP state slab (~25 MiB) when `buf_bytes <= MaxPersistingL2CacheSize`.
+        optc::l2::ScopedL2PersistWindow l2_persist_main;
+        optc::l2::ScopedL2PersistWindow l2_persist_moe;
+        if (optc::l2::persist_window_enabled() && solo_gdp_slab_base_ != nullptr && solo_gdp_slab_bytes_ > 0) {
+            const auto win = optc::l2::make_hot_state_window(
+                solo_gdp_slab_base_, solo_gdp_slab_bytes_, cudaAccessPropertyStreaming);
+            l2_persist_main.activate(st_main_, win);
+            if (st_moe_ != nullptr) l2_persist_moe.activate(st_moe_, win);
+        }
 
         // Fence any remaining async H2D checkpoint restore on st_main_ AFTER Token 0 / `t_pf1` is
         // recorded (zero CPU stall; overlaps heavy state restore with prefill/Token-0!).

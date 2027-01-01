@@ -16,6 +16,7 @@
 #include "optc/thinkingless.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
+#include "optc/l2_persist_window.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3096,6 +3097,9 @@ public:
         engine->sample_seed               = 0;
         engine->sample_min_p              = 0.0f;
         engine->sample_repetition_penalty = 1.0f;
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_lines();
+        }
     }
 
     size_t yield_idle_vram_for_pressure(size_t target_reclaim_bytes) override {
@@ -4538,6 +4542,20 @@ public:
             auto t_pre1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
             hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
+
+            // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
+            // pins contiguous GDN `S_t` (60 MiB) in L2 when `buf_bytes <= MaxPersistingL2CacheSize`
+            // (`hitRatio == 1.0`, `missProp=Streaming`, 0 bit diffs, RAII stream reset on exit).
+            optc::l2::ScopedL2PersistWindow l2_persist_guard;
+            if (optc::l2::persist_window_enabled() && engine && engine->gdn_S_all != nullptr) {
+                const auto slab_info = engine->solo_recurrent_slab_info();
+                const size_t gdn_bytes = static_cast<size_t>(slab_info.n_gdn_layers) * slab_info.gdn_s_layer_bytes;
+                if (gdn_bytes > 0) {
+                    l2_persist_guard.activate(
+                        engine->st_main,
+                        optc::l2::make_hot_state_window(engine->gdn_S_all, gdn_bytes, cudaAccessPropertyStreaming));
+                }
+            }
 
             int max_gen = (req.max_tokens > 0) ? req.max_tokens : 64;
             int avail_ctx = engine->max_seq_cap - engine->cur_pos - 2;
