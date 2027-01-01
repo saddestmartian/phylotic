@@ -3046,6 +3046,12 @@ private:
         int sam_cap = std::max(
             sam_enabled_ ? (sam_max_k_ + 1) : 0,
             hydra_enabled_ ? hydra_.block_size() : 0);
+        // Nano K=31 Pure-Bridge Bucket (default ON; opt-out via `OPTC_NANO_GRAMMAR_K31=0`):
+        // Reserves 32-row tail in `gdp_sam_commit_cache_` (~18 MiB at very end of runtime_arena_)
+        // so solo N5 structured JSON jumps up to `K=31` (`T=32`) in a single verify pass!
+        if (sam_enabled_ && optc_env_bool_flag("OPTC_NANO_GRAMMAR_K31", true)) {
+            sam_cap = std::max(sam_cap, 32);
+        }
         if (sam_cap > 0) {
             const int sb = choose_sam_bucket(std::min(sam_cap, nemo_launch::kMaxSamTokens));
             if (sb >= 0) sam_cap = std::max(sam_cap, sam_bucket_size(sb));
@@ -6995,6 +7001,7 @@ private:
             st_in.poss[i] = cur_pos_ + i;
         }
 
+        // For `17 <= n_verify <= 32` inside `sam_verify_launch_locked`, keep unconstrained SAM bucket selection untouched!
         const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(st_in.n_verify) : -1;
         const int sam_commit_slots = cur_pos_ + std::max(
             st_in.n_verify,
@@ -7219,7 +7226,14 @@ private:
             st_in.poss[i] = cur_pos_ + i;
         }
 
-        const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(st_in.n_verify) : -1;
+        // For `17 <= n_verify <= 32` when `OPTC_NANO_GRAMMAR_K31` is active, jump straight to bucket 4
+        // (`T_b = 32`) so Nano K=31 pure-bridge instantiates AT MOST ONE extra SAM graph (`T=32`).
+        const bool k31_bucket_shortcut =
+            optc_env_bool_flag("OPTC_NANO_GRAMMAR_K31", true) &&
+            (st_in.n_verify > 16) && (st_in.n_verify <= 32);
+        const int bucket = optc_nemo_sam_graphs_enabled()
+            ? (k31_bucket_shortcut ? 4 : choose_sam_bucket(st_in.n_verify))
+            : -1;
         const int sam_commit_slots = cur_pos_ + std::max(
             st_in.n_verify,
             (bucket >= 0 && cur_pos_ + sam_bucket_size(bucket) <= max_ctx_)
@@ -7325,10 +7339,12 @@ private:
     ) {
         out_drafted  = 0;
         out_accepted = 0;
-        // Cap to `T <= 16` (buckets 8/16) so 95B Nano never instantiates extra T=24/32 SAM graphs.
+        const bool k31_on = optc_env_bool_flag("OPTC_NANO_GRAMMAR_K31", true);
+        const int gdp_t_cap = (n_gdp_layers_ > 0) ? gdp_sam_commit_cache_.T_cap : nemo_launch::kMaxSamTokens;
+        const int avail_t_cap = std::min({static_cast<int>(nemo_launch::kMaxSamTokens), T_max_, logits_rows_, gdp_t_cap});
+        const int k_cap_policy = (k31_on && avail_t_cap >= 32) ? 31 : std::min(15, avail_t_cap - 1);
         const int max_k_cap = std::min({
-            static_cast<int>(nemo_launch::kMaxSamTokens) - 1,
-            15,
+            k_cap_policy,
             chunk_token_cap - 1,
             max_ctx_ - cur_pos_ - 3
         });
@@ -12112,15 +12128,39 @@ public:
         }
         const bool any_step_logprobs = any_decode_logprobs || any_varlen_logprobs;
 
-        // Reclaim lazy batch-spec VRAM to strictly 0 B when concurrency exceeds `batch_spec_max_slots` (`c > 8`)
-        if (n_decode_ops > batch_caps_.batch_spec_max_slots &&
+        const int active_slots = count_active_batch_slots_locked();
+        const bool will_try_grammar_spec =
+            any_decode_rf &&
+            !any_step_logprobs &&
+            optc_env_bool_flag("OPTC_BATCH_GRAMMAR_SPEC", true) &&
+            (plan.spec_draft_k > 0) &&
+            (n_varlen_ops == 0) &&
+            (n_decode_ops >= 1) &&
+            (n_decode_ops <= nemo_batch::kNemoBatchSpecMaxSlots) &&
+            (active_slots <= nemo_batch::kNemoBatchSpecMaxSlots);
+
+        // Reclaim lazy batch-spec VRAM to strictly 0 B when concurrency exceeds active spec max slots (`c > 8`),
+        // without evicting the verify-only arena on drafterless batched grammar-collapsed steps!
+        const int evict_max_slots = will_try_grammar_spec
+            ? std::max(batch_caps_.batch_spec_max_slots, nemo_batch::kNemoBatchSpecMaxSlots)
+            : batch_caps_.batch_spec_max_slots;
+        if (n_decode_ops > evict_max_slots &&
             (batch_spec_arena_bytes_ > 0ULL || (draft_kv_slab_.is_valid() && draft_kv_slab_.committed_bytes() > 0ULL))) {
             if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
             release_batch_spec_resources_locked();
         }
 
+        // Zero-sync parallel batched grammar-collapsed speculation (`c = 1..8`, `100% TVD = 0`).
+        // Works in Auto mode even when neural `batch_spec_default_on == false` (0 B draft KV for pure-bridge!).
+        if (will_try_grammar_spec &&
+            run_batched_grammar_spec_step_locked(
+                plan, op_failed, op_err, decode_op_indices, n_decode_ops, kv_desc, res)) {
+            populate_batch_pool_stats(res);
+            res.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+            return res;
+        }
+
         // Batched Speculation (`c = 1..8`, opt-in via OPTC_BATCH_SPEC=1; auto-disabled on logprobs/RF/c>max)
-        const int active_slots       = count_active_batch_slots_locked();
         const int eff_max_spec_slots = optc_batch_spec_effective_max_slots(batch_caps_);
         const int min_spec_decode_ops = std::max<int>(1, batch_caps_.batch_spec_min_decode_ops);
         const bool try_batch_spec =
@@ -13892,7 +13932,8 @@ private:
         bool spec_read_only = false,
         bool capture_taps = false,
         const BatchLogprobStashPlan* lp_stash = nullptr,
-        const FsmGpuMaskBuffer::BatchUpload* fsm_mask = nullptr
+        const FsmGpuMaskBuffer::BatchUpload* fsm_mask = nullptr,
+        bool defer_mask_and_sample = false
     ) {
         using namespace nemo_launch;
         using namespace nemo_batch;
@@ -14432,17 +14473,19 @@ private:
                 logits_ptr, d_batch_sp_, d_emit_slot_ids, pen_csr,
                 n_emit, V_, max_slots_eff, stream);
 
-            if (fsm_mask != nullptr && fsm_mask->n_active_rows > 0) {
-                nemo_launch::launch_nemo_apply_token_bitmask_batch(
-                    logits_ptr, fsm_mask->d_masks, n_emit, V_,
-                    static_cast<size_t>(V_), fsm_mask->mask_row_stride, fsm_mask->d_active, stream);
-            }
+            if (!defer_mask_and_sample) {
+                if (fsm_mask != nullptr && fsm_mask->n_active_rows > 0) {
+                    nemo_launch::launch_nemo_apply_token_bitmask_batch(
+                        logits_ptr, fsm_mask->d_masks, n_emit, V_,
+                        static_cast<size_t>(V_), fsm_mask->mask_row_stride, fsm_mask->d_active, stream);
+                }
 
-            launch_nemo_batch_sample_topk(
-                logits_ptr, samp_val_ptr, samp_idx_ptr,
-                d_batch_sp_, d_emit_pos_ids, d_emit_slot_ids,
-                out_tok_ptr, out_tokens_mapped,
-                n_emit, V_, max_slots_eff, stream);
+                launch_nemo_batch_sample_topk(
+                    logits_ptr, samp_val_ptr, samp_idx_ptr,
+                    d_batch_sp_, d_emit_pos_ids, d_emit_slot_ids,
+                    out_tok_ptr, out_tokens_mapped,
+                    n_emit, V_, max_slots_eff, stream);
+            }
         }
     }
 
@@ -14853,8 +14896,81 @@ private:
         }
     }
 
-    bool ensure_batch_spec_resources_locked() {
-        if (!batch_caps_.supports_batch_speculation) return false;
+    bool ensure_batch_spec_resources_locked(bool need_full_drafter = true) {
+        if (need_full_drafter && !batch_caps_.supports_batch_speculation) return false;
+        if (!need_full_drafter) {
+            // Minimal verify-only arena for pure-bridge / Auto-mode grammar speculation (zero `draft_kv_slab_`, zero DFlash-2 scratch!)
+            if (d_batch_spec_arena_ != nullptr &&
+                h_batch_spec_commit_meta_pinned_ != nullptr &&
+                h_batch_spec_verify_toks_mapped_ != nullptr) {
+                return true;
+            }
+            constexpr int kT = nemo_batch::kNemoBatchSpecMaxTokens;
+            const bool need_spec_logits = (logits_rows_ < kT);
+            size_t off = 0ULL;
+            auto plan_buf = [&](size_t nb) noexcept -> size_t {
+                const size_t cur = off;
+                off += align256(nb);
+                return cur;
+            };
+            const size_t off_gdp_cache   = (n_gdp_layers_ > 0)
+                ? plan_buf(nemo_batch::nemo_batch_gdp_commit_cache_bytes(n_gdp_layers_, kT, gdp_h_, gdp_d_tot_)) : 0ULL;
+            const size_t off_draft_meta  = plan_buf(sizeof(nemo_batch::NemoBatchSpecDraftMetaDevice));
+            const size_t off_commit_meta = plan_buf(sizeof(nemo_batch::NemoBatchSpecCommitMetaDevice));
+            const size_t off_spec_logits = need_spec_logits
+                ? plan_buf(static_cast<size_t>(kT) * static_cast<size_t>(V_) * sizeof(float)) : 0ULL;
+            const size_t off_spec_sbv    = need_spec_logits
+                ? plan_buf(static_cast<size_t>(kT) * nemo_batch::kNemoBatchSamplerStage1Blks * nemo_batch::kNemoBatchSamplerMaxTopK * sizeof(float)) : 0ULL;
+            const size_t off_spec_sbi    = need_spec_logits
+                ? plan_buf(static_cast<size_t>(kT) * nemo_batch::kNemoBatchSamplerStage1Blks * nemo_batch::kNemoBatchSamplerMaxTopK * sizeof(int32_t)) : 0ULL;
+            const size_t off_spec_otok   = need_spec_logits
+                ? plan_buf(static_cast<size_t>(kT) * sizeof(int32_t)) : 0ULL;
+            const size_t arena_bytes = off;
+            if (!check_unified_vram_headroom_locked(arena_bytes)) return false;
+            if (batch_caps_.dynamic_vram_budget_bytes > 0ULL &&
+                (batch_vmm_committed_bytes() + arena_bytes) > batch_caps_.dynamic_vram_budget_bytes) {
+                return false;
+            }
+            void* raw_ptr = nullptr;
+            if (cudaMalloc(&raw_ptr, arena_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            d_batch_spec_arena_     = static_cast<uint8_t*>(raw_ptr);
+            batch_spec_arena_bytes_ = arena_bytes;
+            auto* base = d_batch_spec_arena_;
+            if (n_gdp_layers_ > 0) {
+                batch_gdp_commit_cache_ = nemo_batch::nemo_batch_gdp_bind_commit_cache(
+                    base + off_gdp_cache, n_gdp_layers_, kT, gdp_h_, gdp_d_tot_);
+            }
+            d_batch_spec_draft_meta_  = reinterpret_cast<nemo_batch::NemoBatchSpecDraftMetaDevice*>(base + off_draft_meta);
+            d_batch_spec_commit_meta_ = reinterpret_cast<nemo_batch::NemoBatchSpecCommitMetaDevice*>(base + off_commit_meta);
+            if (need_spec_logits) {
+                d_batch_spec_logits_       = reinterpret_cast<float*>(base + off_spec_logits);
+                d_batch_spec_samp_blk_val_ = reinterpret_cast<float*>(base + off_spec_sbv);
+                d_batch_spec_samp_blk_idx_ = reinterpret_cast<int32_t*>(base + off_spec_sbi);
+                d_batch_spec_out_tok_      = reinterpret_cast<int32_t*>(base + off_spec_otok);
+            }
+            if (h_batch_spec_draft_meta_pinned_ == nullptr) {
+                if (cudaHostAlloc(reinterpret_cast<void**>(&h_batch_spec_draft_meta_pinned_),
+                                  sizeof(nemo_batch::NemoBatchSpecDraftMetaDevice), cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(reinterpret_cast<void**>(&h_batch_spec_commit_meta_pinned_),
+                                  sizeof(nemo_batch::NemoBatchSpecCommitMetaDevice), cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(reinterpret_cast<void**>(&h_batch_spec_verify_toks_mapped_),
+                                  static_cast<size_t>(kT) * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&d_batch_spec_verify_toks_mapped_, h_batch_spec_verify_toks_mapped_, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    release_batch_spec_resources_locked();
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Clean upgrade if a previous pure-bridge step allocated the verify-only minimal arena.
+        if (d_batch_spec_arena_ != nullptr && d_batch_tap_buf_ == nullptr) {
+            if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+            release_batch_spec_resources_locked();
+        }
         if (d_batch_spec_arena_ != nullptr &&
             draft_kv_slab_.is_valid() &&
             h_batch_spec_draft_meta_pinned_ != nullptr &&
@@ -15530,7 +15646,13 @@ private:
         for (int r = 0; r < n_decode_ops; ++r) {
             const int op_i = decode_op_indices[static_cast<size_t>(r)];
             const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
-            const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+            // Continuity guard: invalidate DFlash-2 draft KV if position has a gap.
+            if (sl.draft_kv_valid &&
+                (sl.draft_kv_slab_id < 0 || op.start_pos != (sl.draft_kv_pos_base + sl.draft_kv_len))) {
+                sl.draft_kv_valid = false;
+                sl.draft_kv_len   = 0;
+            }
             const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
             if (!op.allow_spec || sl.use_pen || wrap_active || op.max_emit_tokens < 2) {
                 continue;
@@ -16139,6 +16261,761 @@ private:
                 n_decode_ops, st_main_);
         }
         if (n_ingest_seqs > 0 && T_acc > 0) {
+            dflash2_ingest_ctx_kv_batched_locked(n_ingest_seqs, T_acc, st_main_);
+        }
+        return true;
+    }
+
+    // Batched grammar-collapsed speculation: out-of-line zero-sync parallel verify (`c = 1..8`, `100% TVD = 0`).
+    // Works in Auto mode (even when neural `batch_spec_default_on == false`) with 0 B draft KV slabs on
+    // pure-bridge batches, and also supports mixed FSM + unconstrained DFlash-2 when `OPTC_BATCH_SPEC=1`!
+#ifdef _MSC_VER
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    bool run_batched_grammar_spec_step_locked(
+        const BatchStepPlan& plan,
+        const std::array<bool, nemo_batch::kNemoBatchMaxSlots>& op_failed,
+        const std::array<std::string, nemo_batch::kNemoBatchMaxSlots>& op_err,
+        const std::array<int32_t, nemo_batch::kNemoBatchMaxSlots>& decode_op_indices,
+        int n_decode_ops,
+        const nemo_batch::NemoBatchKvPoolDesc& kv_desc,
+        BatchStepResult& res
+    ) {
+        using namespace nemo_batch;
+        if (n_decode_ops < 1 || n_decode_ops > kNemoBatchSpecMaxSlots || T_max_ < kNemoBatchSpecMaxTokens) {
+            return false;
+        }
+
+        const int active_slots       = count_active_batch_slots_locked();
+        const int eff_max_spec_slots = optc_batch_spec_effective_max_slots(batch_caps_);
+        const bool can_use_dflash =
+            optc_batch_spec_is_active_for_caps(batch_caps_) &&
+            batch_caps_.supports_batch_speculation &&
+            (n_decode_ops <= eff_max_spec_slots) &&
+            (active_slots <= eff_max_spec_slots);
+
+        std::array<GrammarSpecPlan, kNemoBatchSpecMaxSlots> slot_gplans{};
+        std::array<int32_t, kNemoBatchSpecMaxSlots>         slot_k{};
+        std::array<int32_t, kNemoBatchSpecMaxSlots>         slot_max_k{};
+        std::array<bool, kNemoBatchSpecMaxSlots>            slot_need_dflash{};
+        std::array<bool, kNemoBatchSpecMaxSlots>            slot_dflash_capable{};
+        std::array<std::array<int32_t, 16>, kNemoBatchSpecMaxSlots> slot_drafts{};
+
+        int n_pure_bridge = 0;
+        int n_need_dflash = 0;
+        int n_cold_dflash = 0;
+        int max_bridge_k  = 0;
+        int sum_bridge_k  = 0;
+
+        for (int r = 0; r < n_decode_ops; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+            // Continuity guard: invalidate DFlash-2 draft KV if position has a gap.
+            if (sl.draft_kv_valid &&
+                (sl.draft_kv_slab_id < 0 || op.start_pos != (sl.draft_kv_pos_base + sl.draft_kv_len))) {
+                sl.draft_kv_valid = false;
+                sl.draft_kv_len   = 0;
+            }
+            const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
+            const int rem_ctx  = std::max(0, max_ctx_ - op.start_pos - 1);
+            const int rem_gen  = std::max(0, sl.max_gen - sl.gen_n - 1);
+            const int rem_emit = std::max(0, std::min<int>(16, op.max_emit_tokens) - 1);
+            const int max_k_i      = std::min({plan.spec_draft_k, rem_ctx, rem_gen, rem_emit, 15});
+            const int bridge_max_k = std::min({15, rem_ctx, rem_gen, rem_emit});
+            slot_max_k[static_cast<size_t>(r)] = max_k_i;
+
+            if (sl.fsm != nullptr) {
+                const bool fsm_ok = op.allow_spec && !sl.use_pen && !wrap_active &&
+                                    (bridge_max_k >= 1) && !sl.fsm->is_dead() && !sl.fsm->is_finished();
+                if (!fsm_ok) continue;
+                const bool df_warm = can_use_dflash && (sl.draft_kv_slab_id >= 0) && sl.draft_kv_valid;
+                if (can_use_dflash) slot_dflash_capable[static_cast<size_t>(r)] = true;
+                if (try_build_pure_bridge_plan(*sl.fsm, bridge_max_k, df_warm, slot_gplans[static_cast<size_t>(r)])) {
+                    const int kb = static_cast<int>(slot_gplans[static_cast<size_t>(r)].draft_tokens.size());
+                    slot_k[static_cast<size_t>(r)] = kb;
+                    ++n_pure_bridge;
+                    if (kb > max_bridge_k) max_bridge_k = kb;
+                    sum_bridge_k += kb;
+                } else if (df_warm && max_k_i >= 1) {
+                    slot_need_dflash[static_cast<size_t>(r)] = true;
+                    ++n_need_dflash;
+                } else if (can_use_dflash && max_k_i >= 1) {
+                    ++n_cold_dflash;
+                }
+            } else {
+                const bool unc_ok = can_use_dflash && op.allow_spec && !sl.use_pen && !wrap_active && (max_k_i >= 1);
+                if (!unc_ok) continue;
+                slot_dflash_capable[static_cast<size_t>(r)] = true;
+                if (sl.draft_kv_slab_id >= 0 && sl.draft_kv_valid) {
+                    slot_need_dflash[static_cast<size_t>(r)] = true;
+                    ++n_need_dflash;
+                } else {
+                    ++n_cold_dflash;
+                }
+            }
+        }
+        // On 512E top-10 EXL3 MoE without neural batch-spec, require a genuine multi-token bridge
+        // (`max_bridge_k >= 2` and `>= 1.5x` step token gain) so K=0/1 steps fall straight through
+        // to Nano's fast decode path with zero varlen-GDP / MoE overhead.
+        const int min_bridge_total_k = std::max(2, (n_decode_ops + 1) / 2);
+        if (!can_use_dflash && (max_bridge_k < 2 || sum_bridge_k < min_bridge_total_k)) {
+            return false;
+        }
+        if (n_pure_bridge == 0 && n_need_dflash == 0 && n_cold_dflash == 0) {
+            return false;
+        }
+
+        // Reserve mandatory 1-token anchor pages FIRST (`allow_evict_draft = true`)
+        std::array<bool, kNemoBatchMaxSlots> spec_bt_dirty{};
+        auto sync_spec_bt_dirty = [&]() {
+            if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+                for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
+                    if (spec_bt_dirty[static_cast<size_t>(sid)]) {
+                        OPTC_CK(qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_) ? cudaSuccess : cudaErrorUnknown);
+                        spec_bt_dirty[static_cast<size_t>(sid)] = false;
+                    }
+                }
+            }
+        };
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            for (int r = 0; r < n_decode_ops; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const int32_t pages_needed = (op.start_pos + 1 + kKvPageTokens - 1) / kKvPageTokens;
+                if (pages_needed > sl.num_qsa_pages) {
+                    const int32_t delta = pages_needed - sl.num_qsa_pages;
+                    if (!ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/true)) {
+                        sync_spec_bt_dirty();
+                        return false;
+                    }
+                    std::vector<int32_t> new_pages;
+                    if (!qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
+                        sync_spec_bt_dirty();
+                        return false;
+                    }
+                    const int32_t lease_unmat = (sl.lease_id != 0ULL)
+                        ? std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized) : 0;
+                    sl.num_qsa_pages += delta;
+                    if (sl.lease_id != 0ULL) sl.lease_materialized += std::min<int32_t>(delta, lease_unmat);
+                    spec_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                }
+                const int32_t lp = op.start_pos / kKvPageTokens;
+                if (lp <= sl.registered_blocks - 1) {
+                    const auto bt_before = qsa_kv_pool_.slot_block_table_copy(op.slot_id);
+                    const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
+                        ? bt_before[static_cast<size_t>(lp)] : -1;
+                    if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                        !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/true)) {
+                        sync_spec_bt_dirty();
+                        return false;
+                    }
+                    const int32_t wp = qsa_kv_pool_.ensure_writable_page(op.slot_id, lp, st_main_, sl.lease_id);
+                    if (wp < 0) {
+                        sync_spec_bt_dirty();
+                        return false;
+                    }
+                    if (wp != old_pid) spec_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                }
+            }
+            sync_spec_bt_dirty();
+        }
+
+        const bool need_full_drafter = can_use_dflash && (n_need_dflash > 0 || n_cold_dflash > 0);
+        if (!ensure_batch_spec_resources_locked(need_full_drafter)) {
+            if (!need_full_drafter || n_pure_bridge == 0 || !ensure_batch_spec_resources_locked(/*need_full_drafter=*/false)) {
+                return false;
+            }
+        }
+        if (d_batch_spec_arena_ == nullptr ||
+            h_batch_spec_draft_meta_pinned_ == nullptr ||
+            h_batch_spec_commit_meta_pinned_ == nullptr ||
+            h_batch_spec_verify_toks_mapped_ == nullptr) {
+            return false;
+        }
+
+        const bool dflash_ready = need_full_drafter && draft_kv_slab_.is_valid() && (d_batch_tap_buf_ != nullptr);
+        if (dflash_ready && (n_need_dflash > 0 || n_cold_dflash > 0)) {
+            std::array<bool, kNemoBatchMaxSlots> in_current_step{};
+            for (int r = 0; r < n_decode_ops; ++r) {
+                const auto& op = plan.seq_ops[static_cast<size_t>(decode_op_indices[static_cast<size_t>(r)])];
+                if (op.slot_id >= 0 && op.slot_id < batch_max_slots_configured_) {
+                    in_current_step[static_cast<size_t>(op.slot_id)] = true;
+                }
+            }
+            for (int r = 0; r < n_decode_ops; ++r) {
+                if (!slot_dflash_capable[static_cast<size_t>(r)]) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                (void)acquire_slot_draft_kv_slab_locked(plan.seq_ops[static_cast<size_t>(op_i)].slot_id, in_current_step);
+            }
+            if (draft_kv_slab_ptrs_dirty_) {
+                OPTC_CK(draft_kv_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
+                draft_kv_slab_ptrs_dirty_ = false;
+            }
+        }
+
+        // Optional Batched DFlash-2 Draft Phase ONLY for non-bridge slots when `OPTC_BATCH_SPEC=1`
+        if (dflash_ready && n_need_dflash > 0) {
+            const int max_k_cfg = std::min(15, std::max(0, dflash_cfg_.block_size - 1));
+            auto& dmeta = *h_batch_spec_draft_meta_pinned_;
+            std::memset(&dmeta, 0, sizeof(dmeta));
+            std::array<int, kNemoBatchSpecMaxSlots>     df_to_r{};
+            std::array<int32_t, kNemoBatchSpecMaxSlots> df_k{};
+            int n_draft_seqs  = 0;
+            int d_row         = 0;
+            int max_b_per_seq = 0;
+            for (int r = 0; r < n_decode_ops; ++r) {
+                if (!slot_need_dflash[static_cast<size_t>(r)]) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const int kd   = std::min({slot_max_k[static_cast<size_t>(r)], max_k_cfg, 7});
+                if (kd <= 0 || sl.draft_kv_slab_id < 0 || d_row + kd + 1 > kNemoBatchSpecMaxTokens) continue;
+                int32_t anchor = plan.flat_token_ids[static_cast<size_t>(op.token_offset)];
+                if (anchor < 0 || anchor >= V_) anchor = 0;
+                dmeta.draft_slot_id[n_draft_seqs]     = static_cast<int32_t>(sl.draft_kv_slab_id);
+                dmeta.draft_row_start[n_draft_seqs]   = d_row;
+                dmeta.draft_start_pos[n_draft_seqs]   = op.start_pos;
+                dmeta.draft_kv_pos_base[n_draft_seqs] = sl.draft_kv_pos_base;
+                dmeta.draft_anchor_tok[n_draft_seqs]  = anchor;
+                df_to_r[static_cast<size_t>(n_draft_seqs)] = r;
+                df_k[static_cast<size_t>(n_draft_seqs)]    = kd;
+                d_row += 1 + kd;
+                if (1 + kd > max_b_per_seq) max_b_per_seq = 1 + kd;
+                ++n_draft_seqs;
+            }
+            if (n_draft_seqs > 0) {
+                dmeta.draft_row_start[n_draft_seqs] = d_row;
+                const int T_draft = d_row;
+                cudaGraphExec_t draft_exec = nullptr;
+                if (!optc_nemo_batch_no_graph() && optc_nemo_batch_draft_graph()) {
+                    draft_exec = ensure_batch_draft_graph_locked(n_draft_seqs, T_draft, max_b_per_seq);
+                }
+                OPTC_CK(cudaMemcpyAsync(d_batch_spec_draft_meta_, h_batch_spec_draft_meta_pinned_,
+                                        sizeof(NemoBatchSpecDraftMetaDevice), cudaMemcpyHostToDevice, st_main_));
+                if (draft_exec != nullptr) {
+                    OPTC_CK(cudaGraphLaunch(draft_exec, st_main_));
+                } else {
+                    run_dflash2_draft_batched_locked(n_draft_seqs, T_draft, max_b_per_seq, st_main_);
+                }
+                std::array<int32_t, kNemoBatchSpecMaxTokens> h_draft_toks{};
+                OPTC_CK(cudaMemcpyAsync(h_draft_toks.data(), d_batch_draft_verify_toks_,
+                                        static_cast<size_t>(T_draft) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, st_main_));
+                OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                wddm_safe_wait_event(ev_done_);
+
+                for (int si = 0; si < n_draft_seqs; ++si) {
+                    const int r    = df_to_r[static_cast<size_t>(si)];
+                    const int kd   = df_k[static_cast<size_t>(si)];
+                    const int d_r0 = dmeta.draft_row_start[si];
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& sl = batch_slots_[static_cast<size_t>(plan.seq_ops[static_cast<size_t>(op_i)].slot_id)];
+                    int32_t raw_d[16]{};
+                    for (int k = 0; k < kd; ++k) {
+                        int32_t dt = h_draft_toks[static_cast<size_t>(d_r0 + 1 + k)];
+                        if (dt < 0 || dt >= V_) dt = 0;
+                        raw_d[k] = dt;
+                    }
+                    if (sl.fsm != nullptr) {
+                        slot_gplans[static_cast<size_t>(r)] = sl.fsm->build_spec_plan(
+                            raw_d, kd, slot_max_k[static_cast<size_t>(r)], nullptr,
+                            /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+                        slot_k[static_cast<size_t>(r)] = static_cast<int32_t>(
+                            slot_gplans[static_cast<size_t>(r)].draft_tokens.size());
+                    } else {
+                        slot_k[static_cast<size_t>(r)] = kd;
+                        for (int k = 0; k < kd; ++k) {
+                            slot_drafts[static_cast<size_t>(r)][static_cast<size_t>(k)] = raw_d[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fairly clamp total verify rows <= kNemoBatchSpecMaxTokens (32)
+        (void)clamp_batch_grammar_verify_rows(
+            n_decode_ops, slot_k.data(), kNemoBatchSpecMaxTokens, slot_gplans.data());
+
+        // Safe speculative lookahead QSA page allocation (STRICTLY `allow_evict_draft = false`).
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            for (int r = 0; r < n_decode_ops; ++r) {
+                int32_t ki = slot_k[static_cast<size_t>(r)];
+                if (ki <= 0) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const int32_t pages_needed = (op.start_pos + 1 + ki + kKvPageTokens - 1) / kKvPageTokens;
+                if (pages_needed > sl.num_qsa_pages) {
+                    const int32_t delta = pages_needed - sl.num_qsa_pages;
+                    bool alloc_ok = ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/false);
+                    if (alloc_ok) {
+                        std::vector<int32_t> new_pages;
+                        if (qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
+                            const int32_t lease_unmat = (sl.lease_id != 0ULL)
+                                ? std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized) : 0;
+                            sl.num_qsa_pages += delta;
+                            if (sl.lease_id != 0ULL) sl.lease_materialized += std::min<int32_t>(delta, lease_unmat);
+                            spec_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                        } else {
+                            alloc_ok = false;
+                        }
+                    }
+                    if (!alloc_ok) {
+                        const int avail_tok = sl.num_qsa_pages * kKvPageTokens - op.start_pos - 1;
+                        ki = std::max(0, std::min<int>(ki, avail_tok));
+                    }
+                }
+                if (ki > 0) {
+                    const int32_t first_lp = op.start_pos / kKvPageTokens;
+                    const int32_t last_lp  = (op.start_pos + ki) / kKvPageTokens;
+                    const int32_t cow_lim  = std::min(last_lp, sl.registered_blocks - 1);
+                    if (first_lp <= cow_lim) {
+                        const auto bt_before = qsa_kv_pool_.slot_block_table_copy(op.slot_id);
+                        for (int32_t lp = first_lp; lp <= cow_lim; ++lp) {
+                            const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
+                                ? bt_before[static_cast<size_t>(lp)] : -1;
+                            if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                                !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/false)) {
+                                const int safe_tok = lp * kKvPageTokens - op.start_pos - 1;
+                                ki = std::max(0, std::min<int>(ki, safe_tok));
+                                break;
+                            }
+                            const int32_t wp = qsa_kv_pool_.ensure_writable_page(op.slot_id, lp, st_main_, sl.lease_id);
+                            if (wp < 0) {
+                                const int safe_tok = lp * kKvPageTokens - op.start_pos - 1;
+                                ki = std::max(0, std::min<int>(ki, safe_tok));
+                                break;
+                            }
+                            if (wp != old_pid) spec_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                        }
+                    }
+                }
+                slot_k[static_cast<size_t>(r)] = ki;
+                if (!slot_gplans[static_cast<size_t>(r)].draft_tokens.empty()) {
+                    trim_grammar_spec_plan(slot_gplans[static_cast<size_t>(r)], ki);
+                }
+            }
+            sync_spec_bt_dirty();
+        }
+
+        int total_k = 0;
+        int max_k_actual = 0;
+        for (int r = 0; r < n_decode_ops; ++r) {
+            total_k += slot_k[static_cast<size_t>(r)];
+            if (slot_k[static_cast<size_t>(r)] > max_k_actual) max_k_actual = slot_k[static_cast<size_t>(r)];
+        }
+        if (!dflash_ready && (max_k_actual < 2 || total_k < min_bridge_total_k)) {
+            return false;
+        }
+        if (total_k == 0 && (!dflash_ready || n_cold_dflash == 0)) {
+            return false;
+        }
+
+        // Pack Verify CSR + Input Tokens + Per-Row FSM Mask Entries
+        auto& desc = *h_batch_step_desc_pinned_;
+        std::memset(&desc, 0, sizeof(desc));
+        for (int i = 0; i < kNemoBatchMaxTokBudget; ++i) desc.row_slot_ids[i] = -1;
+        for (int s = 0; s < kNemoBatchMaxSlots; ++s) {
+            desc.seq_slot_ids[s]  = -1;
+            desc.emit_slot_ids[s] = -1;
+        }
+
+        std::array<int32_t, kNemoBatchSpecMaxSlots + 1> verify_row_start{};
+        std::array<int32_t, kNemoBatchSpecMaxTokens>    verify_flat_toks{};
+        std::vector<FsmGpuMaskBuffer::BatchSpecRowMaskEntry> mask_entries;
+        mask_entries.reserve(kNemoBatchSpecMaxTokens);
+
+        int v_row        = 0;
+        int max_pos_step = 0;
+        for (int r = 0; r < n_decode_ops; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int ki   = slot_k[static_cast<size_t>(r)];
+            const auto& gp = slot_gplans[static_cast<size_t>(r)];
+
+            verify_row_start[static_cast<size_t>(r)] = v_row;
+            desc.seq_slot_ids[r]    = op.slot_id;
+            desc.seq_row_offsets[r] = v_row;
+            desc.seq_row_lens[r]    = 1 + ki;
+            for (int j = 0; j <= ki; ++j) {
+                int32_t tk = 0;
+                if (j == 0) {
+                    tk = plan.flat_token_ids[static_cast<size_t>(op.token_offset)];
+                } else if (sl.fsm != nullptr && static_cast<size_t>(j - 1) < gp.draft_tokens.size()) {
+                    tk = gp.draft_tokens[static_cast<size_t>(j - 1)];
+                } else {
+                    tk = slot_drafts[static_cast<size_t>(r)][static_cast<size_t>(j - 1)];
+                }
+                if (tk < 0 || tk >= V_) tk = 0;
+                const int32_t pos = op.start_pos + j;
+                verify_flat_toks[static_cast<size_t>(v_row)] = tk;
+                h_batch_spec_verify_toks_mapped_[v_row]      = tk;
+                desc.row_slot_ids[v_row]     = op.slot_id;
+                desc.row_pos_ids[v_row]      = pos;
+                desc.emit_row_indices[v_row] = v_row;
+                desc.emit_slot_ids[v_row]    = op.slot_id;
+                desc.emit_pos_ids[v_row]     = pos;
+                h_batch_sp_pinned_[v_row]     = sl.sample_params;
+                h_batch_sp_pinned_[v_row].pos = pos;
+                if (pos > max_pos_step) max_pos_step = pos;
+
+                FsmGpuMaskBuffer::BatchSpecRowMaskEntry me{};
+                if (sl.fsm != nullptr) {
+                    me.fsm = sl.fsm.get();
+                    if (static_cast<size_t>(j) < gp.row_states.size()) {
+                        me.snapshot = &gp.row_states[static_cast<size_t>(j)];
+                    }
+                    me.allow_finished_inactive = (j > 0);
+                }
+                mask_entries.push_back(me);
+                ++v_row;
+            }
+        }
+        verify_row_start[static_cast<size_t>(n_decode_ops)] = v_row;
+        desc.seq_row_offsets[n_decode_ops] = v_row;
+        desc.n_rows = v_row;
+        desc.n_seqs = n_decode_ops;
+        desc.n_emit = v_row;
+        const int T_verify = v_row;
+
+        std::vector<NemoBatchPenaltyEntry> pen_entries;
+        std::array<int32_t, kNemoBatchMaxSlots + 1> pen_row_offsets{};
+        std::array<int32_t, kNemoBatchMaxSlots>     pen_use_pen{};
+        std::array<int32_t, kNemoBatchMaxSlots>     pen_overflow{};
+        pack_sparse_penalties_to_host(
+            desc.emit_slot_ids, T_verify, pen_entries, pen_row_offsets, pen_use_pen, pen_overflow);
+        for (int r = 0; r < n_decode_ops; ++r) {
+            if (slot_k[static_cast<size_t>(r)] > 0) {
+                for (int e = verify_row_start[static_cast<size_t>(r)]; e < verify_row_start[static_cast<size_t>(r + 1)]; ++e) {
+                    pen_use_pen[static_cast<size_t>(e)]  = 0;
+                    pen_overflow[static_cast<size_t>(e)] = 0;
+                }
+            }
+        }
+
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, verify_flat_toks.data(),
+                                static_cast<size_t>(T_verify) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_step_desc_, h_batch_step_desc_pinned_,
+                                sizeof(NemoBatchStepDescDevice), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_sp_, h_batch_sp_pinned_,
+                                static_cast<size_t>(T_verify) * sizeof(NemoBatchSampleParamsDevice),
+                                cudaMemcpyHostToDevice, st_main_));
+        upload_batch_tl_row_scales_locked(h_batch_step_desc_pinned_->row_slot_ids, T_verify, st_main_);
+
+        NemoBatchPenaltyCsrDesc pen_csr{};
+        (void)upload_batch_sparse_penalties_locked(
+            T_verify, pen_entries.data(), pen_entries.size(),
+            pen_row_offsets.data(), pen_use_pen.data(), pen_overflow.data(), pen_csr);
+
+        for (int e = 0; e < T_verify; ++e) {
+            h_batch_out_tok_mapped_[e] = -1;
+        }
+
+        // Launch 40L target forward + LM head FIRST and flush WDDM so GPU runs in parallel
+        // while CPU computes & uploads the 262K-vocab per-row FSM bitmasks!
+        const bool want_taps = dflash_ready && (n_need_dflash > 0 || n_cold_dflash > 0);
+        forward_target_batch(
+            T_verify, n_decode_ops, T_verify, /*is_decode=*/false, max_pos_step,
+            kv_desc, pen_csr, d_batch_out_tok_mapped_, st_main_,
+            /*spec_read_only=*/true, /*capture_taps=*/want_taps,
+            /*lp_stash=*/nullptr, /*fsm_mask=*/nullptr,
+            /*defer_mask_and_sample=*/true);
+        (void)cudaStreamQuery(st_main_);
+
+        FsmGpuMaskBuffer::BatchUpload fsm_up{};
+        try {
+            fsm_up = fsm_mask_buf_.upload_batch_spec_rows(mask_entries, V_, st_main_);
+        } catch (...) {
+            (void)cudaStreamSynchronize(st_main_);
+            throw;
+        }
+
+        const bool use_spec_logits = (d_batch_spec_logits_ != nullptr) && (T_verify > logits_rows_);
+        float*   logits_ptr   = use_spec_logits ? d_batch_spec_logits_       : d_logits_;
+        float*   samp_val_ptr = use_spec_logits ? d_batch_spec_samp_blk_val_ : d_samp_blk_val_;
+        int32_t* samp_idx_ptr = use_spec_logits ? d_batch_spec_samp_blk_idx_ : d_samp_blk_idx_;
+        int32_t* out_tok_ptr  = use_spec_logits ? d_batch_spec_out_tok_      : d_out_tok_;
+        const int max_slots_eff = batch_max_slots_configured_;
+
+        if (fsm_up.n_active_rows > 0) {
+            nemo_launch::launch_nemo_apply_token_bitmask_batch(
+                logits_ptr, fsm_up.d_masks, T_verify, V_,
+                static_cast<size_t>(V_), fsm_up.mask_row_stride, fsm_up.d_active, st_main_);
+        }
+        launch_nemo_batch_sample_topk(
+            logits_ptr, samp_val_ptr, samp_idx_ptr,
+            d_batch_sp_, d_batch_step_desc_->emit_pos_ids, d_batch_step_desc_->emit_slot_ids,
+            out_tok_ptr, d_batch_out_tok_mapped_,
+            T_verify, V_, max_slots_eff, st_main_);
+
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        wddm_safe_wait_event(ev_done_);
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        // Protocol A Coupled Verification (`100% TVD = 0`) + `<think>` Mid-Burst + `sl.fsm->advance_token`
+        const int n_ops = static_cast<int>(plan.seq_ops.size());
+        res.ok = true;
+        res.slot_outputs.reserve(static_cast<size_t>(n_ops));
+
+        auto record_slot_pen_token = [this](NemoBatchSlotState& sl, int32_t tk) {
+            if (!sl.use_pen || sl.pen_overflow || tk < 0 || tk >= V_) return;
+            auto it = sl.pen_counts.find(tk);
+            if (it != sl.pen_counts.end()) {
+                it->second += 1;
+            } else if (sl.pen_counts.size() < static_cast<size_t>(kNemoBatchMaxPenaltyEntriesPerSlot)) {
+                sl.pen_counts.emplace(tk, 1);
+            } else {
+                sl.pen_overflow = true;
+                sl.pen_counts.clear();
+            }
+        };
+
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0 || !op_failed[static_cast<size_t>(i)]) continue;
+            BatchStepSlotOutput out{};
+            out.slot_id   = op.slot_id;
+            out.failed    = true;
+            out.error_msg = op_err[static_cast<size_t>(i)];
+            res.slot_outputs.push_back(std::move(out));
+        }
+
+        auto& cmeta = *h_batch_spec_commit_meta_pinned_;
+        std::memset(&cmeta, 0, sizeof(cmeta));
+        int n_ingest_seqs = 0;
+        int T_acc         = 0;
+
+        const bool is_synthetic_mini_b = (n_layers_ <= 6 && V_ <= 2048);
+        const int  wrap_sz             = static_cast<int>(think_wrap_raw_ids_.size());
+
+        for (int r = 0; r < n_decode_ops; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int r0   = verify_row_start[static_cast<size_t>(r)];
+            const int ki   = slot_k[static_cast<size_t>(r)];
+
+            auto arm_slot_think_wrap = [&]() {
+                sl.pending_wrap_ids.resize(think_wrap_raw_ids_.size());
+                for (size_t wi = 0; wi < think_wrap_raw_ids_.size(); ++wi) {
+                    int32_t wtid = think_wrap_raw_ids_[wi];
+                    if (wtid < 0 || wtid >= V_) {
+                        wtid = is_synthetic_mini_b ? (((wtid % V_) + V_) % V_) : 0;
+                    }
+                    sl.pending_wrap_ids[wi] = wtid;
+                }
+                sl.pending_wrap_pos = 0;
+                sl.wrap_triggered   = true;
+                sl.in_think         = false;
+                sl.think_tail_text.clear();
+                sl.think_gen_ids.clear();
+            };
+            auto update_slot_think_closed = [&](int32_t tid_chk) {
+                if (!sl.in_think) return;
+                if (think_end_tok_ >= 0) {
+                    if (tid_chk == think_end_tok_) {
+                        sl.in_think = false;
+                        sl.think_tail_text.clear();
+                        sl.think_gen_ids.clear();
+                    }
+                    return;
+                }
+                const std::string piece = tok_ ? tok_->decode_token(tid_chk) : std::string{};
+                if (!piece.empty()) {
+                    sl.think_tail_text += piece;
+                    if (!think_close_tag_.empty() &&
+                        sl.think_tail_text.find(think_close_tag_) != std::string::npos) {
+                        sl.in_think = false;
+                        sl.think_tail_text.clear();
+                        sl.think_gen_ids.clear();
+                    } else if (sl.think_tail_text.size() > 64) {
+                        sl.think_tail_text.erase(0, sl.think_tail_text.size() - 32);
+                    }
+                }
+            };
+
+            BatchStepSlotOutput out{};
+            out.slot_id = op.slot_id;
+            int n_state_commit = 1;
+            const int max_emit_cap = std::max(1, std::min<int>(16, op.max_emit_tokens));
+
+            if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
+                const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                    sl.pending_wrap_ids.clear();
+                    sl.pending_wrap_pos = 0;
+                }
+                out.n_emitted         = 1;
+                out.emitted_tokens[0] = wtok;
+                out.hit_eos           = false;
+                sl.gen_n             += 1;
+                res.decode_tokens_emitted += 1;
+                if (sl.fsm) {
+                    (void)sl.fsm->advance_token(wtok);
+                }
+                record_slot_pen_token(sl, wtok);
+                n_state_commit = 1;
+            } else {
+                n_state_commit = 0;
+                for (int j = 0; j <= ki && out.n_emitted < max_emit_cap; ++j) {
+                    const int32_t target_tok = h_batch_out_tok_mapped_[r0 + j];
+                    const int32_t cur_pos_j  = op.start_pos + j + 1;
+                    const bool is_eos        = (target_tok < 0 || target_tok >= V_ || is_eos_token(target_tok));
+
+                    const bool full_wrap_fits = (wrap_sz > 0) &&
+                                                (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                                (cur_pos_j + wrap_sz + 2 < max_ctx_);
+                    const bool short_close_fits = (!full_wrap_fits) && (think_end_tok_ >= 0) &&
+                                                  (sl.gen_n + 2 < sl.max_gen) &&
+                                                  (cur_pos_j + 3 < max_ctx_);
+                    const bool can_wrap = sl.use_think_wrap && sl.in_think && !sl.wrap_triggered &&
+                                          (full_wrap_fits || short_close_fits);
+
+                    if (is_eos && can_wrap) {
+                        if (full_wrap_fits) {
+                            arm_slot_think_wrap();
+                        } else {
+                            sl.pending_wrap_ids = {normalize_tok_id(think_end_tok_)};
+                            sl.pending_wrap_pos = 0;
+                            sl.wrap_triggered   = true;
+                            sl.in_think         = false;
+                            sl.think_tail_text.clear();
+                            sl.think_gen_ids.clear();
+                        }
+                        const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                        if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                            sl.pending_wrap_ids.clear();
+                            sl.pending_wrap_pos = 0;
+                        }
+                        out.emitted_tokens[static_cast<size_t>(out.n_emitted++)] = wtok;
+                        out.hit_eos = false;
+                        sl.gen_n   += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.fsm) {
+                            (void)sl.fsm->advance_token(wtok);
+                        }
+                        record_slot_pen_token(sl, wtok);
+                        n_state_commit = j + 1;
+                        break;
+                    } else if (is_eos) {
+                        out.hit_eos = true;
+                        if (sl.fsm) {
+                            (void)sl.fsm->advance_token(target_tok);
+                        }
+                        n_state_commit = j + 1;
+                        break;
+                    } else {
+                        out.emitted_tokens[static_cast<size_t>(out.n_emitted++)] = target_tok;
+                        out.hit_eos = false;
+                        sl.gen_n   += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.fsm) {
+                            (void)sl.fsm->advance_token(target_tok);
+                        }
+                        record_slot_pen_token(sl, target_tok);
+                        n_state_commit = j + 1;
+
+                        bool armed_wrap_now = false;
+                        if (sl.in_think) {
+                            update_slot_think_closed(target_tok);
+                            if (sl.in_think) {
+                                sl.think_gen_ids.push_back(target_tok);
+                                if (sl.think_gen_ids.size() > 1024ULL) {
+                                    sl.think_gen_ids.erase(
+                                        sl.think_gen_ids.begin(),
+                                        sl.think_gen_ids.begin() + static_cast<ptrdiff_t>(sl.think_gen_ids.size() - 512ULL));
+                                }
+                                const bool full_after_fits = (wrap_sz > 0) &&
+                                                             (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                                             (cur_pos_j + wrap_sz + 2 < max_ctx_);
+                                const bool short_after_fits = (!full_after_fits) && (think_end_tok_ >= 0) &&
+                                                              (sl.gen_n + 2 < sl.max_gen) &&
+                                                              (cur_pos_j + 3 < max_ctx_);
+                                const bool can_wrap_after = sl.use_think_wrap && !sl.wrap_triggered &&
+                                                            (full_after_fits || short_after_fits);
+                                if (can_wrap_after &&
+                                    (sl.gen_n >= sl.think_budget ||
+                                     detect_thinking_loop(sl.think_gen_ids, cfg_.thinking_loop_tokens))) {
+                                    if (full_after_fits) {
+                                        arm_slot_think_wrap();
+                                    } else {
+                                        sl.pending_wrap_ids = {normalize_tok_id(think_end_tok_)};
+                                        sl.pending_wrap_pos = 0;
+                                        sl.wrap_triggered   = true;
+                                        sl.in_think         = false;
+                                        sl.think_tail_text.clear();
+                                        sl.think_gen_ids.clear();
+                                    }
+                                    armed_wrap_now = true;
+                                }
+                            }
+                        }
+                        if (armed_wrap_now || sl.gen_n >= sl.max_gen || cur_pos_j >= max_ctx_ ||
+                            (sl.fsm && (sl.fsm->is_dead() || sl.fsm->is_finished()))) {
+                            break;
+                        }
+                        if (j < ki) {
+                            const int32_t draft_next = verify_flat_toks[static_cast<size_t>(r0 + j + 1)];
+                            if (target_tok != draft_next) break;
+                        }
+                    }
+                }
+                if (n_state_commit <= 0) n_state_commit = 1;
+            }
+
+            if (ki > 0) {
+                res.spec_drafted  += ki;
+                res.spec_accepted += std::max(0, std::min(ki, n_state_commit - 1));
+            }
+
+            sl.cur_pos          = op.start_pos + n_state_commit;
+            out.new_pos         = sl.cur_pos;
+            out.pages_allocated = sl.num_qsa_pages;
+            res.slot_outputs.push_back(std::move(out));
+
+            cmeta.gdp_seq_slot_ids[r]    = op.slot_id;
+            cmeta.gdp_seq_row_offsets[r] = r0;
+            cmeta.gdp_seq_n_commit[r]    = n_state_commit;
+
+            const bool slot_done = res.slot_outputs.back().hit_eos ||
+                                   (sl.gen_n >= sl.max_gen) ||
+                                   (sl.cur_pos >= max_ctx_);
+            if (want_taps && sl.draft_kv_slab_id >= 0 && !slot_done && slot_dflash_capable[static_cast<size_t>(r)]) {
+                if (!sl.draft_kv_valid) {
+                    sl.draft_kv_pos_base = op.start_pos;
+                    sl.draft_kv_len      = 0;
+                    sl.draft_kv_valid    = true;
+                }
+                sl.draft_kv_len += n_state_commit;
+                cmeta.ingest_slot_id[n_ingest_seqs]   = static_cast<int32_t>(sl.draft_kv_slab_id);
+                cmeta.ingest_row_start[n_ingest_seqs] = T_acc;
+                cmeta.ingest_start_pos[n_ingest_seqs] = op.start_pos;
+                for (int j = 0; j < n_state_commit; ++j) cmeta.gather_src_rows[T_acc++] = r0 + j;
+                ++n_ingest_seqs;
+            } else {
+                sl.draft_kv_valid = false;
+                sl.draft_kv_len   = 0;
+            }
+        }
+        res.spec_rounds = (total_k > 0) ? 1 : 0;
+        cmeta.ingest_row_start[n_ingest_seqs] = T_acc;
+
+        OPTC_CK(cudaMemcpyAsync(d_batch_spec_commit_meta_, h_batch_spec_commit_meta_pinned_,
+                                sizeof(NemoBatchSpecCommitMetaDevice), cudaMemcpyHostToDevice, st_main_));
+        if (n_gdp_layers_ > 0) {
+            launch_nemo_batch_gdp_spec_commit(
+                slab_desc_, batch_gdp_commit_cache_,
+                d_batch_spec_commit_meta_->gdp_seq_slot_ids,
+                d_batch_spec_commit_meta_->gdp_seq_row_offsets,
+                d_batch_spec_commit_meta_->gdp_seq_n_commit,
+                n_decode_ops, st_main_);
+        }
+        if (want_taps && n_ingest_seqs > 0 && T_acc > 0) {
             dflash2_ingest_ctx_kv_batched_locked(n_ingest_seqs, T_acc, st_main_);
         }
         return true;

@@ -498,6 +498,25 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         list(APPEND _phylotic_inner_build_targets test_grammar_collapsed_spec)
 
+        add_executable(test_grammar_spec_batch
+            tests/test_grammar_spec_batch.cpp
+        )
+        target_include_directories(test_grammar_spec_batch PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_grammar_spec_batch PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>
+        )
+        add_test(NAME test_grammar_spec_batch
+            COMMAND $<TARGET_FILE:test_grammar_spec_batch>
+        )
+        set_tests_properties(test_grammar_spec_batch PROPERTIES
+            LABELS "inner;core;cpu"
+        )
+        list(APPEND _phylotic_inner_build_targets test_grammar_spec_batch)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

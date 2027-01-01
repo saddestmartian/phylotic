@@ -4081,4 +4081,85 @@ private:
     }
 };
 
+// Safely trims a `GrammarSpecPlan` down to at most `max_k` draft tokens while keeping
+// `row_states` (`size = 1 + draft_tokens.size()`) and `reaches_eos` exact.
+inline void trim_grammar_spec_plan(GrammarSpecPlan& plan, int max_k) {
+    const int k_clamped = (max_k > 0) ? max_k : 0;
+    if (static_cast<int>(plan.draft_tokens.size()) > k_clamped) {
+        plan.draft_tokens.resize(static_cast<size_t>(k_clamped));
+        if (plan.from_forced_bridge.size() > static_cast<size_t>(k_clamped)) {
+            plan.from_forced_bridge.resize(static_cast<size_t>(k_clamped));
+        }
+        if (plan.row_states.size() > static_cast<size_t>(k_clamped + 1)) {
+            plan.row_states.resize(static_cast<size_t>(k_clamped + 1));
+        }
+        plan.reaches_eos = (!plan.row_states.empty() && plan.row_states.back().finished_eos);
+    }
+}
+
+// Fairly trims per-slot draft counts `slot_k[0..n_slots-1]` so `sum(1 + slot_k[i]) <= max_verify_rows`.
+// If `slot_plans` is non-null, keeps each `slot_plans[i]` trimmed to `slot_k[i]` in lockstep.
+inline int clamp_batch_grammar_verify_rows(
+    int n_slots,
+    int32_t* slot_k,
+    int max_verify_rows,
+    GrammarSpecPlan* slot_plans = nullptr)
+{
+    int total_rows = 0;
+    for (int i = 0; i < n_slots; ++i) {
+        if (slot_k[i] < 0) slot_k[i] = 0;
+        total_rows += 1 + slot_k[i];
+    }
+    while (total_rows > max_verify_rows) {
+        int best_i = -1;
+        int32_t best_k = 0;
+        for (int i = 0; i < n_slots; ++i) {
+            if (slot_k[i] > best_k) {
+                best_k = slot_k[i];
+                best_i = i;
+            }
+        }
+        if (best_i < 0) break;
+        --slot_k[best_i];
+        --total_rows;
+    }
+    if (slot_plans != nullptr) {
+        for (int i = 0; i < n_slots; ++i) {
+            if (!slot_plans[i].draft_tokens.empty()) {
+                trim_grammar_spec_plan(slot_plans[i], slot_k[i]);
+            }
+        }
+    }
+    return total_rows;
+}
+
+// Attempts a zero-drafter-latency deterministic forced-bridge plan for an active FSM slot.
+// Returns true and populates `out_plan` when pure-bridge should bypass neural drafting
+// (always when `!has_neural_drafter` and >=1 bridge token exists, or when `>= min_bridge_skip_drafter`
+// tokens or EOS is reached). Otherwise leaves `out_plan` empty and returns false.
+inline bool try_build_pure_bridge_plan(
+    const JsonSchemaFsm& fsm,
+    int max_k,
+    bool has_neural_drafter,
+    GrammarSpecPlan& out_plan,
+    int min_bridge_skip_drafter = 4)
+{
+    out_plan = GrammarSpecPlan{};
+    if (max_k <= 0 || fsm.is_dead() || fsm.is_finished() || fsm.in_thinking_prefix()) {
+        return false;
+    }
+    GrammarSpecPlan bplan = fsm.build_spec_plan(
+        nullptr, 0, max_k, nullptr,
+        /*allow_bridge_stitch=*/true,
+        /*allow_schema_key_order=*/!has_neural_drafter);
+    const int nb = static_cast<int>(bplan.draft_tokens.size());
+    if ((!has_neural_drafter && nb >= 1) ||
+        (nb >= min_bridge_skip_drafter) ||
+        (nb >= 1 && bplan.reaches_eos)) {
+        out_plan = std::move(bplan);
+        return true;
+    }
+    return false;
+}
+
 } // namespace optc

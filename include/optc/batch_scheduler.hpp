@@ -2559,9 +2559,37 @@ private:
             }
         }
         const int32_t n_decode_ops = static_cast<int32_t>(active_decode_slots);
-        int32_t spec_draft_k = compute_adaptive_batch_spec_k(
+        const int32_t neural_spec_k = compute_adaptive_batch_spec_k(
             caps, n_decode_ops, prefill_tokens_step, live_active_slots);
-        int32_t n_spec_eligible_ops = 0;
+
+        bool any_active_decode_rf       = false;
+        bool any_active_decode_logprobs = false;
+        for (const auto& op : plan.seq_ops) {
+            if (op.is_prefill || op.slot_id < 0 || op.slot_id >= kMaxBatchSlots) continue;
+            const auto& sl = slots_->slots[static_cast<size_t>(op.slot_id)];
+            if (sl.response_format_active) any_active_decode_rf = true;
+            if (sl.logprobs)               any_active_decode_logprobs = true;
+        }
+
+        // Zero-sync parallel batched grammar-collapsed speculation (`c = 1..8`, `100% TVD=0`).
+        // Opt-out via `OPTC_BATCH_GRAMMAR_SPEC=0` (default ON). Zero overhead on non-FSM,
+        // logprobs-mixed (preserves bucketed decode graph), or `c > 8` batches.
+        const bool batch_grammar_spec_allowed =
+            any_active_decode_rf &&
+            !any_active_decode_logprobs &&
+            caps.supports_response_format &&
+            optc_env_bool_flag("OPTC_BATCH_GRAMMAR_SPEC", true) &&
+            (prefill_tokens_step == 0) &&
+            (n_decode_ops >= 1) &&
+            (n_decode_ops <= 8) &&
+            (live_active_slots <= 8);
+        const int32_t grammar_spec_k = !batch_grammar_spec_allowed
+            ? int32_t{0}
+            : ((n_decode_ops <= 2) ? int32_t{15} : ((n_decode_ops <= 4) ? int32_t{7} : int32_t{3}));
+
+        int32_t n_spec_eligible_ops       = 0;
+        bool    any_grammar_spec_eligible = false;
+        bool    any_neural_spec_eligible  = false;
         for (auto& op : plan.seq_ops) {
             if (op.is_prefill || op.slot_id < 0 || op.slot_id >= kMaxBatchSlots) {
                 op.max_emit_tokens = op.emit_logits ? 1 : 0;
@@ -2570,27 +2598,43 @@ private:
             }
             const auto& sl     = slots_->slots[static_cast<size_t>(op.slot_id)];
             const auto& ticket = sched_slot_tickets_[static_cast<size_t>(op.slot_id)];
+            const int32_t slot_target_k = sl.response_format_active
+                ? (std::max)(neural_spec_k, grammar_spec_k)
+                : neural_spec_k;
             int32_t rem_budget = (sl.max_gen > 0)
                 ? (std::max)(int32_t{1}, sl.max_gen - sl.gen_n)
-                : (spec_draft_k + 1);
+                : (slot_target_k + 1);
             if (slot_ctx_limit > 0) {
                 const int32_t ctx_rem = (std::max)(int32_t{1}, slot_ctx_limit - sl.cur_pos);
                 rem_budget = (std::min)(rem_budget, ctx_rem);
             }
             op.max_emit_tokens = (std::min)(int32_t{16}, rem_budget);
-            op.allow_spec = (spec_draft_k > 0) &&
-                            !sl.logprobs &&
-                            !sl.response_format_active &&
-                            (op.max_emit_tokens >= 2) &&
-                            !is_ticket_cancelled(ticket) &&
-                            !is_ticket_stop_matched(ticket) &&
-                            !is_ticket_penalties_active(ticket, cfg);
+            const bool base_eligible =
+                !sl.logprobs &&
+                (op.max_emit_tokens >= 2) &&
+                !is_ticket_cancelled(ticket) &&
+                !is_ticket_stop_matched(ticket) &&
+                !is_ticket_penalties_active(ticket, cfg);
+            if (sl.response_format_active) {
+                op.allow_spec = (grammar_spec_k > 0) && base_eligible;
+                if (op.allow_spec) any_grammar_spec_eligible = true;
+            } else {
+                op.allow_spec = (neural_spec_k > 0) && base_eligible;
+                if (op.allow_spec) any_neural_spec_eligible = true;
+            }
             if (op.allow_spec) {
                 ++n_spec_eligible_ops;
             }
         }
-        if (n_spec_eligible_ops == 0) {
-            spec_draft_k = 0;
+        int32_t spec_draft_k = 0;
+        if (n_spec_eligible_ops > 0) {
+            if (any_grammar_spec_eligible && any_neural_spec_eligible) {
+                spec_draft_k = (std::max)(neural_spec_k, grammar_spec_k);
+            } else if (any_grammar_spec_eligible) {
+                spec_draft_k = grammar_spec_k;
+            } else {
+                spec_draft_k = neural_spec_k;
+            }
         }
         plan.n_decode_ops = n_decode_ops;
         plan.spec_draft_k = spec_draft_k;
