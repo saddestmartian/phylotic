@@ -1170,6 +1170,12 @@ LoopAdapterSummary EngineProxy::loop_adapter_summary() const {
 bool EngineProxy::has_causal_ema_router() const noexcept { return raw->has_causal_ema_router(); }
 bool EngineProxy::loop_enabled() const noexcept { return raw->loop_enabled(); }
 void EngineProxy::load_loop_adapter(const std::string& loop_dir, int depth) { raw->load_loop_adapter(loop_dir, depth); }
+void EngineProxy::set_loop_kv_collapse_mode(const std::string& mode_str) { raw->set_loop_kv_collapse_mode(mode_str); }
+bool EngineProxy::loop_kv_collapse_active() const noexcept { return raw->loop_kv_collapse_active(); }
+const char* EngineProxy::loop_kv_collapse_mode_name() const noexcept {
+    return raw->loop_enabled() ? optc::loop_kv_collapse_mode_name(raw->loop_kv_collapse_mode) : "off";
+}
+size_t EngineProxy::qsa_full_donor_count() const noexcept { return raw->qsa_full_donor_count(); }
 void EngineProxy::set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate,
                                        float tau3, bool tau3_explicit, float target_rate3) {
     LoopGateConfig gcfg{};

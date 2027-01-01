@@ -316,6 +316,7 @@ struct ServerConfig {
     float loop_gate_target3 = -1.0f;     // <= 0 auto-derives when loop_gate_target > 0
     bool  loop_self_draft = false;       // Zero-VRAM Pass-1 self-drafting (auto-off when drafter attached)
     int   loop_self_draft_k = 6;         // Pass-1 self-draft length K in [2..8]
+    std::string loop_kv_collapse = "off"; // "off" | "pass0" | "pass_last" | "adapter" | "auto" (cross-pass KV collapse)
     std::string model_id_override;
     std::string kv_cache_dir;
     size_t kv_cache_max_gb = 32;

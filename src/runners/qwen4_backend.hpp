@@ -761,6 +761,10 @@ struct EngineProxy {
     bool has_causal_ema_router() const noexcept;
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
+    void set_loop_kv_collapse_mode(const std::string& mode_str);
+    bool loop_kv_collapse_active() const noexcept;
+    const char* loop_kv_collapse_mode_name() const noexcept;
+    size_t qsa_full_donor_count() const noexcept;
     void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate,
                               float tau3 = 0.52f, bool tau3_explicit = false, float target_rate3 = -1.0f);
     bool loop_gate_enabled() const noexcept;
