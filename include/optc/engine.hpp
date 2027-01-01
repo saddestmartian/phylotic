@@ -29,6 +29,7 @@
 #include "qsa_nvfp4.cuh"
 #include "qsa_k6v4.cuh"
 #include "../../src/runners/qwen4_lastkv_launchers.hpp"
+#include "optc/lastkv_adapter.hpp"
 #include "vocab_block_v1.cuh"
 #include "qsa_lsa_ward.cuh"
 #include "ple_embed_conv.cuh"
@@ -3335,6 +3336,114 @@ public:
 
     inline bool lastkv_enabled() const noexcept { return rt.shape.lastkv.enabled; }
 
+    inline q4_lastkv::LastKvStorageKind lastkv_active_storage_kind() const noexcept {
+        for (auto* p : qsa_KV_defect) if (p != nullptr) return q4_lastkv::LastKvStorageKind::DEFECT;
+        for (auto* p : qsa_KV_nvfp4) if (p != nullptr) return q4_lastkv::LastKvStorageKind::NVFP4;
+        for (auto* p : qsa_KV_k4v4)  if (p != nullptr) return q4_lastkv::LastKvStorageKind::K4V4;
+        for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
+            if (qsa_KV_k8v8[i] != nullptr && (i >= qsa_K_pages.size() || qsa_K_pages[i] == nullptr)) {
+                return q4_lastkv::LastKvStorageKind::K8V8;
+            }
+        }
+        return q4_lastkv::LastKvStorageKind::BF16;
+    }
+
+    inline int lastkv_donor_pool_layer_of(int layer_idx) const noexcept {
+        const auto& s = rt.shape;
+        if (layer_idx < 0 || layer_idx >= s.n_layers) return -1;
+        if (!s.lastkv.enabled) return qsa_slot_of(layer_idx, 0);
+        // Align 1:1 with `ModelShape::num_donor_global_attn_layers()`:
+        // enumerates every non-consumer QSA/GLOBAL_NOPE layer in ascending layer order.
+        int ord = 0;
+        for (int i = 0; i < s.n_layers; ++i) {
+            const bool is_glob = (s.layer_types[i] == LayerType::QSA || s.layer_types[i] == LayerType::GLOBAL_NOPE);
+            if (!is_glob || s.lastkv.is_consumer(i)) continue;
+            if (i == layer_idx) return ord;
+            ++ord;
+        }
+        return -1;
+    }
+
+    inline PagedKvPoolConfig build_lastkv_batch_donor_pool_config(
+        q4_lastkv::LastKvStorageKind kind,
+        int max_slots,
+        int max_pages_per_slot,
+        int total_pages,
+        size_t vram_budget_bytes = 0ULL,
+        bool include_indexer_subtensors = false,
+        bool force_cuda_malloc_fallback = false
+    ) const {
+        return build_lastkv_donor_paged_pool_config(
+            rt.shape, kind, max_slots, max_pages_per_slot, total_pages,
+            vram_budget_bytes, include_indexer_subtensors, force_cuda_malloc_fallback);
+    }
+
+    // Batched LastKV consumer layer execution helper (`c=1..64`):
+    //   1. Runs batched Q/K RMSNorm + IMRoPE + O(1) per-slot `sliding_1c` own-ring scatter
+    //      (or Q-only norm+RoPE when `own_ring.own_cap_pages == 0` pure-donor mode).
+    //   2. Runs batched paged-KV donor-read consumer attention against `donor_pool`
+    //      (backed by `VmmPagedBlockPool` with `num_layers = num_donor_global_attn_layers()`).
+    //   3. Dummy-row NaN-isolated (`d_row_to_slot[r] < 0`) and 100% CUDA-Graph capturable.
+    void run_qsa_lastkv_batched_consumer(
+        int                                   layer_idx,
+        const __nv_bfloat16*                  QG_in,
+        const __nv_bfloat16*                  KV_in,
+        __nv_bfloat16*                        Q_buf,
+        const q4_lastkv::LastKvBatchOwnRingView&   own_ring,
+        const q4_lastkv::LastKvBatchPagedPoolView& donor_pool,
+        const int32_t*                        d_row_to_slot,
+        const int32_t*                        d_pos_ids,
+        const int32_t*                        d_batch_start_pos,
+        const int32_t*                        sparse_blocks,
+        int                                   B_budget,
+        __nv_bfloat16*                        Y_attn_out,
+        int                                   B_tok,
+        bool                                  fuse_h64_rot,
+        cudaStream_t                          st = nullptr
+    ) {
+        if (B_tok <= 0) return;
+        const auto& s = rt.shape;
+        if (layer_idx < 0 || layer_idx >= s.n_layers || !layers[layer_idx].is_lastkv_consumer) {
+            throw std::invalid_argument("run_qsa_lastkv_batched_consumer: layer is not a LastKV consumer");
+        }
+        if (B_tok > lastkv_ws_.max_T) {
+            throw std::invalid_argument("run_qsa_lastkv_batched_consumer: B_tok exceeds lastkv_ws_.max_T");
+        }
+        if (donor_pool.page_tokens != 512) {
+            throw std::invalid_argument("run_qsa_lastkv_batched_consumer: donor_pool.page_tokens must be 512");
+        }
+        if (own_ring.own_cap_pages > 0) {
+            if (own_ring.kind != donor_pool.kind) {
+                throw std::invalid_argument("run_qsa_lastkv_batched_consumer: own_ring.kind must match donor_pool.kind");
+            }
+            const int max_safe_T = s.lastkv.max_safe_forward_T(512);
+            if (max_safe_T > 0 && B_tok > max_safe_T) {
+                throw std::invalid_argument("run_qsa_lastkv_batched_consumer: B_tok exceeds non-aliasing own-KV ring limit");
+            }
+        }
+        const auto& lw = layers[layer_idx];
+        cudaStream_t stream = st ? st : st_main;
+        const int C_q = s.qsa_q_heads * s.qsa_head_dim;
+
+        q4_lastkv::launch_qwen4_batch_lastkv_own_ring_scatter(
+            QG_in, KV_in, Q_buf, lw.qsa_q_norm, lw.qsa_k_norm, own_ring,
+            d_row_to_slot, d_pos_ids, B_tok, s.qsa_q_heads, s.qsa_kv_heads,
+            s.rope_theta, s.rms_norm_eps, stream);
+
+        q4_lastkv::LastKvZoneConfig zone{};
+        zone.chunk_size           = s.lastkv.chunk_size;
+        zone.sink_tokens          = s.lastkv.sink_tokens;
+        zone.prev_chunk_mode      = static_cast<int>(s.lastkv.prev_chunk_mode);
+        zone.donor_after_consumer = (lw.lastkv_donor_layer > layer_idx);
+        zone.own_cap_pages        = own_ring.own_cap_pages;
+
+        q4_lastkv::launch_qwen4_batch_lastkv_consumer_attention(
+            Q_buf, own_ring, donor_pool, lw.lastkv_adapter, zone, lastkv_ws_,
+            d_row_to_slot, d_pos_ids, d_batch_start_pos, sparse_blocks, B_budget,
+            QG_in + C_q, 2 * C_q, Y_attn_out,
+            B_tok, s.qsa_q_heads, s.qsa_kv_heads, fuse_h64_rot, stream);
+    }
+
     inline int qsa_slot_kv_cap_pages(int qi) const noexcept {
         if (qi >= 0 && static_cast<size_t>(qi) < qsa_kv_cap_pages_.size()) {
             return qsa_kv_cap_pages_[static_cast<size_t>(qi)];
@@ -6022,21 +6131,11 @@ public:
                     ad.dyn_rank   = s.lastkv.dyn_rank;
                     ad.rope_dim   = s.rope_rot_dim;
                     ad.nope_dim   = s.qsa_head_dim - s.rope_rot_dim;
+                    validate_lastkv_consumer_container_tensors(
+                        s, li,
+                        [&](const std::string& tname) { return rd.has(tname); },
+                        [&](const std::string& tname) { return rd.entry(tname).nbytes; });
                     const std::string lkp = p + ".qsa.lastkv.";
-                    auto check_nbytes = [&](const std::string& tname, size_t expected_bytes) {
-                        const size_t got = rd.entry(tname).nbytes;
-                        if (got != expected_bytes) {
-                            throw std::runtime_error("OptcEngine::load_optc: LastKV tensor '" + tname +
-                                                     "' has " + std::to_string(got) + " bytes, expected " +
-                                                     std::to_string(expected_bytes));
-                        }
-                    };
-                    const size_t Hq_sz   = static_cast<size_t>(s.qsa_q_heads);
-                    const size_t Hkv_sz  = static_cast<size_t>(s.qsa_kv_heads);
-                    const size_t D_sz    = static_cast<size_t>(s.qsa_head_dim);
-                    const size_t rope_sz = static_cast<size_t>(s.rope_rot_dim);
-                    const size_t nope_sz = static_cast<size_t>(s.qsa_head_dim - s.rope_rot_dim);
-                    const size_t R_sz    = static_cast<size_t>(ad.dyn_rank);
                     if (rd.has(lkp + "mk_rope_a")) ad.mk_rope_a = queue_f32(lkp + "mk_rope_a");
                     if (rd.has(lkp + "mk_rope_b")) ad.mk_rope_b = queue_f32(lkp + "mk_rope_b");
                     if (rd.has(lkp + "mk_nope"))   ad.mk_nope   = queue_bf16(lkp + "mk_nope");
@@ -6049,48 +6148,6 @@ public:
                     if (rd.has(lkp + "dyno_w2"))   ad.dyno_w2   = queue_bf16(lkp + "dyno_w2");
                     if (rd.has(lkp + "alpha_k"))   ad.alpha_k   = queue_f32(lkp + "alpha_k");
                     if (rd.has(lkp + "alpha_v"))   ad.alpha_v   = queue_f32(lkp + "alpha_v");
-                    if (ad.mk_nope == nullptr || ad.mv == nullptr) {
-                        throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
-                                                 " is missing required mk_nope/mv adapter tensors");
-                    }
-                    if (ad.cross_head) {
-                        if (ad.mk_rope_a == nullptr || ad.mk_rope_b == nullptr) {
-                            throw std::runtime_error("OptcEngine::load_optc: LastKV xhdual consumer layer " + std::to_string(li) +
-                                                     " is missing required mk_rope_a/mk_rope_b tensors");
-                        }
-                        check_nbytes(lkp + "mk_rope_a", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
-                        check_nbytes(lkp + "mk_rope_b", Hkv_sz * Hkv_sz * (rope_sz / 2) * sizeof(float));
-                        check_nbytes(lkp + "mk_nope",   Hkv_sz * nope_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
-                        check_nbytes(lkp + "mv",        Hkv_sz * (Hkv_sz * D_sz) * D_sz * sizeof(__nv_bfloat16));
-                        if (ad.has_dyn) {
-                            if (ad.dynq_w1 == nullptr || ad.dynq_w3 == nullptr || ad.dynq_w2 == nullptr ||
-                                ad.dyno_w1 == nullptr || ad.dyno_wq == nullptr || ad.dyno_w2 == nullptr) {
-                                throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
-                                                         " has use_dyn_adapter=true but is missing required dynq/dyno tensors");
-                            }
-                            check_nbytes(lkp + "dynq_w1", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
-                            check_nbytes(lkp + "dynq_w3", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
-                            check_nbytes(lkp + "dynq_w2", Hq_sz * R_sz * (Hkv_sz * nope_sz) * sizeof(__nv_bfloat16));
-                            check_nbytes(lkp + "dyno_w1", Hq_sz * (Hkv_sz * D_sz) * R_sz * sizeof(__nv_bfloat16));
-                            check_nbytes(lkp + "dyno_wq", Hq_sz * nope_sz * R_sz * sizeof(__nv_bfloat16));
-                            check_nbytes(lkp + "dyno_w2", Hq_sz * R_sz * D_sz * sizeof(__nv_bfloat16));
-                        }
-                    } else {
-                        if (ad.mk_rope_a != nullptr || ad.mk_rope_b != nullptr) {
-                            throw std::runtime_error("OptcEngine::load_optc: LastKV per-head consumer layer " + std::to_string(li) +
-                                                     " must not provide mk_rope_a/mk_rope_b when use_cross_head_dual_donor=false");
-                        }
-                        check_nbytes(lkp + "mk_nope", Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
-                        check_nbytes(lkp + "mv",      Hkv_sz * D_sz * D_sz * sizeof(__nv_bfloat16));
-                    }
-                    if (s.lastkv.prev_chunk_mode != LastKvPrevChunkMode::SLIDING_1C) {
-                        if (ad.alpha_k == nullptr || ad.alpha_v == nullptr) {
-                            throw std::runtime_error("OptcEngine::load_optc: LastKV consumer layer " + std::to_string(li) +
-                                                     " requires alpha_k/alpha_v tensors for prev_chunk_mode != sliding_1c");
-                        }
-                    }
-                    if (ad.alpha_k != nullptr) check_nbytes(lkp + "alpha_k", Hkv_sz * sizeof(float));
-                    if (ad.alpha_v != nullptr) check_nbytes(lkp + "alpha_v", Hkv_sz * sizeof(float));
                 }
                 ++n_qsa;
             }

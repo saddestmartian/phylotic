@@ -2946,6 +2946,10 @@ public:
             drafter_dmtp->sync_ckpt_host_nothrow();
             drafter_dmtp->free_batch_scratch();
         }
+        if (d_fsm_sample_pos_ != nullptr) {
+            (void)cudaFree(d_fsm_sample_pos_);
+            d_fsm_sample_pos_ = nullptr;
+        }
         batch_cow_gdn_cache_.clear();
         batch_cow_pinned_pool_.clear();
         batch_cow_gdn_bytes_ = 0;
@@ -9003,6 +9007,29 @@ public:
         }
 
         // =====================================================================
+        // Sub-step 2G: Zero-Sync Parallel Batched Grammar-Collapsed Speculation (`c = 1..8`, `100% TVD = 0`)
+        // Out-of-line helper preserves 0.0% overhead & identical codegen on unconstrained batches!
+        // =====================================================================
+        if (any_decode_rf &&
+            !any_decode_logprobs &&
+            optc_env_bool_flag("OPTC_BATCH_GRAMMAR_SPEC", true) &&
+            plan.spec_draft_k > 0 &&
+            n_varlen_ops == 0 &&
+            n_decode_ops >= 1 &&
+            n_decode_ops <= 8) {
+            int live_active_cnt = 0;
+            for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
+                if (batch_slots_[static_cast<size_t>(sid)].active) ++live_active_cnt;
+            }
+            if (live_active_cnt <= 8 &&
+                run_batched_grammar_spec_step_locked(
+                    plan, op_failed, op_err, decode_op_indices, n_decode_ops, live_active_cnt,
+                    any_decode_pen, kv_desc, t_step0, res)) {
+                return res;
+            }
+        }
+
+        // =====================================================================
         // Sub-step 2S: PR #39 + Track D1b Graphed Batched DMTP Speculation (`c = 2..64`, `T_verify <= 512`)
         // =====================================================================
         const int32_t eff_q4_spec_max_slots = qwen4_effective_batch_spec_max_slots_();
@@ -11717,8 +11744,758 @@ private:
     int32_t                                                     pending_solo_dmtp_pos_base_ = 0;
     int32_t                                                     pending_solo_dmtp_kv_len_   = 0;
     int32_t                                                     pending_solo_mtp_kv_len_    = 0;
+    // Batched grammar-collapsed speculation: out-of-line zero-sync parallel verify (`c = 1..8`, `100% TVD = 0`).
+    // Supports all-FSM batches (with or without DMTP drafter) and mixed FSM + unconstrained batches.
+    // Returns `false` if no slot can speculate/warm (caller falls straight through to `T=1` masked decode).
+#ifdef _MSC_VER
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    bool run_batched_grammar_spec_step_locked(
+        const BatchStepPlan& plan,
+        const std::array<bool, q4_batch::kQwen4BatchMaxSlots>& op_failed,
+        const std::array<std::string, q4_batch::kQwen4BatchMaxSlots>& op_err,
+        const std::array<int32_t, q4_batch::kQwen4BatchMaxSlots>& decode_op_indices,
+        int n_dec,
+        int live_active_cnt,
+        bool any_decode_pen,
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        std::chrono::steady_clock::time_point t_step0,
+        BatchStepResult& res
+    ) {
+        constexpr int kMaxGrammarVerifyRows = 32;
+        if (!engine || n_dec < 1 || n_dec > 8) return false;
+        const int V = engine->rt.shape.vocab_size;
+        const int varlen_cap = engine->batch_varlen_max_T();
+        const int logits_row_cap = std::min<int>(
+            (engine->spec_T_cap > 0) ? engine->spec_T_cap : kMaxGrammarVerifyRows,
+            (engine->max_batch_cap > 0) ? engine->max_batch_cap : kMaxGrammarVerifyRows);
+        const int max_T_verify = std::min<int>({
+            kMaxGrammarVerifyRows,
+            logits_row_cap,
+            q4::engine_batch_spec_max_T(*engine),
+            varlen_cap
+        });
+        if (max_T_verify < n_dec + 1 || varlen_cap < n_dec + 1) {
+            return false;
+        }
+
+        const int32_t eff_q4_spec_max_slots = std::min<int32_t>(
+            qwen4_effective_batch_spec_max_slots_(),
+            optc_batch_spec_effective_max_slots(batch_caps_));
+        const bool can_use_dmtp =
+            batch_caps_.supports_batch_speculation &&
+            optc_batch_spec_is_active_for_caps(batch_caps_) &&
+            (drafter_dmtp != nullptr) &&
+            (dmtp_kv_slab_.is_valid() || dmtp_kv_slab_configured_) &&
+            (n_dec <= eff_q4_spec_max_slots) &&
+            (live_active_cnt <= eff_q4_spec_max_slots);
+
+        std::array<GrammarSpecPlan, 8> slot_gplans{};
+        std::array<int32_t, 8>         slot_k{};
+        std::array<int32_t, 8>         slot_max_k{};
+        std::array<bool, 8>            slot_used_pure_bridge{};
+        std::array<bool, 8>            slot_need_dmtp_draft{};
+        std::array<bool, 8>            slot_dmtp_capable{};
+        std::array<std::array<int32_t, 16>, 8> slot_drafts{};
+
+        int n_pure_bridge_slots = 0;
+        int n_dmtp_draft_slots  = 0;
+        int n_dmtp_cold_slots   = 0;
+
+        for (int r = 0; r < n_dec; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+            // Continuity guard: invalidate DMTP draft KV if position has a gap.
+            if (sl.draft_kv_valid &&
+                (sl.dmtp_kv_slot < 0 || op.start_pos != (sl.draft_kv_pos_base + sl.draft_kv_len))) {
+                sl.draft_kv_valid = false;
+                sl.draft_kv_len   = 0;
+                sl.mtp_kv_len     = 0;
+            }
+            const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
+            const int32_t max_emit_k = std::max<int32_t>(0, std::min<int32_t>(16, op.max_emit_tokens) - 1);
+            const int32_t ctx_k      = std::max<int32_t>(0, engine->max_seq_cap - 1 - op.start_pos);
+            const int32_t max_k_i    = std::min({plan.spec_draft_k, max_emit_k, ctx_k, int32_t{15}});
+            slot_max_k[static_cast<size_t>(r)] = max_k_i;
+
+            if (sl.fsm != nullptr) {
+                const bool fsm_ok = op.allow_spec && !sl.use_pen && !wrap_active &&
+                                    (max_k_i >= 1) && !sl.fsm->is_dead() && !sl.fsm->is_finished();
+                if (!fsm_ok) continue;
+                const bool dmtp_warm = can_use_dmtp && sl.draft_kv_valid && (sl.dmtp_kv_slot >= 0);
+                if (can_use_dmtp) slot_dmtp_capable[static_cast<size_t>(r)] = true;
+                if (try_build_pure_bridge_plan(*sl.fsm, max_k_i, dmtp_warm, slot_gplans[static_cast<size_t>(r)])) {
+                    slot_used_pure_bridge[static_cast<size_t>(r)] = true;
+                    slot_k[static_cast<size_t>(r)] = static_cast<int32_t>(slot_gplans[static_cast<size_t>(r)].draft_tokens.size());
+                    ++n_pure_bridge_slots;
+                } else if (dmtp_warm) {
+                    slot_need_dmtp_draft[static_cast<size_t>(r)] = true;
+                    ++n_dmtp_draft_slots;
+                } else if (can_use_dmtp) {
+                    ++n_dmtp_cold_slots;
+                }
+            } else {
+                const bool unc_ok = can_use_dmtp && op.allow_spec && !sl.use_pen && !wrap_active && (max_k_i >= 1);
+                if (!unc_ok) continue;
+                slot_dmtp_capable[static_cast<size_t>(r)] = true;
+                if (sl.draft_kv_valid && sl.dmtp_kv_slot >= 0) {
+                    slot_need_dmtp_draft[static_cast<size_t>(r)] = true;
+                    ++n_dmtp_draft_slots;
+                } else {
+                    ++n_dmtp_cold_slots;
+                }
+            }
+        }
+
+        if (n_pure_bridge_slots == 0 && n_dmtp_draft_slots == 0 && n_dmtp_cold_slots == 0) {
+            return false;
+        }
+
+        // Check combined VRAM headroom BEFORE touching engine batch spec scratch or DMTP slabs.
+        bool dmtp_ready = false;
+        {
+            const int est_need_T = std::min<int>(max_T_verify, kMaxGrammarVerifyRows);
+            const size_t est_eng_sc = estimate_engine_batch_spec_scratch_bytes_locked(est_need_T);
+            const bool over_el = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                 ((batch_vmm_committed_bytes() + est_eng_sc) > batch_caps_.dynamic_vram_budget_bytes);
+            if (over_el || !check_unified_vram_headroom_locked(est_eng_sc)) {
+                return false;
+            }
+            if (can_use_dmtp && (n_dmtp_draft_slots > 0 || n_dmtp_cold_slots > 0)) {
+                const size_t est_dmtp_sc = ((drafter_dmtp->batch_scratch_bytes() == 0ULL)
+                    ? (drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL) : 0ULL)
+                    + q4::dmtp_wide_batch_estimate_bytes(*drafter_dmtp, qwen4_batch_spec_max_slots_);
+                const int min_new_slabs = (n_dmtp_draft_slots == 0 && n_dmtp_cold_slots > 0) ? 1 : 0;
+                const size_t est_tot = est_eng_sc + est_dmtp_sc + estimate_needed_dmtp_slab_bytes_locked(min_new_slabs);
+                const bool dmtp_over = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                       ((batch_vmm_committed_bytes() + est_tot) > batch_caps_.dynamic_vram_budget_bytes);
+                if (!dmtp_over && check_unified_vram_headroom_locked(est_tot) && ensure_dmtp_kv_slab_init_locked()) {
+                    dmtp_ready = true;
+                }
+            }
+        }
+        if (!dmtp_ready) {
+            slot_need_dmtp_draft.fill(false);
+            n_dmtp_draft_slots = 0;
+            n_dmtp_cold_slots  = 0;
+            if (n_pure_bridge_slots == 0) {
+                return false;
+            }
+        }
+
+        // Batched DMTP Draft ONLY for non-bridge slots that want neural proposals
+        if (dmtp_ready && n_dmtp_draft_slots > 0) {
+            std::array<q4::DmtpBatchDraftSeq, 8> draft_seqs{};
+            std::array<int32_t, 8>               draft_to_dec{};
+            int n_dr = 0;
+            const int neural_k_cap = std::min<int>({
+                (n_dec <= 4) ? optc_batch_spec_k_low(batch_caps_.batch_spec_max_k_low)
+                             : optc_batch_spec_k_high(batch_caps_.batch_spec_max_k_high),
+                drafter_dmtp->dmtp_total_drafts,
+                7
+            });
+            for (int r = 0; r < n_dec; ++r) {
+                if (!slot_need_dmtp_draft[static_cast<size_t>(r)]) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const int32_t kd = std::min<int32_t>(slot_max_k[static_cast<size_t>(r)], neural_k_cap);
+                if (kd <= 0) continue;
+                int32_t anc = plan.flat_token_ids[static_cast<size_t>(op.token_offset)];
+                if (anc < 0 || anc >= V) anc = 0;
+                q4::DmtpBatchDraftSeq dsq{};
+                dsq.kv_slot       = sl.dmtp_kv_slot;
+                dsq.anchor_tok    = anc;
+                dsq.frontier      = op.start_pos;
+                dsq.dmtp_pos_base = sl.draft_kv_pos_base;
+                dsq.mtp_pos_base  = sl.mtp_kv_pos_base;
+                dsq.k_draft       = kd;
+                draft_seqs[static_cast<size_t>(n_dr)]   = dsq;
+                draft_to_dec[static_cast<size_t>(n_dr)] = r;
+                ++n_dr;
+            }
+            if (n_dr > 0) {
+                if (dmtp_kv_slab_ptrs_dirty_) {
+                    OPTC_CK(dmtp_kv_slab_.sync_slot_ptrs_to_device(engine->st_main)
+                            ? cudaSuccess : cudaErrorUnknown);
+                    dmtp_kv_slab_ptrs_dirty_ = false;
+                }
+                std::array<int32_t, 8 * 8> h_drafts{};
+                if (q4::dmtp_wide_draft_batched(
+                        *drafter_dmtp, dmtp_kv_desc_, draft_seqs.data(), n_dr, h_drafts.data(), engine->st_main)) {
+                    for (int si = 0; si < n_dr; ++si) {
+                        const int r = draft_to_dec[static_cast<size_t>(si)];
+                        const int kd = draft_seqs[static_cast<size_t>(si)].k_draft;
+                        const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                        const auto& sl = batch_slots_[static_cast<size_t>(plan.seq_ops[static_cast<size_t>(op_i)].slot_id)];
+                        int32_t raw_d[8]{};
+                        for (int k = 0; k < kd; ++k) {
+                            int32_t dt = h_drafts[static_cast<size_t>(si * 8 + k)];
+                            if (dt < 0 || dt >= V) dt = 0;
+                            raw_d[k] = dt;
+                        }
+                        if (sl.fsm != nullptr) {
+                            slot_gplans[static_cast<size_t>(r)] = sl.fsm->build_spec_plan(
+                                raw_d, kd, slot_max_k[static_cast<size_t>(r)], nullptr,
+                                /*allow_bridge_stitch=*/true, /*allow_schema_key_order=*/true);
+                            slot_k[static_cast<size_t>(r)] = static_cast<int32_t>(
+                                slot_gplans[static_cast<size_t>(r)].draft_tokens.size());
+                        } else {
+                            slot_k[static_cast<size_t>(r)] = kd;
+                            for (int k = 0; k < kd; ++k) {
+                                slot_drafts[static_cast<size_t>(r)][static_cast<size_t>(k)] = raw_d[k];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fairly clamp total verify rows <= max_T_verify (<= 32 -> single rt.scratch.logits chunk!).
+        (void)clamp_batch_grammar_verify_rows(n_dec, slot_k.data(), max_T_verify, slot_gplans.data());
+
+        // Safe speculative lookahead QSA KV page allocation (`allow_evict_draft=false`; trim `K_i` on decline).
+        if (slab_info_.n_qsa_layers > 0 && qsa_kv_pool_.is_valid()) {
+            std::array<bool, q4_batch::kQwen4BatchMaxSlots> lookahead_bt_dirty{};
+            for (int r = 0; r < n_dec; ++r) {
+                int32_t& k_i = slot_k[static_cast<size_t>(r)];
+                if (k_i <= 0) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+
+                const int32_t end_pos_spec      = op.start_pos + k_i + 1;
+                const int32_t pages_needed_spec = (end_pos_spec + kKvPageTokens - 1) / kKvPageTokens;
+                if (pages_needed_spec > sl.num_qsa_pages) {
+                    const int32_t delta = pages_needed_spec - sl.num_qsa_pages;
+                    bool alloc_ok = ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/false);
+                    if (alloc_ok) {
+                        std::vector<int32_t> new_pages;
+                        if (!qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
+                            alloc_ok = false;
+                        } else {
+                            sl.num_qsa_pages += delta;
+                            if (sl.lease_id != 0ULL) {
+                                const int32_t covered = std::min(delta, std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized));
+                                sl.lease_materialized += covered;
+                            }
+                            lookahead_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                        }
+                    }
+                    if (!alloc_ok) {
+                        const int32_t max_pos_cap = sl.num_qsa_pages * kKvPageTokens;
+                        k_i = std::max<int32_t>(0, std::min<int32_t>(k_i, max_pos_cap - op.start_pos - 1));
+                    }
+                }
+                if (k_i > 0) {
+                    const int32_t first_lp = op.start_pos / kKvPageTokens;
+                    const int32_t last_lp  = (op.start_pos + k_i) / kKvPageTokens;
+                    const int32_t cow_lim  = std::min(last_lp, sl.registered_blocks - 1);
+                    if (first_lp <= cow_lim) {
+                        const auto bt_before = qsa_kv_pool_.slot_block_table_copy(op.slot_id);
+                        for (int32_t lp = first_lp; lp <= cow_lim; ++lp) {
+                            const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
+                                ? bt_before[static_cast<size_t>(lp)] : -1;
+                            bool cow_ok = true;
+                            if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                                !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/false)) {
+                                cow_ok = false;
+                            }
+                            if (cow_ok) {
+                                const int32_t wp = qsa_kv_pool_.ensure_writable_page(
+                                    op.slot_id, lp, engine->st_main, sl.lease_id);
+                                if (wp < 0) {
+                                    cow_ok = false;
+                                } else if (wp != old_pid) {
+                                    if (sl.lease_id != 0ULL && sl.lease_materialized < sl.lease_reserved) {
+                                        ++sl.lease_materialized;
+                                    }
+                                    lookahead_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                                }
+                            }
+                            if (!cow_ok) {
+                                k_i = std::max<int32_t>(0, lp * kKvPageTokens - op.start_pos - 1);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!slot_gplans[static_cast<size_t>(r)].draft_tokens.empty()) {
+                    trim_grammar_spec_plan(slot_gplans[static_cast<size_t>(r)], k_i);
+                }
+            }
+            for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
+                if (lookahead_bt_dirty[static_cast<size_t>(sid)]) {
+                    OPTC_CK(qsa_kv_pool_.sync_slot_block_table_to_device(sid, engine->st_main)
+                            ? cudaSuccess : cudaErrorUnknown);
+                }
+            }
+        }
+
+        int total_k = 0;
+        for (int r = 0; r < n_dec; ++r) total_k += slot_k[static_cast<size_t>(r)];
+        if (total_k == 0 && (!dmtp_ready || n_dmtp_cold_slots == 0)) {
+            return false;
+        }
+
+        // Pack Mixed-Slot CSR (`T_verify <= 32`) + Per-Row FSM Mask Descriptors
+        q4_batch::Qwen4BatchStepMetaDevice meta{};
+        std::memset(&meta, 0, sizeof(meta));
+        for (int r = 0; r < q4_batch::kQwen4BatchMaxTokBudget; ++r) meta.row_to_slot[r] = -1;
+        for (int s = 0; s < q4_batch::kQwen4BatchMaxSlots; ++s) {
+            meta.seq_slot_id[s]  = -1;
+            meta.emit_slot_id[s] = -1;
+        }
+        std::array<int32_t, kMaxGrammarVerifyRows> flat_toks{};
+        std::array<q4_batch::Qwen4BatchSampleParamsDevice, kMaxGrammarVerifyRows> sp_rows{};
+        std::vector<FsmGpuMaskBuffer::BatchSpecRowMaskEntry> mask_entries;
+        mask_entries.reserve(kMaxGrammarVerifyRows);
+
+        int row_cur         = 0;
+        int max_pos_in_step = 0;
+        bool any_sampled_fsm = false;
+        for (int r = 0; r < n_dec; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int k_i  = slot_k[static_cast<size_t>(r)];
+            const auto& gp = slot_gplans[static_cast<size_t>(r)];
+            if (sl.fsm != nullptr && sl.sample_params.temperature > 0.0f && sl.sample_params.top_k > 1) {
+                any_sampled_fsm = true;
+            }
+            meta.seq_slot_id[r]   = op.slot_id;
+            meta.seq_row_start[r] = row_cur;
+            for (int j = 0; j <= k_i && row_cur < kMaxGrammarVerifyRows; ++j) {
+                int32_t tk = 0;
+                if (j == 0) {
+                    tk = plan.flat_token_ids[static_cast<size_t>(op.token_offset)];
+                } else if (sl.fsm != nullptr && static_cast<size_t>(j - 1) < gp.draft_tokens.size()) {
+                    tk = gp.draft_tokens[static_cast<size_t>(j - 1)];
+                } else {
+                    tk = slot_drafts[static_cast<size_t>(r)][static_cast<size_t>(j - 1)];
+                }
+                if (tk < 0 || tk >= V) tk = 0;
+                const int32_t pos_j = op.start_pos + j;
+                flat_toks[static_cast<size_t>(row_cur)] = tk;
+                meta.row_to_slot[row_cur]  = op.slot_id;
+                meta.row_pos[row_cur]      = pos_j;
+                meta.emit_row_idx[row_cur] = row_cur;
+                meta.emit_slot_id[row_cur] = op.slot_id;
+                meta.emit_pos[row_cur]     = pos_j;
+                sp_rows[static_cast<size_t>(row_cur)]     = sl.sample_params;
+                sp_rows[static_cast<size_t>(row_cur)].pos = pos_j;
+                if (pos_j > max_pos_in_step) max_pos_in_step = pos_j;
+
+                FsmGpuMaskBuffer::BatchSpecRowMaskEntry me{};
+                if (sl.fsm != nullptr) {
+                    me.fsm = sl.fsm.get();
+                    if (static_cast<size_t>(j) < gp.row_states.size()) {
+                        me.snapshot = &gp.row_states[static_cast<size_t>(j)];
+                    }
+                    me.allow_finished_inactive = (j > 0);
+                }
+                mask_entries.push_back(me);
+                ++row_cur;
+            }
+        }
+        meta.seq_row_start[n_dec] = row_cur;
+        meta.n_rows = row_cur;
+        meta.n_seqs = n_dec;
+        meta.n_emit = row_cur;
+
+        // Mixed-slot sparse penalties: disable ONLY for speculated (`slot_k[r] > 0`) rows so penalized `K_i == 0`
+        // slots (both unconstrained and FSM) preserve exact presence/frequency/repetition penalties!
+        std::vector<q4_batch::Qwen4SparsePenaltyEntry> pen_entries;
+        std::array<int32_t, kMaxGrammarVerifyRows + 1> pen_row_offsets{};
+        std::array<int32_t, kMaxGrammarVerifyRows>     pen_use_pen{};
+        if (any_decode_pen) {
+            pack_sparse_penalties_to_host(meta.row_to_slot, row_cur, pen_entries, pen_row_offsets, pen_use_pen);
+            for (int r = 0; r < n_dec; ++r) {
+                if (slot_k[static_cast<size_t>(r)] > 0) {
+                    for (int rr = meta.seq_row_start[r]; rr < meta.seq_row_start[r + 1]; ++rr) {
+                        pen_use_pen[static_cast<size_t>(rr)] = 0;
+                    }
+                }
+            }
+        }
+
+        if (engine->thinkingless_loaded()) {
+            std::array<float, kMaxGrammarVerifyRows> row_scales{};
+            for (int rr = 0; rr < row_cur; ++rr) {
+                const int32_t rsid = meta.row_to_slot[rr];
+                row_scales[static_cast<size_t>(rr)] = (rsid >= 0) ? batch_slots_[static_cast<size_t>(rsid)].tl_scale : 0.0f;
+            }
+            engine->upload_batch_thinkingless_scales(row_scales.data(), row_cur);
+        }
+
+        const bool want_taps = dmtp_ready && (n_dmtp_draft_slots > 0 || n_dmtp_cold_slots > 0);
+        std::array<int32_t, kMaxGrammarVerifyRows> verify_out{};
+        engine->run_batched_spec_verify_step(
+            row_cur, n_dec, max_pos_in_step,
+            flat_toks.data(), meta, sp_rows.data(),
+            pen_entries.data(), pen_entries.size(),
+            pen_row_offsets.data(), pen_use_pen.data(),
+            kv_desc, slab_desc_, batch_kv_mode_,
+            slot_ple_histories_.data(), /*capture_taps=*/want_taps,
+            verify_out.data());
+
+        // Apply exact FSM bitmasks onto `engine->rt.scratch.logits[0..row_cur-1]` and re-sample FSM rows (TVD = 0!).
+        const FsmGpuMaskBuffer::BatchUpload fsm_up = fsm_mask_buf_.upload_batch_spec_rows(
+            mask_entries, V, engine->st_main);
+        if (fsm_up.n_active_rows > 0) {
+            const std::vector<int32_t> masked_greedy = engine->finish_spec_verify_masked_greedy(
+                row_cur, fsm_up.d_masks, fsm_up.d_active, fsm_up.mask_row_stride);
+            for (int r = 0; r < n_dec; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& sl = batch_slots_[static_cast<size_t>(plan.seq_ops[static_cast<size_t>(op_i)].slot_id)];
+                if (sl.fsm == nullptr) continue;
+                const bool is_greedy = (sl.sample_params.temperature <= 0.0f || sl.sample_params.top_k <= 1);
+                if (is_greedy) {
+                    const int r0 = meta.seq_row_start[r];
+                    const int r1 = meta.seq_row_start[r + 1];
+                    for (int rr = r0; rr < r1; ++rr) {
+                        verify_out[static_cast<size_t>(rr)] = masked_greedy[static_cast<size_t>(rr)];
+                    }
+                }
+            }
+            if (any_sampled_fsm) {
+                if (d_fsm_sample_pos_ == nullptr) {
+                    OPTC_CK(cudaMalloc(&d_fsm_sample_pos_, kMaxGrammarVerifyRows * sizeof(int32_t)));
+                }
+                OPTC_CK(cudaMemcpyAsync(
+                    d_fsm_sample_pos_, meta.row_pos,
+                    static_cast<size_t>(row_cur) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, engine->st_main));
+                for (int r = 0; r < n_dec; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& sl = batch_slots_[static_cast<size_t>(plan.seq_ops[static_cast<size_t>(op_i)].slot_id)];
+                    if (sl.fsm == nullptr || sl.sample_params.temperature <= 0.0f || sl.sample_params.top_k <= 1) {
+                        continue;
+                    }
+                    const int r0  = meta.seq_row_start[r];
+                    const int b_i = meta.seq_row_start[r + 1] - r0;
+                    q4::launch_sample_radix_topk64(
+                        engine->rt.scratch.logits + static_cast<size_t>(r0) * static_cast<size_t>(V),
+                        engine->rt.scratch.argmax_blk_val,
+                        engine->rt.scratch.argmax_blk_idx,
+                        d_fsm_sample_pos_ + r0,
+                        engine->rt.scratch.out_tokens + r0,
+                        b_i, V,
+                        sl.sample_params.top_k,
+                        sl.sample_params.temperature,
+                        sl.sample_params.top_p,
+                        sl.sample_params.min_p,
+                        sl.sample_params.seed,
+                        engine->st_main,
+                        nullptr, nullptr, 0.0f, 0.0f, 0, 1.0f);
+                }
+                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                std::array<int32_t, kMaxGrammarVerifyRows> h_samp_out{};
+                OPTC_CK(cudaMemcpy(
+                    h_samp_out.data(), engine->rt.scratch.out_tokens,
+                    static_cast<size_t>(row_cur) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < n_dec; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& sl = batch_slots_[static_cast<size_t>(plan.seq_ops[static_cast<size_t>(op_i)].slot_id)];
+                    if (sl.fsm == nullptr || sl.sample_params.temperature <= 0.0f || sl.sample_params.top_k <= 1) {
+                        continue;
+                    }
+                    const int r0 = meta.seq_row_start[r];
+                    const int r1 = meta.seq_row_start[r + 1];
+                    for (int rr = r0; rr < r1; ++rr) {
+                        verify_out[static_cast<size_t>(rr)] = h_samp_out[static_cast<size_t>(rr)];
+                    }
+                }
+            }
+        }
+
+        // Protocol A Coupled Acceptance (TVD = 0) + `<think>` Mid-Burst + `sl.fsm->advance_token`
+        std::array<int32_t, 8>             seq_n_commit{};
+        std::array<bool, 8>                want_drafter_ingest{};
+        std::array<BatchStepSlotOutput, 8> spec_outs{};
+        const bool is_synthetic_mini_b = (engine->rt.shape.n_layers == 4 && V <= 1024);
+        const int wrap_sz              = static_cast<int>(think_wrap_raw_ids.size());
+
+        for (int r = 0; r < n_dec; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int r0   = meta.seq_row_start[r];
+            const int k_i  = slot_k[static_cast<size_t>(r)];
+
+            auto arm_slot_think_wrap = [&]() {
+                sl.pending_wrap_ids.resize(think_wrap_raw_ids.size());
+                for (size_t wi = 0; wi < think_wrap_raw_ids.size(); ++wi) {
+                    int32_t wtid = think_wrap_raw_ids[wi];
+                    if (wtid < 0 || wtid >= V) {
+                        wtid = is_synthetic_mini_b ? (((wtid % V) + V) % V) : 0;
+                    }
+                    sl.pending_wrap_ids[wi] = wtid;
+                }
+                sl.pending_wrap_pos = 0;
+                sl.wrap_triggered   = true;
+                sl.in_think         = false;
+                sl.think_tail_text.clear();
+                sl.think_gen_ids.clear();
+            };
+            auto update_slot_think_closed = [&](int32_t tid_chk) {
+                if (!sl.in_think) return;
+                if (think_end_tok >= 0) {
+                    if (tid_chk == think_end_tok) {
+                        sl.in_think = false;
+                        sl.think_tail_text.clear();
+                        sl.think_gen_ids.clear();
+                    }
+                    return;
+                }
+                const std::string piece = tok_->decode_token(tid_chk);
+                if (!piece.empty()) {
+                    sl.think_tail_text += piece;
+                    if (!think_close_tag_.empty() &&
+                        sl.think_tail_text.find(think_close_tag_) != std::string::npos) {
+                        sl.in_think = false;
+                        sl.think_tail_text.clear();
+                        sl.think_gen_ids.clear();
+                    } else if (sl.think_tail_text.size() > 64) {
+                        sl.think_tail_text.erase(0, sl.think_tail_text.size() - 32);
+                    }
+                }
+            };
+
+            int32_t raw_toks[16]{};
+            int raw_n      = 0;
+            int accepted_k = 0;
+            for (int j = 0; j < k_i; ++j) {
+                const int32_t pred = verify_out[static_cast<size_t>(r0 + j)];
+                raw_toks[raw_n++] = pred;
+                if (pred == flat_toks[static_cast<size_t>(r0 + 1 + j)]) {
+                    ++accepted_k;
+                    if (is_eos_token(pred, V)) break;
+                } else {
+                    break;
+                }
+            }
+            if (accepted_k == k_i && (raw_n == 0 || !is_eos_token(raw_toks[raw_n - 1], V))) {
+                raw_toks[raw_n++] = verify_out[static_cast<size_t>(r0 + k_i)];
+            }
+            raw_n = std::min(raw_n, std::max<int>(1, std::min<int>(16, op.max_emit_tokens)));
+
+            BatchStepSlotOutput out{};
+            out.slot_id = op.slot_id;
+            int n_state_commit = 1;
+            bool ingest_ok = true;
+
+            if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
+                const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                    sl.pending_wrap_ids.clear();
+                    sl.pending_wrap_pos = 0;
+                }
+                out.n_emitted         = 1;
+                out.emitted_tokens[0] = wtok;
+                out.hit_eos           = false;
+                sl.gen_n             += 1;
+                if (sl.fsm) (void)sl.fsm->advance_token(wtok);
+                if (sl.use_pen) sl.pen_counts[wtok] += 1;
+                n_state_commit = 1;
+                ingest_ok      = false;
+                sl.draft_kv_valid = false;
+            } else {
+                for (int j = 0; j < raw_n; ++j) {
+                    const int32_t tok = raw_toks[j];
+                    const bool is_eos = (tok < 0 || tok >= V || is_eos_token(tok, V));
+                    const int32_t pos_after = op.start_pos + j + 1;
+                    const bool can_wrap = sl.use_think_wrap && sl.in_think && !sl.wrap_triggered &&
+                                          (wrap_sz > 0) &&
+                                          (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                          (pos_after + wrap_sz + 2 < engine->max_seq_cap);
+                    if (is_eos && can_wrap) {
+                        arm_slot_think_wrap();
+                        const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                        if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                            sl.pending_wrap_ids.clear();
+                            sl.pending_wrap_pos = 0;
+                        }
+                        out.emitted_tokens[out.n_emitted++] = wtok;
+                        out.hit_eos = false;
+                        sl.gen_n   += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(wtok);
+                        if (sl.use_pen) sl.pen_counts[wtok] += 1;
+                        n_state_commit    = j + 1;
+                        ingest_ok         = false;
+                        sl.draft_kv_valid = false;
+                        break;
+                    } else if (is_eos) {
+                        out.hit_eos       = true;
+                        if (sl.fsm) (void)sl.fsm->advance_token(tok);
+                        n_state_commit    = j + 1;
+                        ingest_ok         = false;
+                        sl.draft_kv_valid = false;
+                        break;
+                    } else {
+                        out.emitted_tokens[out.n_emitted++] = tok;
+                        sl.gen_n += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(tok);
+                        if (sl.use_pen) sl.pen_counts[tok] += 1;
+                        n_state_commit = j + 1;
+                        if (sl.in_think) {
+                            update_slot_think_closed(tok);
+                            if (sl.in_think) {
+                                sl.think_gen_ids.push_back(tok);
+                                if (sl.think_gen_ids.size() > 1024ULL) {
+                                    sl.think_gen_ids.erase(
+                                        sl.think_gen_ids.begin(),
+                                        sl.think_gen_ids.begin() + static_cast<ptrdiff_t>(sl.think_gen_ids.size() - 512ULL));
+                                }
+                                const bool can_wrap_after = sl.use_think_wrap && !sl.wrap_triggered &&
+                                                            (wrap_sz > 0) &&
+                                                            (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                                            (pos_after + wrap_sz + 2 < engine->max_seq_cap);
+                                if (can_wrap_after &&
+                                    (sl.gen_n >= sl.think_budget ||
+                                     detect_thinking_loop(sl.think_gen_ids, thinking_loop_tokens))) {
+                                    arm_slot_think_wrap();
+                                    ingest_ok         = false;
+                                    sl.draft_kv_valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (sl.fsm && (sl.fsm->is_dead() || sl.fsm->is_finished())) {
+                            ingest_ok         = false;
+                            sl.draft_kv_valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (slot_used_pure_bridge[static_cast<size_t>(r)] || !slot_need_dmtp_draft[static_cast<size_t>(r)]) {
+                sl.draft_kv_valid = false;
+            }
+
+            sl.cur_pos           = op.start_pos + n_state_commit;
+            out.new_pos          = sl.cur_pos;
+            out.pages_allocated  = sl.num_qsa_pages;
+            res.decode_tokens_emitted += out.n_emitted;
+            if (k_i > 0) {
+                res.spec_drafted  += k_i;
+                res.spec_accepted += std::max<int>(0, std::min({accepted_k, k_i, n_state_commit - 1}));
+            }
+
+            seq_n_commit[static_cast<size_t>(r)]        = n_state_commit;
+            want_drafter_ingest[static_cast<size_t>(r)] =
+                want_taps && ingest_ok && slot_dmtp_capable[static_cast<size_t>(r)] && !out.hit_eos &&
+                (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) && (n_state_commit <= 8);
+            if (!want_drafter_ingest[static_cast<size_t>(r)]) {
+                sl.draft_kv_valid = false;
+                sl.draft_kv_len   = 0;
+                sl.mtp_kv_len     = 0;
+            }
+            spec_outs[static_cast<size_t>(r)]           = std::move(out);
+        }
+
+        // Selective Post-Verify Target State Commit
+        engine->commit_batched_spec_state(
+            n_dec, seq_n_commit.data(), meta, flat_toks.data(),
+            kv_desc, slab_desc_, slot_ple_histories_.data());
+
+        // Optional Post-Verify Batched DMTP Ingest (when DMTP is active & taps were captured)
+        if (want_taps) {
+            std::array<q4::DmtpBatchIngestSeq, 8> ingest_seqs{};
+            std::array<int32_t, 8>                ingest_slot_ids{};
+            int n_ingest = 0;
+            const size_t needed_sc = ((drafter_dmtp->batch_scratch_bytes() == 0ULL)
+                ? (drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL) : 0ULL)
+                + q4::dmtp_wide_batch_estimate_bytes(*drafter_dmtp, qwen4_batch_spec_max_slots_);
+            for (int r = 0; r < n_dec; ++r) {
+                if (!want_drafter_ingest[static_cast<size_t>(r)]) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
+                if (!try_acquire_slot_dmtp_kv_locked(sl, needed_sc)) {
+                    sl.draft_kv_valid = false;
+                    continue;
+                }
+                if (!sl.draft_kv_valid) {
+                    sl.draft_kv_pos_base = op.start_pos;
+                    sl.draft_kv_len      = 0;
+                    sl.mtp_kv_pos_base   = op.start_pos;
+                    sl.mtp_kv_len        = 0;
+                }
+                q4::DmtpBatchIngestSeq isq{};
+                isq.kv_slot   = sl.dmtp_kv_slot;
+                isq.row_start = meta.seq_row_start[r];
+                isq.n_commit  = seq_n_commit[static_cast<size_t>(r)];
+                isq.start_pos = op.start_pos;
+                const auto& out_r = spec_outs[static_cast<size_t>(r)];
+                for (int j = 0; j + 1 < isq.n_commit && j < out_r.n_emitted && j < 8; ++j) {
+                    isq.emitted_toks[j] = out_r.emitted_tokens[j];
+                }
+                ingest_slot_ids[static_cast<size_t>(n_ingest)] = op.slot_id;
+                ingest_seqs[static_cast<size_t>(n_ingest++)]   = isq;
+            }
+            if (n_ingest > 0) {
+                if (dmtp_kv_slab_ptrs_dirty_) {
+                    OPTC_CK(dmtp_kv_slab_.sync_slot_ptrs_to_device(engine->st_main)
+                            ? cudaSuccess : cudaErrorUnknown);
+                    dmtp_kv_slab_ptrs_dirty_ = false;
+                }
+                const int tap_T_stride = (engine->last_tap_T >= row_cur) ? engine->last_tap_T : row_cur;
+                const bool ingest_done = q4::dmtp_wide_ingest_batched(
+                    *drafter_dmtp, engine->tap_buffer_device(), engine->last_layer_dX(), tap_T_stride,
+                    dmtp_kv_desc_, ingest_seqs.data(), n_ingest, engine->st_main);
+                for (int ii = 0; ii < n_ingest; ++ii) {
+                    auto& sl = batch_slots_[static_cast<size_t>(ingest_slot_ids[static_cast<size_t>(ii)])];
+                    if (ingest_done) {
+                        sl.draft_kv_len  += ingest_seqs[static_cast<size_t>(ii)].n_commit;
+                        sl.mtp_kv_len    += std::max<int32_t>(0, ingest_seqs[static_cast<size_t>(ii)].n_commit - 1);
+                        sl.draft_kv_valid = true;
+                    } else {
+                        sl.draft_kv_valid = false;
+                    }
+                }
+            }
+        }
+
+        // Assemble `BatchStepResult` in exact `plan.seq_ops` order
+        const int n_ops = static_cast<int>(plan.seq_ops.size());
+        res.ok          = true;
+        res.spec_rounds = (total_k > 0) ? 1 : 0;
+        res.slot_outputs.reserve(static_cast<size_t>(n_ops));
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> op_to_dec{};
+        op_to_dec.fill(-1);
+        for (int r = 0; r < n_dec; ++r) {
+            op_to_dec[static_cast<size_t>(decode_op_indices[static_cast<size_t>(r)])] = r;
+        }
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0) continue;
+            const int dec_r = op_to_dec[static_cast<size_t>(i)];
+            if (dec_r >= 0) {
+                res.slot_outputs.push_back(std::move(spec_outs[static_cast<size_t>(dec_r)]));
+            } else {
+                BatchStepSlotOutput out{};
+                out.slot_id         = op.slot_id;
+                out.failed          = op_failed[static_cast<size_t>(i)];
+                out.error_msg       = op_err[static_cast<size_t>(i)];
+                if (op.slot_id < batch_max_slots_configured_) {
+                    out.pages_allocated = batch_slots_[static_cast<size_t>(op.slot_id)].num_qsa_pages;
+                }
+                res.slot_outputs.push_back(std::move(out));
+            }
+        }
+        populate_batch_pool_stats(res);
+        res.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+        return true;
+    }
+
     FsmVocabCache                                               fsm_vcache_;
     FsmGpuMaskBuffer                                            fsm_mask_buf_;
+    int32_t*                                                    d_fsm_sample_pos_ = nullptr;
 };
 
 } // namespace

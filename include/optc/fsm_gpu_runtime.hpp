@@ -314,6 +314,94 @@ public:
         return res;
     }
 
+    struct BatchSpecRowMaskEntry {
+        const JsonSchemaFsm*   fsm                     = nullptr; // nullptr => unconstrained row (`d_active = 0`)
+        const JsonFsmSnapshot* snapshot                = nullptr; // non-null => mask this snapshot; null => `fsm->snapshot()`
+        bool                   allow_finished_inactive = false;   // true ONLY for speculated rows `j > 0` after EOS
+    };
+
+    // Batched grammar-collapsed speculation: computes and uploads per-row bitmasks for a mixed
+    // batch of speculative FSM slots and unconstrained slots (`rows[r].fsm == nullptr` -> `d_active[r] = 0`).
+    // Returns empty `BatchUpload` (0 bytes allocated) if every row has `fsm == nullptr`.
+    // Fails closed (throws `std::runtime_error`) if any FSM row is dead, finished when not allowed,
+    // has 0 allowed tokens, or if CUDA upload fails.
+    BatchUpload upload_batch_spec_rows(
+        const std::vector<BatchSpecRowMaskEntry>& rows,
+        int vocab_size,
+        cudaStream_t stream)
+    {
+        BatchUpload res;
+        if (rows.empty() || vocab_size <= 0) return res;
+        const size_t n_rows = rows.size();
+        const size_t n_words = (static_cast<size_t>(vocab_size) + 31u) / 32u;
+
+        // Resolve/cache each active row snapshot once (avoids cloning `e.fsm->snapshot()` twice per row).
+        std::vector<JsonFsmSnapshot> cached_snaps(n_rows);
+        std::vector<uint8_t>         row_has_active_fsm(n_rows, 0u);
+        int any_fsm_row = 0;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto& e = rows[r];
+            if (e.fsm == nullptr) continue;
+            const JsonFsmSnapshot& st = (e.snapshot != nullptr)
+                ? *e.snapshot
+                : (cached_snaps[r] = e.fsm->snapshot());
+            if (st.dead) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_batch_spec_rows: active FSM row is dead");
+            }
+            if (st.finished_eos && !e.allow_finished_inactive) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_batch_spec_rows: anchor FSM row already finished");
+            }
+            if (!st.finished_eos) {
+                row_has_active_fsm[r] = 1u;
+                ++any_fsm_row;
+            }
+        }
+        if (any_fsm_row == 0) return res;
+        if (!ensure_capacity(n_rows, n_words)) {
+            throw std::runtime_error("FsmGpuMaskBuffer::upload_batch_spec_rows: GPU/pinned mask allocation failed");
+        }
+
+        int actual_active = 0;
+        for (size_t r = 0; r < n_rows; ++r) {
+            if (!row_has_active_fsm[r]) {
+                h_active_[r] = 0u;
+                continue;
+            }
+            const auto& e = rows[r];
+            const JsonFsmSnapshot& st = (e.snapshot != nullptr) ? *e.snapshot : cached_snaps[r];
+            const size_t allowed = e.fsm->compute_allowed_mask_for_snapshot(st, tmp_mask_);
+            if (allowed == 0u || tmp_mask_.empty()) {
+                throw std::runtime_error("FsmGpuMaskBuffer::upload_batch_spec_rows: active FSM row has 0 allowed tokens");
+            }
+            uint32_t* dst = h_mask_ + r * n_words;
+            const size_t copy_words = (std::min)(n_words, tmp_mask_.size());
+            std::memcpy(dst, tmp_mask_.data(), copy_words * sizeof(uint32_t));
+            if (copy_words < n_words) {
+                std::memset(dst + copy_words, 0, (n_words - copy_words) * sizeof(uint32_t));
+            }
+            h_active_[r] = 1u;
+            ++actual_active;
+        }
+        if (actual_active == 0) return res;
+
+        const size_t total_mask_bytes = n_rows * n_words * sizeof(uint32_t);
+        const cudaError_t err1 = cudaMemcpyAsync(d_mask_, h_mask_, total_mask_bytes, cudaMemcpyHostToDevice, stream);
+        if (err1 != cudaSuccess) {
+            throw std::runtime_error(std::string("FsmGpuMaskBuffer::upload_batch_spec_rows: mask H2D failed: ") + cudaGetErrorString(err1));
+        }
+        const cudaError_t err2 = cudaMemcpyAsync(d_active_, h_active_, n_rows * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+        if (err2 != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            throw std::runtime_error(std::string("FsmGpuMaskBuffer::upload_batch_spec_rows: active H2D failed: ") + cudaGetErrorString(err2));
+        }
+
+        res.d_masks = d_mask_;
+        res.d_active = d_active_;
+        res.mask_row_stride = n_words;
+        res.n_active_rows = actual_active;
+        return res;
+    }
+
 private:
     bool ensure_capacity(size_t rows, size_t words_per_row) {
         if (rows <= cap_rows_ && words_per_row <= cap_words_per_row_ &&

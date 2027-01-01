@@ -498,6 +498,25 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         list(APPEND _phylotic_inner_build_targets test_grammar_collapsed_spec)
 
+        add_executable(test_grammar_spec_batch
+            tests/test_grammar_spec_batch.cpp
+        )
+        target_include_directories(test_grammar_spec_batch PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_grammar_spec_batch PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>
+        )
+        add_test(NAME test_grammar_spec_batch
+            COMMAND $<TARGET_FILE:test_grammar_spec_batch>
+        )
+        set_tests_properties(test_grammar_spec_batch PROPERTIES
+            LABELS "inner;core;cpu"
+        )
+        list(APPEND _phylotic_inner_build_targets test_grammar_spec_batch)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -883,6 +902,22 @@ if(PHYLOTIC_BUILD_TESTS)
             COMMAND $<TARGET_FILE:test_lastkv_adapter> --cpu-only
         )
         set_tests_properties(test_lastkv_adapter_cpu PROPERTIES LABELS "inner;qwen4;cpu")
+        phylotic_add_cuda_test(test_lastkv_kernels tests/test_lastkv_kernels.cu inner qwen4)
+        target_sources(test_lastkv_kernels PRIVATE src/runners/qwen4_lastkv_kernels.cu)
+        add_test(NAME test_lastkv_kernels_cpu
+            COMMAND $<TARGET_FILE:test_lastkv_kernels> --cpu-only
+        )
+        set_tests_properties(test_lastkv_kernels_cpu PROPERTIES LABELS "inner;qwen4;cpu")
+        add_test(NAME py_pack_lastkv_jane_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_lastkv_jane.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_pack_lastkv_jane_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_test_lastkv_packer
+            COMMAND ${Python3_EXECUTABLE} -m pytest -q "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lastkv_packer.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_test_lastkv_packer PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
         phylotic_add_cuda_test(test_wave_z8 tests/test_wave_z8.cu inner qwen4)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)
@@ -934,6 +969,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_phase3_ple_nvme_cache tests/test_phase3_ple_nvme_cache.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_k4v4_fp16_tail tests/test_phase3_k4v4_fp16_tail.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_flash_next_ops tests/test_phase3_flash_next_ops.cu outer flash_next)
+        phylotic_add_cuda_test(test_fn_qsa_prefill_tc tests/test_fn_qsa_prefill_tc.cu inner flash_next)
         phylotic_add_cuda_test(test_flash_next_batch_parity tests/test_flash_next_batch_parity.cu inner flash_next)
         target_sources(test_flash_next_batch_parity PRIVATE
             src/runners/flash_next_batch_kernels.cu

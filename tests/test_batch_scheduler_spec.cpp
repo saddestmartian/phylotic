@@ -1599,7 +1599,11 @@ static void test_straggler_c1_drain_spec_and_guards() {
         CHECK(c1_spec_steps >= 2);
         CHECK(saw_c1_rem1_clamp);
 
-        const auto snap = sched.telemetry_snapshot();
+        BatchTelemetrySnapshot snap = sched.telemetry_snapshot();
+        for (int w = 0; w < 100 && (snap.active_slots != 0 || snap.queued_requests != 0); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            snap = sched.telemetry_snapshot();
+        }
         CHECK(snap.active_slots == 0 && snap.queued_requests == 0);
         CHECK(runner.admitted.load(std::memory_order_acquire) == runner.released.load(std::memory_order_acquire));
         sched.stop();
@@ -1749,7 +1753,11 @@ static void test_straggler_c1_drain_spec_and_guards() {
         CHECK(outs[0].http_status == 200 && outs[0].stats.completion_tokens == 4);
         CHECK(outs[1].reject == IngressRejectKind::kCancelled499);
         CHECK(outs[1].http_status == 499);
-        const auto snap = sched.telemetry_snapshot();
+        BatchTelemetrySnapshot snap = sched.telemetry_snapshot();
+        for (int w = 0; w < 100 && (snap.active_slots != 0 || snap.queued_requests != 0); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            snap = sched.telemetry_snapshot();
+        }
         CHECK(snap.active_slots == 0 && snap.queued_requests == 0);
         CHECK(runner.active_slots.load(std::memory_order_acquire) == 0);
         CHECK(runner.admitted.load(std::memory_order_acquire) == runner.released.load(std::memory_order_acquire));

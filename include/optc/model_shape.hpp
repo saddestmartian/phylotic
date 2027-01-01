@@ -473,8 +473,8 @@ struct ModelShape {
             if (lastkv.chunk_size == 0 && lastkv.sink_tokens > 0) {
                 throw std::invalid_argument("lastkv.sink_tokens > 0 requires lastkv.chunk_size > 0");
             }
-            if (!lastkv.keep_own_indexer) {
-                throw std::invalid_argument("lastkv requires keep_own_indexer == true");
+            if (idx_n_heads > 0 && !lastkv.keep_own_indexer) {
+                throw std::invalid_argument("lastkv requires keep_own_indexer == true when indexer is present");
             }
             if (lastkv.dyn_rank < 0 || lastkv.dyn_rank > 256) {
                 throw std::invalid_argument("lastkv.dyn_rank must be in [0, 256]");
@@ -485,30 +485,56 @@ struct ModelShape {
             if (lastkv.use_dyn_adapter && !lastkv.use_cross_head_dual_donor) {
                 throw std::invalid_argument("lastkv.use_dyn_adapter requires use_cross_head_dual_donor == true");
             }
-            if (qsa_head_dim != 256) {
-                throw std::invalid_argument("lastkv requires qsa_head_dim == 256");
-            }
-            if (rope_rot_dim != 64) {
-                throw std::invalid_argument("lastkv requires rope_rot_dim == 64");
-            }
             if (qsa_q_heads <= 0 || qsa_kv_heads <= 0 || (qsa_q_heads % qsa_kv_heads) != 0) {
                 throw std::invalid_argument("lastkv requires qsa_q_heads divisible by qsa_kv_heads");
             }
             if (lastkv.donor_layers.empty()) {
                 throw std::invalid_argument("lastkv.donor_layers must not be empty when lastkv is enabled");
             }
+            auto is_lkv_attn = [](LayerType lt) noexcept {
+                return lt == LayerType::QSA || lt == LayerType::GLOBAL_NOPE;
+            };
             std::array<uint8_t, kMaxLayers> donor_seen{};
+            bool any_global_nope_donor = false;
+            bool any_qsa_donor = false;
             for (int d : lastkv.donor_layers) {
-                if (d < 0 || d >= n_layers || layer_types[d] != LayerType::QSA) {
-                    throw std::invalid_argument("lastkv donor layer must be a valid QSA layer: " + std::to_string(d));
+                if (d < 0 || d >= n_layers || !is_lkv_attn(layer_types[d])) {
+                    throw std::invalid_argument("lastkv donor layer must be a valid QSA or GLOBAL_NOPE layer: " + std::to_string(d));
                 }
                 if (donor_seen[static_cast<size_t>(d)]) {
                     throw std::invalid_argument("lastkv.donor_layers contains duplicate layer: " + std::to_string(d));
                 }
                 donor_seen[static_cast<size_t>(d)] = 1;
+                if (layer_types[d] == LayerType::GLOBAL_NOPE) any_global_nope_donor = true;
+                else any_qsa_donor = true;
                 if (lastkv.consumer_to_donor[static_cast<size_t>(d)] >= 0) {
                     throw std::invalid_argument("lastkv donor layer cannot also be a consumer: " + std::to_string(d));
                 }
+            }
+            if (any_global_nope_donor && any_qsa_donor) {
+                throw std::invalid_argument("lastkv.donor_layers cannot mix QSA and GLOBAL_NOPE layer types");
+            }
+            // Effective LastKV RoPE dim: Muse GLOBAL_NOPE layers are 100% NoPE (rope_rot=0;
+            // ModelShape::rope_rot_dim=128 applies ONLY to Muse's SWA layers!).
+            const int eff_rope_rot = any_global_nope_donor ? 0 : rope_rot_dim;
+            // Supported 4-model flagship geometries:
+            //   <256,  64>: Qwen4 35B & Flash-Next 125B (Partial IMRoPE)
+            //   <128,   0>: Muse 30B (13 GLOBAL_NOPE layers, pure NoPE, nope_dim=128)
+            //   <128, 128>: Optional full-RoPE D=128 variant
+            //   <256,   0>: Mistral 5 Nano 95B (Sparse MQA, pure NoPE)
+            const bool supported_geom =
+                (qsa_head_dim == 256 && eff_rope_rot == 64)  ||
+                (qsa_head_dim == 128 && eff_rope_rot == 0)   ||
+                (qsa_head_dim == 128 && eff_rope_rot == 128) ||
+                (qsa_head_dim == 256 && eff_rope_rot == 0);
+            if (!supported_geom) {
+                throw std::invalid_argument(
+                    "lastkv requires supported (qsa_head_dim, eff_rope_rot) in {(256,64), (128,0), (128,128), (256,0)}, got (" +
+                    std::to_string(qsa_head_dim) + "," + std::to_string(eff_rope_rot) + ")");
+            }
+            const int nope_dim = qsa_head_dim - eff_rope_rot;
+            if (lastkv.use_dyn_adapter && nope_dim <= 0) {
+                throw std::invalid_argument("lastkv.use_dyn_adapter requires nope_dim = qsa_head_dim - eff_rope_rot > 0");
             }
             std::array<uint8_t, kMaxLayers> consumer_seen{};
             for (int c : lastkv.consumer_layers) {
@@ -530,11 +556,17 @@ struct ModelShape {
                 if (c >= n_layers) {
                     throw std::invalid_argument("lastkv consumer layer out of range (>= n_layers): " + std::to_string(c));
                 }
-                if (layer_types[c] != LayerType::QSA) {
-                    throw std::invalid_argument("lastkv consumer layer must be a QSA layer: " + std::to_string(c));
+                if (!consumer_seen[static_cast<size_t>(c)]) {
+                    throw std::invalid_argument("lastkv.consumer_to_donor entry missing from consumer_layers: " + std::to_string(c));
+                }
+                if (!is_lkv_attn(layer_types[c])) {
+                    throw std::invalid_argument("lastkv consumer layer must be a QSA or GLOBAL_NOPE layer: " + std::to_string(c));
                 }
                 if (!lastkv.is_donor(d)) {
                     throw std::invalid_argument("lastkv consumer " + std::to_string(c) + " references non-donor layer " + std::to_string(d));
+                }
+                if (layer_types[c] != layer_types[d]) {
+                    throw std::invalid_argument("lastkv consumer " + std::to_string(c) + " and donor " + std::to_string(d) + " must share layer type");
                 }
                 if (pure_donor && d > c) {
                     throw std::invalid_argument("lastkv pure-donor consumer (chunk_size==0) cannot precede its donor layer " + std::to_string(d));
@@ -573,6 +605,30 @@ struct ModelShape {
             if (layer_types[i] == LayerType::QSA && !lastkv.is_consumer(i)) ++c;
         }
         return c;
+    }
+
+    int num_donor_global_attn_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) {
+            const bool is_glob = (layer_types[i] == LayerType::QSA || layer_types[i] == LayerType::GLOBAL_NOPE);
+            if (!is_glob) continue;
+            if (!lastkv.enabled || !lastkv.is_consumer(i)) ++c;
+        }
+        return c;
+    }
+
+    // Effective RoPE rotary dimension for LastKV attention layers:
+    // Muse's 13 GLOBAL_NOPE layers are 100% NoPE (0 rotary dims; rope_rot_dim=128 applies only to SWA).
+    int lastkv_effective_rope_rot_dim() const noexcept {
+        if (lastkv.enabled && !lastkv.donor_layers.empty()) {
+            const int d0 = lastkv.donor_layers[0];
+            if (d0 >= 0 && d0 < n_layers && layer_types[d0] == LayerType::GLOBAL_NOPE) {
+                return 0;
+            }
+        } else if (arch_family == ArchFamily::DENSE_HYBRID) {
+            return 0;
+        }
+        return rope_rot_dim;
     }
 
     int num_swa_layers() const {
