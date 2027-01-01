@@ -1,14 +1,14 @@
-// Moonshot N2 Unit & CUDA-Graph Verification: Cross-Pass KV Collapse (`ReDAPT` x `LastKV`)
+// Unit & CUDA-Graph Verification: Cross-Pass KV Collapse (Recurrent-Depth x LastKV)
 // Verifies:
 //   1. 4-Model Fleet Slot & VRAM Shrink Contract (`Qwen4`, `Flash-Next`, `Muse`, `Mistral-5-Nano`),
-//      CLI/env parsing, bit-exact `Off` rollback, and Unified `ReDAPT x LastKV` (`18 -> 1`, `20 -> 1`, `23 -> 1`, `14 -> 1`).
+//      CLI/env parsing (empty/mixed-case/invalid/`pass-0`/`pass-last`), tail_pages==1 guard,
+//      bit-exact `Off` rollback, and Unified Recurrent-Depth x LastKV (`18->1`, `20->1`, `23->1`, `14->1`).
 //   2. Mode A (`pass0`) GPU kernel parity: `launch_qwen4_lastkv_q_only_norm_rope` vs fused K8V8 Q scatter,
 //      plus Q-only indexer (`grid.y = H_idx`) zero mutation of `K_ring_raw`.
 //   3. Mode B (`pass_last`) GPU in-place overwrite idempotency across BF16, K8V8, and K4V4 + RollingTail
-//      for BOTH `T = 1` decode across a 512-token page boundary AND `T = 1024` multi-page prefill.
-//   4. CUDA-Graph capture & replay bit-exact parity for 3-pass Mode A (`pass0`) and Mode B (`pass_last`).
-//   5. `M3` `--loop-gate` (qi0 == qi1 zero-cost QSA mirror NO-OP) & `--loop-self-draft` compatibility.
-//   6. Mode D (`ReDAPT x LastKV` 18 -> 1 Unified Donor) 3-pass consumer attention execution (pure-donor & sliding_1c).
+//      for BOTH `T = 1` decode across a 512-token page boundary AND `T = 1024` multi-page prefill,
+//      plus CUDA-Graph capture & replay bit-exact parity and DMTP B=16 reject-tail overwrite safety.
+//   4. Unified Recurrent-Depth x LastKV (`18 -> 1` donor) 3-pass consumer attention numerical FP64 parity.
 
 #include "optc/lastkv_adapter.hpp"
 #include "optc/loop_policy.hpp"
@@ -54,19 +54,38 @@ inline void ck(cudaError_t err, const char* msg) {
 void test_4model_fleet_contract_cpu() {
     using namespace optc;
 
-    // CLI string validation & parsing
+    // CLI string validation & parsing (including empty, mixed-case, hyphenated, and invalid tokens)
     CHECK_TRUE(is_valid_loop_kv_collapse_str("off"), "off valid");
+    CHECK_TRUE(is_valid_loop_kv_collapse_str("OFF"), "OFF valid");
     CHECK_TRUE(is_valid_loop_kv_collapse_str("pass0"), "pass0 valid");
+    CHECK_TRUE(is_valid_loop_kv_collapse_str("pass-0"), "pass-0 valid");
+    CHECK_TRUE(is_valid_loop_kv_collapse_str("Pass_0"), "Pass_0 valid");
     CHECK_TRUE(is_valid_loop_kv_collapse_str("pass_last"), "pass_last valid");
+    CHECK_TRUE(is_valid_loop_kv_collapse_str("PASS-LAST"), "PASS-LAST valid");
     CHECK_TRUE(is_valid_loop_kv_collapse_str("adapter"), "adapter valid");
     CHECK_TRUE(is_valid_loop_kv_collapse_str("auto"), "auto valid");
+    CHECK_TRUE(!is_valid_loop_kv_collapse_str(""), "empty invalid");
     CHECK_TRUE(!is_valid_loop_kv_collapse_str("bogus_mode"), "invalid rejected");
+    CHECK_TRUE(!is_valid_loop_kv_collapse_str("pass2"), "unknown pass2 rejected");
 
     CHECK_TRUE(parse_loop_kv_collapse_mode("off") == LoopKvCollapseMode::Off, "parse off");
     CHECK_TRUE(parse_loop_kv_collapse_mode("pass0") == LoopKvCollapseMode::Pass0, "parse pass0");
-    CHECK_TRUE(parse_loop_kv_collapse_mode("pass_last") == LoopKvCollapseMode::PassLast, "parse pass_last");
+    CHECK_TRUE(parse_loop_kv_collapse_mode("pass-0") == LoopKvCollapseMode::Pass0, "parse pass-0");
+    CHECK_TRUE(parse_loop_kv_collapse_mode("Pass_Last") == LoopKvCollapseMode::PassLast, "parse Pass_Last");
     CHECK_TRUE(parse_loop_kv_collapse_mode("auto") == LoopKvCollapseMode::PassLast, "parse auto->pass_last");
     CHECK_TRUE(parse_loop_kv_collapse_mode("adapter") == LoopKvCollapseMode::Adapter, "parse adapter");
+
+    // Rolling FP16 tail_pages == 1 policy guard under PassLast overwrite
+    CHECK_TRUE(sanitize_loop_kv_tail_pages(1, true, LoopKvCollapseMode::PassLast, true) == 2,
+               "PassLast tail_pages=1 with headroom must promote to 2");
+    CHECK_TRUE(sanitize_loop_kv_tail_pages(1, true, LoopKvCollapseMode::PassLast, false) == 0,
+               "PassLast tail_pages=1 without headroom must drop to 0");
+    CHECK_TRUE(sanitize_loop_kv_tail_pages(2, true, LoopKvCollapseMode::PassLast, false) == 0,
+               "PassLast tail_pages=2 without headroom must drop directly to 0 (never 1)");
+    CHECK_TRUE(sanitize_loop_kv_tail_pages(1, true, LoopKvCollapseMode::Pass0, false) == 1,
+               "Pass0 may still keep tail_pages=1 safely");
+    CHECK_TRUE(sanitize_loop_kv_tail_pages(1, false, LoopKvCollapseMode::Off, false) == 1,
+               "Off keeps tail_pages=1 unchanged");
 
     // 1) Qwen4-35B-A3B (`default_t3`: 40L, 10 QSA, core [12..28) has 4 QSA: 15, 19, 23, 27)
     {
@@ -132,19 +151,34 @@ void test_4model_fleet_contract_cpu() {
         CHECK_TRUE(b_d.collapsed_slots == 1, "Muse Mode D must collapse to 1 global NoPE donor");
     }
 
-    // 4) Mistral-5-Nano 95B (8 QSA MQA layers, middle core with 3 QSA)
+    // 4) Mistral-5-Nano 95B (8 QSA MQA layers, middle core with 3 QSA -> 14->8 standalone, 14->1 unified LastKV)
     {
         auto s = ModelShape::nemochonk_nano_95b();
         int base_qsa = 0;
+        int donor = -1;
         for (int li = 0; li < s.n_layers; ++li) {
-            if (s.layer_types[li] == LayerType::QSA) ++base_qsa;
+            if (s.layer_types[li] == LayerType::QSA) {
+                ++base_qsa;
+                donor = li;
+            }
         }
         auto b_n2 = compute_fleet_redapt_lastkv_budget(s, s.n_layers / 4, (3 * s.n_layers) / 4, 3, LoopKvCollapseMode::PassLast);
         CHECK_TRUE(b_n2.collapsed_slots == base_qsa && b_n2.uncollapsed_slots > base_qsa,
-                   "Nano N2 must collapse to base_qsa=%d (got %d->%d)", base_qsa, b_n2.uncollapsed_slots, b_n2.collapsed_slots);
+                   "Nano collapse must preserve base_qsa=%d (got %d->%d)", base_qsa, b_n2.uncollapsed_slots, b_n2.collapsed_slots);
+        s.lastkv.enabled = true;
+        s.lastkv.donor_layers = {donor};
+        for (int li = 0; li < s.n_layers; ++li) {
+            if (s.layer_types[li] == LayerType::QSA && li != donor) {
+                s.lastkv.consumer_layers.push_back(li);
+                s.lastkv.consumer_to_donor[li] = static_cast<int8_t>(donor);
+            }
+        }
+        auto b_d = compute_fleet_redapt_lastkv_budget(s, s.n_layers / 4, (3 * s.n_layers) / 4, 3, LoopKvCollapseMode::PassLast);
+        CHECK_TRUE(b_d.collapsed_slots == 1 && b_d.uncollapsed_slots == b_n2.uncollapsed_slots,
+                   "Nano Unified LastKV must collapse to 1 donor (got %d->%d)", b_d.uncollapsed_slots, b_d.collapsed_slots);
     }
 
-    std::printf("[PASS] test_4model_fleet_contract_cpu (Qwen4/Flash-Next/Muse/Nano + Mode D 18->1 + Off rollback)\n");
+    std::printf("[PASS] test_4model_fleet_contract_cpu (Qwen4/Flash-Next/Muse/Nano + Unified 1-donor + tail_pages guard + Off rollback)\n");
 }
 
 // Test 2: Mode A (`pass0`) GPU Q-only Norm+RoPE & Q-only Indexer Parity (zero K mutation!)
@@ -606,20 +640,58 @@ void test_mode_d_unified_lastkv_gpu() {
     }
     ck(cudaDeviceSynchronize(), "sync mode d");
 
+    std::vector<__nv_bfloat16> h_q_normed(T * Hq * D);
     std::vector<__nv_bfloat16> h_y(T * Hq * D);
+    ck(cudaMemcpy(h_q_normed.data(), d_q, h_q_normed.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h q");
     ck(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h y");
-    int finite_nonzero = 0;
-    for (auto v : h_y) {
-        const float f = __bfloat162float(v);
-        CHECK_TRUE(std::isfinite(f), "Mode D consumer attention produced NaN/Inf!");
-        if (std::fabs(f) > 1e-6f) ++finite_nonzero;
+
+    // Exact FP64 CPU reference for causal GQA attention on single unified donor + sigmoid output gate
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    const int gqa = Hq / Hkv;
+    double max_abs_err = 0.0;
+    for (int t = 0; t < T; ++t) {
+        const int pos = h_pos[t];
+        for (int h = 0; h < Hq; ++h) {
+            const int hkv = h / gqa;
+            std::vector<double> scores(pos + 1, 0.0);
+            double max_s = -1e30;
+            for (int k = 0; k <= pos; ++k) {
+                double dot = 0.0;
+                const size_t k_off = (static_cast<size_t>(hkv) * 512ULL + static_cast<size_t>(k)) * D;
+                const size_t q_off = (static_cast<size_t>(t) * Hq + h) * D;
+                for (int d = 0; d < D; ++d) {
+                    dot += static_cast<double>(__bfloat162float(h_q_normed[q_off + d])) *
+                           static_cast<double>(__bfloat162float(h_dk[k_off + d]));
+                }
+                scores[k] = dot * scale;
+                if (scores[k] > max_s) max_s = scores[k];
+            }
+            double denom = 0.0;
+            for (int k = 0; k <= pos; ++k) {
+                scores[k] = std::exp(scores[k] - max_s);
+                denom += scores[k];
+            }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int k = 0; k <= pos; ++k) {
+                    const size_t v_off = (static_cast<size_t>(hkv) * 512ULL + static_cast<size_t>(k)) * D;
+                    acc += (scores[k] / denom) * static_cast<double>(__bfloat162float(h_dv[v_off + d]));
+                }
+                const double g_val = static_cast<double>(__bfloat162float(h_qg[static_cast<size_t>(t) * (2 * Hq * D) + Hq * D + h * D + d]));
+                const double gate_sig = 1.0 / (1.0 + std::exp(-g_val));
+                const double ref_y = acc * gate_sig;
+                const double got_y = static_cast<double>(__bfloat162float(h_y[(static_cast<size_t>(t) * Hq + h) * D + d]));
+                CHECK_TRUE(std::isfinite(got_y), "Unified LastKV consumer attention produced NaN/Inf!");
+                max_abs_err = std::max(max_abs_err, std::fabs(got_y - ref_y));
+            }
+        }
     }
-    CHECK_TRUE(finite_nonzero > (T * Hq * D) / 2, "Mode D consumer attention output unexpectedly zero!");
+    CHECK_TRUE(max_abs_err < 0.02, "Unified LastKV consumer attention CPU FP64 max_abs_err=%.6f >= 0.02", max_abs_err);
 
     cudaFree(d_dk); cudaFree(d_dv); cudaFree(d_eye); cudaFree(d_qg); cudaFree(d_q); cudaFree(d_y);
     cudaFree(d_qhi0); cudaFree(d_out_own); cudaFree(d_out_h0); cudaFree(d_qgam);
     cudaFree(d_p_own); cudaFree(d_p_h0); cudaFree(d_p_lse); cudaFree(d_pos); cudaFree(d_pt);
-    std::printf("[PASS] test_mode_d_unified_lastkv_gpu (3-pass unified 18->1 donor attention finite & valid)\n");
+    std::printf("[PASS] test_mode_d_unified_lastkv_gpu (3-pass unified 18->1 donor attention FP64 parity max_abs=%.6f)\n", max_abs_err);
 }
 
 } // namespace
@@ -636,6 +708,6 @@ int main(int argc, char** argv) {
         test_dmtp_b16_reject_tail_safety_gpu();
         test_mode_d_unified_lastkv_gpu();
     }
-    std::printf("[ALL PASS] Moonshot N2 Cross-Pass KV Collapse verification succeeded!\n");
+    std::printf("[ALL PASS] Cross-Pass KV Collapse verification succeeded!\n");
     return 0;
 }

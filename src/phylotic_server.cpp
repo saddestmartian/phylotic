@@ -991,6 +991,15 @@ static bool init_env_defaults(ServerConfig& cfg) {
         cfg.mid_edit_heal_stride = v;
         cfg.mid_edit_heal_stride_explicit = true;
     }
+    if (const std::string env_kvc = get_env_str("OPTC_LOOP_KV_COLLAPSE"); !env_kvc.empty()) {
+        const std::string raw = ascii_lower_str(env_kvc);
+        if (!optc::is_valid_loop_kv_collapse_str(raw)) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_LOOP_KV_COLLAPSE '%s' (expected off|pass0|pass_last|adapter|auto)\n",
+                    env_kvc.c_str());
+            return false;
+        }
+        cfg.loop_kv_collapse = optc::loop_kv_collapse_mode_name(optc::parse_loop_kv_collapse_mode(raw));
+    }
     return true;
 }
 
@@ -1078,6 +1087,8 @@ static void print_cli_usage(const char* prog) {
         "  --loop-dir <dir>               Recurrent-depth loop adapter directory (`--loop-depth 1..3`)\n"
         "  --loop-gate [off|auto|dynamic] Elastic multi-tier loop gate (`--loop-gate-tau`, `--loop-gate-tau3`, `--loop-gate-target`, `--loop-gate-target3`)\n"
         "  --loop-self-draft              Lossless Pass-1 self-drafting speculative depth when no drafter is loaded (`--loop-self-draft-k 2..8`)\n"
+        "  --loop-kv-collapse <off|pass0|pass_last|adapter|auto>\n"
+        "                                 Cross-pass KV collapse for looped models (default: off; env: OPTC_LOOP_KV_COLLAPSE)\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
         exe, exe, exe);
@@ -1151,15 +1162,15 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         if (std::strcmp(argv[i], "--loop-kv-collapse") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "[OPTC-SERVER] Error: --loop-kv-collapse requires <off|pass0|pass_last|adapter>\n");
+                fprintf(stderr, "[OPTC-SERVER] Error: --loop-kv-collapse requires <off|pass0|pass_last|adapter|auto>\n");
                 return false;
             }
             const std::string raw = ascii_lower_str(argv[++i]);
             if (!optc::is_valid_loop_kv_collapse_str(raw)) {
-                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-kv-collapse '%s' (expected off|pass0|pass_last|adapter)\n", raw.c_str());
+                fprintf(stderr, "[OPTC-SERVER] Invalid --loop-kv-collapse '%s' (expected off|pass0|pass_last|adapter|auto)\n", raw.c_str());
                 return false;
             }
-            cfg.loop_kv_collapse = raw;
+            cfg.loop_kv_collapse = optc::loop_kv_collapse_mode_name(optc::parse_loop_kv_collapse_mode(raw));
             continue;
         }
         if (std::strcmp(argv[i], "--mid-edit-heal") == 0) {
@@ -1897,6 +1908,12 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     } else if (cfg.loop_depth > 1 && cfg.loop_dir.empty()) {
         fprintf(stderr, "[OPTC-SERVER] Warning: --loop-depth %d specified without --loop-dir -> LoopAdapter disabled\n", cfg.loop_depth);
         cfg.loop_depth = 1;
+    }
+    if (optc::parse_loop_kv_collapse_mode(cfg.loop_kv_collapse) != optc::LoopKvCollapseMode::Off &&
+        (cfg.loop_dir.empty() || cfg.loop_depth <= 1)) {
+        fprintf(stderr, "[OPTC-SERVER] Warning: --loop-kv-collapse '%s' specified without active --loop-dir / --loop-depth > 1 -> disabled (off)\n",
+                cfg.loop_kv_collapse.c_str());
+        cfg.loop_kv_collapse = "off";
     }
 
     // Propagate elastic VRAM yield (`--auto-vram-yield`, `--vram-reserve-mb`) into `cfg.sections`

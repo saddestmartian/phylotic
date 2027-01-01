@@ -8,6 +8,7 @@
 #include "optc/chat_template.hpp"
 #include "optc/disk_kv_cache.hpp"
 #include "optc/json_mini.hpp"
+#include "optc/lastkv_adapter.hpp"
 #include "optc/loop_policy.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
@@ -1831,21 +1832,17 @@ public:
             }
         }
         const bool want_vmm_kv = optc_env_bool("OPTC_VMM_KV", true) && !cold_kv_enabled;
-        int n_qsa_shape = 0;
-        for (auto lt : shape.layer_types) {
-            if (lt == LayerType::QSA) ++n_qsa_shape;
-        }
-        LoopKvCollapseMode eff_kv_collapse = parse_loop_kv_collapse_mode(cfg_.loop_kv_collapse);
-        if (const char* env_kc = std::getenv("OPTC_LOOP_KV_COLLAPSE"); env_kc && *env_kc) {
-            eff_kv_collapse = parse_loop_kv_collapse_mode(env_kc);
-        }
+        const LoopKvCollapseMode eff_kv_collapse = use_loop
+            ? parse_loop_kv_collapse_mode(cfg_.loop_kv_collapse)
+            : LoopKvCollapseMode::Off;
         const bool loop_kv_collapsed = use_loop && (eff_kv_collapse != LoopKvCollapseMode::Off);
-        // Accurate QSA slot count for VRAM/arena budgeting:
-        // - Uncollapsed Qwen4 default_t3 has 10 + 2*4 = 18 QSA slots (not 30);
-        // - Collapsed N2 keeps exact base `n_qsa_shape` = 10 QSA slots (-44.4% QSA KV VRAM!).
-        const int eff_qsa_slots = loop_kv_collapsed
-            ? n_qsa_shape
-            : (use_loop ? (n_qsa_shape + (loop_depth - 1) * std::max(1, n_qsa_shape / 2)) : n_qsa_shape);
+        // Compute exact physical full-context QSA slot count via shared 4-model fleet budget contract
+        // (Qwen4 default core [12..28): 18 uncollapsed -> 10 collapsed -> 1 with LastKV).
+        const int est_core_start = (shape.n_layers >= 48) ? 16 : 12;
+        const int est_core_end   = (shape.n_layers >= 48) ? 32 : 28;
+        const auto kv_budget = compute_fleet_redapt_lastkv_budget(
+            shape, est_core_start, est_core_end, use_loop ? loop_depth : 1, eff_kv_collapse);
+        const int eff_qsa_slots = kv_budget.collapsed_slots;
         const size_t qsa_vmm_offload_bytes = [&]() -> size_t {
             if (!want_vmm_kv || eff_qsa_slots <= 0) return 0ULL;
             const size_t mp = static_cast<size_t>((max_ctx + 511) / 512);
@@ -2923,7 +2920,7 @@ public:
             "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\","
             "\"loop_gate_tau\":%.4f,\"loop_gate_tau3\":%.4f,\"loop_gate_target\":%.4f,\"loop_gate_target3\":%.4f,"
             "\"loop_self_draft\":%s,\"loop_self_draft_k\":%d,"
-            "\"loop_kv_collapse\":\"%s\",\"n_qsa_slots\":%zu,"
+            "\"loop_kv_collapse\":\"%s\",\"n_qsa_slots\":%zu,\"n_qsa_full_donors\":%zu,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2952,8 +2949,9 @@ public:
             loop_sum_h.gate_target3,
             loop_self_draft_ctrl_.config().enabled ? "true" : "false",
             loop_self_draft_ctrl_.config().draft_k,
-            engine ? engine->loop_kv_collapse_mode_name() : "off",
+            (engine && engine->loop_enabled()) ? engine->loop_kv_collapse_mode_name() : "off",
             engine ? engine->qsa_k_pages_count() : size_t(0),
+            engine ? engine->qsa_full_donor_count() : size_t(0),
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
@@ -3114,6 +3112,15 @@ public:
                 rtel.mean_t(), rtel.mean_u(), rtel.k_eff(), rtel.nominal_top_k,
                 rtel.pruned_pct(), rtel.mean_jaccard(), rtel.mean_hbm_ratio());
             out += rb;
+        }
+        if (engine && engine->loop_enabled()) {
+            char kvcb[160];
+            std::snprintf(kvcb, sizeof(kvcb),
+                ",\"loop_kv_collapse\":\"%s\",\"n_qsa_slots\":%zu,\"n_qsa_full_donors\":%zu",
+                engine->loop_kv_collapse_mode_name(),
+                engine->qsa_k_pages_count(),
+                engine->qsa_full_donor_count());
+            out += kvcb;
         }
         if (engine && engine->loop_gate_enabled()) {
             q4::LoopGateStatsProxy lgs{};

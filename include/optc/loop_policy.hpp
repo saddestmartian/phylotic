@@ -149,7 +149,7 @@ inline LoopGateMode parse_loop_gate_mode(const std::string& raw) noexcept {
 }
 
 // ============================================================================
-// Cross-Pass KV Collapse Policy (Moonshot N2: ReDAPT x LastKV Unified Donor)
+// Cross-Pass KV Collapse Policy (Recurrent-Depth x LastKV Unified Donor)
 // Model-agnostic contract shared across all 4 flagship architectures
 // (Qwen4, Muse, Mistral-5-Nano, Flash-Next).
 // ============================================================================
@@ -157,7 +157,7 @@ enum class LoopKvCollapseMode : int {
     Off      = 0, // Distinct KV slots per pass: base_n_qsa + (loop_depth - 1) * core_n_qsa (bit-exact default)
     Pass0    = 1, // Mode A: Pass 1..D-1 attend directly to Pass-0 KV (skip Pass 1..D-1 K/V proj, scatter & idx-K)
     PassLast = 2, // Mode B: Shared single slot per core QSA layer; each pass overwrites current token(s) in-place
-    Adapter  = 3, // Mode C: Pass-0 donor slot + per-(layer, pass) DualSubspaceAdapter (M_k, M_v) via LastKV kernel
+    Adapter  = 3, // Alias normalized to PassLast at load time (composes with LastKV cross-layer donor adapters)
 };
 
 inline const char* loop_kv_collapse_mode_name(LoopKvCollapseMode m) noexcept {
@@ -173,7 +173,7 @@ inline LoopKvCollapseMode parse_loop_kv_collapse_mode(const std::string& raw) no
     std::string s;
     s.reserve(raw.size());
     for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    if (s == "pass0" || s == "pass_0" || s == "p0" || s == "donor0") return LoopKvCollapseMode::Pass0;
+    if (s == "pass0" || s == "pass-0" || s == "pass_0" || s == "p0" || s == "donor0") return LoopKvCollapseMode::Pass0;
     if (s == "pass_last" || s == "pass-last" || s == "passlast" || s == "last" || s == "overwrite" ||
         s == "auto" || s == "on" || s == "1" || s == "true") {
         return LoopKvCollapseMode::PassLast;
@@ -188,9 +188,26 @@ inline bool is_valid_loop_kv_collapse_str(const std::string& raw) noexcept {
     for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     return s == "off" || s == "0" || s == "false" || s == "none" ||
            s == "auto" || s == "on" || s == "1" || s == "true" ||
-           s == "pass0" || s == "pass_0" || s == "p0" || s == "donor0" ||
+           s == "pass0" || s == "pass-0" || s == "pass_0" || s == "p0" || s == "donor0" ||
            s == "pass_last" || s == "pass-last" || s == "passlast" || s == "last" || s == "overwrite" ||
            s == "adapter" || s == "ridge" || s == "dual" || s == "lastkv";
+}
+
+// Rolling FP16 KV tail page policy under Cross-Pass KV Collapse:
+// Under in-place PassLast overwrite, `tail_pages == 1` is unsafe when a `2 <= T <= 512` batch
+// straddles a 512-token page boundary (Pass 0 flushes page P and writes page P+1 into slot 0,
+// then Pass 1 overwrites page P's tail tokens into slot 0 and re-flushes corrupted history).
+// Always require either `>= 2` tail pages (when arena headroom allows) or `0` (direct quantized write).
+inline int sanitize_loop_kv_tail_pages(
+    int want_tp, bool collapse_active, LoopKvCollapseMode mode, bool has_headroom_for_2
+) noexcept {
+    if (want_tp <= 0) return 0;
+    const int clamped = (want_tp == 1) ? 1 : ((want_tp <= 2) ? 2 : 4);
+    if (collapse_active && mode != LoopKvCollapseMode::Pass0) {
+        if (clamped == 1) return has_headroom_for_2 ? 2 : 0;
+        if (clamped >= 2 && !has_headroom_for_2) return 0;
+    }
+    return clamped;
 }
 
 // Model-agnostic physical global-attention KV slot budget across all 4 flagship architectures

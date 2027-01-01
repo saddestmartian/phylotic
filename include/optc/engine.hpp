@@ -3604,26 +3604,47 @@ public:
         return loop_depth > 1 && loop_adapter != nullptr && loop_adapter->enabled();
     }
 
-    // Moonshot N2: Cross-Pass KV Collapse (`ReDAPT` x `LastKV` Unified Donor)
+    // Cross-Pass KV Collapse (`Recurrent-Depth` x `LastKV` Unified Donor)
     LoopKvCollapseMode loop_kv_collapse_mode = LoopKvCollapseMode::Off;
+    bool loop_kv_collapse_explicit_ = false;
 
-    static LoopKvCollapseMode resolve_loop_kv_collapse_env(LoopKvCollapseMode mode) noexcept {
+    static LoopKvCollapseMode resolve_loop_kv_collapse_env(LoopKvCollapseMode mode) {
         if (const char* v = std::getenv("OPTC_LOOP_KV_COLLAPSE"); v && *v) {
+            if (!is_valid_loop_kv_collapse_str(v)) {
+                throw std::invalid_argument(
+                    std::string("OptcEngine: invalid OPTC_LOOP_KV_COLLAPSE='") + v +
+                    "' (expected off|pass0|pass_last|adapter|auto)");
+            }
             return parse_loop_kv_collapse_mode(v);
         }
         return mode;
     }
 
-    void set_loop_kv_collapse_mode(LoopKvCollapseMode mode) noexcept {
-        loop_kv_collapse_mode = resolve_loop_kv_collapse_env(mode);
+    void set_loop_kv_collapse_mode(LoopKvCollapseMode mode, bool explicit_override = true) {
+        loop_kv_collapse_explicit_ = explicit_override;
+        loop_kv_collapse_mode = explicit_override ? mode : resolve_loop_kv_collapse_env(mode);
     }
 
-    void set_loop_kv_collapse_mode(const std::string& mode_str) noexcept {
-        set_loop_kv_collapse_mode(parse_loop_kv_collapse_mode(mode_str));
+    void set_loop_kv_collapse_mode(const std::string& mode_str, bool explicit_override = true) {
+        if (!mode_str.empty() && !is_valid_loop_kv_collapse_str(mode_str)) {
+            throw std::invalid_argument(
+                "OptcEngine: invalid loop_kv_collapse mode '" + mode_str +
+                "' (expected off|pass0|pass_last|adapter|auto)");
+        }
+        set_loop_kv_collapse_mode(parse_loop_kv_collapse_mode(mode_str), explicit_override);
     }
 
     bool loop_kv_collapse_active() const noexcept {
         return loop_enabled() && loop_kv_collapse_mode != LoopKvCollapseMode::Off;
+    }
+
+    size_t qsa_full_donor_count() const noexcept {
+        if (qsa_kv_cap_pages_.empty()) return qsa_K_pages.size();
+        size_t cnt = 0;
+        for (int p : qsa_kv_cap_pages_) {
+            if (p >= vram_kv_pages && p > 0) ++cnt;
+        }
+        return cnt;
     }
 
     // Track B Rank 1 (B5): Dynamic Loop-2 Gate configuration & runtime helpers
@@ -6434,8 +6455,16 @@ public:
                 else                                   core_qsa_rank[static_cast<size_t>(li)] = core_n_qsa++;
             }
         }
-        // Resolve OPTC_LOOP_KV_COLLAPSE env override before allocating QSA KV / indexer slots
-        loop_kv_collapse_mode = resolve_loop_kv_collapse_env(loop_kv_collapse_mode);
+        // Resolve OPTC_LOOP_KV_COLLAPSE env override (fail-closed) only when not explicitly set by CLI/caller
+        if (!loop_kv_collapse_explicit_) {
+            loop_kv_collapse_mode = resolve_loop_kv_collapse_env(loop_kv_collapse_mode);
+        }
+        if (loop_active && loop_kv_collapse_mode == LoopKvCollapseMode::Adapter) {
+            std::fprintf(stderr,
+                "[OPTC] Cross-Pass KV Collapse: normalizing 'adapter' -> 'pass_last' (in-place final-pass overwrite%s)\n",
+                s.lastkv.enabled ? "; composing with LastKV cross-layer donor adapters" : "");
+            loop_kv_collapse_mode = LoopKvCollapseMode::PassLast;
+        }
         const int extra_loop_passes     = loop_active ? (loop_depth - 1) : 0;
         const int extra_loop_qsa_passes = (loop_active && !loop_kv_collapse_active()) ? (loop_depth - 1) : 0;
         const int n_gdn_slots = base_n_gdn + extra_loop_passes * core_n_gdn;
@@ -6458,19 +6487,15 @@ public:
             }
         }
         if (loop_kv_collapse_active()) {
-            const int uncollapsed_qsa = base_n_qsa + extra_loop_passes * core_n_qsa;
-            const int eff_full_donors = s.lastkv.enabled ? static_cast<int>(s.lastkv.donor_layers.size()) : n_qsa_slots;
-            if (loop_kv_collapse_mode == LoopKvCollapseMode::Adapter && !s.lastkv.enabled) {
-                std::printf("[OPTC] N2 Cross-Pass KV Collapse: mode=adapter requested on non-LastKV model -> using pass_last (Stage 1A proved cross-pass cos=0.983-0.996, I+dW gain <=0.5%%, pass_last dPPL=-0.41%%)\n");
-            }
-            std::printf("[OPTC] N2 Cross-Pass KV Collapse active: mode=%s n_qsa_slots=%d full_ctx_donors=%d (collapsed from %d; %.1f%% QSA KV reduction%s)\n",
+            const auto budget = compute_fleet_redapt_lastkv_budget(
+                s, loop_adapter->core_start(), loop_adapter->core_end(), loop_depth, loop_kv_collapse_mode);
+            std::printf("[OPTC] Cross-Pass KV Collapse active: mode=%s n_qsa_slots=%d full_ctx_donors=%d (collapsed from %d; %.1f%% QSA KV reduction%s)\n",
                         loop_kv_collapse_mode_name(loop_kv_collapse_mode),
                         n_qsa_slots,
-                        eff_full_donors,
-                        uncollapsed_qsa,
-                        100.0 * static_cast<double>(uncollapsed_qsa - eff_full_donors) /
-                            static_cast<double>(std::max(1, uncollapsed_qsa)),
-                        s.lastkv.enabled ? ", Unified ReDAPT x LastKV Mode D!" : "");
+                        budget.collapsed_slots,
+                        budget.uncollapsed_slots,
+                        budget.vram_saved_pct,
+                        s.lastkv.enabled ? ", Unified Recurrent-Depth x LastKV" : "");
         }
 
         // Allocate recurrent GDN states (contiguous for 1-launch Zero-Replay commit!) + 512-tok PagedKV + Indexer + PLE states
@@ -6559,6 +6584,11 @@ public:
         max_pages = (max_seq_tokens + 511) / 512;
         const bool use_cold_kv    = (cold_kv_enabled && s.qsa_head_dim == 256 && n_qsa_slots > 0);
         const bool use_cold_kv_v2 = (use_cold_kv && cold_kv_prefetch);
+        if (use_cold_kv && loop_kv_collapse_active() && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0) {
+            throw std::invalid_argument(
+                "OptcEngine::load_optc: --loop-kv-collapse pass0 is incompatible with Cold-KV paging "
+                "(use --loop-kv-collapse pass_last or disable Cold-KV)");
+        }
         const bool want_defect = (defect_only || defect_only_kv);
         const bool req_k4v4    = (k4v4_only || k4v4_only_kv);
         const bool want_nvfp4  = (nvfp4_only || nvfp4_only_kv);
@@ -6601,7 +6631,7 @@ public:
             if ((loop_active || loop_depth > 1) && !loop_kv_collapse_active()) {
                 throw std::invalid_argument(
                     "OptcEngine::load_optc: LastKV cross-layer sharing with loop_depth > 1 requires "
-                    "--loop-kv-collapse <pass_last|pass0|adapter> (Unified ReDAPT x LastKV Mode D)");
+                    "--loop-kv-collapse <pass_last|pass0|adapter>");
             }
             if (use_cold_kv) {
                 throw std::invalid_argument("OptcEngine::load_optc: LastKV cross-layer sharing is incompatible with cold_kv_enabled");
@@ -6816,19 +6846,17 @@ public:
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
             const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
             int want_tp = use_cold_kv_v2 ? 0 : (tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages);
-            if (want_tp <= 0) want_tp = 0;
-            else if (want_tp == 1) want_tp = 1;
-            else if (want_tp <= 2) want_tp = 2;
-            else want_tp = 4;
             if (want_tp > 0 && n_qsa_slots > 0) {
+                const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
+                    ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
+                const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const bool has_room_2 = (rem_b >= need2 + (96ULL << 20));
                 if (!tp_explicit) {
-                    const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
-                        ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
-                    const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    if (want_tp >= 2 && rem_b < need2 + (96ULL << 20)) want_tp = 1;
+                    if (want_tp >= 2 && !has_room_2) want_tp = 1;
                     if (want_tp == 1 && rem_b < need1 + (64ULL << 20)) want_tp = 0;
                 }
+                want_tp = sanitize_loop_kv_tail_pages(want_tp, loop_kv_collapse_active(), loop_kv_collapse_mode, has_room_2);
                 if (want_tp > 0) {
                     qsa_k4v4_tail_pages = want_tp;
                     const size_t per_layer_elems = static_cast<size_t>(want_tp) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -6882,19 +6910,17 @@ public:
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
             const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
             int want_tp = tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages;
-            if (want_tp <= 0) want_tp = 0;
-            else if (want_tp == 1) want_tp = 1;
-            else if (want_tp <= 2) want_tp = 2;
-            else want_tp = 4;
             if (want_tp > 0 && n_qsa_slots > 0) {
+                const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
+                    ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
+                const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const bool has_room_2 = (rem_b >= need2 + (96ULL << 20));
                 if (!tp_explicit) {
-                    const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
-                        ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
-                    const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    if (want_tp >= 2 && rem_b < need2 + (96ULL << 20)) want_tp = 1;
+                    if (want_tp >= 2 && !has_room_2) want_tp = 1;
                     if (want_tp == 1 && rem_b < need1 + (64ULL << 20)) want_tp = 0;
                 }
+                want_tp = sanitize_loop_kv_tail_pages(want_tp, loop_kv_collapse_active(), loop_kv_collapse_mode, has_room_2);
                 if (want_tp > 0) {
                     qsa_k4v4_tail_pages = want_tp;
                     const size_t per_layer_elems = static_cast<size_t>(want_tp) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -6957,19 +6983,17 @@ public:
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
             const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
             int want_tp = use_cold_kv_v2 ? 0 : (tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages);
-            if (want_tp <= 0) want_tp = 0;
-            else if (want_tp == 1) want_tp = 1;
-            else if (want_tp <= 2) want_tp = 2;
-            else want_tp = 4;
             if (want_tp > 0 && n_qsa_slots > 0) {
+                const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
+                    ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
+                const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                const bool has_room_2 = (rem_b >= need2 + (96ULL << 20));
                 if (!tp_explicit) {
-                    const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
-                        ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
-                    const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
-                    if (want_tp >= 2 && rem_b < need2 + (96ULL << 20)) want_tp = 1;
+                    if (want_tp >= 2 && !has_room_2) want_tp = 1;
                     if (want_tp == 1 && rem_b < need1 + (64ULL << 20)) want_tp = 0;
                 }
+                want_tp = sanitize_loop_kv_tail_pages(want_tp, loop_kv_collapse_active(), loop_kv_collapse_mode, has_room_2);
                 if (want_tp > 0) {
                     qsa_k4v4_tail_pages = want_tp;
                     const size_t per_layer_elems = static_cast<size_t>(want_tp) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -9712,6 +9736,11 @@ public:
     static_assert(sizeof(Q4SnapV2Header) == 472, "Q4SnapV2Header layout must remain packed 472 bytes");
 
     uint32_t current_snapshot_mflags_() const noexcept {
+        const uint32_t loop_active_bit = loop_enabled() ? 256u : 0u;
+        const uint32_t kvc_bits = loop_enabled()
+            ? ((static_cast<uint32_t>(loop_kv_collapse_mode) & 3u) << 9) : 0u;
+        const uint32_t depth_bits = loop_enabled()
+            ? ((static_cast<uint32_t>(std::max(0, std::min(3, loop_depth))) & 3u) << 11) : 0u;
         return (k4v4_only_kv ? 1u : 0u) |
                (k8v8_only_kv ? 2u : 0u) |
                (use_defect_kidx_z2 ? 4u : 0u) |
@@ -9719,7 +9748,8 @@ public:
                (d_defect_kv_cb != nullptr ? 16u : 0u) |
                (nvfp4_only_kv ? 32u : 0u) |
                (k6v4_only_kv ? 64u : 0u) |
-               (rt.shape.lastkv.enabled ? 128u : 0u);
+               (rt.shape.lastkv.enabled ? 128u : 0u) |
+               loop_active_bit | kvc_bits | depth_bits;
     }
 
     bool serialize_prefix_snapshot_(const PrefixSnapshot& snap, std::vector<uint8_t>& out) const {
@@ -14188,6 +14218,8 @@ public:
                     if (!idx_qk_done) {
                         kernels::launch_qsa_indexer_qk_proj_tiled(dY_in, lw.qsa_idx_qk, dIdxQK, T, N_qk, H, aux_st, canonical_prefix_invariant);
                     }
+                    const bool skip_idx_k_write = (pass > 0 && loop_kv_collapse_active()
+                                                   && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                     const bool use_d3b_layer_l = use_cold_kv_v2 && (qi >= 0 && qi < kMaxQsaIdxIfHandles && pf_launched[qi]);
                     if (use_d3b_layer_l) {
                         // Track D3b (`A7-v2`): Layer-L true q_L save + k_I pack + overlapped score_resident_i8 + top-k + lookup_resident_slots!
@@ -14195,14 +14227,16 @@ public:
                             ? (d_idx_q_prev_ + static_cast<size_t>(qi) * s.idx_n_heads * s.idx_head_dim)
                             : nullptr;
                         int32_t* q_prev_valid_ptr = (d_idx_q_prev_valid_ != nullptr) ? (d_idx_q_prev_valid_ + qi) : nullptr;
-                        kernels::qwen4_d3b::qwen4_d3b_idx_q_norm_rope_lerp_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
+                        kernels::qwen4_d3b::qwen4_d3b_idx_q_norm_rope_lerp_kernel<128, 64><<<dim3(T, skip_idx_k_write ? s.idx_n_heads : (s.idx_n_heads + 1)), 128, 0, aux_st>>>(
                             dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc,
                             qsa_idx_K_raw[qi], q_prev_ptr, q_prev_valid_ptr,
                             T, s.idx_n_heads, N_qk, s.rope_theta, 1e-6f, idx_raw_ring_mask,
-                            /*write_k_raw=*/true, /*do_lerp=*/false, /*save_prev=*/!spec_read_only, /*stride_s=*/1, nullptr);
-                        const int max_touched = (T + 3) / 4 + 1;
-                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
-                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                            /*write_k_raw=*/!skip_idx_k_write, /*do_lerp=*/false, /*save_prev=*/!spec_read_only && !skip_idx_k_write, /*stride_s=*/1, nullptr);
+                        if (!skip_idx_k_write) {
+                            const int max_touched = (T + 3) / 4 + 1;
+                            kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        }
                         cudaStreamCaptureStatus idx_cap_st_v2 = cudaStreamCaptureStatusNone;
                         cudaStreamIsCapturing(aux_st, &idx_cap_st_v2);
                         const bool idx_cap_v2 = (idx_cap_st_v2 != cudaStreamCaptureStatusNone);
@@ -14246,8 +14280,6 @@ public:
                         int32_t* ldst = d3b_prev_sparse_for_layer(qi, B_budget);
                         sparse_ptr = (ldst != nullptr) ? ldst : dSparseBlocks;
                     } else {
-                    const bool skip_idx_k_write = (pass > 0 && loop_kv_collapse_active()
-                                                   && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                     if (skip_idx_k_write) {
                         kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads), 128, 0, aux_st>>>(
                             dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
@@ -14631,6 +14663,12 @@ public:
                     if (d3b_pf_joined) {
                         cold_kv->wait_io_v2_gpu(qi, st_main);
                     }
+                    if (skip_kv_proj_scatter) {
+                        // Pass-0 Donor Reuse: Pass-0 KV already resides in shared slot `qi`;
+                        // skip Cold-KV scatter and run Q-only RMSNorm + IMRoPE(64).
+                        q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
+                            dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
+                    } else {
                     uint8_t* hot_kv = nullptr;
                     float*   hot_sc = nullptr;
                     cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
@@ -14668,6 +14706,7 @@ public:
                                 k8_ptr, sc_ptr, d_page_table, dPosIds + t0, tc, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, s_phys);
                         }
                     }
+                    }
                 } else {
                     const int32_t* scatter_phys_ptr = nullptr;
                     if (!skip_kv_proj_scatter && use_cold_kv && k8_ptr != nullptr) {
@@ -14679,7 +14718,7 @@ public:
                         scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                     }
                     if (skip_kv_proj_scatter) {
-                        // N2 Mode A (Pass-0 Donor Reuse): Pass-0 KV already resides in shared slot `qi`;
+                        // Pass-0 Donor Reuse: Pass-0 KV already resides in shared slot `qi`;
                         // skip KV scatter and run Q-only RMSNorm + IMRoPE(64).
                         q4_lastkv::launch_qwen4_lastkv_q_only_norm_rope(
                             dTmp, dQ, lw.qsa_q_norm, dPosIds, T, s.qsa_q_heads, s.rope_theta, 1e-6f, st_main);
@@ -16159,6 +16198,8 @@ public:
                 const int32_t* sparse_ptr = nullptr;
                 int B_budget = s.idx_budget / 4;
                 int qsa_shared_idx_group = 1;
+                const bool mb_skip_kv = (pass > 0 && loop_kv_collapse_active()
+                                         && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                 if (lw.qsa_idx_qk != nullptr) {
                     if (use_dual) {
                         OPTC_CK(cudaEventRecord(ev_fork, st_main));
@@ -16168,18 +16209,19 @@ public:
                     float* br_k_raw_dst = (spec_qsa_idx_K_raw_all != nullptr)
                         ? (spec_qsa_idx_K_raw_all + static_cast<size_t>(qi) * spec_T_cap * s.idx_head_dim)
                         : nullptr;
+                    float* eff_br_k_raw_dst = mb_skip_kv ? nullptr : br_k_raw_dst;
                     if (!(use_w5b_qsa_idx_tc && !canonical_prefix_invariant
                           && kernels::launch_qsa_indexer_qk_proj_tc(
-                              dY_in, lw.qsa_idx_qk, dIdxQK, br_k_raw_dst, T, T, s.idx_n_heads, s.idx_head_dim, H, aux_st))) {
+                              dY_in, lw.qsa_idx_qk, dIdxQK, eff_br_k_raw_dst, T, T, s.idx_n_heads, s.idx_head_dim, H, aux_st))) {
                         // Run QK proj per branch (L_br tokens each) so QSA Indexer is 0-ULP bit-exact vs single-branch verify even at >2048 ctx!
                         for (int b = 0; b < B_br; ++b) {
                             const size_t t_off = static_cast<size_t>(b * L_br);
                             kernels::launch_qsa_indexer_qk_proj_tiled(
                                 dY_in + t_off * H, lw.qsa_idx_qk, dIdxQK + t_off * N_qk, L_br, N_qk, H, aux_st);
                         }
-                        if (br_k_raw_dst != nullptr) {
+                        if (eff_br_k_raw_dst != nullptr) {
                             save_qsa_idx_k_raw_kernel<<<T, s.idx_head_dim, 0, aux_st>>>(
-                                dIdxQK, br_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim);
+                                dIdxQK, eff_br_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim);
                         }
                     }
                     const bool run_lsa = use_lsa_indexer && !qsa_lsa_cent_i8.empty()
@@ -16193,8 +16235,6 @@ public:
                         float*   qsc_b = dIdxQsc + t_off * s.idx_n_heads;
                         const int32_t* pos_b = dPosIds + t_off;
                         int32_t* sb_b = dSparseBlocks + t_off * B_budget;
-                        const bool mb_skip_kv = (pass > 0 && loop_kv_collapse_active()
-                                                 && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
                         if (mb_skip_kv) {
                             kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(L_br, s.idx_n_heads), 128, 0, aux_st>>>(
                                 qk_b, lw.qsa_idx_qn, pos_b, qi8_b, qsc_b, qsa_idx_K_raw[qi], L_br, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
@@ -18958,16 +18998,16 @@ public:
                     float* tree_k_raw_dst = (spec_qsa_idx_K_raw_all != nullptr)
                         ? (spec_qsa_idx_K_raw_all + static_cast<size_t>(qi) * spec_T_cap * s.idx_head_dim)
                         : nullptr;
+                    const bool tree_skip_k_raw = (pass > 0 && loop_kv_collapse_active()
+                                                  && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
+                    float* eff_tree_k_raw_dst = tree_skip_k_raw ? nullptr : tree_k_raw_dst;
                     if (use_w8a1 && !sparse_mode) {
                         // Wave 8A1 Dense fast-path: K-only 128-CTA warp GEMV (5x less weight HBM, ZERO score/topk launches!)
-                        if (tree_k_raw_dst != nullptr) {
+                        if (eff_tree_k_raw_dst != nullptr) {
                             kernels::launch_qsa_indexer_k_only_proj_tidar(
-                                dY_in, lw.qsa_idx_qk, tree_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim, H, aux_st);
+                                dY_in, lw.qsa_idx_qk, eff_tree_k_raw_dst, T, s.idx_n_heads, s.idx_head_dim, H, aux_st);
                         }
                     } else {
-                        const bool tree_skip_k_raw = (pass > 0 && loop_kv_collapse_active()
-                                                      && loop_kv_collapse_mode == LoopKvCollapseMode::Pass0);
-                        float* eff_tree_k_raw_dst = tree_skip_k_raw ? nullptr : tree_k_raw_dst;
                         if (!(use_w5b_qsa_idx_tc && !canonical_prefix_invariant
                               && kernels::launch_qsa_indexer_qk_proj_tc(
                                   dY_in, lw.qsa_idx_qk, dIdxQK, eff_tree_k_raw_dst, T, T, s.idx_n_heads, s.idx_head_dim, H, aux_st))) {

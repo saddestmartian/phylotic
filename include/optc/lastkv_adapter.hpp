@@ -265,7 +265,7 @@ inline PagedKvPoolConfig build_lastkv_donor_paged_pool_config(
     return cfg;
 }
 
-// 4-Model Fleet Unified `ReDAPT` x `LastKV` (Moonshot N2 Mode D) KV Slot Budget Contract.
+// 4-Model Fleet Unified Recurrent-Depth x LastKV KV Slot Budget Contract.
 // Counts full-context global attention layers (`QSA` for Qwen4 / Flash-Next / Nano; `GLOBAL_NOPE` for Muse)
 // inside and outside `[core_start, core_end)` and computes exact uncollapsed vs collapsed physical donor slots.
 inline LoopKvCollapseBudgetSummary compute_fleet_redapt_lastkv_budget(
