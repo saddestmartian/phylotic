@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include "ptx_cache_hints.cuh"
 #include "qsa_defect_kv.cuh"
@@ -137,7 +138,7 @@ inline bool optc_nano_n8_gdp_wy_fast() noexcept {
 
 // Wave E2c-N2: 0-ULP bit-exact pre-split BF16-hi/lo `ws_Qs`/`ws_QK` + pipelined `cp.async.cg.L2::256B` in GDP Stage 2!
 inline bool optc_nano_e2c_gdp_prefetch() noexcept {
-    static const bool enabled = optc_nano_ops_env_flag("OPTC_NANO_E2C_GDP_PREFETCH", true);
+    static const bool enabled = optc_nano_ops_env_bool_exact("OPTC_NANO_E2C_GDP_PREFETCH", true);
     return enabled;
 }
 
@@ -6715,6 +6716,8 @@ void gdp_prefill_wy_ct32_stage2_dv4_cluster_fast_kernel(
     int T, int H, int num_chunks,
     float rms_norm_eps
 ) {
+    static_assert(!(FAST_FP16_OUT && PRE_SPLIT_QSQK),
+                  "PRE_SPLIT_QSQK BF16-hi/lo workspace layout requires FAST_FP16_OUT == false");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     constexpr int CT       = 32;
     constexpr int CL       = 96;
@@ -12051,213 +12054,6 @@ void dsa_indexer_score_fp8_t1_kernel(
         }
     }
     nemo_pdl_trigger();
-}
-
-// Wave E2c-N4: 0-ULP Bit-Exact 2-Stage `cp.async.cg.L2::256B` Double-Buffered `BQ=32, BK=64` DSA FP8 TC Prefill Scorer!
-// Keeps SMEM = 38,016 B (37.1 KiB <= 48 KiB -> 2 CTAs/SM!), overlaps next-tile FP8 K global loads with FP8 MMA + score writes!
-template <bool DEV_POS_ONLY, typename QIdxT, typename WIdxT>
-__global__ __launch_bounds__(256, 2)
-void dsa_indexer_score_fp8_tc_pipe_b32k64_kernel(
-    const QIdxT* __restrict__ q_idx,
-    const WIdxT* __restrict__ w_idx,
-    const uint8_t* __restrict__ K_idx_pages_fp8,
-    const uint8_t* __restrict__ K_idx_scales_ue8m0,
-    const int32_t* __restrict__ page_table,
-    const int32_t* __restrict__ pos_ids,
-    float* __restrict__ scores,
-    int T, int kv_len, int score_stride, int topk_bypass,
-    float weight_scale
-) {
-    constexpr int BQ     = 32;
-    constexpr int BK     = 64;
-    constexpr int HI     = 4;
-    constexpr int DI     = 128;
-    constexpr int DI_PAD = 144;
-    constexpr int Q_ROWS = BQ * HI;
-
-    const int q_beg = static_cast<int>(blockIdx.y) * BQ;
-    if (q_beg >= T) return;
-
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g    = lane >> 2;
-    const int tr   = lane & 3;
-
-    __shared__ alignas(16) uint8_t sh_q_fp8[Q_ROWS][DI_PAD];    // 18,432 B
-    __shared__ alignas(16) uint8_t sh_k_fp8[2][BK][DI_PAD];     // 18,432 B
-    __shared__ float   sh_eff_w[Q_ROWS];                        //    512 B
-    __shared__ float   sh_k_scale[2][BK];                       //    512 B
-    __shared__ int32_t sh_pos_q[BQ];                            //    128 B
-    __shared__ int32_t sh_q_max_pos;
-
-    if (warp == 0) {
-        int32_t p = -1;
-        if (lane < BQ) {
-            const int t = q_beg + lane;
-            p = (t < T) ? pos_ids[t] : -1;
-            sh_pos_q[lane] = p;
-        }
-        int32_t mx = p;
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        if (lane == 0) sh_q_max_pos = mx;
-    }
-    __syncthreads();
-
-    const int q_max_pos = sh_q_max_pos;
-    if (q_max_pos < 0) return;
-    if (topk_bypass > 0 && (q_max_pos + 1) <= topk_bypass) return;
-
-    const int k_limit = DEV_POS_ONLY ? (q_max_pos + 1) : min(kv_len, q_max_pos + 1);
-    const int k_start = static_cast<int>(blockIdx.x) * BK;
-    if (k_start >= k_limit) return;
-
-    for (int row = warp; row < Q_ROWS; row += 8) {
-        const int t_local = row >> 2;
-        const int hi      = row & 3;
-        const int t       = q_beg + t_local;
-        if (t < T) {
-            const QIdxT* qptr = q_idx + (static_cast<size_t>(t) * HI + hi) * DI + lane * 4;
-            const float v0 = to_f32(qptr[0]);
-            const float v1 = to_f32(qptr[1]);
-            const float v2 = to_f32(qptr[2]);
-            const float v3 = to_f32(qptr[3]);
-            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            const uint8_t exp_u8 = ue8m0_ceil_exp_from_amax_e4m3(amax);
-            const float inv_sc   = ue8m0_inv_to_f32(exp_u8);
-            const uint32_t q4    = f32x4_to_e4m3x4_u32(v0 * inv_sc, v1 * inv_sc, v2 * inv_sc, v3 * inv_sc);
-            *reinterpret_cast<uint32_t*>(&sh_q_fp8[row][lane * 4]) = q4;
-            if (lane == 0) {
-                sh_eff_w[row] = to_f32(w_idx[static_cast<size_t>(t) * HI + hi]) * weight_scale * ue8m0_to_f32(exp_u8);
-            }
-        } else {
-            *reinterpret_cast<uint32_t*>(&sh_q_fp8[row][lane * 4]) = 0u;
-            if (lane == 0) sh_eff_w[row] = 0.0f;
-        }
-    }
-    __syncthreads();
-
-    const int m0      = warp * 16;
-    const float ew_lo = sh_eff_w[m0 + g];
-    const float ew_hi = sh_eff_w[m0 + g + 8];
-    const int ql_lo   = warp * 4 + (g >> 2);
-    const int ql_hi   = warp * 4 + 2 + (g >> 2);
-    const int t_lo    = q_beg + ql_lo;
-    const int t_hi    = q_beg + ql_hi;
-    const int pos_lo  = sh_pos_q[ql_lo];
-    const int pos_hi  = sh_pos_q[ql_hi];
-    const int step_k  = static_cast<int>(gridDim.x) * BK;
-    const bool aligned_stride = ((score_stride & 1) == 0);
-
-    auto issue_k_stage = [&](int kb, int stg) {
-        #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int kj  = pass * 32 + (tid >> 3);
-            const int col = (tid & 7) * 16;
-            const int s   = kb + kj;
-            if (s < k_limit) {
-                const int page_id = __ldg(page_table + (s >> 9));
-                const int slot    = s & 511;
-                const size_t tok_idx = static_cast<size_t>(page_id) * 512 + slot;
-                nemo_cp_async_cg_16_256b(&sh_k_fp8[stg][kj][col], K_idx_pages_fp8 + tok_idx * DI + col);
-                if ((tid & 7) == 0) {
-                    sh_k_scale[stg][kj] = ue8m0_to_f32(__ldg(K_idx_scales_ue8m0 + tok_idx));
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&sh_k_fp8[stg][kj][col]) = make_uint4(0u, 0u, 0u, 0u);
-                if ((tid & 7) == 0) sh_k_scale[stg][kj] = 0.0f;
-            }
-        }
-        nemo_cp_async_commit_grp();
-    };
-
-    int stg = 0;
-    issue_k_stage(k_start, 0);
-
-    for (int k_beg = k_start; k_beg < k_limit; k_beg += step_k) {
-        const bool has_next = (k_beg + step_k < k_limit);
-        if (has_next) {
-            issue_k_stage(k_beg + step_k, stg ^ 1);
-            nemo_cp_async_wait_grp<1>();
-        } else {
-            nemo_cp_async_wait_all_grp();
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int n_sub = sub * 32;
-            float d[4][4];
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                d[nt][0] = 0.0f; d[nt][1] = 0.0f; d[nt][2] = 0.0f; d[nt][3] = 0.0f;
-            }
-            #pragma unroll
-            for (int ks = 0; ks < DI; ks += 32) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sh_q_fp8[m0 + g][ks + tr * 4]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sh_q_fp8[m0 + g + 8][ks + tr * 4]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sh_q_fp8[m0 + g][ks + 16 + tr * 4]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sh_q_fp8[m0 + g + 8][ks + 16 + tr * 4]);
-                #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int kn = n_sub + nt * 8 + g;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh_k_fp8[stg][kn][ks + tr * 4]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh_k_fp8[stg][kn][ks + 16 + tr * 4]);
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                        : "+f"(d[nt][0]), "+f"(d[nt][1]), "+f"(d[nt][2]), "+f"(d[nt][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-                }
-            }
-            const bool full_lo = (t_lo < T) && (k_beg + n_sub + 31 <= pos_lo) && (k_beg + n_sub + 32 <= k_limit);
-            const bool full_hi = (t_hi < T) && (k_beg + n_sub + 31 <= pos_hi) && (k_beg + n_sub + 32 <= k_limit);
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                float v0 = ew_lo * fmaxf(d[nt][0], 0.0f);
-                float v1 = ew_lo * fmaxf(d[nt][1], 0.0f);
-                float v2 = ew_hi * fmaxf(d[nt][2], 0.0f);
-                float v3 = ew_hi * fmaxf(d[nt][3], 0.0f);
-                v0 += __shfl_xor_sync(0xffffffffu, v0, 4); v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
-                v1 += __shfl_xor_sync(0xffffffffu, v1, 4); v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
-                v2 += __shfl_xor_sync(0xffffffffu, v2, 4); v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
-                v3 += __shfl_xor_sync(0xffffffffu, v3, 4); v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
-                if ((g & 3) == 0) {
-                    const int kj0 = n_sub + nt * 8 + tr * 2;
-                    const int s0  = k_beg + kj0;
-                    const float ks0 = sh_k_scale[stg][kj0];
-                    const float ks1 = sh_k_scale[stg][kj0 + 1];
-                    if (full_lo && aligned_stride) {
-                        *reinterpret_cast<float2*>(scores + static_cast<size_t>(t_lo) * score_stride + s0) =
-                            make_float2(v0 * ks0, v1 * ks1);
-                    } else if (t_lo < T) {
-                        const int s1 = s0 + 1;
-                        float* row_lo = scores + static_cast<size_t>(t_lo) * score_stride;
-                        if (s0 <= pos_lo && s0 < k_limit) row_lo[s0] = v0 * ks0;
-                        else if (!DEV_POS_ONLY && s0 < kv_len) row_lo[s0] = __uint_as_float(0xFF800000u);
-                        if (s1 <= pos_lo && s1 < k_limit) row_lo[s1] = v1 * ks1;
-                        else if (!DEV_POS_ONLY && s1 < kv_len) row_lo[s1] = __uint_as_float(0xFF800000u);
-                    }
-                    if (full_hi && aligned_stride) {
-                        *reinterpret_cast<float2*>(scores + static_cast<size_t>(t_hi) * score_stride + s0) =
-                            make_float2(v2 * ks0, v3 * ks1);
-                    } else if (t_hi < T) {
-                        const int s1 = s0 + 1;
-                        float* row_hi = scores + static_cast<size_t>(t_hi) * score_stride;
-                        if (s0 <= pos_hi && s0 < k_limit) row_hi[s0] = v2 * ks0;
-                        else if (!DEV_POS_ONLY && s0 < kv_len) row_hi[s0] = __uint_as_float(0xFF800000u);
-                        if (s1 <= pos_hi && s1 < k_limit) row_hi[s1] = v3 * ks1;
-                        else if (!DEV_POS_ONLY && s1 < kv_len) row_hi[s1] = __uint_as_float(0xFF800000u);
-                    }
-                }
-            }
-        }
-        if (has_next) __syncthreads();
-        stg ^= 1;
-    }
 }
 
 // Explicit-kv_len FP8 Tensor-Core DSA Scorer (with causal CTA pruning + optional `topk_bypass > 0` short-context skip!)

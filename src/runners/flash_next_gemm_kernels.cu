@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 
 namespace optc::fn_launch {
 
@@ -1213,9 +1214,23 @@ static inline cudaError_t run_fn_exl3_mxfp4_dense_single(
 // Eliminates the 9-step binary search over `tok_offsets[0..U]` (reads `work[t_idx]` directly!) and
 // writes compact L2-resident `X_q_win[win_tiles * BM, K]` (<= 15 MiB << 96 MiB RTX 5090 L2!).
 // Wave E4c-F1: 0-ULP Bit-Exact Fast 4-Warp Tile-Windowed Input-Had Quant (`s_suh` cached ONCE/CTA + `STG.128`!)
-// Strictly honors Dead-End #40 (single-bank 4-warp, L2-hot window). Rollback: `OPTC_FN_E4C_HAD_FAST=0`.
+// Single-bank 4-warp L2-hot windowing. Rollback: `OPTC_FN_E4C_HAD_FAST=0`, `OPTC_FN_E4C_W1_WIN_MB=0`.
+static inline bool fn_e4c_env_bool_exact(const char* name, bool def_val) noexcept {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def_val;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+        std::strcmp(s, "no") == 0 || std::strcmp(s, "NO") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0 ||
+        std::strcmp(s, "yes") == 0 || std::strcmp(s, "YES") == 0 || std::strcmp(s, "on") == 0 || std::strcmp(s, "ON") == 0) {
+        return true;
+    }
+    return def_val;
+}
+
 static inline bool fn_e4c_had_fast_enabled() noexcept {
-    static const bool v = fn_gemm_env_bool("OPTC_FN_E4C_HAD_FAST", true);
+    static const bool v = fn_e4c_env_bool_exact("OPTC_FN_E4C_HAD_FAST", true);
     return v;
 }
 
@@ -1223,9 +1238,15 @@ static inline int fn_e4c_w1_win_mb() noexcept {
     static const int v = []() -> int {
         const char* s = std::getenv("OPTC_FN_E4C_W1_WIN_MB");
         if (!s || !*s) return 36;
-        const int parsed = std::atoi(s);
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+            std::strcmp(s, "no") == 0 || std::strcmp(s, "NO") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) {
+            return 15;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(s, &end, 10);
+        if (end == s || *end != '\0') return 36;
         if (parsed <= 0) return 15;
-        return (parsed > 64) ? 64 : parsed;
+        return (parsed > 64) ? 64 : static_cast<int>(parsed);
     }();
     return v;
 }
@@ -1265,7 +1286,7 @@ void fn_exl3_moe_input_had_i8_tile_win_fast_kernel(
     const int r       = (static_cast<int>(blockIdx.x) % kCtasPerTile) * 4 + warp;
     const int p       = off0 + tw.m_off + r;
 
-    extern __shared__ half s_xh_dyn[];
+    extern __shared__ __align__(16) half s_xh_dyn[];
     half* const sh_w   = s_xh_dyn + static_cast<size_t>(warp) * K;
     half* const sh_suh = s_xh_dyn + static_cast<size_t>(4) * K;
 
@@ -2217,7 +2238,7 @@ cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
                 const int    l2_wt    = (std::max)(1, static_cast<int>(win_cap_b / tile_xq));
                 const int    win_wt   = (std::min)(max_tiles64, (std::min)(ws_wt, l2_wt));
                 const size_t fast_smem = i8_smem + static_cast<size_t>(K) * sizeof(__half);
-                const bool   use_fast_had = fn_e4c_had_fast_enabled() && ((K & 15) == 0) && (fast_smem <= 49152ULL);
+                const bool   use_fast_had = fn_e4c_had_fast_enabled() && ((K & 127) == 0) && (fast_smem <= 49152ULL);
                 if (win_wt >= 16) {
                     int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws_base);
                     auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(ws_base + 16ULL);
@@ -3032,6 +3053,43 @@ void rank1_add_f16_interleaved_gate_inplace(
     fn_rank1_add_f16_interleaved_gate_inplace_kernel<<<num_tokens, 256, 0, stream>>>(
         x_in, qg_out_io, a_vec, b_vec, d_row_scales, d_scalar_scale, host_scale,
         num_tokens, K, num_heads, head_dim, x_row_stride, out_row_stride);
+}
+
+cudaError_t exl3_moe_input_had_tile_win_bm64_f16(
+    const __half* X, const Exl3ExpertWeightsPod& ew, const Exl3MoeCsrDescPod& csr,
+    int8_t* X_q_win, float* row_scales,
+    void* ws, size_t ws_bytes,
+    int max_slots, int K, bool use_fast, cudaStream_t stream
+) {
+    if (csr.max_active <= 0 || max_slots <= 0 || K <= 0 || (K & 127) != 0) return cudaErrorInvalidValue;
+    const auto w = to_exl3_ew(ew);
+    const auto c = to_exl3_csr(csr);
+    constexpr int kBM64 = 64;
+    const int max_tiles64 = c.max_active + (max_slots / kBM64);
+    const size_t wl_bytes = (16ULL + static_cast<size_t>(max_tiles64) * sizeof(kernels::exl3::detail::MoeTileWork) + 255ULL) & ~255ULL;
+    if (ws == nullptr || ws_bytes < wl_bytes) return cudaErrorInvalidValue;
+    int32_t* d_total_tiles = reinterpret_cast<int32_t*>(ws);
+    auto*    d_work        = reinterpret_cast<kernels::exl3::detail::MoeTileWork*>(reinterpret_cast<uint8_t*>(ws) + 16ULL);
+    cudaError_t ew_err = kernels::exl3::detail::launch_exl3_kernel(
+        false, dim3(1), dim3(512), 0, stream,
+        kernels::exl3::detail::build_moe_tile_worklist_kernel<kBM64>,
+        c, d_total_tiles, d_work, max_tiles64, static_cast<float*>(nullptr),
+        static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+    if (ew_err != cudaSuccess) return ew_err;
+    const size_t i8_smem   = 4ULL * static_cast<size_t>(K) * sizeof(__half);
+    const size_t fast_smem = i8_smem + static_cast<size_t>(K) * sizeof(__half);
+    const dim3 hgrid(static_cast<unsigned>(max_tiles64 * (kBM64 / 4)));
+    if (use_fast) {
+        if (fast_smem > 49152ULL) return cudaErrorInvalidValue;
+        return kernels::exl3::detail::launch_exl3_kernel(
+            false, hgrid, dim3(128), fast_smem, stream,
+            fn_exl3_moe_input_had_i8_tile_win_fast_kernel<kBM64>,
+            X, w, c, d_total_tiles, d_work, X_q_win, row_scales, 0, K);
+    }
+    return kernels::exl3::detail::launch_exl3_kernel(
+        false, hgrid, dim3(128), i8_smem, stream,
+        fn_exl3_moe_input_had_i8_tile_win_kernel<kBM64>,
+        X, w, c, d_total_tiles, d_work, X_q_win, row_scales, 0, K);
 }
 
 } // namespace optc::fn_launch

@@ -1059,6 +1059,117 @@ void test_swa_m2_4_fused_parity_graph_and_cold_l2_ab(uint32_t& rng) {
     bench_cold_l2(32, 2, 2048, "Muse-SWA-W2048-2KV");
 }
 
+// Wave E3c-M1 L1 Parity: `past_len > 0` (`T=65` crossing `K_ring`/`K_chunk` + `ring_cap != swa_window`)!
+void test_swa_e3c_past_len_ring_cap_parity(uint32_t& rng) {
+    constexpr int Hq = 32, Hkv = 2, D = 128, W = 64, RCAP = 96;
+    constexpr int T_past = 83;  // > W and crosses ring wraparound on second chunk!
+    constexpr int T_cur  = 65;  // > 32 -> dispatches dense_swa_prefill_e3c_4w_kernel!
+    constexpr int S_total = T_past + T_cur;
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+    const int gqa = Hq / Hkv;
+    const double scale = 3.87 / std::sqrt(static_cast<double>(D));
+
+    std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+    for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+    optc::StaticVramArena arena(64ULL << 20);
+    auto* d_qkvg   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+    auto* d_q      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_kchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_vchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_kring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * RCAP * D);
+    auto* d_vring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * RCAP * D);
+    auto* d_out    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_pm     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_pl     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_po     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+    auto* d_pos    = arena.alloc_typed<int32_t>(S_total);
+
+    std::vector<int32_t> h_pos(S_total);
+    for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+    OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemset(d_kring, 0, static_cast<size_t>(Hkv) * RCAP * D * sizeof(__nv_bfloat16)));
+    OPTC_CK(cudaMemset(d_vring, 0, static_cast<size_t>(Hkv) * RCAP * D * sizeof(__nv_bfloat16)));
+
+    // Chunk 1: prefill `T_past = 83` into ring (`ring_cap = 96 != swa_window = 64`)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg, d_q, d_kchunk, d_vchunk, d_kring, d_vring, d_out, d_pm, d_pl, d_po,
+        d_pos, T_past, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, nullptr, nullptr, nullptr, RCAP);
+    // Chunk 2: prefill `T_cur = 65` with `past_len = 83 > 0` (crosses K_ring -> K_chunk + RCAP=96 wraparound!)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg + static_cast<size_t>(T_past) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+        d_out + static_cast<size_t>(T_past) * C_q, d_pm, d_pl, d_po,
+        d_pos + T_past, T_cur, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, nullptr, nullptr, nullptr, RCAP);
+    OPTC_CK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> got_cur(static_cast<size_t>(T_cur) * C_q);
+    OPTC_CK(cudaMemcpy(got_cur.data(), d_out + static_cast<size_t>(T_past) * C_q,
+                       got_cur.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    auto qk_norm_rope = [&](const __nv_bfloat16* src, double* dst, int pos) {
+        double tmp[D], ss = 0.0;
+        for (int d = 0; d < D; ++d) {
+            tmp[d] = static_cast<double>(bf16_to_f32(src[d]));
+            ss += tmp[d] * tmp[d];
+        }
+        const double inv = 1.0 / std::sqrt(ss / D + 1e-5);
+        for (int d = 0; d < D; ++d) tmp[d] *= inv;
+        for (int i = 0; i < 64; ++i) {
+            const double freq = std::pow(500000.0, -static_cast<double>(2 * i) / 128.0);
+            const double ang = static_cast<double>(pos) * freq;
+            const double c = std::cos(ang), s = std::sin(ang);
+            dst[i]      = tmp[i] * c - tmp[i + 64] * s;
+            dst[i + 64] = tmp[i + 64] * c + tmp[i] * s;
+        }
+    };
+    std::vector<double> K(static_cast<size_t>(S_total) * C_kv), V(static_cast<size_t>(S_total) * C_kv);
+    for (int t = 0; t < S_total; ++t) {
+        const __nv_bfloat16* row = &h_qkvg[static_cast<size_t>(t) * stride];
+        for (int h = 0; h < Hkv; ++h) {
+            qk_norm_rope(row + C_q + h * D, &K[static_cast<size_t>(t) * C_kv + h * D], t);
+            for (int d = 0; d < D; ++d) {
+                V[static_cast<size_t>(t) * C_kv + h * D + d] =
+                    static_cast<double>(bf16_to_f32(row[C_q + C_kv + h * D + d]));
+            }
+        }
+    }
+    std::vector<double> ref_cur(static_cast<size_t>(T_cur) * C_q);
+    for (int lc = 0; lc < T_cur; ++lc) {
+        const int t = T_past + lc;
+        const __nv_bfloat16* row = &h_qkvg[static_cast<size_t>(t) * stride];
+        const int kv_beg = std::max(0, t - (W - 1));
+        const int kv_end = t + 1;
+        for (int hq = 0; hq < Hq; ++hq) {
+            const int hkv = hq / gqa;
+            double qv[D];
+            qk_norm_rope(row + hq * D, qv, t);
+            std::vector<double> sc(static_cast<size_t>(kv_end - kv_beg));
+            double mx = -1e30;
+            for (int p = kv_beg; p < kv_end; ++p) {
+                const double* kv = &K[static_cast<size_t>(p) * C_kv + hkv * D];
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += qv[d] * kv[d];
+                sc[p - kv_beg] = dot * scale;
+                if (sc[p - kv_beg] > mx) mx = sc[p - kv_beg];
+            }
+            double sum_w = 0.0;
+            for (auto& x : sc) { x = std::exp(x - mx); sum_w += x; }
+            double acc[D] = {};
+            for (int p = kv_beg; p < kv_end; ++p) {
+                const double w = sc[p - kv_beg] / sum_w;
+                const double* vv = &V[static_cast<size_t>(p) * C_kv + hkv * D];
+                for (int d = 0; d < D; ++d) acc[d] += w * vv[d];
+            }
+            for (int d = 0; d < D; ++d) {
+                const double g = static_cast<double>(bf16_to_f32(row[C_q + 2 * C_kv + hq * D + d]));
+                ref_cur[static_cast<size_t>(lc) * C_q + hq * D + d] = acc[d] * (1.0 / (1.0 + std::exp(-g)));
+            }
+        }
+    }
+    check_attn_parity(got_cur, ref_cur, 0.005, 0.99995, "swa_e3c_past83_T65_W64_rcap96_ring+chunk");
+}
+
 } // namespace
 
 int main() {
@@ -1075,6 +1186,7 @@ int main() {
     test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_tc_K4V4_T128+T16");
     test_small_gqa_4q2kv_swa16_and_global(rng);
     test_swa_tc_t1024_w512_exceeds_window(rng);
+    test_swa_e3c_past_len_ring_cap_parity(rng);
     test_swa_m2_4_fused_parity_graph_and_cold_l2_ab(rng);
 
     printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");

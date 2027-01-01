@@ -403,22 +403,27 @@ inline bool optc_nemo_n7_dsa_fp16_scores() noexcept {
 }
 
 // N7-4 (+ E2c): 3-Stage cp.async FP16-TC prefill GEMMs for Router (bit0=1), GDP beta+decay (bit1=2), DSA triple (bit2=4)!
-// Env `OPTC_NANO_N7_SMALL_PROJ_PF`: 0/f/n = OFF rollback, 1/t/y = all 7, or explicit bitmask 2..7 (default 7).
+// Env `OPTC_NANO_N7_SMALL_PROJ_PF`: 0/false/no/off = OFF rollback, 1/true/yes/on = all 7, or explicit bitmask 2..7 (default 7).
 inline int optc_nemo_n7_small_proj_pf_mask() noexcept {
     static const int mask = []() -> int {
         const char* v = std::getenv("OPTC_NANO_N7_SMALL_PROJ_PF");
         if (!v || !*v) return 7;
-        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
-        if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 7;
-        const int parsed = std::atoi(v);
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+            std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+            return 0;
+        }
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+            std::strcmp(v, "yes") == 0 || std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) {
+            return 7;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0') return 7;
         if (parsed <= 0) return 0;
         if (parsed == 1) return 7;
-        return parsed & 7;
+        return static_cast<int>(parsed) & 7;
     }();
     return mask;
-}
-inline bool optc_nemo_n7_small_proj_pf() noexcept {
-    return optc_nemo_n7_small_proj_pf_mask() != 0;
 }
 
 // N7-5a: 0-bit exact DFlash-2 dead-ring-overwrite pruning during multi-chunk prefill!

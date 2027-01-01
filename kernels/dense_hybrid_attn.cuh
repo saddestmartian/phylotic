@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include "ptx_cache_hints.cuh"
 #include "dense_global_attn_m3.cuh"
 #include "dense_swa_t16_m3.cuh"
@@ -5352,8 +5353,15 @@ static inline bool optc_muse_e3c_swa_pipe() noexcept {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_MUSE_E3C_SWA_PIPE");
         if (!v || !*v) return true;
-        return !(v[0] == '0' && v[1] == '\0') &&
-               v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+            std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+            return false;
+        }
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+            std::strcmp(v, "yes") == 0 || std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) {
+            return true;
+        }
+        return true;
     }();
     return enabled;
 }

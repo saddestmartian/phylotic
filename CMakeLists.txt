@@ -1291,6 +1291,38 @@ if(PHYLOTIC_BUILD_TESTS)
         list(APPEND _phylotic_inner_build_targets test_batch_spec_l2)
     endif()
 
+    if(PHYLOTIC_ENABLE_FLASH_NEXT AND _scope_flash_next)
+        add_executable(test_e4c_had_fast_parity
+            tests/test_e4c_had_fast_parity.cpp
+            $<TARGET_OBJECTS:phylotic-runners>
+        )
+        target_compile_definitions(test_e4c_had_fast_parity PRIVATE
+            PHYLOTIC_ENABLE_QWEN4=${PHYLOTIC_ENABLE_QWEN4}
+            PHYLOTIC_ENABLE_MUSE=${PHYLOTIC_ENABLE_MUSE}
+            PHYLOTIC_ENABLE_NANO=${PHYLOTIC_ENABLE_NANO}
+            PHYLOTIC_ENABLE_FLASH_NEXT=${PHYLOTIC_ENABLE_FLASH_NEXT}
+        )
+        target_include_directories(test_e4c_had_fast_parity PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CUDAToolkit_INCLUDE_DIRS}
+        )
+        target_compile_options(test_e4c_had_fast_parity PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_e4c_had_fast_parity PRIVATE
+            CUDA::cudart
+            CUDA::cublas
+            $<$<PLATFORM_ID:Windows>:ws2_32;ole32;windowscodecs>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_e4c_had_fast_parity COMMAND $<TARGET_FILE:test_e4c_had_fast_parity>)
+        set_tests_properties(test_e4c_had_fast_parity PROPERTIES
+            LABELS "inner;flash_next;gpu"
+        )
+        list(APPEND _phylotic_inner_build_targets test_e4c_had_fast_parity)
+    endif()
+
     # Fast inner-loop build target: builds phylotic-server + inner test executables only
     add_custom_target(phylotic-inner DEPENDS ${_phylotic_inner_build_targets})
 endif()

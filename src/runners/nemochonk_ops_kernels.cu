@@ -4383,9 +4383,9 @@ __device__ __forceinline__ uint32_t n7_smem_u32(const void* ptr) {
 __device__ __forceinline__ void n7_cp_async_cg_16_u32(uint32_t dst_smem, const void* src_gmem, bool pred) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     if (pred) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_smem), "l"(src_gmem));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_smem), "l"(src_gmem) : "memory");
     } else {
-        asm volatile("st.shared.v4.u32 [%0], {0, 0, 0, 0};\n" :: "r"(dst_smem));
+        asm volatile("st.shared.v4.u32 [%0], {0, 0, 0, 0};\n" :: "r"(dst_smem) : "memory");
     }
 #else
     if (pred) {

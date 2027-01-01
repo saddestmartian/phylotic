@@ -1268,4 +1268,11 @@ extern void rank1_add_f16_interleaved_gate_inplace(
     int64_t x_row_stride, int64_t out_row_stride,
     cudaStream_t stream);
 
+// L1 parity launcher for Wave E4c-F1 `fn_exl3_moe_input_had_i8_tile_win_fast_kernel` vs legacy
+extern cudaError_t exl3_moe_input_had_tile_win_bm64_f16(
+    const __half* X, const Exl3ExpertWeightsPod& ew, const Exl3MoeCsrDescPod& csr,
+    int8_t* X_q_win, float* row_scales,
+    void* ws, size_t ws_bytes,
+    int max_slots, int K, bool use_fast, cudaStream_t stream);
+
 } // namespace optc::fn_launch
