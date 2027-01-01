@@ -1167,6 +1167,165 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
             with self.assertRaises(ca.VerificationError):
                 ca.verify_artifact(out_jane, expected_magic_group="jane")
 
+    def test_agnes_48l_and_bf16_sharded_ple_df11(self) -> None:
+        import pack_ple_df11 as ple_mod
+
+        # 0) Strict np.errstate(all="raise") edge cases for BF16 -> OCP FP8 E4M3FN
+        with np.errstate(all="raise"):
+            edge_u16 = np.array(
+                [
+                    0x0000,  # +0.0 -> 0x00
+                    0x8000,  # -0.0 -> 0x80
+                    0x3F80,  # +1.0 -> 0x38
+                    0xBF80,  # -1.0 -> 0xB8
+                    0x43E0,  # +448.0 -> 0x7E
+                    0x4400,  # +512.0 -> 0x7E (clip)
+                    0xC400,  # -512.0 -> 0xFE (clip)
+                    0x7F80,  # +Inf -> 0x7E (saturated clip)
+                    0xFF80,  # -Inf -> 0xFE
+                    0x7FC0,  # +NaN -> 0x7F
+                    0xFFC0,  # -NaN -> 0xFF
+                    0x3C80,  # 1/64 (2^-6) -> 0x08
+                    0x3B00,  # 1/512 (2^-9) -> 0x01
+                    0x3A80,  # 1/1024 (tie-to-even -> 0) -> 0x00
+                ],
+                dtype=np.uint16,
+            )
+            got_fp8 = ple_mod.bf16_u16_to_fp8_e4m3fn_u8(edge_u16, 1.0)
+            exp_fp8 = np.array([0x00, 0x80, 0x38, 0xB8, 0x7E, 0x7E, 0xFE, 0x7E, 0xFE, 0x7F, 0xFF, 0x08, 0x01, 0x00], dtype=np.uint8)
+            self.assertEqual(got_fp8.tolist(), exp_fp8.tolist())
+            # Non-1.0 scaling check
+            scaled = ple_mod.bf16_u16_to_fp8_e4m3fn_u8(np.array([0x4000], dtype=np.uint16), 224.0)  # 2.0 * 224 = 448
+            self.assertEqual(int(scaled[0]), 0x7E)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Agnes-3.1-Flash (48L, 256E, H=2048, model_type=agnes_moe) MUST route to qwen4_mdd, NOT flash_next_exl3
+            ag = root / "agnes_3_1_flash"
+            ag.mkdir()
+            (ag / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["AgnesMoeForConditionalGeneration"],
+                        "model_type": "agnes_moe",
+                        "text_config": {
+                            "model_type": "agnes_moe_text",
+                            "dtype": "bfloat16",
+                            "num_hidden_layers": 48,
+                            "hidden_size": 2048,
+                            "num_experts": 256,
+                            "num_experts_per_tok": 8,
+                            "hc_count": 4,
+                            "linear_num_key_heads": 16,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _write_safetensors(ag / "model-00001-of-00001.safetensors", {"embed_tokens.weight": ("BF16", [16, 16], b"\x00" * 512)})
+            plan_ag = ca.build_conversion_plan(input_path=ag, out_path=root / "agnes.jane", fmt="fp8_e4m3")
+            self.assertEqual(plan_ag["family"], "qwen4_mdd")
+            self.assertEqual(plan_ag["source_format"], "bf16")
+            self.assertEqual(plan_ag["packer"], "pack_jane.py")
+
+            # 2) Sharded BF16 PLE directory -> bit-exact lossless FP8 OPDF11v1 roundtrip (workers=2)
+            ple_dir = root / "bf16_ple_shards"
+            ple_dir.mkdir()
+            rng = np.random.default_rng(2027)
+            n_shards, rows_per_shard = 2, 128
+            f32_shards = [rng.normal(0.0, 0.35, size=(rows_per_shard, 128)).astype(np.float32) for _ in range(n_shards)]
+            f32_shards[0][0, 0] = np.float32(2.0)  # deterministic max_abs = 2.0 -> weight_scale = 2.0 / 448.0
+            u16_shards = [(a.view(np.uint32) >> 16).astype(np.uint16) for a in f32_shards]
+            weight_map = {}
+            for s in range(n_shards):
+                fn = f"model-0000{s+1}-of-00002.safetensors"
+                key = f"{ple_mod.PLE_KEY_PREFIX}shard_{s}.weight"
+                _write_safetensors(ple_dir / fn, {key: ("BF16", [rows_per_shard, 128], u16_shards[s].tobytes())})
+                weight_map[key] = fn
+            (ple_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": weight_map}), encoding="utf-8"
+            )
+            plan_ple_dir = ca.build_conversion_plan(input_path=ple_dir, out_path=root / "out_bf16.ple-df11", family_override="ple_df11")
+            self.assertEqual(plan_ple_dir["family"], "ple_df11")
+            self.assertTrue(plan_ple_dir["input_validation"]["ok"])
+
+            out_ple = root / "out_bf16.ple-df11"
+            res = ple_mod.encode_safetensors_to_df11(ple_dir, out_ple, workers=2)
+            self.assertGreater(res["total_payload_bytes"], 0)
+            v_ple = ca.verify_artifact(out_ple, expected_magic_group="ple")
+            self.assertTrue(v_ple["verified"])
+            self.assertEqual(v_ple["magic"], "OPDF11v1")
+
+            # Bit-exact decode check across EVERY row of both shards!
+            blob = out_ple.read_bytes()
+            hdr = struct.unpack(ple_mod.HDR_FMT, blob[: ple_mod.HDR_SIZE])
+            ws_got = hdr[9]
+            self.assertAlmostEqual(ws_got, 2.0 / 448.0, places=6)
+            huff_lens = list(hdr[45:61])
+            sm_off, sm_b, sb_off, sb_b, rl_off, rl_b, exp_off, exp_b = hdr[61:69]
+            _, _, lut_sym, lut_len = ple_mod.build_canonical_tables(huff_lens)
+            sb_arr = np.frombuffer(blob[sb_off : sb_off + sb_b], dtype=np.uint64)
+            rl_arr = np.frombuffer(blob[rl_off : rl_off + rl_b], dtype=np.uint8)
+            all_ids = list(range(n_shards * rows_per_shard))
+            decoded = ple_mod.decode_df11_rows_py(
+                blob[sm_off : sm_off + sm_b],
+                blob[exp_off : exp_off + exp_b + ple_mod.EXP_TAIL_PAD],
+                sb_arr,
+                rl_arr,
+                lut_sym,
+                lut_len,
+                all_ids,
+            )
+            expected_fp8 = ple_mod.bf16_u16_to_fp8_e4m3fn_u8(np.vstack(u16_shards), 1.0 / ws_got)
+            self.assertEqual(int(np.count_nonzero(decoded != expected_fp8)), 0)
+
+            # 3) Monolithic single-file BF16 PLE shard (Agent-Venus layout) auto-detection & encode
+            mono_p = root / "mono_bf16_ple.safetensors"
+            _write_safetensors(
+                mono_p,
+                {
+                    f"{ple_mod.PLE_KEY_PREFIX}shard_0.weight": ("BF16", [rows_per_shard, 128], u16_shards[0].tobytes()),
+                    f"{ple_mod.PLE_KEY_PREFIX}shard_1.weight": ("BF16", [rows_per_shard, 128], u16_shards[1].tobytes()),
+                },
+            )
+            plan_mono = ca.build_conversion_plan(input_path=mono_p, out_path=root / "mono.ple-df11")
+            self.assertEqual(plan_mono["family"], "ple_df11")
+            ple_mod.encode_safetensors_to_df11(mono_p, root / "mono.ple-df11", workers=1)
+            self.assertTrue(ca.verify_artifact(root / "mono.ple-df11", expected_magic_group="ple")["verified"])
+
+            # 4) Fail-closed safety: NaN in BF16 PLE rejected, path traversal rejected, missing file does NOT mkdir
+            nan_p = root / "nan_bf16_ple.safetensors"
+            bad_u16 = u16_shards[0].copy()
+            bad_u16[3, 5] = np.uint16(0x7FC0)  # NaN
+            _write_safetensors(nan_p, {f"{ple_mod.PLE_KEY_PREFIX}shard_0.weight": ("BF16", [rows_per_shard, 128], bad_u16.tobytes())})
+            with self.assertRaises(ValueError):
+                ple_mod.encode_safetensors_to_df11(nan_p, root / "nan_out.ple-df11", workers=1)
+            self.assertFalse((root / "nan_out.ple-df11").exists())
+
+            trav_dir = root / "trav_ple"
+            trav_dir.mkdir()
+            (trav_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {f"{ple_mod.PLE_KEY_PREFIX}shard_0.weight": "../escape.safetensors"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                ple_mod.read_ple_source_meta(trav_dir)
+
+            missing_file = root / "does_not_exist.safetensors"
+            with self.assertRaises(FileNotFoundError):
+                ple_mod.read_ple_source_meta(missing_file)
+            self.assertFalse(missing_file.exists())
+
+            # 5) Backward-compatible 5-tuple `read_safetensors_ple_meta` for single-file FP8
+            fp8_p = root / "compat_fp8_ple.safetensors"
+            fp8_rows = ple_mod.bf16_u16_to_fp8_e4m3fn_u8(u16_shards[0], 1.0)
+            _write_safetensors(fp8_p, {f"{ple_mod.PLE_KEY_PREFIX}shard_0.weight": ("F8_E4M3", [rows_per_shard, 128], fp8_rows.tobytes())})
+            db, ws_c, ns_c, sr_c, locs_c = ple_mod.read_safetensors_ple_meta(fp8_p)
+            self.assertEqual((ns_c, sr_c, len(locs_c)), (1, rows_per_shard, 1))
+            self.assertAlmostEqual(ws_c, 1.0)
+            self.assertGreater(db, 8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

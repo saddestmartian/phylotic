@@ -837,7 +837,33 @@ def _pack_checkpoint_dir_impl(
     evict_streamed_shards,
 ):
     from safetensors import safe_open
+    import urllib.parse
     import urllib.request
+
+    kMaxSafetensorsHeaderBytes = 100 * 1024 * 1024
+
+    def _safe_resolve_ckpt_child(filename: str) -> tuple[Path, Path]:
+        rel = Path(filename)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) == 0:
+            raise ValueError(f"Unsafe HF relative filename: {filename!r}")
+        ckpt_root = ckpt_dir.resolve()
+        dst = (ckpt_dir / rel).resolve()
+        try:
+            dst.relative_to(ckpt_root)
+        except ValueError as exc:
+            raise ValueError(f"HF filename escapes ckpt_dir: {filename!r}") from exc
+        return rel, dst
+
+    def _read_exact(stream, nbytes: int, label: str) -> bytes:
+        chunks: list[bytes] = []
+        rem = nbytes
+        while rem > 0:
+            buf = stream.read(rem)
+            if not buf:
+                raise RuntimeError(f"Unexpected EOF reading {label}: got {nbytes - rem}/{nbytes} bytes")
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
 
     assert dense_fmt in ("h64_int6", "h64_int8", "nvfp4", "mxf4_1t", "fp8_e4m3"), f"Unsupported dense_fmt: {dense_fmt}"
     assert hc_fmt in ("bf16", "int8", "nvfp4", "fp8_e4m3", "static"), f"Unsupported hc_fmt: {hc_fmt}"
@@ -853,22 +879,26 @@ def _pack_checkpoint_dir_impl(
 
     def _download_hf_file(filename: str) -> Path:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        rel = Path(filename)
-        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) == 0:
-            raise ValueError(f"Unsafe HF relative filename: {filename!r}")
-        ckpt_root = ckpt_dir.resolve()
-        dst = (ckpt_dir / rel).resolve()
-        try:
-            dst.relative_to(ckpt_root)
-        except ValueError as exc:
-            raise ValueError(f"HF filename escapes ckpt_dir: {filename!r}") from exc
+        rel, dst = _safe_resolve_ckpt_child(filename)
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists() and dst.stat().st_size > 0:
             return dst
-        url = f"https://huggingface.co/{hf_repo}/resolve/main/{rel.as_posix()}"
+        quoted_rel = urllib.parse.quote(rel.as_posix(), safe="/")
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{quoted_rel}"
         tmp = dst.parent / f".{dst.name}.part"
-        req = urllib.request.Request(url, headers={"User-Agent": "phylotic-packer/1.0"})
         print(f"[PACK_OPTC] Streaming HF shard {hf_repo}/{rel.as_posix()} ...", flush=True)
+        try:
+            from huggingface_hub import hf_hub_download
+
+            dl_path = Path(hf_hub_download(repo_id=hf_repo, filename=rel.as_posix(), local_dir=str(ckpt_dir)))
+            if dl_path.exists() and dl_path.stat().st_size > 0:
+                if dl_path.resolve() == dst:
+                    return dst
+                raise RuntimeError(f"hf_hub_download wrote unexpected path {dl_path} != {dst}")
+            raise RuntimeError(f"hf_hub_download produced empty/missing file at {dst}")
+        except ImportError:
+            pass
+        req = urllib.request.Request(url, headers={"User-Agent": "phylotic-packer/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out_f:
                 cl_hdr = resp.headers.get("Content-Length")
@@ -892,6 +922,27 @@ def _pack_checkpoint_dir_impl(
                 pass
             raise
         return dst
+
+    def _peek_hf_safetensors_header(filename: str) -> dict:
+        rel, _ = _safe_resolve_ckpt_child(filename)
+        quoted_rel = urllib.parse.quote(rel.as_posix(), safe="/")
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{quoted_rel}"
+        hdrs = {"User-Agent": "phylotic-packer/1.0"}
+        tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        req0 = urllib.request.Request(url, headers={**hdrs, "Range": "bytes=0-7"})
+        with urllib.request.urlopen(req0, timeout=60) as r0:
+            if getattr(r0, "status", None) != 206:
+                raise RuntimeError(f"Expected HTTP 206 for Range header peek on {filename}, got {getattr(r0, 'status', None)}")
+            hn = struct.unpack("<Q", _read_exact(r0, 8, f"{filename} header len"))[0]
+        if hn == 0 or hn > kMaxSafetensorsHeaderBytes:
+            raise ValueError(f"Invalid safetensors header size {hn} for {filename}")
+        req1 = urllib.request.Request(url, headers={**hdrs, "Range": f"bytes=8-{8 + hn - 1}"})
+        with urllib.request.urlopen(req1, timeout=60) as r1:
+            if getattr(r1, "status", None) != 206:
+                raise RuntimeError(f"Expected HTTP 206 for Range header body on {filename}, got {getattr(r1, 'status', None)}")
+            return json.loads(_read_exact(r1, hn, f"{filename} header body").decode("utf-8"))
 
     if hf_repo:
         _download_hf_file("config.json")
@@ -1180,9 +1231,17 @@ def _pack_checkpoint_dir_impl(
                 shard_rows = 0
                 if has_t(f"{ple_emb_pfx}.ngram_embedding.shard_0.weight"):
                     fn0 = weight_map[f"{ple_emb_pfx}.ngram_embedding.shard_0.weight"]
-                    with (ckpt_dir / fn0).open("rb") as sf0:
-                        hn = struct.unpack("<Q", sf0.read(8))[0]
-                        shdr = json.loads(sf0.read(hn))
+                    _, p0 = _safe_resolve_ckpt_child(fn0)
+                    if p0.exists():
+                        with p0.open("rb") as sf0:
+                            hn = struct.unpack("<Q", _read_exact(sf0, 8, f"{fn0} header len"))[0]
+                            if hn == 0 or hn > kMaxSafetensorsHeaderBytes:
+                                raise ValueError(f"Invalid safetensors header size {hn} in {p0}")
+                            shdr = json.loads(_read_exact(sf0, hn, f"{fn0} header body").decode("utf-8"))
+                    elif hf_repo:
+                        shdr = _peek_hf_safetensors_header(fn0)
+                    else:
+                        raise FileNotFoundError(f"Missing PLE shard_0 file: {p0}")
                     shard_rows = int(shdr[f"{ple_emb_pfx}.ngram_embedding.shard_0.weight"]["shape"][0])
                 elif ple_ref_path is not None and ple_ref_path.exists():
                     if ple_ref_path.suffix.lower() in (".optc", ".jane"):
@@ -1453,7 +1512,11 @@ def _pack_checkpoint_dir_impl(
     meta_file = ckpt_dir / "optc_meta.json"
     s2b_meta = json.loads(meta_file.read_text()) if meta_file.exists() else None
     is_mini = arch in ("qwen4_mini_m6", "qwen4_mini_m8") or n_layers == 4
-    is_flash = ("flash_next" in arch) or (n_layers >= 48)
+    is_flash = ("flash_next" in arch) or (n_layers >= 48 and (n_experts_seen or 0) >= 512)
+    tc_cfg = cfg_raw.get("text_config", cfg_raw) if isinstance(cfg_raw, dict) else {}
+    cfg_top_k = tc_cfg.get("num_experts_per_tok") if isinstance(tc_cfg, dict) else None
+    has_valid_cfg_top_k = isinstance(cfg_top_k, int) and not isinstance(cfg_top_k, bool) and cfg_top_k > 0
+    is_canonical_qwen4_mdd = arch in ("qwen4_35b_a3b", "qwen4_exp") and n_layers == 40
     resolved_layer_top_k: list[int]
     if top_k_uniform > 0:
         resolved_layer_top_k = [int(top_k_uniform)] * n_layers
@@ -1463,6 +1526,8 @@ def _pack_checkpoint_dir_impl(
         resolved_layer_top_k = [6 if i < 2 else 4 for i in range(n_layers)]
     elif is_flash:
         resolved_layer_top_k = [10] * n_layers
+    elif has_valid_cfg_top_k and not is_canonical_qwen4_mdd:
+        resolved_layer_top_k = [int(cfg_top_k)] * n_layers
     else:
         resolved_layer_top_k = [6 if i < 16 else 4 for i in range(n_layers)]
 
@@ -1523,6 +1588,8 @@ def _pack_checkpoint_dir_impl(
         meta["layer_top_k"] = [int(top_k_uniform)] * n_layers
     elif s2b_meta is not None and isinstance(s2b_meta.get("k_list"), list) and len(s2b_meta["k_list"]) == n_layers:
         meta["layer_top_k"] = [int(x) for x in s2b_meta["k_list"]]
+    elif has_valid_cfg_top_k and not is_canonical_qwen4_mdd and not is_mini and not is_flash:
+        meta["layer_top_k"] = list(resolved_layer_top_k)
     if ple_params_meta is not None:
         meta["ple_params"] = ple_params_meta
     if s2b_meta is not None:

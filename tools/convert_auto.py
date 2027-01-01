@@ -865,7 +865,7 @@ def _format_fail_closed_diagnostic(reason: str, insp: InputInspection) -> str:
 def _is_ple_fp8_tensor_set(insp: InputInspection) -> bool:
     has_shard0 = any(
         k.endswith("ngram_embedding.shard_0.weight")
-        and insp.tensor_dtypes.get(k) == "F8_E4M3"
+        and insp.tensor_dtypes.get(k) in ("F8_E4M3", "BF16")
         and len(insp.tensor_shapes.get(k, [])) == 2
         and insp.tensor_shapes[k][1] == 128
         for k in insp.tensor_keys
@@ -1174,11 +1174,11 @@ def detect_family(insp: InputInspection) -> DetectionResult:
     if muse_sigs:
         matched_targets["dense_hybrid"] = muse_sigs
 
-    # 5c) Qwen4 family (`qwen4_mdd` vs `flash_next_exl3`)
+    # 5c) Qwen4 family (`qwen4_mdd` vs `flash_next_exl3`, incl. 48L Agnes-3.1-Flash Qwen4-compatible MoE)
     q4_sigs: list[str] = []
-    if any("qwen4" in a for a in arch_low):
+    if any("qwen4" in a or "agnesmoe" in a or "agnes_moe" in a for a in arch_low):
         q4_sigs.append(f"architectures={insp.architectures}")
-    if any(m.startswith("qwen4") for m in mts):
+    if any(m.startswith("qwen4") or m.startswith("agnes_moe") for m in mts):
         q4_sigs.append(f"model_type={mts}")
     if "hc_count" in tc and "linear_num_key_heads" in tc and "num_experts" in tc:
         q4_sigs.append("text_config:hc_count+linear_num_key_heads+num_experts")
@@ -1438,9 +1438,11 @@ def build_conversion_plan(
         if device and not _extra_has_flag(extra, "--device"):
             argv.extend(["--device", device])
     elif spec.family == "ple_df11":
-        if not effective_input.is_file():
-            missing_required.append("ple_safetensors_file")
-            warnings.append("pack_ple_df11.py requires a PLE FP8 .safetensors file as --input.")
+        if not (effective_input.is_file() or (effective_input.is_dir() and (effective_input / "model.safetensors.index.json").is_file())):
+            missing_required.append("ple_safetensors_input")
+            warnings.append(
+                "pack_ple_df11.py requires a PLE FP8/BF16 .safetensors file or sharded HF checkpoint directory (with model.safetensors.index.json) as --input."
+            )
         argv = [sys.executable, str(packer_path), "--input", str(effective_input), "--output", str(out_path)]
     elif spec.family == "vision_section":
         if not effective_input.is_dir():
