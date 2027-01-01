@@ -2957,6 +2957,9 @@ public:
         dmtp_kv_slab_.reset();
         qsa_kv_pool_.reset();
         state_slab_.reset();
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
     }
 
     RunnerInfo info() const override { return info_; }
@@ -3097,8 +3100,8 @@ public:
         engine->sample_seed               = 0;
         engine->sample_min_p              = 0.0f;
         engine->sample_repetition_penalty = 1.0f;
-        if (optc::l2::persist_window_enabled()) {
-            optc::l2::reset_persisting_l2_lines();
+        if (!any_batch_active && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
     }
 
@@ -3118,6 +3121,9 @@ public:
             inplace_dmtp_prefix.entry.reset();
             inplace_dmtp_prethink_prefix.valid = false;
             inplace_dmtp_prethink_prefix.entry.reset();
+        }
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         return reclaimed;
     }

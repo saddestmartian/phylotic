@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 
+#include "optc/l2_persist_window.hpp"
 #include "ptx_cache_hints.cuh"
 
 #define CK(call)                                                               \
@@ -615,9 +616,13 @@ static double bench_median_ms(cudaStream_t st, int warmup, int reps, Fn&& fn) {
 
 int main(int argc, char** argv) {
     std::string json_path;
+    bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) {
             json_path = argv[++i];
+            run_bench = true;
+        } else if (std::strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
         }
     }
 
@@ -625,6 +630,7 @@ int main(int argc, char** argv) {
     CK(cudaGetDevice(&dev));
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, dev));
+    const int grid_ctas = std::max(1, prop.multiProcessorCount * 4);
 
     int l2_bytes = 0;
     int max_persist_l2 = 0;
@@ -632,6 +638,7 @@ int main(int argc, char** argv) {
     CK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev));
     CK(cudaDeviceGetAttribute(&max_persist_l2, cudaDevAttrMaxPersistingL2CacheSize, dev));
     CK(cudaDeviceGetAttribute(&max_window_bytes, cudaDevAttrMaxAccessPolicyWindowSize, dev));
+    const bool hw_persist_ok = (max_persist_l2 > 0 && max_window_bytes > 0);
 
     std::printf("=== Suite 0: Hardware L2 Attributes ===\n");
     std::printf("Device: %s (SM %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
@@ -640,19 +647,203 @@ int main(int argc, char** argv) {
     std::printf("  MaxAccessPolicyWindowSize   = %d B (%.2f MiB)\n", max_window_bytes, max_window_bytes / 1048576.0);
     REQUIRE(l2_bytes > 0, "L2CacheSize must be > 0");
 
-    // Verify cudaDeviceSetLimit / GetLimit & reset
-    size_t set_persist = static_cast<size_t>(max_persist_l2);
-    if (set_persist > (64ULL << 20)) set_persist = (64ULL << 20);
-    if (max_persist_l2 > 0) {
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreate(&stream));
+
+    // ========================================================================
+    // Suite U: Direct Unit Tests for `include/optc/l2_persist_window.hpp`
+    // ========================================================================
+    std::printf("\n=== Suite U: Direct Unit Tests (`optc::l2`) ===\n");
+    {
+        using namespace optc::l2;
+
+        // 1) Strict env parser (default ON, whitespace trim, case-insensitive, fail-closed)
+        REQUIRE(parse_persist_window_env(nullptr) == 1, "nullptr env should default to 1");
+        REQUIRE(parse_persist_window_env("") == 1, "empty env should default to 1");
+        REQUIRE(parse_persist_window_env("   \t\n ") == 1, "whitespace env should default to 1");
+        REQUIRE(parse_persist_window_env("1") == 1, "1 -> 1");
+        REQUIRE(parse_persist_window_env("  1 \r\n") == 1, "trimmed 1 -> 1");
+        REQUIRE(parse_persist_window_env("TRUE") == 1, "TRUE -> 1");
+        REQUIRE(parse_persist_window_env("on") == 1, "on -> 1");
+        REQUIRE(parse_persist_window_env("Yes") == 1, "Yes -> 1");
+        REQUIRE(parse_persist_window_env("0") == 0, "0 -> 0");
+        REQUIRE(parse_persist_window_env(" 0 ") == 0, "trimmed 0 -> 0");
+        REQUIRE(parse_persist_window_env("off") == 0, "off -> 0");
+        REQUIRE(parse_persist_window_env("OFF") == 0, "OFF -> 0");
+        REQUIRE(parse_persist_window_env("False") == 0, "False -> 0");
+        REQUIRE(parse_persist_window_env("NO") == 0, "NO -> 0");
+        REQUIRE(parse_persist_window_env("-1") == 0, "negative must fail closed to 0");
+        REQUIRE(parse_persist_window_env("2") == 0, "unsupported value must fail closed to 0");
+        REQUIRE(parse_persist_window_env("garbage") == 0, "unknown string must fail closed to 0");
+
+        // 2) Per-device capability query matches raw CUDA attributes
+        const HardwareL2Caps hw = query_hardware_l2_caps();
+        REQUIRE(hw.device_id == dev, "query_hardware_l2_caps device_id mismatch");
+        REQUIRE(hw.l2_cache_bytes == static_cast<size_t>(l2_bytes), "l2_cache_bytes mismatch");
+        REQUIRE(hw.max_persisting_bytes == static_cast<size_t>(max_persist_l2), "max_persisting_bytes mismatch");
+        REQUIRE(hw.max_window_bytes == static_cast<size_t>(max_window_bytes), "max_window_bytes mismatch");
+        REQUIRE(hw.supported == hw_persist_ok, "supported flag mismatch");
+
+        // 3) Synthetic RTX 5090 caps window-builder bounds & alignment invariants
+        HardwareL2Caps caps5090{};
+        caps5090.device_id            = 0;
+        caps5090.l2_cache_bytes       = 96ULL << 20;
+        caps5090.max_persisting_bytes = 60ULL << 20;
+        caps5090.max_window_bytes     = 128ULL << 20;
+        caps5090.supported            = true;
+
+        void* aligned_ptr   = reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000000ULL));
+        void* unaligned_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000010ULL)); // +16 B
+
+        // Reject < 16 MiB floor under require_full_fit=true
+        REQUIRE(!make_hot_state_window_for_caps(caps5090, aligned_ptr, 8ULL << 20, cudaAccessPropertyStreaming, true).valid(),
+                "<16 MiB buffer must be rejected under require_full_fit");
+        // Reject > max_persisting_bytes (e.g. 78 MiB Muse / 108 MiB Flash-Next)
+        REQUIRE(!make_hot_state_window_for_caps(caps5090, aligned_ptr, 78ULL << 20, cudaAccessPropertyStreaming, true).valid(),
+                "78 MiB (>60 MiB) must be rejected under require_full_fit");
+        REQUIRE(!make_hot_state_window_for_caps(caps5090, aligned_ptr, 108ULL << 20, cudaAccessPropertyStreaming, true).valid(),
+                "108 MiB (>60 MiB) must be rejected under require_full_fit");
+        // Reject > max_window_bytes under require_full_fit=true
+        HardwareL2Caps caps_narrow = caps5090;
+        caps_narrow.max_window_bytes = 32ULL << 20;
+        REQUIRE(!make_hot_state_window_for_caps(caps_narrow, aligned_ptr, 48ULL << 20, cudaAccessPropertyStreaming, true).valid(),
+                ">max_window_bytes must be rejected under require_full_fit");
+        // Reject unaligned (< 128 B) pointer
+        REQUIRE(!make_hot_state_window_for_caps(caps5090, unaligned_ptr, 60ULL << 20, cudaAccessPropertyStreaming, true).valid(),
+                "Non-128B-aligned pointer must be rejected");
+        // Accept exact 60 MiB full-fit (`hit_ratio == 1.0f`)
+        const WindowSpec w60 = make_hot_state_window_for_caps(caps5090, aligned_ptr, 60ULL << 20, cudaAccessPropertyStreaming, true);
+        REQUIRE(w60.valid(), "60 MiB exact fit must be valid");
+        REQUIRE(w60.num_bytes == (60ULL << 20), "60 MiB num_bytes mismatch");
+        REQUIRE(w60.persist_bytes == (60ULL << 20), "60 MiB persist_bytes mismatch");
+        REQUIRE(w60.hit_ratio == 1.0f, "60 MiB full-fit hit_ratio must be 1.0f");
+        // Partial-fit (`require_full_fit=false`) double-precision clamp check
+        const WindowSpec w108 = make_hot_state_window_for_caps(caps5090, aligned_ptr, 108ULL << 20, cudaAccessPropertyStreaming, false);
+        REQUIRE(w108.valid(), "108 MiB partial-fit must be valid when require_full_fit=false");
+        REQUIRE(std::fabs(static_cast<double>(w108.hit_ratio) - (60.0 / 108.0)) < 1e-6, "partial-fit hit_ratio mismatch");
+
+        // 4) Live GPU RAII ScopedL2PersistWindow + symmetric reset_persisting_l2_and_limit() + capture-mode guard
+        if (hw_persist_ok) {
+            void* d_unit_buf = nullptr;
+            const size_t unit_sz = std::min(static_cast<size_t>(max_persist_l2), 32ULL << 20);
+            CK(cudaMalloc(&d_unit_buf, unit_sz));
+            const WindowSpec live_w = make_hot_state_window(d_unit_buf, unit_sz, cudaAccessPropertyStreaming, true);
+            REQUIRE(live_w.valid(), "live GPU window spec must be valid");
+
+            {
+                ScopedL2PersistWindow guard(stream, live_w);
+                REQUIRE(guard.active(), "ScopedL2PersistWindow must activate on stream");
+                size_t cur_lim = 0;
+                CK(cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize));
+                REQUIRE(cur_lim >= live_w.persist_bytes, "device persist limit not raised");
+            }
+            // Verify stream window cleared on scope exit
+            cudaStreamAttrValue st_attr{};
+            CK(cudaStreamGetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &st_attr));
+            REQUIRE(st_attr.accessPolicyWindow.num_bytes == 0, "ScopedL2PersistWindow failed to clear stream window");
+
+            // Verify capture-mode safety: set_stream_window must refuse cleanly during capture
+            cudaGraph_t cap_g = nullptr;
+            CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            REQUIRE(!set_stream_window(stream, live_w), "set_stream_window must return false mid-capture");
+            CK(cudaStreamEndCapture(stream, &cap_g));
+            CK(cudaGraphDestroy(cap_g));
+
+            // Verify symmetric teardown restores cudaLimitPersistingL2CacheSize to 0
+            reset_persisting_l2_and_limit();
+            size_t after_lim = 12345;
+            CK(cudaDeviceGetLimit(&after_lim, cudaLimitPersistingL2CacheSize));
+            REQUIRE(after_lim == 0ULL, "reset_persisting_l2_and_limit must restore limit to 0");
+
+            CK(cudaFree(d_unit_buf));
+        }
+        std::printf("  [PASS] Suite U: All optc::l2 unit, bounds, alignment, RAII, capture-guard & limit-reset assertions PASSED!\n");
+    }
+
+    // Fast CTest default mode (< 2s, ~32 MiB VRAM): verifies Suite 0 + Suite U + NVFP4 MoE 0-bit-diff parity!
+    if (!run_bench) {
+        std::printf("\n=== Fast Smoke Parity Check (use `--bench` or `--json <path>` for full 2.2 GiB roofline suite) ===\n");
+        const int kSmokeSlabs = 16; // 27 MiB
+        uint8_t* d_smoke_slabs = nullptr;
+        CK(cudaMalloc(&d_smoke_slabs, static_cast<size_t>(kSmokeSlabs) * ExpertSlabOffsets::kSlabBytes));
+        CK(cudaMemset(d_smoke_slabs, 0x22, static_cast<size_t>(kSmokeSlabs) * ExpertSlabOffsets::kSlabBytes));
+        for (int e = 0; e < kSmokeSlabs; ++e) {
+            uint8_t* s_ptr = d_smoke_slabs + static_cast<size_t>(e) * ExpertSlabOffsets::kSlabBytes + ExpertSlabOffsets::kWgS1Off;
+            CK(cudaMemsetAsync(s_ptr, static_cast<int>(0x28 + (e & 0x0F)), 3 * 65536ULL, stream));
+        }
+        const int M = 8, K = 8;
+        __half *d_X = nullptr, *d_Mid = nullptr;
+        float *d_OutSlots = nullptr, *d_Y = nullptr, *d_w = nullptr;
+        int32_t *d_exp = nullptr, *d_off = nullptr, *d_tid = nullptr, *d_smap = nullptr;
+        CK(cudaMalloc(&d_X, static_cast<size_t>(M) * kH * sizeof(__half)));
+        CK(cudaMalloc(&d_Mid, static_cast<size_t>(M * K) * kI * sizeof(__half)));
+        CK(cudaMalloc(&d_OutSlots, static_cast<size_t>(M * K) * kH * sizeof(float)));
+        CK(cudaMalloc(&d_Y, static_cast<size_t>(M) * kH * sizeof(float)));
+        std::vector<__half> h_X(static_cast<size_t>(M) * kH, __float2half_rn(0.05f));
+        CK(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+        CsrRouting r = make_routing_controlled_hit(M, K, kSmokeSlabs, 8, 0.50, 1234u, 0);
+        CK(cudaMalloc(&d_exp,  r.active_exp.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&d_off,  r.tok_offsets.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&d_tid,  r.tok_ids.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&d_w,    r.tok_weights.size() * sizeof(float)));
+        CK(cudaMalloc(&d_smap, r.tok_slot_map.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_exp,  r.active_exp.data(),   r.active_exp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_off,  r.tok_offsets.data(),  r.tok_offsets.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_tid,  r.tok_ids.data(),      r.tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_w,    r.tok_weights.data(),  r.tok_weights.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_smap, r.tok_slot_map.data(), r.tok_slot_map.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        auto run_smoke = [&](int mode) {
+            if (mode == 0) {
+                moe_nvfp4_gu_swiglu_slab_kernel<0><<<dim3(kI / 8, r.U), 128, 0, stream>>>(d_X, d_smoke_slabs, d_exp, d_off, d_tid, d_Mid, r.U, 8);
+                moe_nvfp4_down_slab_kernel<0><<<dim3(kH / 16, r.U), 128, 0, stream>>>(d_Mid, d_smoke_slabs, d_exp, d_off, d_w, d_OutSlots, r.U, 8);
+            } else {
+                moe_nvfp4_gu_swiglu_slab_kernel<1><<<dim3(kI / 8, r.U), 128, 0, stream>>>(d_X, d_smoke_slabs, d_exp, d_off, d_tid, d_Mid, r.U, 8);
+                moe_nvfp4_down_slab_kernel<1><<<dim3(kH / 16, r.U), 128, 0, stream>>>(d_Mid, d_smoke_slabs, d_exp, d_off, d_w, d_OutSlots, r.U, 8);
+            }
+            moe_reduce_outslots_kernel<<<M, 256, 0, stream>>>(d_OutSlots, d_smap, d_Y, M, K);
+        };
+
+        run_smoke(0);
+        CK(cudaStreamSynchronize(stream));
+        std::vector<uint32_t> ref_bits(static_cast<size_t>(M) * kH);
+        CK(cudaMemcpy(ref_bits.data(), d_Y, ref_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+        {
+            const auto win = optc::l2::make_hot_state_window(
+                d_smoke_slabs, static_cast<size_t>(kSmokeSlabs) * ExpertSlabOffsets::kSlabBytes,
+                cudaAccessPropertyStreaming, true);
+            optc::l2::ScopedL2PersistWindow guard(stream, win);
+            run_smoke(1);
+            CK(cudaStreamSynchronize(stream));
+        }
+        std::vector<uint32_t> cand_bits(static_cast<size_t>(M) * kH);
+        CK(cudaMemcpy(cand_bits.data(), d_Y, cand_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        int smoke_diffs = 0;
+        for (size_t i = 0; i < ref_bits.size(); ++i) {
+            if (ref_bits[i] != cand_bits[i]) ++smoke_diffs;
+        }
+        REQUIRE(smoke_diffs == 0, "Smoke parity bit mismatch!");
+        optc::l2::reset_persisting_l2_and_limit();
+
+        CK(cudaFree(d_smoke_slabs)); CK(cudaFree(d_X)); CK(cudaFree(d_Mid));
+        CK(cudaFree(d_OutSlots)); CK(cudaFree(d_Y)); CK(cudaFree(d_exp));
+        CK(cudaFree(d_off)); CK(cudaFree(d_tid)); CK(cudaFree(d_w)); CK(cudaFree(d_smap));
+        CK(cudaStreamDestroy(stream));
+        std::printf("  [PASS] Smoke NVFP4 MoE + ScopedL2PersistWindow parity: 0 bit diffs!\n");
+        std::printf("\nALL L2-PERSISTING WINDOW UNIT & SMOKE CHECKS PASSED!\n");
+        return 0;
+    }
+
+    // Verify cudaDeviceSetLimit / GetLimit & reset (full bench mode)
+    if (hw_persist_ok) {
         CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(max_persist_l2)));
         size_t got = 0;
         CK(cudaDeviceGetLimit(&got, cudaLimitPersistingL2CacheSize));
         std::printf("  SetLimit(max_persist) -> GetLimit = %zu B (%.2f MiB)\n", got, got / 1048576.0);
         REQUIRE(got == static_cast<size_t>(max_persist_l2), "Persisting L2 limit mismatch");
     }
-
-    cudaStream_t stream = nullptr;
-    CK(cudaStreamCreate(&stream));
 
     std::string j = "{\n";
     char buf[512];
@@ -695,22 +886,22 @@ int main(int argc, char** argv) {
 
         // Measure pure L2 hit ceiling (no cold stream between reads)
         double pure_ms = bench_median_ms(stream, 3, 15, [&]() {
-            hot_buf_read_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, d_sink);
+            hot_buf_read_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, d_sink);
         });
         double pure_gbps = (hb / 1e9) / (pure_ms / 1e3);
 
         // Helper: interleave cold stream (1.5 GiB) + hot read, time ONLY the hot read
         auto measure_mode = [&](int mode, double& hot_rd_gbps, double& hot_rw_gbps, double& cold_gbps) {
-            if (max_persist_l2 > 0) CK(cudaCtxResetPersistingL2Cache());
+            if (hw_persist_ok) CK(cudaCtxResetPersistingL2Cache());
             std::unique_ptr<ScopedL2AccessPolicyWindow> win;
-            if (mode == 2 || mode == 3) {
+            if ((mode == 2 || mode == 3) && hw_persist_ok) {
                 const float hr = (hb <= persist_sz) ? 1.0f : (static_cast<float>(persist_sz) / static_cast<float>(hb));
                 win = std::make_unique<ScopedL2AccessPolicyWindow>(
                     stream, d_hot, std::min(hb, static_cast<size_t>(max_window_bytes)),
                     hr, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming);
             }
             // Warm hot buffer into L2
-            hot_buf_read_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, d_sink);
+            hot_buf_read_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, d_sink);
             CK(cudaStreamSynchronize(stream));
 
             cudaEvent_t e0, e1, e2;
@@ -719,11 +910,11 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 7; ++r) {
                 CK(cudaEventRecord(e0, stream));
                 if (mode == 1 || mode == 3)
-                    cold_stream_read_kernel<true><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+                    cold_stream_read_kernel<true><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
                 else
-                    cold_stream_read_kernel<false><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+                    cold_stream_read_kernel<false><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
                 CK(cudaEventRecord(e1, stream));
-                hot_buf_read_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, d_sink);
+                hot_buf_read_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, d_sink);
                 CK(cudaEventRecord(e2, stream));
                 CK(cudaEventSynchronize(e2));
                 float mc = 0.0f, mh = 0.0f;
@@ -733,11 +924,11 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < 7; ++r) {
                 if (mode == 1 || mode == 3)
-                    cold_stream_read_kernel<true><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+                    cold_stream_read_kernel<true><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
                 else
-                    cold_stream_read_kernel<false><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+                    cold_stream_read_kernel<false><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
                 CK(cudaEventRecord(e1, stream));
-                hot_buf_rw_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
+                hot_buf_rw_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
                 CK(cudaEventRecord(e2, stream));
                 CK(cudaEventSynchronize(e2));
                 float mrw = 0.0f;
@@ -780,21 +971,19 @@ int main(int argc, char** argv) {
 
     // Free Suite 1 cold buffer AFTER testing Suite 1B (CUDA Graph 60 MiB R+W persistence!)
     std::printf("\n=== Suite 1B: CUDA Graph 60 MiB R+W Persisting L2 Semantics ===\n");
-    {
-        const size_t hb = 60ULL << 20;
+    if (hw_persist_ok) {
+        const size_t hb = std::min(60ULL << 20, static_cast<size_t>(max_persist_l2));
         const size_t hu4 = hb / sizeof(uint4);
         const size_t persist_sz = std::min(hb, static_cast<size_t>(max_persist_l2));
-        if (max_persist_l2 > 0) {
-            CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_sz));
-            CK(cudaCtxResetPersistingL2Cache());
-        }
+        CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_sz));
+        CK(cudaCtxResetPersistingL2Cache());
 
         // Capture Graph A (no window during capture)
         cudaGraph_t g_plain = nullptr;
         cudaGraphExec_t e_plain = nullptr;
         CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        cold_stream_read_kernel<true><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
-        hot_buf_rw_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
+        cold_stream_read_kernel<true><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+        hot_buf_rw_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
         CK(cudaStreamEndCapture(stream, &g_plain));
         CK(cudaGraphInstantiate(&e_plain, g_plain, nullptr, nullptr, 0));
 
@@ -806,8 +995,8 @@ int main(int argc, char** argv) {
                 stream, d_hot, std::min(hb, static_cast<size_t>(max_window_bytes)),
                 1.0f, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming);
             CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-            cold_stream_read_kernel<true><<<170 * 4, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
-            hot_buf_rw_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
+            cold_stream_read_kernel<true><<<grid_ctas, 256, 0, stream>>>(d_cold, cold_u4, d_sink);
+            hot_buf_rw_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
             CK(cudaStreamEndCapture(stream, &g_capwin));
         }
         CK(cudaGraphInstantiate(&e_capwin, g_capwin, nullptr, nullptr, 0));
@@ -836,25 +1025,23 @@ int main(int argc, char** argv) {
         CK(cudaGraphInstantiate(&e_nodeattr, g_nodeattr, nullptr, nullptr, 0));
 
         auto time_graph_hot_rw = [&](cudaGraphExec_t ex, bool set_stream_win) -> double {
-            if (max_persist_l2 > 0) CK(cudaCtxResetPersistingL2Cache());
+            CK(cudaCtxResetPersistingL2Cache());
             std::unique_ptr<ScopedL2AccessPolicyWindow> w;
             if (set_stream_win) {
                 w = std::make_unique<ScopedL2AccessPolicyWindow>(
                     stream, d_hot, std::min(hb, static_cast<size_t>(max_window_bytes)),
                     1.0f, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming);
             }
-            hot_buf_rw_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
+            hot_buf_rw_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
             CK(cudaStreamSynchronize(stream));
-            // Time full graph (1.5 GiB cold + 60 MiB hot R+W) AND time standalone hot R+W immediately after graph!
             double ms_tot = bench_median_ms(stream, 2, 5, [&]() { CK(cudaGraphLaunch(ex, stream)); });
-            // Now measure hot_buf_rw immediately after one graph launch (measures how much of 60 MiB survived in L2!)
             cudaEvent_t ev0, ev1;
             CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
             std::vector<double> t_rw;
             for (int r = 0; r < 5; ++r) {
                 CK(cudaGraphLaunch(ex, stream));
                 CK(cudaEventRecord(ev0, stream));
-                hot_buf_rw_kernel<<<170 * 4, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
+                hot_buf_rw_kernel<<<grid_ctas, 256, 0, stream>>>(d_hot, hu4, 0x01010101u);
                 CK(cudaEventRecord(ev1, stream));
                 CK(cudaEventSynchronize(ev1));
                 float ms = 0.0f;
@@ -1300,11 +1487,11 @@ int main(int argc, char** argv) {
 
         double ms_base = bench_median_ms(stream, 2, 10, [&]() { launch_moe_step(0, M, r.U, 0); });
         double ms_ptx  = bench_median_ms(stream, 2, 10, [&]() { launch_moe_step(1, M, r.U, 0); });
-        double ms_win  = 0.0;
-        {
-            if (max_persist_l2 > 0) CK(cudaCtxResetPersistingL2Cache());
+        double ms_win  = ms_base;
+        if (hw_persist_ok) {
+            CK(cudaCtxResetPersistingL2Cache());
             ScopedL2AccessPolicyWindow w(
-                stream, d_OutSlots, out_bytes, 1.0f,
+                stream, d_OutSlots, std::min(out_bytes, static_cast<size_t>(max_window_bytes)), 1.0f,
                 cudaAccessPropertyPersisting, cudaAccessPropertyStreaming);
             ms_win = bench_median_ms(stream, 2, 10, [&]() { launch_moe_step(0, M, r.U, 0); });
         }
@@ -1505,8 +1692,10 @@ int main(int argc, char** argv) {
 
     if (!json_path.empty()) {
         std::ofstream ofs(json_path, std::ios::binary);
+        REQUIRE(ofs.is_open(), "Failed to open JSON output file for writing!");
         ofs << j;
         ofs.close();
+        REQUIRE(ofs.good(), "Failed writing JSON output file!");
         std::printf("\nWrote JSON evidence to: %s\n", json_path.c_str());
     }
 

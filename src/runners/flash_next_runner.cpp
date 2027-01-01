@@ -1405,6 +1405,9 @@ public:
         sync_pending_restore_locked();
         if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
         if (st_main_)  (void)cudaStreamSynchronize(st_main_);
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         if (cold_kv_v2_) {
             if (cudaStream_t io_st = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get())) {
                 (void)cudaStreamSynchronize(io_st);
@@ -1676,8 +1679,8 @@ public:
             }
             recycle_all_cow_gdn_cache_locked();
         }
-        if (optc::l2::persist_window_enabled()) {
-            optc::l2::reset_persisting_l2_lines();
+        if (!any_batch_slot_active_locked() && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
     }
 
@@ -1716,6 +1719,9 @@ public:
             invalidate_solo_live_state_locked();
             live_tokens_.clear();
             cur_pos_ = 0;
+        }
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         return reclaimed;
     }

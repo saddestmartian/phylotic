@@ -1962,7 +1962,7 @@ public:
         batch_cow_pinned_pool_.clear();
         batch_cow_swa_bytes_ = 0;
         if (optc::l2::persist_window_enabled()) {
-            optc::l2::reset_persisting_l2_lines();
+            optc::l2::reset_persisting_l2_and_limit();
         }
         for (int g = 0; g < 2; ++g) {
             for (int s = 0; s < kTreeBudgetSlots; ++s) {
@@ -2182,8 +2182,15 @@ public:
         batch_cow_swa_cache_.clear();
         batch_cow_pinned_pool_.clear();
         batch_cow_swa_bytes_ = 0;
-        if (optc::l2::persist_window_enabled()) {
-            optc::l2::reset_persisting_l2_lines();
+        bool any_batch_active = false;
+        for (size_t s = 0; s < batch_slots_.size(); ++s) {
+            if (batch_slots_[s].active) {
+                any_batch_active = true;
+                break;
+            }
+        }
+        if (!any_batch_active && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         if (d_batch_pen_overflow_) {
             cudaFree(d_batch_pen_overflow_);
@@ -6782,6 +6789,9 @@ public:
 
         invalidate_live_vram_state();
         trim_solo_global_vmm_to(keep_pages);
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         const size_t after_bytes = vmm_kv_committed_bytes();
         return (before_bytes > after_bytes) ? (before_bytes - after_bytes) : 0ULL;
     }

@@ -2027,6 +2027,9 @@ public:
         snap_small_pool_buf_.reset();
         if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
         if (st_main_) (void)cudaStreamSynchronize(st_main_);
+        if (optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
+        }
         destroy_graphs();
         release_batch_spec_resources_locked();
         destroy_batch_scratch_locked();
@@ -2213,12 +2216,12 @@ public:
                 (void)qsa_kv_pool_.trim_unused_vmm_tail();
             }
             trim_qsa_kv_vmm_locked(nemo_launch::kKvPageSize);
+            if (optc::l2::persist_window_enabled()) {
+                optc::l2::reset_persisting_l2_and_limit();
+            }
         } else {
             sync_hydra_h0_to_main_locked();
             OPTC_CK(cudaStreamSynchronize(st_main_));
-        }
-        if (optc::l2::persist_window_enabled()) {
-            optc::l2::reset_persisting_l2_lines();
         }
     }
 
@@ -2334,6 +2337,9 @@ public:
             inplace_prefix_.valid    = false;
             inplace_prefix_.tokens.clear();
             hydra_.invalidate_h0();
+        }
+        if (!any_batch_slot_active_locked() && optc::l2::persist_window_enabled()) {
+            optc::l2::reset_persisting_l2_and_limit();
         }
         return total_reclaimed;
     }
@@ -9779,14 +9785,13 @@ public:
         hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
 
         // Auto-gated Persisting L2 Window (`OPTC_L2_PERSIST_WINDOW=1` default, `=0` disables):
-        // pins contiguous solo GDP state slab (~25 MiB) when `buf_bytes <= MaxPersistingL2CacheSize`.
+        // pins contiguous solo GDP state slab (27.09 MiB) on `st_main_` when
+        // `buf_bytes <= MaxPersistingL2CacheSize` (avoids baking Streaming into `st_moe_` KV compact).
         optc::l2::ScopedL2PersistWindow l2_persist_main;
-        optc::l2::ScopedL2PersistWindow l2_persist_moe;
         if (optc::l2::persist_window_enabled() && solo_gdp_slab_base_ != nullptr && solo_gdp_slab_bytes_ > 0) {
             const auto win = optc::l2::make_hot_state_window(
                 solo_gdp_slab_base_, solo_gdp_slab_bytes_, cudaAccessPropertyStreaming);
             l2_persist_main.activate(st_main_, win);
-            if (st_moe_ != nullptr) l2_persist_moe.activate(st_moe_, win);
         }
 
         // Fence any remaining async H2D checkpoint restore on st_main_ AFTER Token 0 / `t_pf1` is

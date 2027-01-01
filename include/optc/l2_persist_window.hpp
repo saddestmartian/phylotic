@@ -9,56 +9,134 @@
 //
 // Guarantees:
 //   - 100% bit-exact (`TVD=0`, zero weight repack, zero kernel register tax)
-//   - Clean RAII stream reset (`num_bytes = 0`) + explicit teardown reset so
-//     persisting L2 lines never pollute attention, prefill, or other requests
-//   - CUDA Graph support via both capture-time stream window and recursive
-//     `cudaGraphKernelNodeSetAttribute` application across child/conditional graphs
-//   - Strictly opt-in via `OPTC_L2_PERSIST_WINDOW` (0 = OFF [default], 1 = ON
-//     for persistent state windows <= max_window, 2 = also stream-hint batch)
+//   - Strict full-fit auto-gating (`16 MiB <= buf_bytes <= MaxPersistingL2CacheSize`,
+//     `buf_bytes <= MaxAccessPolicyWindowSize`, 128 B alignment) so fractional
+//     pinning never starves concurrent KV/drafter/activation traffic
+//   - Clean RAII stream reset (`num_bytes = 0`) + mutex-guarded symmetric
+//     `reset_persisting_l2_and_limit()` on teardown / session reset / VRAM yield
+//   - Runtime control via `OPTC_L2_PERSIST_WINDOW` (`1` = ON [default, auto-gated],
+//     `0` / `off` / `false` / `no` = OFF; unrecognized values fail closed to `0`)
 // ============================================================================
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
-#include <vector>
+#include <mutex>
+#include <string>
 
 namespace optc::l2 {
 
 struct HardwareL2Caps {
-    int    device_id               = -1;
-    size_t l2_cache_bytes          = 0;
-    size_t max_persisting_bytes    = 0;
-    size_t max_window_bytes        = 0;
-    bool   supported               = false;
+    int    device_id            = -1;
+    size_t l2_cache_bytes       = 0;
+    size_t max_persisting_bytes = 0;
+    size_t max_window_bytes     = 0;
+    bool   supported            = false;
 };
 
+namespace detail {
+
+static constexpr int kMaxCachedDevices = 16;
+
+inline std::mutex& persist_l2_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+struct DeviceCapsCache {
+    std::array<HardwareL2Caps, kMaxCachedDevices> caps{};
+    std::array<bool, kMaxCachedDevices>           valid{};
+};
+
+inline DeviceCapsCache& device_caps_cache() noexcept {
+    static DeviceCapsCache cache;
+    return cache;
+}
+
+inline HardwareL2Caps probe_device_l2_caps_uncached(int dev, bool& ok_out) noexcept {
+    HardwareL2Caps c{};
+    c.device_id = dev;
+    ok_out = false;
+    int l2 = 0, max_p = 0, max_w = 0;
+    const cudaError_t e1 = cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+    const cudaError_t e2 = cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    const cudaError_t e3 = cudaDeviceGetAttribute(&max_w, cudaDevAttrMaxAccessPolicyWindowSize, dev);
+    if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) {
+        c.l2_cache_bytes       = (l2 > 0) ? static_cast<size_t>(l2) : 0ULL;
+        c.max_persisting_bytes = (max_p > 0) ? static_cast<size_t>(max_p) : 0ULL;
+        c.max_window_bytes     = (max_w > 0) ? static_cast<size_t>(max_w) : 0ULL;
+        c.supported            = (c.max_persisting_bytes > 0 && c.max_window_bytes > 0);
+        ok_out                 = true;
+    } else {
+        (void)cudaGetLastError();
+    }
+    return c;
+}
+
+inline bool stream_is_capturing(cudaStream_t stream) noexcept {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t err = cudaStreamGetCaptureInfo(stream, &status, nullptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return status != cudaStreamCaptureStatusNone;
+}
+
+} // namespace detail
+
+// Per-device hardware L2 capability query (cached per active device_id only on cudaSuccess).
 inline HardwareL2Caps query_hardware_l2_caps() noexcept {
-    static const HardwareL2Caps caps = []() -> HardwareL2Caps {
-        HardwareL2Caps c{};
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return c;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
+        return HardwareL2Caps{};
+    }
+    if (dev < detail::kMaxCachedDevices) {
+        std::lock_guard<std::mutex> lk(detail::persist_l2_mutex());
+        auto& cache = detail::device_caps_cache();
+        if (cache.valid[static_cast<size_t>(dev)]) {
+            return cache.caps[static_cast<size_t>(dev)];
         }
-        c.device_id = dev;
-        int l2 = 0, max_p = 0, max_w = 0;
-        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&max_w, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess) {
-            c.l2_cache_bytes       = (l2 > 0) ? static_cast<size_t>(l2) : 0ULL;
-            c.max_persisting_bytes = (max_p > 0) ? static_cast<size_t>(max_p) : 0ULL;
-            c.max_window_bytes     = (max_w > 0) ? static_cast<size_t>(max_w) : 0ULL;
-            c.supported            = (c.max_persisting_bytes > 0 && c.max_window_bytes > 0);
-        } else {
-            (void)cudaGetLastError();
+        bool ok = false;
+        const HardwareL2Caps probed = detail::probe_device_l2_caps_uncached(dev, ok);
+        if (ok) {
+            cache.caps[static_cast<size_t>(dev)]  = probed;
+            cache.valid[static_cast<size_t>(dev)] = true;
         }
-        return c;
-    }();
-    return caps;
+        return probed;
+    }
+    bool ok = false;
+    return detail::probe_device_l2_caps_uncached(dev, ok);
+}
+
+// Strict whitespace-trimmed, case-insensitive boolean env parser (fails closed to 0 on unknown).
+//   nullptr / empty / whitespace-only -> 1 (default ON, full-fit auto-gated)
+//   "1" / "true" / "on" / "yes"       -> 1
+//   "0" / "false" / "off" / "no"      -> 0
+//   anything else (e.g. "-1", "foo")  -> 0 (fail closed)
+inline int parse_persist_window_env(const char* raw) noexcept {
+    if (raw == nullptr) return 1;
+    const char* beg = raw;
+    while (*beg == ' ' || *beg == '\t' || *beg == '\r' || *beg == '\n') ++beg;
+    if (*beg == '\0') return 1;
+    const char* end = beg;
+    while (*end != '\0') ++end;
+    while (end > beg && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+
+    std::string norm;
+    norm.reserve(static_cast<size_t>(end - beg));
+    for (const char* p = beg; p < end; ++p) {
+        norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    if (norm == "1" || norm == "true" || norm == "on" || norm == "yes") return 1;
+    if (norm == "0" || norm == "false" || norm == "off" || norm == "no") return 0;
+    return 0;
 }
 
 // Runtime control (`OPTC_L2_PERSIST_WINDOW`):
@@ -68,13 +146,7 @@ inline HardwareL2Caps query_hardware_l2_caps() noexcept {
 //                so fractional pinning never starves the remaining L2 cache.
 //   0:           disabled (instant A/B rollback; 0 overhead, 0 API calls)
 inline int persist_window_mode() noexcept {
-    static const int mode = []() -> int {
-        const char* v = std::getenv("OPTC_L2_PERSIST_WINDOW");
-        if (!v || !*v) return 1;
-        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
-        const int m = std::atoi(v);
-        return (m > 0) ? m : 1;
-    }();
+    static const int mode = parse_persist_window_env(std::getenv("OPTC_L2_PERSIST_WINDOW"));
     return mode;
 }
 
@@ -83,23 +155,57 @@ inline bool persist_window_enabled() noexcept {
 }
 
 struct WindowSpec {
-    void*              base_ptr       = nullptr;
-    size_t             num_bytes      = 0;
-    size_t             persist_bytes  = 0;
-    float              hit_ratio      = 0.0f;
-    cudaAccessProperty hit_prop       = cudaAccessPropertyPersisting;
-    cudaAccessProperty miss_prop      = cudaAccessPropertyStreaming;
+    void*              base_ptr      = nullptr;
+    size_t             num_bytes     = 0;
+    size_t             persist_bytes = 0;
+    float              hit_ratio     = 0.0f;
+    cudaAccessProperty hit_prop      = cudaAccessPropertyPersisting;
+    cudaAccessProperty miss_prop     = cudaAccessPropertyStreaming;
 
     bool valid() const noexcept {
         return base_ptr != nullptr && num_bytes > 0 && persist_bytes > 0 && hit_ratio > 0.0f;
     }
 };
 
-// Computes a hardware-validated persisting L2 window for a contiguous hot R+W state buffer.
-// When `require_full_fit == true` (default), returns an empty (no-op) WindowSpec whenever
-// `buf_bytes > max_persisting_bytes` or `buf_bytes < kMinHotStateBytes` (16 MiB), guaranteeing
-// `hitRatio == 1.0` and zero L2 starvation of concurrent KV/drafter/activation traffic.
 static constexpr size_t kMinHotStateBytes = 16ULL << 20; // 16 MiB floor (skip synthetic mini models)
+static constexpr size_t kWindowPtrAlign   = 128ULL;      // 128 B cache-line alignment invariant
+
+// Pure hardware-caps window builder (testable directly with synthetic HardwareL2Caps!).
+// When `require_full_fit == true` (default), returns an empty (no-op) WindowSpec whenever
+// `buf_bytes < kMinHotStateBytes`, `buf_bytes > caps.max_persisting_bytes`,
+// `buf_bytes > caps.max_window_bytes`, or `base_ptr` is not 128 B aligned.
+inline WindowSpec make_hot_state_window_for_caps(
+    const HardwareL2Caps& caps,
+    void* base_ptr,
+    size_t buf_bytes,
+    cudaAccessProperty miss_prop = cudaAccessPropertyStreaming,
+    bool require_full_fit = true
+) noexcept {
+    WindowSpec s{};
+    if (!caps.supported || base_ptr == nullptr || buf_bytes == 0) return s;
+    if ((reinterpret_cast<uintptr_t>(base_ptr) & (kWindowPtrAlign - 1ULL)) != 0ULL) return s;
+    if (require_full_fit &&
+        (buf_bytes < kMinHotStateBytes ||
+         buf_bytes > caps.max_persisting_bytes ||
+         buf_bytes > caps.max_window_bytes)) {
+        return s;
+    }
+
+    const size_t win_bytes     = std::min(buf_bytes, caps.max_window_bytes);
+    const size_t persist_bytes = std::min(win_bytes, caps.max_persisting_bytes);
+    if (win_bytes == 0 || persist_bytes == 0) return s;
+    const double ratio_d = (win_bytes <= persist_bytes)
+        ? 1.0
+        : std::clamp(static_cast<double>(persist_bytes) / static_cast<double>(win_bytes), 0.0, 1.0);
+
+    s.base_ptr      = base_ptr;
+    s.num_bytes     = win_bytes;
+    s.persist_bytes = persist_bytes;
+    s.hit_ratio     = static_cast<float>(ratio_d);
+    s.hit_prop      = cudaAccessPropertyPersisting;
+    s.miss_prop     = miss_prop;
+    return s;
+}
 
 inline WindowSpec make_hot_state_window(
     void* base_ptr,
@@ -107,55 +213,65 @@ inline WindowSpec make_hot_state_window(
     cudaAccessProperty miss_prop = cudaAccessPropertyStreaming,
     bool require_full_fit = true
 ) noexcept {
-    WindowSpec s{};
-    const HardwareL2Caps caps = query_hardware_l2_caps();
-    if (!caps.supported || base_ptr == nullptr || buf_bytes == 0) return s;
-    if (require_full_fit && (buf_bytes < kMinHotStateBytes || buf_bytes > caps.max_persisting_bytes)) {
-        return s;
-    }
-
-    const size_t win_bytes     = std::min(buf_bytes, caps.max_window_bytes);
-    const size_t persist_bytes = std::min(win_bytes, caps.max_persisting_bytes);
-    const float  hit_ratio     = std::clamp(
-        static_cast<float>(persist_bytes) / static_cast<float>(win_bytes),
-        0.0f, 1.0f);
-
-    s.base_ptr      = base_ptr;
-    s.num_bytes     = win_bytes;
-    s.persist_bytes = persist_bytes;
-    s.hit_ratio     = hit_ratio;
-    s.hit_prop      = cudaAccessPropertyPersisting;
-    s.miss_prop     = miss_prop;
-    return s;
+    return make_hot_state_window_for_caps(
+        query_hardware_l2_caps(), base_ptr, buf_bytes, miss_prop, require_full_fit);
 }
 
-// Ensures device persisting L2 cache limit is at least `persist_bytes` (capped to HW max).
+// Mutex-guarded device persisting L2 limit raise (eliminates TOCTOU race across threads).
 inline bool ensure_device_persist_limit(size_t persist_bytes) noexcept {
     const HardwareL2Caps caps = query_hardware_l2_caps();
     if (!caps.supported || persist_bytes == 0) return false;
     const size_t target = std::min(persist_bytes, caps.max_persisting_bytes);
+
+    std::lock_guard<std::mutex> lk(detail::persist_l2_mutex());
     size_t cur = 0;
-    if (cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur >= target) {
+    const cudaError_t get_err = cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize);
+    if (get_err == cudaSuccess && cur >= target) {
         return true;
     }
-    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) != cudaSuccess) {
+    if (get_err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    const cudaError_t set_err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target);
+    if (set_err != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
     return true;
 }
 
-// Clears persisting L2 cache lines (safe to call on session reset / VRAM yield / teardown).
+// Clears persisting L2 cache lines only (leaves device limit intact).
 inline void reset_persisting_l2_lines() noexcept {
     if (!query_hardware_l2_caps().supported) return;
-    if (cudaCtxResetPersistingL2Cache() != cudaSuccess) {
+    std::lock_guard<std::mutex> lk(detail::persist_l2_mutex());
+    const cudaError_t err = cudaCtxResetPersistingL2Cache();
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
+// Symmetric teardown helper: resets persisting L2 lines AND restores device
+// `cudaLimitPersistingL2CacheSize` back to `0` so idle/destroyed runners never leak
+// L2 set-aside quota into co-tenant processes or subsequent workloads.
+inline void reset_persisting_l2_and_limit() noexcept {
+    if (!query_hardware_l2_caps().supported) return;
+    std::lock_guard<std::mutex> lk(detail::persist_l2_mutex());
+    const cudaError_t e_rst = cudaCtxResetPersistingL2Cache();
+    if (e_rst != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    const cudaError_t e_lim = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0ULL);
+    if (e_lim != cudaSuccess) {
         (void)cudaGetLastError();
     }
 }
 
 // Applies a persisting access-policy window to a CUDA stream (or clears it when `!spec.valid()`).
+// Refuses cleanly if the stream is currently mid-CUDA-Graph capture.
 inline bool set_stream_window(cudaStream_t stream, const WindowSpec& spec) noexcept {
     if (!query_hardware_l2_caps().supported) return false;
+    if (detail::stream_is_capturing(stream)) return false;
+
     cudaStreamAttrValue attr{};
     if (spec.valid()) {
         if (!ensure_device_persist_limit(spec.persist_bytes)) return false;
@@ -171,7 +287,8 @@ inline bool set_stream_window(cudaStream_t stream, const WindowSpec& spec) noexc
         attr.accessPolicyWindow.hitProp   = cudaAccessPropertyNormal;
         attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
     }
-    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+    const cudaError_t err = cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (err != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
@@ -181,71 +298,6 @@ inline bool set_stream_window(cudaStream_t stream, const WindowSpec& spec) noexc
 inline void clear_stream_window(cudaStream_t stream) noexcept {
     WindowSpec empty{};
     (void)set_stream_window(stream, empty);
-}
-
-// Recursively applies `cudaKernelNodeAttributeAccessPolicyWindow` to every kernel node
-// inside `graph` (including child graphs and CUDA 12.4+ conditional WHILE/IF body graphs!).
-inline int apply_window_to_graph(cudaGraph_t graph, const WindowSpec& spec) noexcept {
-    if (graph == nullptr || !spec.valid() || !query_hardware_l2_caps().supported) return 0;
-    if (!ensure_device_persist_limit(spec.persist_bytes)) return 0;
-
-    size_t num_nodes = 0;
-    if (cudaGraphGetNodes(graph, nullptr, &num_nodes) != cudaSuccess || num_nodes == 0) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-    std::vector<cudaGraphNode_t> nodes(num_nodes);
-    if (cudaGraphGetNodes(graph, nodes.data(), &num_nodes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-
-    cudaKernelNodeAttrValue kattr{};
-    kattr.accessPolicyWindow.base_ptr  = spec.base_ptr;
-    kattr.accessPolicyWindow.num_bytes = spec.num_bytes;
-    kattr.accessPolicyWindow.hitRatio  = spec.hit_ratio;
-    kattr.accessPolicyWindow.hitProp   = spec.hit_prop;
-    kattr.accessPolicyWindow.missProp  = spec.miss_prop;
-
-    int applied = 0;
-    for (cudaGraphNode_t node : nodes) {
-        cudaGraphNodeType ntype{};
-        if (cudaGraphNodeGetType(node, &ntype) != cudaSuccess) {
-            (void)cudaGetLastError();
-            continue;
-        }
-        if (ntype == cudaGraphNodeTypeKernel) {
-            if (cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeAccessPolicyWindow, &kattr) == cudaSuccess) {
-                ++applied;
-            } else {
-                (void)cudaGetLastError();
-            }
-        } else if (ntype == cudaGraphNodeTypeGraph) {
-            cudaGraph_t child = nullptr;
-            if (cudaGraphChildGraphNodeGetGraph(node, &child) == cudaSuccess && child != nullptr) {
-                applied += apply_window_to_graph(child, spec);
-            } else {
-                (void)cudaGetLastError();
-            }
-        }
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        else if (ntype == cudaGraphNodeTypeConditional) {
-            cudaGraphNodeParams np{};
-            if (cudaGraphNodeGetParams(node, &np) == cudaSuccess) {
-                if (np.conditional.phGraph_out != nullptr && np.conditional.size > 0) {
-                    for (unsigned int ci = 0; ci < np.conditional.size; ++ci) {
-                        if (np.conditional.phGraph_out[ci] != nullptr) {
-                            applied += apply_window_to_graph(np.conditional.phGraph_out[ci], spec);
-                        }
-                    }
-                }
-            } else {
-                (void)cudaGetLastError();
-            }
-        }
-#endif
-    }
-    return applied;
 }
 
 // RAII Stream Access-Policy Window Guard (automatic zero-pollution reset on scope exit!)
