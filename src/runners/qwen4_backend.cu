@@ -1289,6 +1289,7 @@ bool EngineProxy::extract_custom_taps_bf16(
 bool EngineProxy::mid_edit_supported() const noexcept {
     if (!raw) return false;
     if (raw->cold_kv_enabled || raw->use_lsa_indexer || raw->loop_enabled() || raw->kv_retrieve_stride > 1) return false;
+    if (raw->lastkv_enabled() || raw->qsa_k4v4_tail_pages > 0) return false;
     if (raw->k4v4_only_kv || raw->defect_only_kv || raw->nvfp4_only_kv || raw->k6v4_only_kv) return false;
     const bool has_bf16_kv = !raw->qsa_K_pages.empty() && raw->qsa_K_pages[0] != nullptr;
     const bool has_k8v8_kv = !raw->qsa_KV_k8v8.empty() && raw->qsa_KV_k8v8[0] != nullptr;
@@ -1338,10 +1339,48 @@ void EngineProxy::mid_edit_erase_range(int32_t gt_pos, int32_t le_pos) noexcept 
     }
 }
 
-bool EngineProxy::mid_edit_capture_ckpt(size_t max_ram_mb) {
+bool EngineProxy::mid_edit_capture_ckpt(size_t max_ram_mb, int32_t pinned_pos) {
     if (!mid_edit_supported()) return false;
     const int32_t pos = raw->cur_pos;
     if (pos <= 0 || (pos % 16) != 0) return false;
+
+    const size_t per_b = mid_edit_ckpt_bytes();
+    const size_t cap_b = max_ram_mb * 1024ULL * 1024ULL;
+    if (per_b == 0ULL || cap_b < per_b) return false;
+    const size_t max_ckpts = cap_b / per_b;
+
+    auto& bank = mid_edit_bank_get_or_create(raw);
+    const bool already_exists = (bank.ckpts.find(pos) != bank.ckpts.end());
+    if (!already_exists) {
+        // Enforce host RAM budget BEFORE allocating/inserting, never evicting pinned_pos.
+        while (bank.ckpts.size() >= max_ckpts) {
+            auto victim = bank.ckpts.end();
+            int32_t best_span = (std::numeric_limits<int32_t>::max)();
+            if (bank.ckpts.size() > 2ULL) {
+                auto end_minus_1 = std::prev(bank.ckpts.end());
+                for (auto it = std::next(bank.ckpts.begin()); it != end_minus_1; ++it) {
+                    if (it->first == pinned_pos) continue;
+                    const int32_t span = std::next(it)->first - std::prev(it)->first;
+                    if (span < best_span) {
+                        best_span = span;
+                        victim = it;
+                    }
+                }
+            }
+            if (victim == bank.ckpts.end()) {
+                for (auto it = bank.ckpts.begin(); it != bank.ckpts.end(); ++it) {
+                    if (it->first != pinned_pos) {
+                        victim = it;
+                        break;
+                    }
+                }
+            }
+            if (victim == bank.ckpts.end()) {
+                return false;
+            }
+            bank.ckpts.erase(victim);
+        }
+    }
 
     const auto& s = raw->rt.shape;
     const size_t n_gdn     = raw->gdn_S.size();
@@ -1387,26 +1426,7 @@ bool EngineProxy::mid_edit_capture_ckpt(size_t max_ram_mb) {
         OPTC_CK(cudaMemcpy(ck.router_ema.data(), raw->d_router_ema_state, ema_tot * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
-    auto& bank = mid_edit_bank_get_or_create(raw);
     bank.ckpts[pos] = std::move(ck);
-
-    // Enforce host RAM budget by thinning the interior checkpoint with smallest neighbor gap
-    const size_t per_b = mid_edit_ckpt_bytes();
-    const size_t cap_b = std::max<size_t>(128ULL, max_ram_mb) * 1024ULL * 1024ULL;
-    const size_t max_ckpts = (per_b > 0ULL) ? std::max<size_t>(2ULL, cap_b / per_b) : 64ULL;
-    while (bank.ckpts.size() > max_ckpts && bank.ckpts.size() > 2ULL) {
-        auto victim = std::next(bank.ckpts.begin());
-        int32_t best_span = (std::numeric_limits<int32_t>::max)();
-        auto end_minus_1 = std::prev(bank.ckpts.end());
-        for (auto it = std::next(bank.ckpts.begin()); it != end_minus_1; ++it) {
-            const int32_t span = std::next(it)->first - std::prev(it)->first;
-            if (span < best_span) {
-                best_span = span;
-                victim = it;
-            }
-        }
-        bank.ckpts.erase(victim);
-    }
     return true;
 }
 
@@ -1449,11 +1469,6 @@ bool EngineProxy::mid_edit_query_bank(
 bool EngineProxy::mid_edit_restore_ckpt(int32_t ckpt_pos) {
     if (!mid_edit_supported() || ckpt_pos < 0 || (ckpt_pos % 16) != 0) return false;
 
-    raw->wait_pending_commit_on(raw->st_main);
-    raw->sync_pending_prefill_ple_io();
-    raw->invalidate_anchor_ple_prefetch();
-    raw->invalidate_inplace_prefix();
-
     const auto& s = raw->rt.shape;
     const size_t n_gdn     = raw->gdn_S.size();
     const size_t gdn_s_tot = n_gdn * static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim) * static_cast<size_t>(s.gdn_head_dim);
@@ -1463,6 +1478,30 @@ bool EngineProxy::mid_edit_restore_ckpt(int32_t ckpt_pos) {
     const size_t fo_d_tot  = n_gdn * 16ULL * static_cast<size_t>(s.gdn_v_heads);
     const size_t ple_c_tot = static_cast<size_t>(4 * s.hidden_size) * 12ULL;
     const size_t ema_tot   = static_cast<size_t>(s.n_layers) * static_cast<size_t>(s.n_experts);
+
+    const Qwen4MidEditCkpt* ck_ptr = nullptr;
+    if (ckpt_pos > 0) {
+        const auto* bank = mid_edit_bank_find(raw);
+        if (!bank) return false;
+        auto it = bank->ckpts.find(ckpt_pos);
+        if (it == bank->ckpts.end()) return false;
+        const Qwen4MidEditCkpt& ck = it->second;
+        if (ck.cur_pos != ckpt_pos) return false;
+        if (gdn_s_tot > 0 && raw->gdn_S_all && ck.gdn_S.size() != gdn_s_tot) return false;
+        if (gdn_c_tot > 0 && raw->gdn_conv_all && ck.gdn_conv.size() != gdn_c_tot) return false;
+        if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+            if (ck.fo_k.size() != fo_k_tot || ck.fo_v.size() != fo_v_tot ||
+                ck.fo_dec.size() != fo_d_tot || ck.fo_beta.size() != fo_d_tot) return false;
+        }
+        if (raw->dPleConvState && ple_c_tot > 0 && ck.ple_conv.size() != ple_c_tot) return false;
+        if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0 && ck.router_ema.size() != ema_tot) return false;
+        ck_ptr = &ck;
+    }
+
+    raw->wait_pending_commit_on(raw->st_main);
+    raw->sync_pending_prefill_ple_io();
+    raw->invalidate_anchor_ple_prefetch();
+    raw->invalidate_inplace_prefix();
 
     if (ckpt_pos == 0) {
         if (gdn_s_tot > 0 && raw->gdn_S_all) OPTC_CK(cudaMemsetAsync(raw->gdn_S_all, 0, gdn_s_tot * sizeof(float), raw->st_main));
@@ -1484,29 +1523,24 @@ bool EngineProxy::mid_edit_restore_ckpt(int32_t ckpt_pos) {
         return true;
     }
 
-    const auto* bank = mid_edit_bank_find(raw);
-    if (!bank) return false;
-    auto it = bank->ckpts.find(ckpt_pos);
-    if (it == bank->ckpts.end()) return false;
-    const Qwen4MidEditCkpt& ck = it->second;
-
-    if (gdn_s_tot > 0 && raw->gdn_S_all && !ck.gdn_S.empty()) {
+    const Qwen4MidEditCkpt& ck = *ck_ptr;
+    if (gdn_s_tot > 0 && raw->gdn_S_all) {
         OPTC_CK(cudaMemcpyAsync(raw->gdn_S_all, ck.gdn_S.data(), gdn_s_tot * sizeof(float), cudaMemcpyHostToDevice, raw->st_main));
     }
-    if (gdn_c_tot > 0 && raw->gdn_conv_all && !ck.gdn_conv.empty()) {
+    if (gdn_c_tot > 0 && raw->gdn_conv_all) {
         OPTC_CK(cudaMemcpyAsync(raw->gdn_conv_all, ck.gdn_conv.data(), gdn_c_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
     }
-    if (raw->fo_gdn_K_all && !ck.fo_k.empty()) {
-        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_K_all,    ck.fo_k.data(),    ck.fo_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
-        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_V_all,    ck.fo_v.data(),    ck.fo_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
-        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_dec_all,  ck.fo_dec.data(),  ck.fo_dec.size() * sizeof(float),       cudaMemcpyHostToDevice, raw->st_main));
-        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_beta_all, ck.fo_beta.data(), ck.fo_beta.size() * sizeof(float),      cudaMemcpyHostToDevice, raw->st_main));
+    if (raw->fo_gdn_K_all && fo_k_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_K_all,    ck.fo_k.data(),    fo_k_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_V_all,    ck.fo_v.data(),    fo_v_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_dec_all,  ck.fo_dec.data(),  fo_d_tot * sizeof(float),         cudaMemcpyHostToDevice, raw->st_main));
+        OPTC_CK(cudaMemcpyAsync(raw->fo_gdn_beta_all, ck.fo_beta.data(), fo_d_tot * sizeof(float),         cudaMemcpyHostToDevice, raw->st_main));
     }
-    if (raw->dPleConvState && !ck.ple_conv.empty()) {
-        OPTC_CK(cudaMemcpyAsync(raw->dPleConvState, ck.ple_conv.data(), ck.ple_conv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
+    if (raw->dPleConvState && ple_c_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->dPleConvState, ck.ple_conv.data(), ple_c_tot * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, raw->st_main));
     }
-    if (raw->has_causal_ema_router() && raw->d_router_ema_state && !ck.router_ema.empty()) {
-        OPTC_CK(cudaMemcpyAsync(raw->d_router_ema_state, ck.router_ema.data(), ck.router_ema.size() * sizeof(float), cudaMemcpyHostToDevice, raw->st_main));
+    if (raw->has_causal_ema_router() && raw->d_router_ema_state && ema_tot > 0) {
+        OPTC_CK(cudaMemcpyAsync(raw->d_router_ema_state, ck.router_ema.data(), ema_tot * sizeof(float), cudaMemcpyHostToDevice, raw->st_main));
     }
     raw->cur_pos     = ck.cur_pos;
     raw->ple_history = ck.ple_history;

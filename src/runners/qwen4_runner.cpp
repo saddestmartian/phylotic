@@ -3098,7 +3098,7 @@ public:
             drafter_dmtp->sync_ckpt_host();
         }
         engine->clear_prefix_cache();
-        engine->mid_edit_clear();
+        if (mid_edit_active_) engine->mid_edit_clear();
         inplace_dmtp_prefix.valid = false;
         inplace_dmtp_prefix.entry.reset();
         inplace_dmtp_prethink_prefix.valid = false;
@@ -3144,7 +3144,7 @@ public:
         }
         const size_t reclaimed = engine->yield_solo_vmm_kv(target_reclaim_bytes);
         if (reclaimed > 0ULL) {
-            engine->mid_edit_clear();
+            if (mid_edit_active_) engine->mid_edit_clear();
             inplace_dmtp_prefix.valid = false;
             inplace_dmtp_prefix.entry.reset();
             inplace_dmtp_prethink_prefix.valid = false;
@@ -3671,13 +3671,13 @@ public:
                 inplace_dmtp_prethink_prefix.valid         = true;
             };
 
-            auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg) {
+            auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg, bool allow_l2_and_disk = true) {
                 const size_t L_cur = safe_ids.size();
                 const int H_eng = engine->rt.shape.hidden_size;
                 bool saved_inplace_eng = false;
                 bool engine_l2_handled = false;
                 if (short_ttft_z1) {
-                    const bool want_eng_l2 = (L_cur <= 4096 || cfg_.prefix_ram_mb > 0);
+                    const bool want_eng_l2 = allow_l2_and_disk && (L_cur <= 4096 || cfg_.prefix_ram_mb > 0);
                     if (z1_eng_ckpt_started) {
                         engine->finalize_prefix_checkpoint_z1(logits_row_arg);
                         z1_eng_ckpt_started = false;
@@ -3733,7 +3733,7 @@ public:
                     }
                     saved_dmtp_snap = true;
                 }
-                if (L_cur <= 4096) {
+                if (allow_l2_and_disk && L_cur <= 4096) {
                     if (!engine_l2_handled) {
                         engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
                     }
@@ -4064,6 +4064,10 @@ public:
                                 st.cache_n  = static_cast<int>(L_old);
                                 save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
                                 ext_guard.committed = true;
+                                if (mid_edit_active_) {
+                                    engine->mid_edit_erase_range(static_cast<int32_t>(L_old), (std::numeric_limits<int32_t>::max)());
+                                    engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                }
                                 next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                 drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
                                 prefill_handled = true;
@@ -4163,6 +4167,10 @@ public:
                                 st.cache_n  = static_cast<int>(L_old);
                                 save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
                                 ext_guard.committed = true;
+                                if (mid_edit_active_) {
+                                    engine->mid_edit_erase_range(static_cast<int32_t>(L_old), (std::numeric_limits<int32_t>::max)());
+                                    engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                }
                                 next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                 drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
                                 prefill_handled = true;
@@ -4216,6 +4224,7 @@ public:
                         }
                         ext_guard.committed = true;
                         if (mid_edit_active_) {
+                            engine->mid_edit_erase_range(restored_len, (std::numeric_limits<int32_t>::max)());
                             engine->mid_edit_commit_session(safe_ids, req_steering_salt);
                         }
                         next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
@@ -4287,33 +4296,57 @@ public:
                 }
                 return cur_len;
             };
-            auto maybe_capture_mid_edit = [&](size_t new_pos, size_t stride_sz, size_t end_ckpt_sz) {
+            auto maybe_capture_mid_edit = [&](size_t new_pos, size_t stride_sz, size_t end_ckpt_sz, int32_t pinned_pos = -1) {
                 if (!mid_edit_active_ || new_pos == 0 || (new_pos % 16ULL) != 0) return;
                 if ((stride_sz > 0 && (new_pos % stride_sz) == 0) || (end_ckpt_sz > 0 && new_pos == end_ckpt_sz)) {
-                    (void)engine->mid_edit_capture_ckpt(mid_edit_cfg_.max_ram_mb);
+                    (void)engine->mid_edit_capture_ckpt(mid_edit_cfg_.max_ram_mb, pinned_pos);
                 }
             };
 
-            if (!prefill_handled && mid_edit_active_ && !need_v3_prefill_warm &&
+            const int32_t dmtp_splice_tail_win = will_use_dmtp ? dmtp::dmtp_prefill_tail_window() : 0;
+            const bool dmtp_splice_ok = !will_use_dmtp || (dmtp_splice_tail_win > 0);
+            if (!prefill_handled && mid_edit_active_ && dmtp_splice_ok && !need_v3_prefill_warm &&
                 !engine->should_use_layer_prefill(static_cast<int>(safe_ids.size())) &&
                 static_cast<int>(safe_ids.size()) <= engine->max_seq_cap) {
                 std::vector<int32_t> me_old_toks;
                 std::vector<int32_t> me_ckpts;
                 if (engine->mid_edit_query_bank(req_steering_salt, me_old_toks, me_ckpts)) {
                     const int32_t dmtp_min_tail = will_use_dmtp
-                        ? std::max<int32_t>(dmtp::kDmtpRing, std::max<int32_t>(0, dmtp::dmtp_prefill_tail_window()))
+                        ? std::max<int32_t>(dmtp::kDmtpRing, dmtp_splice_tail_win)
                         : 0;
                     const mid_edit::MidEditSplicePlan me_plan = mid_edit::detect_mid_edit_splice_plan(
                         me_old_toks, safe_ids, me_ckpts, mid_edit_cfg_, dmtp_min_tail, /*exact_dmtp_ckpt_pos=*/-1);
                     if (me_plan.valid && engine->ensure_vmm_kv_committed(static_cast<int>(safe_ids.size()))) {
+                        struct MidEditSpliceGuard {
+                            OptcEngine* eng = nullptr;
+                            InplaceDmtpPrefixEntry* dmtp_ck = nullptr;
+                            InplaceDmtpPrefixEntry* dmtp_pt_ck = nullptr;
+                            bool committed = false;
+                            ~MidEditSpliceGuard() {
+                                if (eng) {
+                                    eng->tap_capture_tail_n = 0;
+                                    eng->tap_capture_all_prefill = false;
+                                    if (!committed) {
+                                        eng->invalidate_inplace_prefix();
+                                        eng->mid_edit_clear();
+                                    }
+                                }
+                                if (!committed) {
+                                    if (dmtp_ck) dmtp_ck->valid = false;
+                                    if (dmtp_pt_ck) dmtp_pt_ck->valid = false;
+                                }
+                            }
+                        } splice_guard{engine.get(), &inplace_dmtp_prefix, &inplace_dmtp_prethink_prefix};
+
                         const size_t L = safe_ids.size();
                         const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
                         const size_t eff_stride = static_cast<size_t>(mid_edit::compute_effective_ckpt_stride(
                             static_cast<int32_t>(L), engine->mid_edit_ckpt_bytes(), mid_edit_cfg_));
                         const size_t end_ckpt_pos = (L > 16) ? (((L - 1ULL) / 16ULL) * 16ULL) : 0ULL;
 
-                        // Erase checkpoints inside the overwritten edit+heal span before Phase 1
+                        // Erase stale checkpoints inside overwritten edit+heal span and past ckpt_tail_pos before Phase 1
                         engine->mid_edit_erase_range(me_plan.ckpt_edit_pos, me_plan.heal_end);
+                        engine->mid_edit_erase_range(me_plan.ckpt_tail_pos, (std::numeric_limits<int32_t>::max)());
 
                         // Phase 1: Re-prefill ONLY [ckpt_edit_pos .. heal_end) overwriting QSA KV & Indexer in-place
                         if (engine->mid_edit_restore_ckpt(me_plan.ckpt_edit_pos)) {
@@ -4330,15 +4363,14 @@ public:
                                 std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
                                 (void)engine->prefill_tokens(chunk, /*skip_head=*/true, next_ptr, next_len);
                                 off += len;
-                                maybe_capture_mid_edit(off, eff_stride, 0ULL);
+                                maybe_capture_mid_edit(off, eff_stride, 0ULL, /*pinned_pos=*/me_plan.ckpt_tail_pos);
                             }
 
                             // Phase 2: Splice jump to ckpt_tail_pos and prefill [ckpt_tail_pos .. L)
                             if (engine->mid_edit_restore_ckpt(me_plan.ckpt_tail_pos)) {
-                                engine->mid_edit_erase_range(me_plan.ckpt_tail_pos, static_cast<int32_t>(L));
                                 if (will_use_dmtp) {
                                     const int H_eng = engine->rt.shape.hidden_size;
-                                    const int W_tail = std::max<int>(dmtp::kDmtpRing, dmtp::dmtp_prefill_tail_window());
+                                    const int W_tail = std::max<int>(dmtp::kDmtpRing, dmtp_splice_tail_win);
                                     const size_t split_pos = (L > static_cast<size_t>(W_tail)) ? (L - static_cast<size_t>(W_tail)) : static_cast<size_t>(me_plan.ckpt_tail_pos);
                                     dmtp_pos_base = static_cast<int>(split_pos);
                                     const size_t prethink_pos = find_prethink_split_pos(safe_ids, split_pos);
@@ -4427,7 +4459,8 @@ public:
                                     }
                                     dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
                                     mtp_kv_len  = dmtp_kv_len - 1;
-                                    save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
+                                    // Never persist approximate spliced KV into L2 RAM or disk prefix caches.
+                                    save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T, /*allow_l2_and_disk=*/false);
                                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                     drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
                                 } else {
@@ -4457,29 +4490,28 @@ public:
                                         off2 += len;
                                         maybe_capture_mid_edit(off2, eff_stride, end_ckpt_pos);
                                     }
+                                    // Never persist approximate spliced KV into L2 RAM or disk prefix caches.
                                     if (short_ttft_z1) {
-                                        const bool saved_z1 = engine->save_prefix_checkpoint_z1(
-                                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(L <= 4096 || cfg_.prefix_ram_mb > 0));
-                                        if (!saved_z1 && (L <= 4096 || cfg_.prefix_ram_mb > 0)) {
-                                            engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                                        }
+                                        (void)engine->save_prefix_checkpoint_z1(
+                                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/false);
                                     } else {
-                                        engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                                        if (L <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                                        (void)engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                                     }
                                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                                 }
 
                                 engine->mid_edit_commit_session(safe_ids, req_steering_salt);
+                                splice_guard.committed = true;
                                 mid_edit_hits_.fetch_add(1, std::memory_order_relaxed);
                                 mid_edit_tokens_saved_.fetch_add(static_cast<uint64_t>(me_plan.skipped_tokens), std::memory_order_relaxed);
                                 mid_edit_tokens_recomputed_.fetch_add(static_cast<uint64_t>(me_plan.total_recompute_tokens), std::memory_order_relaxed);
                                 st.cache_n = std::max(0, static_cast<int>(L) - me_plan.total_recompute_tokens);
                                 prefill_handled = true;
                             } else {
-                                // Fail-closed: Phase 1 mutated live VRAM KV, so wipe bank before falling back to cold prefill
-                                engine->mid_edit_clear();
+                                mid_edit_fallbacks_.fetch_add(1, std::memory_order_relaxed);
                             }
+                        } else {
+                            mid_edit_fallbacks_.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else if (me_plan.lcp_tokens >= 1024 &&
                                me_plan.reject_reason != mid_edit::MidEditRejectReason::NoDivergenceOrPureExtension) {
@@ -8776,7 +8808,7 @@ public:
             err_out = "Qwen4Runner continuous batching resources not initialized";
             return false;
         }
-        engine->mid_edit_clear();
+        if (mid_edit_active_) engine->mid_edit_clear();
         if (init.slot_id < 0 || init.slot_id >= batch_max_slots_configured_) {
             err_out = "batch_admit_slot: slot_id out of configured range";
             return false;
@@ -10449,7 +10481,7 @@ public:
         }
 
         engine->init_batch_engine_scratch();
-        engine->mid_edit_clear();
+        if (mid_edit_active_) engine->mid_edit_clear();
 
         // Acquire Slot[0] in `state_slab_` (zero-copy aliased to `solo_recurrent_slab_base_` -> 0 B copied!).
         if (state_slab_.is_valid()) {

@@ -966,6 +966,30 @@ static bool init_env_defaults(ServerConfig& cfg) {
         }
         cfg.thinkingless_effort_gate = thinkingless_effort_gate_name(g);
     }
+    if (const std::string env_meh = get_env_str("OPTC_MID_EDIT_HEAL"); !env_meh.empty()) {
+        cfg.mid_edit_heal_enabled = mid_edit::parse_env_bool_strict(env_meh.c_str(), false);
+        cfg.mid_edit_heal_enabled_explicit = true;
+    }
+    if (const std::string env_meb = get_env_str("OPTC_MID_EDIT_HEAL_BUF"); !env_meb.empty()) {
+        int32_t v = 0;
+        if (!mid_edit::parse_nonneg_int_strict(env_meb.c_str(), v) || v > 4096) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_MID_EDIT_HEAL_BUF '%s' (expected integer in [0..4096])\n",
+                    env_meb.c_str());
+            return false;
+        }
+        cfg.mid_edit_heal_buf = v;
+        cfg.mid_edit_heal_buf_explicit = true;
+    }
+    if (const std::string env_mes = get_env_str("OPTC_MID_EDIT_HEAL_STRIDE"); !env_mes.empty()) {
+        int32_t v = 4096;
+        if (!mid_edit::parse_nonneg_int_strict(env_mes.c_str(), v) || v < 512 || v > 32768) {
+            fprintf(stderr, "[OPTC-SERVER] Invalid OPTC_MID_EDIT_HEAL_STRIDE '%s' (expected integer in [512..32768])\n",
+                    env_mes.c_str());
+            return false;
+        }
+        cfg.mid_edit_heal_stride = v;
+        cfg.mid_edit_heal_stride_explicit = true;
+    }
     return true;
 }
 

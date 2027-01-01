@@ -156,6 +156,94 @@ int main() {
         CHECK(static_cast<size_t>(262144 / eff) * (62ULL << 20) <= (1024ULL << 20));
     }
 
-    std::printf("[PASS] test_mid_edit_heal: ALL 9 pure-CPU L0 policy checks passed!\n");
+    // 10. Empty, equal, and short prompt edge cases
+    {
+        auto empty = std::vector<int32_t>{};
+        auto p_empty = detect_mid_edit_splice_plan(empty, empty, ckpts_64k, cfg);
+        CHECK(!p_empty.valid && p_empty.reject_reason == MidEditRejectReason::PromptTooShort);
+
+        auto short_seq = make_seq(2048);
+        auto p_short = detect_mid_edit_splice_plan(short_seq, short_seq, ckpts_64k, cfg);
+        CHECK(!p_short.valid && p_short.reject_reason == MidEditRejectReason::PromptTooShort);
+
+        auto full = make_seq(65024);
+        auto p_eq = detect_mid_edit_splice_plan(full, full, ckpts_64k, cfg);
+        CHECK(!p_eq.valid && p_eq.reject_reason == MidEditRejectReason::NoDivergenceOrPureExtension);
+    }
+
+    // 11. TailTooShort, InsufficientSpeedup, NoEditCheckpoint, NoTailCheckpoint
+    {
+        auto old_t = make_seq(65024);
+        // Edit near end: only 2048 tokens left (< min_tail_tokens=4096) -> TailTooShort
+        auto near_t = old_t;
+        for (int i = 62912; i < 62976; ++i) near_t[static_cast<size_t>(i)] += 1;
+        auto p_tail = detect_mid_edit_splice_plan(old_t, near_t, ckpts_64k, cfg);
+        CHECK(!p_tail.valid && p_tail.reject_reason == MidEditRejectReason::TailTooShort);
+
+        // No checkpoints available -> NoEditCheckpoint
+        auto ed = old_t;
+        for (int i = 16384; i < 16448; ++i) ed[static_cast<size_t>(i)] += 1;
+        auto p_no_ed = detect_mid_edit_splice_plan(old_t, ed, {}, cfg);
+        CHECK(!p_no_ed.valid && p_no_ed.reject_reason == MidEditRejectReason::NoEditCheckpoint);
+
+        // Only edit checkpoint, no tail checkpoint -> NoTailCheckpoint
+        auto p_no_tl = detect_mid_edit_splice_plan(old_t, ed, {0, 16384}, cfg);
+        CHECK(!p_no_tl.valid && p_no_tl.reject_reason == MidEditRejectReason::NoTailCheckpoint);
+
+        // InsufficientSpeedup: edit at 16K, only tail ckpt at 24576 -> skips ~8K but recomputes ~40.5K (>= half!)
+        auto p_slow = detect_mid_edit_splice_plan(old_t, ed, {0, 16384, 24576}, cfg);
+        CHECK(!p_slow.valid && p_slow.reject_reason == MidEditRejectReason::InsufficientSpeedup);
+    }
+
+    // 12. edit_start == 0, deletion shift, and heal_buffer > 0
+    {
+        auto old_t = make_seq(65024);
+        // Edit at very start [0..64) using implicit ckpt 0
+        auto ed0 = old_t;
+        for (int i = 0; i < 64; ++i) ed0[static_cast<size_t>(i)] += 3;
+        auto p0 = detect_mid_edit_splice_plan(old_t, ed0, ckpts_64k, cfg);
+        CHECK(p0.valid && p0.edit_start == 0 && p0.ckpt_edit_pos == 0 && p0.edit_end == 64);
+
+        // Deletion of 16 tokens at 16K -> shifts tail -> MUST fail closed!
+        std::vector<int32_t> del_t;
+        del_t.insert(del_t.end(), old_t.begin(), old_t.begin() + 16384);
+        del_t.insert(del_t.end(), old_t.begin() + 16400, old_t.end());
+        auto p_del = detect_mid_edit_splice_plan(old_t, del_t, ckpts_64k, cfg);
+        CHECK(!p_del.valid);
+
+        // heal_buffer = 256
+        MidEditHealConfig hcfg = cfg;
+        hcfg.heal_buffer = 256;
+        auto ed16 = old_t;
+        for (int i = 16384; i < 16448; ++i) ed16[static_cast<size_t>(i)] += 7;
+        auto ph = detect_mid_edit_splice_plan(old_t, ed16, ckpts_64k, hcfg);
+        CHECK(ph.valid && ph.heal_end == 16448 + 256 && ph.recompute_edit_tokens == 64 + 256);
+    }
+
+    // 13. Signed int32 overflow safety & unsanitized compute_effective_ckpt_stride / parser edge cases
+    {
+        MidEditHealConfig big_cfg = cfg;
+        big_cfg.min_tail_tokens = (std::numeric_limits<int32_t>::max)();
+        auto old_t = make_seq(65024);
+        auto ed = old_t;
+        ed[16400] += 1;
+        auto p_ov = detect_mid_edit_splice_plan(old_t, ed, ckpts_64k, big_cfg);
+        CHECK(!p_ov.valid && p_ov.reject_reason == MidEditRejectReason::PromptTooShort);
+
+        MidEditHealConfig unsan;
+        unsan.ckpt_stride = 0;
+        unsan.max_ram_mb = 0;
+        CHECK(compute_effective_ckpt_stride(0, 62ULL << 20, unsan) == 512);
+        CHECK(compute_effective_ckpt_stride(65536, 0, unsan) == 512);
+        CHECK(compute_effective_ckpt_stride(65536, 62ULL << 20, unsan) >= 512);
+
+        int32_t v = -1;
+        CHECK(!parse_nonneg_int_strict("", v));
+        CHECK(!parse_nonneg_int_strict("   ", v));
+        CHECK(!parse_nonneg_int_strict("999999999999999", v));
+        CHECK(parse_nonneg_int_strict("  4096  ", v) && v == 4096);
+    }
+
+    std::printf("[PASS] test_mid_edit_heal: ALL 13 pure-CPU L0 policy checks passed!\n");
     return 0;
 }

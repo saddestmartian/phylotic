@@ -26,8 +26,9 @@
 namespace optc {
 namespace mid_edit {
 
-static constexpr int32_t kSpliceAlignTokens  = 16;  // Fixed-origin GDN CK=16 & QSA 4-tok block alignment
-static constexpr int32_t kTailAnchorMinMatch = 256; // Consecutive identical tokens required to confirm equal-length tail alignment
+static constexpr int32_t kSpliceAlignTokens  = 16;         // Fixed-origin GDN CK=16 & QSA 4-tok block alignment
+static constexpr int32_t kTailAnchorMinMatch = 256;        // Consecutive identical tokens required to confirm equal-length tail alignment
+static constexpr int32_t kMaxMinTailTokens   = (1 << 24);  // 16M upper bound preventing int32 overflow
 
 struct MidEditHealConfig {
     bool    enabled          = false;
@@ -50,6 +51,7 @@ struct MidEditHealConfig {
         if (max_edit_tokens > 8192) max_edit_tokens = 8192;
 
         if (min_tail_tokens < 1024) min_tail_tokens = 1024;
+        if (min_tail_tokens > kMaxMinTailTokens) min_tail_tokens = kMaxMinTailTokens;
         if (max_ram_mb < 128) max_ram_mb = 128;
         if (max_ram_mb > 16384) max_ram_mb = 16384;
     }
@@ -108,10 +110,13 @@ struct MidEditSplicePlan {
     int32_t             recompute_tail_tokens   = 0; // new_len - ckpt_tail_pos
     int32_t             total_recompute_tokens  = 0; // recompute_edit_tokens + recompute_tail_tokens
     int32_t             skipped_tokens          = 0; // ckpt_tail_pos - heal_end
-    bool                tail_ckpt_is_exact_end  = false; // True when ckpt_tail_pos == old_tokens.size()
+    bool                tail_ckpt_is_exact_end  = false; // True when exact_dmtp_ckpt_pos >= 0 && ckpt_tail_pos == exact_dmtp_ckpt_pos
 };
 
-// Fail-closed strict boolean env parser (`1/true/on/yes` -> true; `0/false/off/no` or invalid -> default_val).
+// Fail-closed strict boolean env parser:
+//   - empty/unset -> `default_val`
+//   - `1/true/on/yes` (case-insensitive, trimmed) -> `true`
+//   - `0/false/off/no` or any unrecognized string -> `false` (strict fail-closed).
 inline bool parse_env_bool_strict(const char* raw, bool default_val = false) noexcept {
     if (!raw) return default_val;
     std::string_view sv(raw);
@@ -215,37 +220,43 @@ inline MidEditSplicePlan detect_mid_edit_splice_plan(
         return plan;
     }
 
-    const int32_t old_n = static_cast<int32_t>(old_tokens.size());
-    const int32_t new_n = static_cast<int32_t>(new_tokens.size());
-    const int32_t min_n = (std::min)(old_n, new_n);
-    if (min_n < cfg.min_tail_tokens + kTailAnchorMinMatch) {
+    const size_t kMaxI32 = static_cast<size_t>((std::numeric_limits<int32_t>::max)());
+    if (old_tokens.size() > kMaxI32 || new_tokens.size() > kMaxI32) {
+        plan.reject_reason = MidEditRejectReason::PromptTooShort;
+        return plan;
+    }
+
+    const int64_t old_n = static_cast<int64_t>(old_tokens.size());
+    const int64_t new_n = static_cast<int64_t>(new_tokens.size());
+    const int64_t min_n = (std::min)(old_n, new_n);
+    if (min_n < static_cast<int64_t>(cfg.min_tail_tokens) + static_cast<int64_t>(kTailAnchorMinMatch)) {
         plan.reject_reason = MidEditRejectReason::PromptTooShort;
         return plan;
     }
 
     // 1. Exact longest common prefix
-    int32_t lcp = 0;
+    int64_t lcp = 0;
     while (lcp < min_n && old_tokens[static_cast<size_t>(lcp)] == new_tokens[static_cast<size_t>(lcp)]) {
         ++lcp;
     }
-    plan.lcp_tokens = lcp;
+    plan.lcp_tokens = static_cast<int32_t>(lcp);
     if (lcp >= old_n || lcp >= new_n) {
         plan.reject_reason = MidEditRejectReason::NoDivergenceOrPureExtension;
         return plan;
     }
 
-    const int32_t edit_start = (lcp / kSpliceAlignTokens) * kSpliceAlignTokens;
-    plan.edit_start = edit_start;
+    const int64_t edit_start = (lcp / kSpliceAlignTokens) * kSpliceAlignTokens;
+    plan.edit_start = static_cast<int32_t>(edit_start);
 
     // 2. Scan forward up to `max_edit_tokens` for the earliest 16-aligned equal-length anchor
     //    where at least `kTailAnchorMinMatch` consecutive tokens match identically at the same index.
     //    Any insertion/deletion shifts all subsequent indices -> fails anchor match cleanly!
-    const int32_t scan_limit = (std::min)(min_n - kTailAnchorMinMatch, edit_start + cfg.max_edit_tokens);
-    int32_t edit_end = -1;
-    const int32_t first_cand = ((lcp + kSpliceAlignTokens) / kSpliceAlignTokens) * kSpliceAlignTokens;
-    for (int32_t cand = first_cand; cand <= scan_limit; cand += kSpliceAlignTokens) {
+    const int64_t scan_limit = (std::min)(min_n - kTailAnchorMinMatch, edit_start + static_cast<int64_t>(cfg.max_edit_tokens));
+    int64_t edit_end = -1;
+    const int64_t first_cand = ((lcp + kSpliceAlignTokens) / kSpliceAlignTokens) * kSpliceAlignTokens;
+    for (int64_t cand = first_cand; cand <= scan_limit; cand += kSpliceAlignTokens) {
         bool match_anchor = true;
-        for (int32_t k = 0; k < kTailAnchorMinMatch; ++k) {
+        for (int64_t k = 0; k < kTailAnchorMinMatch; ++k) {
             if (old_tokens[static_cast<size_t>(cand + k)] != new_tokens[static_cast<size_t>(cand + k)]) {
                 match_anchor = false;
                 break;
@@ -257,26 +268,26 @@ inline MidEditSplicePlan detect_mid_edit_splice_plan(
         }
     }
     if (edit_end < 0) {
-        plan.reject_reason = (edit_start + cfg.max_edit_tokens < min_n - kTailAnchorMinMatch)
+        plan.reject_reason = (edit_start + static_cast<int64_t>(cfg.max_edit_tokens) < min_n - kTailAnchorMinMatch)
             ? MidEditRejectReason::EditTooLarge
             : MidEditRejectReason::NoEditAnchorMatch;
         return plan;
     }
 
-    if ((edit_end - edit_start) > cfg.max_edit_tokens) {
+    if ((edit_end - edit_start) > static_cast<int64_t>(cfg.max_edit_tokens)) {
         plan.reject_reason = MidEditRejectReason::EditTooLarge;
         return plan;
     }
-    plan.edit_end = edit_end;
+    plan.edit_end = static_cast<int32_t>(edit_end);
 
     // 3. Extend identical equal-length tail run [edit_end .. tail_end_raw)
-    int32_t tail_end_raw = edit_end + kTailAnchorMinMatch;
+    int64_t tail_end_raw = edit_end + kTailAnchorMinMatch;
     while (tail_end_raw < min_n &&
            old_tokens[static_cast<size_t>(tail_end_raw)] == new_tokens[static_cast<size_t>(tail_end_raw)]) {
         ++tail_end_raw;
     }
-    const int32_t tail_match_end = (tail_end_raw / kSpliceAlignTokens) * kSpliceAlignTokens;
-    plan.tail_match_end = tail_match_end;
+    const int64_t tail_match_end = (tail_end_raw / kSpliceAlignTokens) * kSpliceAlignTokens;
+    plan.tail_match_end = static_cast<int32_t>(tail_match_end);
 
     // 4. Reject multi-span edits inside the bulk prompt:
     //    If another identical anchor appears well past `tail_end_raw`, there was a 2nd mid-context edit
@@ -284,11 +295,11 @@ inline MidEditSplicePlan detect_mid_edit_splice_plan(
     //    block (>512 toks) exists past `tail_end_raw` within `old_tokens`!
     if (tail_end_raw + 512 < min_n) {
         // Quick stride-64 probe for a second unchanged block > 512 tokens later
-        for (int32_t p = tail_end_raw + 64; p + 512 <= min_n; p += 64) {
+        for (int64_t p = tail_end_raw + 64; p + 512 <= min_n; p += 64) {
             if (old_tokens[static_cast<size_t>(p)] == new_tokens[static_cast<size_t>(p)] &&
                 old_tokens[static_cast<size_t>(p + 255)] == new_tokens[static_cast<size_t>(p + 255)] &&
                 old_tokens[static_cast<size_t>(p + 511)] == new_tokens[static_cast<size_t>(p + 511)]) {
-                int32_t run = 0;
+                int64_t run = 0;
                 while (run < 512 && old_tokens[static_cast<size_t>(p + run)] == new_tokens[static_cast<size_t>(p + run)]) {
                     ++run;
                 }
@@ -300,60 +311,61 @@ inline MidEditSplicePlan detect_mid_edit_splice_plan(
         }
     }
 
-    const int32_t heal_end = edit_end + cfg.heal_buffer;
-    plan.heal_end = heal_end;
-    if (tail_match_end <= heal_end + cfg.min_tail_tokens) {
+    const int64_t heal_end = edit_end + static_cast<int64_t>(cfg.heal_buffer);
+    plan.heal_end = static_cast<int32_t>(heal_end);
+    if (tail_match_end < heal_end + static_cast<int64_t>(cfg.min_tail_tokens)) {
         plan.reject_reason = MidEditRejectReason::TailTooShort;
         return plan;
     }
 
     // 5. Select largest valid `ckpt_edit_pos <= edit_start` (multiple of 16)
-    int32_t best_edit_ckpt = -1;
+    int64_t best_edit_ckpt = -1;
     for (int32_t cp : available_ckpts) {
-        if (cp >= 0 && (cp % kSpliceAlignTokens) == 0 && cp <= edit_start) {
-            if (cp > best_edit_ckpt) best_edit_ckpt = cp;
+        if (cp >= 0 && (cp % kSpliceAlignTokens) == 0 && static_cast<int64_t>(cp) <= edit_start) {
+            if (static_cast<int64_t>(cp) > best_edit_ckpt) best_edit_ckpt = cp;
         }
     }
     if (best_edit_ckpt < 0) {
         plan.reject_reason = MidEditRejectReason::NoEditCheckpoint;
         return plan;
     }
-    plan.ckpt_edit_pos = best_edit_ckpt;
+    plan.ckpt_edit_pos = static_cast<int32_t>(best_edit_ckpt);
 
     // 6. Select largest valid `ckpt_tail_pos <= tail_match_end` with `ckpt_tail_pos < new_n`
     //    (strict `< new_n` guarantees at least 1 trailing token is freshly prefilled through LM head
     //    attending to the spliced KV cache, so final logits are never stale!).
-    int32_t best_tail_ckpt = -1;
+    int64_t best_tail_ckpt = -1;
     for (int32_t cp : available_ckpts) {
-        if (cp <= heal_end || cp > tail_match_end || cp >= new_n) continue;
+        const int64_t cp64 = static_cast<int64_t>(cp);
+        if (cp64 <= heal_end || cp64 > tail_match_end || cp64 >= new_n) continue;
         if ((cp % kSpliceAlignTokens) != 0) continue;
         if (min_tail_recompute_for_drafter > 0) {
             const bool exact_dmtp_ok = (exact_dmtp_ckpt_pos >= 0 && cp == exact_dmtp_ckpt_pos);
-            const bool fresh_tail_ok = ((new_n - cp) >= min_tail_recompute_for_drafter);
+            const bool fresh_tail_ok = ((new_n - cp64) >= static_cast<int64_t>(min_tail_recompute_for_drafter));
             if (!exact_dmtp_ok && !fresh_tail_ok) continue;
         }
-        if (cp > best_tail_ckpt) best_tail_ckpt = cp;
+        if (cp64 > best_tail_ckpt) best_tail_ckpt = cp64;
     }
     if (best_tail_ckpt < 0) {
         plan.reject_reason = MidEditRejectReason::NoTailCheckpoint;
         return plan;
     }
-    plan.ckpt_tail_pos = best_tail_ckpt;
+    plan.ckpt_tail_pos = static_cast<int32_t>(best_tail_ckpt);
 
     // 7. Verify meaningful token savings & speedup margin (>= 2x fewer tokens than re-prefilling from best_edit_ckpt)
-    const int32_t recompute_edit  = heal_end - best_edit_ckpt;
-    const int32_t recompute_tail  = new_n - best_tail_ckpt;
-    const int32_t total_recompute = recompute_edit + recompute_tail;
-    const int32_t skipped         = best_tail_ckpt - heal_end;
-    const int32_t full_from_edit  = new_n - best_edit_ckpt;
+    const int64_t recompute_edit  = heal_end - best_edit_ckpt;
+    const int64_t recompute_tail  = new_n - best_tail_ckpt;
+    const int64_t total_recompute = recompute_edit + recompute_tail;
+    const int64_t skipped         = best_tail_ckpt - heal_end;
+    const int64_t full_from_edit  = new_n - best_edit_ckpt;
 
-    plan.recompute_edit_tokens  = recompute_edit;
-    plan.recompute_tail_tokens  = recompute_tail;
-    plan.total_recompute_tokens = total_recompute;
-    plan.skipped_tokens         = skipped;
-    plan.tail_ckpt_is_exact_end = (exact_dmtp_ckpt_pos >= 0 && best_tail_ckpt == exact_dmtp_ckpt_pos);
+    plan.recompute_edit_tokens  = static_cast<int32_t>(recompute_edit);
+    plan.recompute_tail_tokens  = static_cast<int32_t>(recompute_tail);
+    plan.total_recompute_tokens = static_cast<int32_t>(total_recompute);
+    plan.skipped_tokens         = static_cast<int32_t>(skipped);
+    plan.tail_ckpt_is_exact_end = (exact_dmtp_ckpt_pos >= 0 && plan.ckpt_tail_pos == exact_dmtp_ckpt_pos);
 
-    if (skipped < cfg.min_tail_tokens) {
+    if (skipped < static_cast<int64_t>(cfg.min_tail_tokens)) {
         plan.reject_reason = MidEditRejectReason::TailTooShort;
         return plan;
     }
@@ -369,17 +381,20 @@ inline MidEditSplicePlan detect_mid_edit_splice_plan(
 
 // Computes the effective checkpoint stride that keeps total checkpoint RAM within `cfg.max_ram_mb`
 // for a prompt of length `prompt_len` when each checkpoint occupies `bytes_per_ckpt`.
+// Safe even when called on an unsanitized `MidEditHealConfig`.
 inline int32_t compute_effective_ckpt_stride(
     int32_t prompt_len,
     size_t bytes_per_ckpt,
-    const MidEditHealConfig& cfg) noexcept
+    const MidEditHealConfig& raw_cfg) noexcept
 {
+    MidEditHealConfig cfg = raw_cfg;
+    cfg.sanitize();
     int32_t stride = cfg.ckpt_stride;
-    if (stride < 512) stride = 512;
     if (bytes_per_ckpt == 0 || prompt_len <= stride) return stride;
     const size_t budget_bytes = cfg.max_ram_mb * 1024ULL * 1024ULL;
     // Reserve 2 slots for exact prompt-end checkpoint & headroom
-    const size_t max_periodic = (budget_bytes / bytes_per_ckpt > 2ULL) ? (budget_bytes / bytes_per_ckpt - 2ULL) : 1ULL;
+    const size_t total_slots = budget_bytes / bytes_per_ckpt;
+    const size_t max_periodic = (total_slots > 2ULL) ? (total_slots - 2ULL) : 1ULL;
     while (static_cast<size_t>(prompt_len / stride) > max_periodic && stride < 65536) {
         stride *= 2;
     }

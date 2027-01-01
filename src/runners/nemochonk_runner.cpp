@@ -1966,6 +1966,11 @@ public:
         if (!cfg_.thinkingless_path.empty()) {
             load_thinkingless_adapter_locked();
         }
+        if (cfg_.mid_edit_heal_enabled) {
+            std::fprintf(stderr,
+                "[NEMOCHONK] Note: --mid-edit-heal is not yet wired for Mistral-5-Nano (GDP+Sparse-MQA parity path pending); "
+                "using exact prefix cache.\n");
+        }
 
         if (fast_boot::boot_profile_enabled()) {
             const double tot_gb = static_cast<double>(tgt_payload + drf_payload) / 1e9;

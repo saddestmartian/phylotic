@@ -820,7 +820,7 @@ struct EngineProxy {
     size_t   mid_edit_ckpt_bytes() const noexcept;
     void     mid_edit_clear() noexcept;
     void     mid_edit_erase_range(int32_t gt_pos, int32_t le_pos) noexcept;
-    bool     mid_edit_capture_ckpt(size_t max_ram_mb);
+    bool     mid_edit_capture_ckpt(size_t max_ram_mb, int32_t pinned_pos = -1);
     void     mid_edit_commit_session(const std::vector<int32_t>& tokens, uint64_t steering_salt);
     bool     mid_edit_query_bank(
         uint64_t steering_salt,
