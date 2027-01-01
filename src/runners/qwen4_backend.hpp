@@ -816,6 +816,17 @@ struct EngineProxy {
         std::vector<uint16_t>& out_taps_bf16,
         std::vector<uint16_t>& out_hidden_bf16,
         std::string& err_out);
+    bool     mid_edit_supported() const noexcept;
+    size_t   mid_edit_ckpt_bytes() const noexcept;
+    void     mid_edit_clear() noexcept;
+    void     mid_edit_erase_range(int32_t gt_pos, int32_t le_pos) noexcept;
+    bool     mid_edit_capture_ckpt(size_t max_ram_mb);
+    void     mid_edit_commit_session(const std::vector<int32_t>& tokens, uint64_t steering_salt);
+    bool     mid_edit_query_bank(
+        uint64_t steering_salt,
+        std::vector<int32_t>& out_old_tokens,
+        std::vector<int32_t>& out_ckpt_positions) const;
+    bool     mid_edit_restore_ckpt(int32_t ckpt_pos);
     static void store_release_u64_host(uint64_t* p, uint64_t v) noexcept;
     void invalidate_inplace_prefix() noexcept;
     void abort_pending_prefix_checkpoint_z1() noexcept;

@@ -1932,6 +1932,11 @@ public:
         if (!cfg_.thinkingless_path.empty()) {
             load_thinkingless_adapter_locked();
         }
+        if (cfg_.mid_edit_heal_enabled) {
+            fprintf(stderr,
+                    "[DENSE-HYBRID] Note: --mid-edit-heal is disabled on dense-global attention models "
+                    "(multi-hop stale-KV protection); using exact prefix cache.\n");
+        }
 
         const double arena_used_mb = arena_->used_bytes() / (1024.0 * 1024.0);
         const double arena_cap_mb  = arena_->capacity_bytes() / (1024.0 * 1024.0);

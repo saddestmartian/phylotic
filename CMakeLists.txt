@@ -582,6 +582,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cpu_test(test_bayesian_spec_controller tests/test_bayesian_spec_controller.cpp inner core)
         phylotic_add_cpu_test(test_disk_kv_cache tests/test_disk_kv_cache.cpp inner core)
         phylotic_add_cpu_test(test_radix_prefix_pool tests/test_radix_prefix_pool.cpp inner core)
+        phylotic_add_cpu_test(test_mid_edit_heal tests/test_mid_edit_heal.cpp inner core)
         phylotic_add_cpu_test(test_kv_mode_validation tests/test_kv_mode_validation.cpp inner core)
 
         add_test(NAME py_convert_auto

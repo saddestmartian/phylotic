@@ -15,6 +15,7 @@
 #include "optc/batch_scheduler.hpp"
 #include "optc/chat_template.hpp"
 #include "optc/thinkingless.hpp"
+#include "optc/mid_edit_heal.hpp"
 #include "optc/container.hpp"
 #include "optc/http_server.hpp"
 #include "optc/model_metadata.hpp"
@@ -1043,6 +1044,11 @@ static void print_cli_usage(const char* prog) {
         "  --thinkingless-scale <float>   Default Rank-1 steering scale (default: 1.0; 0.0 = bit-exact no-op; env: OPTC_THINKINGLESS_SCALE)\n"
         "  --thinkingless-effort-gate <high|xhigh|always>\n"
         "                                 Effort gate for Thinkingless steering (default: high; env: OPTC_THINKINGLESS_EFFORT_GATE)\n"
+        "  --mid-edit-heal / --no-mid-edit-heal\n"
+        "                                 Opt-in approximate mid-context edit spliced prefix healing for hybrid GDN+QSA models\n"
+        "                                 (default: OFF; disabled on dense-attention models; env: OPTC_MID_EDIT_HEAL=1)\n"
+        "  --mid-edit-heal-buf <int>      Extra post-edit healing buffer tokens H in [0..4096] (default: 0; env: OPTC_MID_EDIT_HEAL_BUF)\n"
+        "  --mid-edit-heal-stride <int>   Periodic recurrent checkpoint stride in [512..32768] (default: 4096; env: OPTC_MID_EDIT_HEAL_STRIDE)\n"
         "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
@@ -1060,6 +1066,44 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     }
 
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mid-edit-heal") == 0) {
+            cfg.mid_edit_heal_enabled = true;
+            cfg.mid_edit_heal_enabled_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--no-mid-edit-heal") == 0) {
+            cfg.mid_edit_heal_enabled = false;
+            cfg.mid_edit_heal_enabled_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--mid-edit-heal-buf") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --mid-edit-heal-buf requires a non-negative integer in [0..4096]\n");
+                return false;
+            }
+            int32_t v = 0;
+            if (!mid_edit::parse_nonneg_int_strict(argv[++i], v) || v > 4096) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --mid-edit-heal-buf '%s' (expected integer in [0..4096])\n", argv[i]);
+                return false;
+            }
+            cfg.mid_edit_heal_buf = v;
+            cfg.mid_edit_heal_buf_explicit = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--mid-edit-heal-stride") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --mid-edit-heal-stride requires an integer in [512..32768]\n");
+                return false;
+            }
+            int32_t v = 0;
+            if (!mid_edit::parse_nonneg_int_strict(argv[++i], v) || v < 512 || v > 32768) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --mid-edit-heal-stride '%s' (expected integer in [512..32768])\n", argv[i]);
+                return false;
+            }
+            cfg.mid_edit_heal_stride = v;
+            cfg.mid_edit_heal_stride_explicit = true;
+            continue;
+        }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_cli_usage(argc > 0 ? argv[0] : "phylotic-server");
             opts.show_help = true;
@@ -2526,6 +2570,12 @@ private:
         next_cfg.thinkingless_scale_explicit = base_cfg.thinkingless_scale_explicit;
         next_cfg.thinkingless_effort_gate = base_cfg.thinkingless_effort_gate;
         next_cfg.thinkingless_effort_gate_explicit = base_cfg.thinkingless_effort_gate_explicit;
+        next_cfg.mid_edit_heal_enabled = base_cfg.mid_edit_heal_enabled;
+        next_cfg.mid_edit_heal_enabled_explicit = base_cfg.mid_edit_heal_enabled_explicit;
+        next_cfg.mid_edit_heal_buf = base_cfg.mid_edit_heal_buf;
+        next_cfg.mid_edit_heal_buf_explicit = base_cfg.mid_edit_heal_buf_explicit;
+        next_cfg.mid_edit_heal_stride = base_cfg.mid_edit_heal_stride;
+        next_cfg.mid_edit_heal_stride_explicit = base_cfg.mid_edit_heal_stride_explicit;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
         if (!target.ple_path.empty()) {
