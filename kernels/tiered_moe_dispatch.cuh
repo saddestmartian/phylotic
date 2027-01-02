@@ -495,7 +495,8 @@ public:
 
     bool allocate(const optc::tiered_moe::TieredMoeShape& shape, int max_T = 16) {
         release();
-        if (!shape.valid() || shape.top_k > kMaxTopK || max_T <= 0) return false;
+        if (!shape.valid() || shape.quant_kind != optc::tiered_moe::SlabQuantKind::MXFP4_G32 ||
+            shape.top_k > kMaxTopK || max_T <= 0) return false;
         shape_  = shape;
         layout_ = optc::tiered_moe::ExpertSlotLayout::compute(shape);
         koff_   = to_kernel_slab_offsets(layout_);
@@ -629,7 +630,7 @@ public:
         const int I = shape_.inter_dim;
 
         // 1. Safe boundary commit of completed verify-time async swaps
-        const int swaps_done = tier0.poll_and_commit_swaps();
+        int swaps_done = tier0.poll_and_commit_swaps();
 
         // 2. Record Zipf accesses & classify each routed expert as Tier-0 Hot vs Cold
         tier0.tracker().record_access(p.layer, p.topk_ids, K, p.topk_wts);
@@ -700,7 +701,13 @@ public:
                     step_pins.slots.push_back(t1_slot);
                 } else {
                     if (p.tier2_opt == nullptr || !p.tier2_opt->is_open()) return false;
-                    const int reserved = tier1.reserve_unmapped_slot();
+                    int reserved = tier1.reserve_unmapped_slot();
+                    if (reserved < 0) {
+                        // Drain background verify-time Zipf swaps holding Tier-1 source pins and retry once
+                        const int flushed = tier0.flush_swaps();
+                        swaps_done += flushed;
+                        reserved = tier1.reserve_unmapped_slot();
+                    }
                     if (reserved < 0) return false; // All Tier-1 slots pinned!
                     uint8_t* dst = tier1.slot_ptr(reserved);
                     if (dst == nullptr || !p.tier2_opt->read_expert_sync(p.layer, p.topk_ids[k], dst)) {

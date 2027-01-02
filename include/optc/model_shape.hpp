@@ -36,6 +36,7 @@ enum class ArchFamily : uint8_t {
     NEMOCHONK_LATENT_MOE = 2,
     FLASH_NEXT_EXL3 = 3,
     INKLING2_LOOP = 4,
+    AFMOE = 5,
 };
 
 enum class NormType : uint8_t {
@@ -325,6 +326,12 @@ struct ModelShape {
                 if (hc_lowrank != 0)
                     throw std::invalid_argument("hc_lowrank must be 0 for INKLING2_LOOP");
                 break;
+            case ArchFamily::AFMOE:
+                if (hc_count != 1)
+                    throw std::invalid_argument("hc_count must be 1 for AFMOE");
+                if (hc_lowrank != 0)
+                    throw std::invalid_argument("hc_lowrank must be 0 for AFMOE");
+                break;
             default:
                 throw std::invalid_argument("unknown arch_family");
         }
@@ -398,15 +405,15 @@ struct ModelShape {
 
         if (n_experts > 0) {
             check_m64(moe_intermediate, "moe_intermediate");
-            if (arch_family != ArchFamily::INKLING2_LOOP) {
+            if (arch_family != ArchFamily::INKLING2_LOOP && arch_family != ArchFamily::AFMOE) {
                 check_m64(shared_intermediate, "shared_intermediate");
             } else if (shared_intermediate < 0 || (shared_intermediate > 0 && (shared_intermediate % 64) != 0)) {
-                throw std::invalid_argument("shared_intermediate must be 0 or multiple of 64 for INKLING2_LOOP");
+                throw std::invalid_argument("shared_intermediate must be 0 or multiple of 64 for INKLING2_LOOP/AFMOE");
             }
             bool has_dense_ffn = false;
             for (int i = 0; i < n_layers; ++i) {
                 const LayerFfnType ft = layer_ffn_types[i];
-                if (arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
+                if (arch_family == ArchFamily::NEMOCHONK_LATENT_MOE || arch_family == ArchFamily::AFMOE) {
                     if (layer_top_k[i] > n_experts)
                         throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
                     if (ft == LayerFfnType::MOE && layer_top_k[i] == 0)

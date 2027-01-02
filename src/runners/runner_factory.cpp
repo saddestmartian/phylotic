@@ -298,6 +298,10 @@ std::unique_ptr<IModelRunner> create_model_runner(
             throw std::runtime_error(
                 "ArchFamily::INKLING2_LOOP runner is disabled in this scoped build "
                 "(reconfigure with -DPHYLOTIC_BUILD_ONLY=all or inkling2)");
+        case ArchFamily::AFMOE:
+            throw std::runtime_error(
+                "ArchFamily::AFMOE runner is disabled in this scoped build "
+                "(reconfigure with -DPHYLOTIC_BUILD_ONLY=all or afmoe)");
         default:
             throw std::runtime_error(
                 "Unsupported ArchFamily enum value: " +
