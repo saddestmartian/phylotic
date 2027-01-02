@@ -1101,6 +1101,17 @@ if(PHYLOTIC_BUILD_TESTS)
     if(_scope_minimax_m2)
         phylotic_add_cuda_test(test_minimax_m2_ops tests/test_minimax_m2_ops.cu inner minimax_m2)
         target_sources(test_minimax_m2_ops PRIVATE src/runners/exl3_mcg_ops.cu)
+
+        phylotic_add_cuda_test(test_minimax_m2_spec tests/test_minimax_m2_spec.cu inner minimax_m2)
+        target_sources(test_minimax_m2_spec PRIVATE
+            src/runners/minimax_m2_runner.cu
+            src/runners/exl3_mcg_ops.cu
+        )
+        target_compile_definitions(test_minimax_m2_spec PRIVATE
+            PHYLOTIC_ENABLE_QWEN4=0
+            PHYLOTIC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        target_link_libraries(test_minimax_m2_spec PRIVATE CUDA::cublas)
     endif()
 
     if(_scope_minimax_m2 OR _scope_afmoe)

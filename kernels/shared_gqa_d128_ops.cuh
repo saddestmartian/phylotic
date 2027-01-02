@@ -31,6 +31,8 @@ namespace optc::shared_gqa_d128 {
 
 static constexpr int   kHeadDim            = 128;
 static constexpr int   kGqaDecodeMaxSplits = 64;
+static constexpr int   kGqaVerifyMaxSplits = 32;
+static constexpr int   kGqaVerifyMaxTokens = 16;
 static constexpr float kAttnScaleD128      = 0.08838834764831845f; // 1 / sqrt(128)
 static constexpr float kLog2e              = 1.44269504088896340736f;
 static constexpr float kScaleLog2eD128     = kAttnScaleD128 * kLog2e;
@@ -166,6 +168,27 @@ inline bool& optc_gqa_tc_prefill_state() noexcept {
 }
 inline bool optc_gqa_tc_prefill_enabled() noexcept { return optc_gqa_tc_prefill_state(); }
 inline void optc_set_gqa_tc_prefill(bool en) noexcept { optc_gqa_tc_prefill_state() = en; }
+
+inline bool& optc_gqa_verify_split_state() noexcept {
+    static bool enabled = detail::parse_env_bool_flag("OPTC_GQA_VERIFY_SPLIT", true);
+    return enabled;
+}
+inline bool optc_gqa_verify_split_enabled() noexcept { return optc_gqa_verify_split_state(); }
+inline void optc_set_gqa_verify_split(bool en) noexcept { optc_gqa_verify_split_state() = en; }
+
+inline int& optc_gqa_verify_split_min_ctx_state() noexcept {
+    static int min_ctx = []() -> int {
+        const char* raw = std::getenv("OPTC_GQA_VERIFY_SPLIT_MIN_CTX");
+        if (!raw || !*raw) return 0;
+        char* endp = nullptr;
+        const long long v = std::strtoll(raw, &endp, 10);
+        if (endp == raw || v < 0 || v > 1048576LL) return 0;
+        return static_cast<int>(v);
+    }();
+    return min_ctx;
+}
+inline int  optc_gqa_verify_split_min_ctx() noexcept { return optc_gqa_verify_split_min_ctx_state(); }
+inline void optc_set_gqa_verify_split_min_ctx(int v) noexcept { optc_gqa_verify_split_min_ctx_state() = v; }
 
 // ============================================================================
 // 1. GQA-Grouped Split-KV FlashDecoding (`T=1`, `D=128`, `K8V8` & `BF16`)
@@ -922,6 +945,362 @@ inline void launch_gqa_d128_prefill_tc(
     gqa_d128_prefill_tc_256t_kernel<USE_FP8_KV><<<grid, 256, 0, stream>>>(
         Q, K_cache, K_sc, V_cache, V_sc, out,
         T, pos_offset, n_q, n_kv, cap, window_size, is_ring);
+}
+
+// ============================================================================
+// 3. Multi-Token Split-KV Verify Attention (`T in [2..16]`, `D=128`, `K8V8` & `BF16`)
+//    Solves the `BQ=128` TC Prefill SM starvation cliff when `T <= 16` (`total_q <= 96` => only 8 CTAs!).
+//    - Grid:  dim3(N_SPLITS, n_kv, (T * gqa + 15) / 16)
+//    - Block: min(16, T * gqa) * 32 threads (1 warp per `(qt, lq)` Q-vector; up to 16 Q-vectors = ~2.67 tokens
+//      share the EXACT SAME 32-token L1 KV window -> 2.67x fewer HBM KV reads than `T` sequential `T=1` launches
+//      AND 256..2048 CTAs saturating all 170 SMs on RTX 5090!).
+//    - Exact causal + optional SWA window + ring support.
+//    - 0 B static SMEM, 0 B spills, 0 B stack, deterministic ascending split reduction!
+// ============================================================================
+template <bool USE_FP8_KV, int N_SPLITS = kGqaVerifyMaxSplits>
+static __global__ __launch_bounds__(512, 2)
+void gqa_d128_verify_split_kernel(
+    const __nv_bfloat16* __restrict__ Q,       // [T, n_q, 128]
+    const void*          __restrict__ K_cache, // [cap, n_kv, 128]
+    const float*         __restrict__ K_sc,    // [cap, n_kv] (FP8 only)
+    const void*          __restrict__ V_cache, // [cap, n_kv, 128]
+    const float*         __restrict__ V_sc,    // [cap, n_kv] (FP8 only)
+    float*               __restrict__ part_m,  // [T, n_q, N_SPLITS] (log2 domain)
+    float*               __restrict__ part_l,  // [T, n_q, N_SPLITS]
+    float*               __restrict__ part_o,  // [T, n_q, N_SPLITS, 128]
+    int T, int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring
+) {
+    constexpr int   D       = kHeadDim;
+    constexpr float kNegInf = -3.402823466e+38f;
+
+    const int sp      = static_cast<int>(blockIdx.x);
+    const int kvh     = static_cast<int>(blockIdx.y);
+    const int qgrp    = static_cast<int>(blockIdx.z);
+    const int gqa     = n_q / n_kv;
+    const int total_q = T * gqa;
+    const int wid     = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int q_idx   = qgrp * 16 + wid;
+    const bool active_q = (q_idx < total_q) && (kvh < n_kv);
+
+    const int qt   = active_q ? (q_idx / gqa) : 0;
+    const int lq   = active_q ? (q_idx - qt * gqa) : 0;
+    const int qh   = active_q ? (kvh * gqa + lq) : 0;
+    const int qrow_id = qt * n_q + qh;
+
+    const int q_pos_min   = pos_offset;
+    const int q_pos_max   = pos_offset + T - 1;
+    const int kv_beg_cta  = (window_size > 0 && q_pos_min >= window_size) ? (q_pos_min - window_size + 1) : 0;
+    const int kv_end_cta  = q_pos_max + 1;
+    const int total_kv    = kv_end_cta - kv_beg_cta;
+    if (total_kv <= 0) {
+        if (sp == 0 && active_q && lane == 0) {
+            part_m[static_cast<size_t>(qrow_id) * N_SPLITS] = kNegInf;
+            part_l[static_cast<size_t>(qrow_id) * N_SPLITS] = 0.0f;
+        }
+        return;
+    }
+
+    const int eff_sp = detail::compute_eff_splits(total_kv, N_SPLITS);
+    if (sp >= eff_sp) return;
+
+    const int chunk    = (total_kv + eff_sp - 1) / eff_sp;
+    const int my_start = kv_beg_cta + sp * chunk;
+    const int my_end   = min(kv_end_cta, my_start + chunk);
+
+    if (my_start >= my_end) {
+        if (active_q && lane == 0) {
+            part_m[static_cast<size_t>(qrow_id) * N_SPLITS + sp] = kNegInf;
+            part_l[static_cast<size_t>(qrow_id) * N_SPLITS + sp] = 0.0f;
+        }
+        return;
+    }
+
+    const int my_q_pos   = pos_offset + qt;
+    const int my_kv_beg  = (window_size > 0 && my_q_pos >= window_size) ? (my_q_pos - window_size + 1) : 0;
+    const int my_kv_end  = my_q_pos + 1;
+
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (active_q) {
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(
+            Q + static_cast<size_t>(qrow_id) * D + lane * 4));
+        const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.x));
+        const float2 q23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.y));
+        q0 = q01.x * kScaleLog2eD128;
+        q1 = q01.y * kScaleLog2eD128;
+        q2 = q23.x * kScaleLog2eD128;
+        q3 = q23.y * kScaleLog2eD128;
+    }
+
+    float m_i = kNegInf;
+    float l_i = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    const __nv_bfloat16* K_bf = reinterpret_cast<const __nv_bfloat16*>(K_cache);
+    const __nv_bfloat16* V_bf = reinterpret_cast<const __nv_bfloat16*>(V_cache);
+    const uint8_t*       K_u8 = reinterpret_cast<const uint8_t*>(K_cache);
+    const uint8_t*       V_u8 = reinterpret_cast<const uint8_t*>(V_cache);
+
+    for (int win_start = my_start; win_start < my_end; win_start += 32) {
+        const int win_end = min(my_end, win_start + 32);
+        if (active_q) {
+            const int w_lo = max(win_start, my_kv_beg);
+            const int w_hi = min(win_end, my_kv_end);
+            int kv_pos = w_lo;
+            for (; kv_pos + 3 < w_hi; kv_pos += 4) {
+                const int s0 = is_ring ? ((kv_pos + 0) % cap) : (kv_pos + 0);
+                const int s1 = is_ring ? ((kv_pos + 1) % cap) : (kv_pos + 1);
+                const int s2 = is_ring ? ((kv_pos + 2) % cap) : (kv_pos + 2);
+                const int s3 = is_ring ? ((kv_pos + 3) % cap) : (kv_pos + 3);
+
+                const size_t idx0 = static_cast<size_t>(s0) * n_kv + kvh;
+                const size_t idx1 = static_cast<size_t>(s1) * n_kv + kvh;
+                const size_t idx2 = static_cast<size_t>(s2) * n_kv + kvh;
+                const size_t idx3 = static_cast<size_t>(s3) * n_kv + kvh;
+
+                const size_t b0 = idx0 * D + lane * 4;
+                const size_t b1 = idx1 * D + lane * 4;
+                const size_t b2 = idx2 * D + lane * 4;
+                const size_t b3 = idx3 * D + lane * 4;
+
+                if constexpr (USE_FP8_KV) {
+                    const float    ks0 = __ldg(K_sc + idx0);
+                    const float    ks1 = __ldg(K_sc + idx1);
+                    const float    ks2 = __ldg(K_sc + idx2);
+                    const float    ks3 = __ldg(K_sc + idx3);
+                    const uint32_t kp0 = __ldg(reinterpret_cast<const uint32_t*>(K_u8 + b0));
+                    const uint32_t kp1 = __ldg(reinterpret_cast<const uint32_t*>(K_u8 + b1));
+                    const uint32_t kp2 = __ldg(reinterpret_cast<const uint32_t*>(K_u8 + b2));
+                    const uint32_t kp3 = __ldg(reinterpret_cast<const uint32_t*>(K_u8 + b3));
+
+                    const float    vs0 = __ldg(V_sc + idx0);
+                    const float    vs1 = __ldg(V_sc + idx1);
+                    const float    vs2 = __ldg(V_sc + idx2);
+                    const float    vs3 = __ldg(V_sc + idx3);
+                    const uint32_t vp0 = __ldg(reinterpret_cast<const uint32_t*>(V_u8 + b0));
+                    const uint32_t vp1 = __ldg(reinterpret_cast<const uint32_t*>(V_u8 + b1));
+                    const uint32_t vp2 = __ldg(reinterpret_cast<const uint32_t*>(V_u8 + b2));
+                    const uint32_t vp3 = __ldg(reinterpret_cast<const uint32_t*>(V_u8 + b3));
+
+                    auto dot_fp8 = [&](uint32_t kp, float ks) -> float {
+                        const float2 f0 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(kp & 0xFFFFu));
+                        const float2 f1 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(kp >> 16));
+                        return detail::warp_sum(fmaf(q0, f0.x, fmaf(q1, f0.y, fmaf(q2, f1.x, q3 * f1.y)))) * ks;
+                    };
+                    const float d0 = dot_fp8(kp0, ks0);
+                    const float d1 = dot_fp8(kp1, ks1);
+                    const float d2 = dot_fp8(kp2, ks2);
+                    const float d3 = dot_fp8(kp3, ks3);
+
+                    const float m_blk = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+                    float m_new = m_i;
+                    if (m_blk > m_i) {
+                        m_new = m_blk;
+                        if (l_i > 0.0f) {
+                            const float alpha = detail::ex2_approx_f32(m_i - m_new);
+                            l_i *= alpha;
+                            o0  *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+                        }
+                        m_i = m_new;
+                    }
+                    const float p0 = detail::ex2_approx_f32(d0 - m_new);
+                    const float p1 = detail::ex2_approx_f32(d1 - m_new);
+                    const float p2 = detail::ex2_approx_f32(d2 - m_new);
+                    const float p3 = detail::ex2_approx_f32(d3 - m_new);
+                    l_i += (p0 + p1) + (p2 + p3);
+
+                    auto acc_v_fp8 = [&](uint32_t vp, float w) {
+                        const float2 f0 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(vp & 0xFFFFu));
+                        const float2 f1 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(vp >> 16));
+                        o0 = fmaf(w, f0.x, o0);
+                        o1 = fmaf(w, f0.y, o1);
+                        o2 = fmaf(w, f1.x, o2);
+                        o3 = fmaf(w, f1.y, o3);
+                    };
+                    acc_v_fp8(vp0, p0 * vs0);
+                    acc_v_fp8(vp1, p1 * vs1);
+                    acc_v_fp8(vp2, p2 * vs2);
+                    acc_v_fp8(vp3, p3 * vs3);
+                } else {
+                    const uint2 kv0 = __ldg(reinterpret_cast<const uint2*>(K_bf + b0));
+                    const uint2 kv1 = __ldg(reinterpret_cast<const uint2*>(K_bf + b1));
+                    const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(K_bf + b2));
+                    const uint2 kv3 = __ldg(reinterpret_cast<const uint2*>(K_bf + b3));
+
+                    const uint2 vv0 = __ldg(reinterpret_cast<const uint2*>(V_bf + b0));
+                    const uint2 vv1 = __ldg(reinterpret_cast<const uint2*>(V_bf + b1));
+                    const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(V_bf + b2));
+                    const uint2 vv3 = __ldg(reinterpret_cast<const uint2*>(V_bf + b3));
+
+                    auto dot_bf16 = [&](uint2 kv) -> float {
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.y));
+                        return detail::warp_sum(fmaf(q0, f0.x, fmaf(q1, f0.y, fmaf(q2, f1.x, q3 * f1.y))));
+                    };
+                    const float d0 = dot_bf16(kv0);
+                    const float d1 = dot_bf16(kv1);
+                    const float d2 = dot_bf16(kv2);
+                    const float d3 = dot_bf16(kv3);
+
+                    const float m_blk = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+                    float m_new = m_i;
+                    if (m_blk > m_i) {
+                        m_new = m_blk;
+                        if (l_i > 0.0f) {
+                            const float alpha = detail::ex2_approx_f32(m_i - m_new);
+                            l_i *= alpha;
+                            o0  *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+                        }
+                        m_i = m_new;
+                    }
+                    const float p0 = detail::ex2_approx_f32(d0 - m_new);
+                    const float p1 = detail::ex2_approx_f32(d1 - m_new);
+                    const float p2 = detail::ex2_approx_f32(d2 - m_new);
+                    const float p3 = detail::ex2_approx_f32(d3 - m_new);
+                    l_i += (p0 + p1) + (p2 + p3);
+
+                    auto acc_v_bf16 = [&](uint2 vv, float w) {
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
+                        o0 = fmaf(w, f0.x, o0);
+                        o1 = fmaf(w, f0.y, o1);
+                        o2 = fmaf(w, f1.x, o2);
+                        o3 = fmaf(w, f1.y, o3);
+                    };
+                    acc_v_bf16(vv0, p0);
+                    acc_v_bf16(vv1, p1);
+                    acc_v_bf16(vv2, p2);
+                    acc_v_bf16(vv3, p3);
+                }
+            }
+            for (; kv_pos < w_hi; ++kv_pos) {
+                const int slot = is_ring ? (kv_pos % cap) : kv_pos;
+                const size_t kv_idx = static_cast<size_t>(slot) * n_kv + kvh;
+                const size_t base   = kv_idx * D + lane * 4;
+                float dot, v0, v1, v2, v3;
+                if constexpr (USE_FP8_KV) {
+                    const float    ks = __ldg(K_sc + kv_idx);
+                    const float    vs = __ldg(V_sc + kv_idx);
+                    const uint32_t kp = __ldg(reinterpret_cast<const uint32_t*>(K_u8 + base));
+                    const uint32_t vp = __ldg(reinterpret_cast<const uint32_t*>(V_u8 + base));
+                    const float2 kf0 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(kp & 0xFFFFu));
+                    const float2 kf1 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(kp >> 16));
+                    dot = detail::warp_sum(fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y)))) * ks;
+                    const float2 vf0 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(vp & 0xFFFFu));
+                    const float2 vf1 = detail::cvt_e4m3x2_f32(static_cast<uint16_t>(vp >> 16));
+                    v0 = vf0.x * vs; v1 = vf0.y * vs; v2 = vf1.x * vs; v3 = vf1.y * vs;
+                } else {
+                    const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(K_bf + base));
+                    const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(V_bf + base));
+                    const float2 kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.x));
+                    const float2 kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.y));
+                    dot = detail::warp_sum(fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y))));
+                    const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.x));
+                    const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.y));
+                    v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+                }
+                if (dot > m_i) {
+                    if (l_i > 0.0f) {
+                        const float alpha = detail::ex2_approx_f32(m_i - dot);
+                        l_i = fmaf(l_i, alpha, 1.0f);
+                        o0  = fmaf(o0, alpha, v0);
+                        o1  = fmaf(o1, alpha, v1);
+                        o2  = fmaf(o2, alpha, v2);
+                        o3  = fmaf(o3, alpha, v3);
+                    } else {
+                        l_i = 1.0f;
+                        o0 = v0; o1 = v1; o2 = v2; o3 = v3;
+                    }
+                    m_i = dot;
+                } else {
+                    const float p = detail::ex2_approx_f32(dot - m_i);
+                    l_i += p;
+                    o0 = fmaf(p, v0, o0);
+                    o1 = fmaf(p, v1, o1);
+                    o2 = fmaf(p, v2, o2);
+                    o3 = fmaf(p, v3, o3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_q) {
+        if (lane == 0) {
+            part_m[static_cast<size_t>(qrow_id) * N_SPLITS + sp] = m_i;
+            part_l[static_cast<size_t>(qrow_id) * N_SPLITS + sp] = l_i;
+        }
+        float* po = part_o + (static_cast<size_t>(qrow_id) * N_SPLITS + sp) * D + lane * 4;
+        *reinterpret_cast<float4*>(po) = make_float4(o0, o1, o2, o3);
+    }
+}
+
+template <int N_SPLITS = kGqaVerifyMaxSplits>
+static __global__ __launch_bounds__(128, 8)
+void gqa_d128_verify_reduce_kernel(
+    const float*   __restrict__ part_m, // [T, n_q, N_SPLITS] (log2 domain)
+    const float*   __restrict__ part_l, // [T, n_q, N_SPLITS]
+    const float*   __restrict__ part_o, // [T, n_q, N_SPLITS, 128]
+    __nv_bfloat16* __restrict__ out,    // [T, n_q, 128]
+    int T, int pos_offset, int n_q, int window_size
+) {
+    constexpr int   D       = kHeadDim;
+    constexpr float kNegInf = -3.402823466e+38f;
+
+    const int qh = static_cast<int>(blockIdx.x);
+    const int qt = static_cast<int>(blockIdx.y);
+    const int d  = threadIdx.x;
+    const int qrow_id = qt * n_q + qh;
+
+    const int kv_beg_cta = (window_size > 0 && pos_offset >= window_size) ? (pos_offset - window_size + 1) : 0;
+    const int total_kv   = (pos_offset + T) - kv_beg_cta;
+    if (total_kv <= 0) {
+        out[static_cast<size_t>(qrow_id) * D + d] = __float2bfloat16(0.0f);
+        return;
+    }
+
+    const int eff_sp = detail::compute_eff_splits(total_kv, N_SPLITS);
+    const float* pm = part_m + static_cast<size_t>(qrow_id) * N_SPLITS;
+    const float* pl = part_l + static_cast<size_t>(qrow_id) * N_SPLITS;
+
+    float m_all = kNegInf;
+    for (int s = 0; s < eff_sp; ++s) {
+        if (pl[s] > 0.0f) m_all = fmaxf(m_all, pm[s]);
+    }
+    float l_all = 0.0f;
+    float acc   = 0.0f;
+    for (int s = 0; s < eff_sp; ++s) {
+        const float ls = pl[s];
+        if (ls > 0.0f) {
+            const float sc = detail::ex2_approx_f32(pm[s] - m_all);
+            l_all = fmaf(ls, sc, l_all);
+            acc   = fmaf(part_o[(static_cast<size_t>(qrow_id) * N_SPLITS + s) * D + d], sc, acc);
+        }
+    }
+    out[static_cast<size_t>(qrow_id) * D + d] = __float2bfloat16((l_all > 0.0f) ? (acc / l_all) : 0.0f);
+}
+
+template <bool USE_FP8_KV, int N_SPLITS = kGqaVerifyMaxSplits>
+inline void launch_gqa_d128_verify_split(
+    const __nv_bfloat16* Q,
+    const void* K_cache, const float* K_sc,
+    const void* V_cache, const float* V_sc,
+    float* part_m, float* part_l, float* part_o,
+    __nv_bfloat16* out,
+    int T, int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring,
+    cudaStream_t stream = nullptr
+) {
+    if (T <= 0 || n_q <= 0 || n_kv <= 0 || (n_q % n_kv) != 0) return;
+    const int gqa      = n_q / n_kv;
+    const int total_q  = T * gqa;
+    const int q_groups = (total_q + 15) / 16;
+    const int block_w  = min(16, total_q);
+    gqa_d128_verify_split_kernel<USE_FP8_KV, N_SPLITS>
+        <<<dim3(N_SPLITS, n_kv, q_groups), block_w * 32, 0, stream>>>(
+            Q, K_cache, K_sc, V_cache, V_sc, part_m, part_l, part_o,
+            T, pos_offset, n_q, n_kv, cap, window_size, is_ring);
+    gqa_d128_verify_reduce_kernel<N_SPLITS><<<dim3(n_q, T), 128, 0, stream>>>(
+        part_m, part_l, part_o, out, T, pos_offset, n_q, window_size);
 }
 
 } // namespace optc::shared_gqa_d128
