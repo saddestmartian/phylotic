@@ -1103,6 +1103,10 @@ if(PHYLOTIC_BUILD_TESTS)
         target_sources(test_minimax_m2_ops PRIVATE src/runners/exl3_mcg_ops.cu)
     endif()
 
+    if(_scope_minimax_m2 OR _scope_afmoe)
+        phylotic_add_cuda_test(test_d128_kv_codecs tests/test_d128_kv_codecs.cu inner "minimax_m2;afmoe")
+    endif()
+
     if(_scope_nano OR _scope_flash_next)
         phylotic_add_cuda_test(test_b80_exl3_moe_coalescing tests/test_b80_exl3_moe_coalescing.cu inner nano)
         target_sources(test_b80_exl3_moe_coalescing PRIVATE

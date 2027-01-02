@@ -20,6 +20,7 @@
 #include "optc/tiered_moe_cache.hpp"
 
 #include "afmoe_ops.cuh"
+#include "shared_d128_kv_codecs.cuh"
 #include "afmoe_tiered_moe.cuh"
 #include "tiered_moe_dispatch.cuh"
 
@@ -187,10 +188,36 @@ struct AfmoeKvSlice {
     bool   is_local = true;
     int    cap      = 128;
     void*  K        = nullptr;
-    float* K_sc     = nullptr;
+    void*  K_sc     = nullptr; // float* (K8V8/K4V4), __half* (DEFECT), or nullptr (BF16)
     void*  V        = nullptr;
-    float* V_sc     = nullptr;
+    void*  V_sc     = nullptr;
 };
+
+inline optc::d128_kv::YarnD128Config parse_afmoe_yarn_config(
+    const JsonVal& mroot, const ModelShape& sh
+) {
+    optc::d128_kv::YarnD128Config cfg{};
+    cfg.factor       = sh.rope_factor;
+    cfg.orig_max_pos = sh.rope_orig_max_pos;
+    if (const JsonVal* rs = mroot.get("rope_scaling"); rs && rs->kind == JsonVal::JObj) {
+        std::string rtype;
+        if (const JsonVal* t = rs->get("rope_type"); t && t->kind == JsonVal::JStr) rtype = t->str;
+        else if (const JsonVal* t2 = rs->get("type"); t2 && t2->kind == JsonVal::JStr) rtype = t2->str;
+        for (char& c : rtype) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (rtype.empty() || rtype == "yarn") {
+            cfg.factor         = json_opt_float(*rs, "factor", cfg.factor);
+            cfg.orig_max_pos   = json_opt_int(*rs, "original_max_position_embeddings", cfg.orig_max_pos);
+            cfg.beta_fast      = json_opt_float(*rs, "beta_fast", cfg.beta_fast);
+            cfg.beta_slow      = json_opt_float(*rs, "beta_slow", cfg.beta_slow);
+            cfg.mscale         = json_opt_float(*rs, "mscale", cfg.mscale);
+            cfg.mscale_all_dim = json_opt_float(*rs, "mscale_all_dim", cfg.mscale_all_dim);
+        }
+    }
+    const int default_orig = (sh.max_context_tokens > 0) ? sh.max_context_tokens : 131072;
+    return optc::d128_kv::resolve_yarn_env_overrides(cfg, default_orig);
+}
 
 RunnerInitParams make_afmoe_init_params(
     const ServerConfig& cfg,
@@ -209,7 +236,12 @@ RunnerInitParams make_afmoe_init_params(
         p.parsed_meta.shape.hidden_size = 1920;
     }
     p.arch_key                = kAfmoeArchKey;
-    p.supported_kv_modes      = {RequestedKvMode::K8v8, RequestedKvMode::Bf16};
+    p.supported_kv_modes      = {
+        RequestedKvMode::K8v8,
+        RequestedKvMode::Bf16,
+        RequestedKvMode::K4v4,
+        RequestedKvMode::Defect,
+    };
     p.default_kv_mode         = RequestedKvMode::K8v8;
     p.supports_vision_section = false;
     p.is_gpu_engine           = true;
@@ -236,7 +268,14 @@ public:
     {
       try {
         const auto t_boot0 = std::chrono::steady_clock::now();
-        use_fp8_kv_ = (active_kv_mode_ == RequestedKvMode::K8v8);
+        switch (active_kv_mode_) {
+            case RequestedKvMode::Bf16:   kv_codec_ = optc::d128_kv::KvCodecKind::BF16;   break;
+            case RequestedKvMode::K4v4:   kv_codec_ = optc::d128_kv::KvCodecKind::K4V4;   break;
+            case RequestedKvMode::Defect: kv_codec_ = optc::d128_kv::KvCodecKind::DEFECT; break;
+            case RequestedKvMode::K8v8:
+            default:                      kv_codec_ = optc::d128_kv::KvCodecKind::K8V8;   break;
+        }
+        use_fp8_kv_ = (kv_codec_ == optc::d128_kv::KvCodecKind::K8V8);
 
         ck_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
         ck_cublas(cublasCreate(&cublas_), "cublasCreate");
@@ -294,6 +333,13 @@ public:
         }
         n_moe_layers_ = n_layers_ - n_dense_layers_;
         max_ctx_      = std::max(256, info_.max_context);
+
+        // Configure HF-Exact YaRN RoPE scaling for AFMoE SWA layers (`rotary_dim=128`; Global layers are NoPE!)
+        yarn_cfg_    = parse_afmoe_yarn_config(mroot, sh);
+        yarn_params_ = optc::d128_kv::compute_yarn_d128_params(
+            rope_theta_, D_, yarn_cfg_.factor, yarn_cfg_.orig_max_pos,
+            yarn_cfg_.beta_fast, yarn_cfg_.beta_slow, yarn_cfg_.mscale, yarn_cfg_.mscale_all_dim);
+        yarn_active_ = (yarn_params_.active != 0);
 
         // 2) Bulk-upload backbone .jane tensors into a single 256B-aligned VRAM slab
         std::unordered_map<std::string, size_t> offsets;
@@ -392,16 +438,21 @@ public:
         const double boot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_boot0).count();
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        char yarn_tag[48] = "";
+        if (yarn_active_) {
+            std::snprintf(yarn_tag, sizeof(yarn_tag), " yarn=%.2fx", yarn_cfg_.factor);
+        }
         std::fprintf(stderr,
-            "[AFMOE] Loaded %s (%zu backbone tensors %.2f GiB, KV %.2f GiB [%s max_ctx=%d], "
+            "[AFMOE] Loaded %s (%zu backbone tensors %.2f GiB, KV %.2f GiB [%s max_ctx=%d%s], "
             "%dL [%d dense + %d MoE %dE top-%d], M5 %s [hot=%d/%d/L VRAM %.2f GiB, ram=%d slots %.2f GiB, nvme=%d]) "
             "in %.2fs | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(),
             up_stats.tensor_count,
             static_cast<double>(w_slab_bytes) / (1024.0 * 1024.0 * 1024.0),
             static_cast<double>(kv_slab_bytes_) / (1024.0 * 1024.0 * 1024.0),
-            use_fp8_kv_ ? "k8v8" : "bf16",
+            kv_mode_name(active_kv_mode_),
             max_ctx_,
+            yarn_tag,
             n_layers_, n_dense_layers_, n_moe_layers_, n_exp_, top_k_,
             (moe_shape_.quant_kind == optc::tiered_moe::SlabQuantKind::EXL3_MUL1) ? "EXL3" : "MXFP4",
             tier0_pool_.slots_per_layer(), n_exp_,
@@ -453,7 +504,7 @@ public:
             "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"supports_vision\":false,"
             "\"moe_quant\":\"%s\",\"moe_bits_x2\":%d,\"m5_hot_slots_per_layer\":%d,\"m5_num_experts\":%d,"
             "\"m5_ram_slots\":%d,\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
-            "\"m5_zipf_swaps\":%llu",
+            "\"m5_zipf_swaps\":%llu,\"yarn_factor\":%.3f",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
             json_escape(info_.drafter_label).c_str(),
@@ -466,7 +517,8 @@ public:
             static_cast<unsigned long long>(total_hot_hits_),
             static_cast<unsigned long long>(total_cold_streams_),
             static_cast<unsigned long long>(total_nvme_faults_),
-            static_cast<unsigned long long>(tier0_pool_.swaps_committed()));
+            static_cast<unsigned long long>(tier0_pool_.swaps_committed()),
+            yarn_active_ ? yarn_cfg_.factor : 1.0f);
         return std::string(buf);
     }
 
@@ -643,7 +695,9 @@ private:
     void allocate_kv_slab() {
         kv_slices_.resize(static_cast<size_t>(n_layers_));
         size_t off = 0;
-        const size_t elem_b = use_fp8_kv_ ? 1ULL : 2ULL;
+        const size_t data_per_ht = optc::d128_kv::kv_data_bytes_per_head_token(kv_codec_);
+        const size_t sc_per_ht   = optc::d128_kv::kv_scale_bytes_per_head_token(kv_codec_);
+        const bool   has_scales  = (sc_per_ht > 0ULL);
         struct OffRec { size_t k, ksc, v, vsc; };
         std::vector<OffRec> recs(static_cast<size_t>(n_layers_));
 
@@ -652,13 +706,13 @@ private:
             kv.is_local = layers_[static_cast<size_t>(li)].is_local;
             // Ring capacity >= swa_win + kMaxChunk guarantees zero slot collisions across an entire prefill chunk
             kv.cap      = kv.is_local ? (swa_win_ + kMaxChunk) : max_ctx_;
-            const size_t data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * static_cast<size_t>(D_) * elem_b;
-            const size_t sc_b   = use_fp8_kv_ ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * sizeof(float)) : 0ULL;
+            const size_t data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * data_per_ht;
+            const size_t sc_b   = has_scales ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * sc_per_ht) : 0ULL;
 
             off = align256(off); recs[static_cast<size_t>(li)].k = off; off += data_b;
-            if (use_fp8_kv_) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += sc_b; }
+            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += sc_b; }
             off = align256(off); recs[static_cast<size_t>(li)].v = off; off += data_b;
-            if (use_fp8_kv_) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += sc_b; }
+            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += sc_b; }
         }
         kv_slab_bytes_ = align256(off);
         ck_cuda(cudaMalloc(&d_kv_slab_, kv_slab_bytes_), "cudaMalloc(kv_slab)");
@@ -667,9 +721,9 @@ private:
             auto& kv = kv_slices_[static_cast<size_t>(li)];
             kv.K = base + recs[static_cast<size_t>(li)].k;
             kv.V = base + recs[static_cast<size_t>(li)].v;
-            if (use_fp8_kv_) {
-                kv.K_sc = reinterpret_cast<float*>(base + recs[static_cast<size_t>(li)].ksc);
-                kv.V_sc = reinterpret_cast<float*>(base + recs[static_cast<size_t>(li)].vsc);
+            if (has_scales) {
+                kv.K_sc = base + recs[static_cast<size_t>(li)].ksc;
+                kv.V_sc = base + recs[static_cast<size_t>(li)].vsc;
             }
         }
     }
@@ -703,9 +757,11 @@ private:
         const size_t o_moe_slots  = reserve(T * static_cast<size_t>(top_k_) * static_cast<size_t>(H_) * sizeof(float)); // enough for BF16 or FP32
         const size_t o_x_fp8      = reserve(T * static_cast<size_t>(std::max(H_, std::max(n_q_ * D_, static_cast<int>(max_mlp_i)))));
         const size_t o_x_sc       = reserve(T * sizeof(float));
-        const size_t o_part_m     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_l     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_o     = reserve(static_cast<size_t>(n_q_) * 8ULL * static_cast<size_t>(D_) * sizeof(float));
+        const size_t kMaxSplits   = static_cast<size_t>(std::max(8, optc::d128_kv::kDefaultCodecSplits));
+        const size_t o_part_m     = reserve(static_cast<size_t>(n_q_) * kMaxSplits * sizeof(float));
+        const size_t o_part_l     = reserve(static_cast<size_t>(n_q_) * kMaxSplits * sizeof(float));
+        const size_t o_part_o     = reserve(static_cast<size_t>(n_q_) * kMaxSplits * static_cast<size_t>(D_) * sizeof(float));
+        const size_t o_yarn       = reserve(sizeof(optc::d128_kv::YarnD128Params));
         const size_t o_logits     = reserve(static_cast<size_t>(V_) * sizeof(float));
         const size_t o_tok_ids    = reserve(T * sizeof(int32_t));
         const size_t o_pos_ids    = reserve(sizeof(int32_t));
@@ -740,6 +796,9 @@ private:
         d_part_m_       = reinterpret_cast<float*>(p + o_part_m);
         d_part_l_       = reinterpret_cast<float*>(p + o_part_l);
         d_part_o_       = reinterpret_cast<float*>(p + o_part_o);
+        d_yarn_params_  = reinterpret_cast<optc::d128_kv::YarnD128Params*>(p + o_yarn);
+        ck_cuda(cudaMemcpyAsync(d_yarn_params_, &yarn_params_, sizeof(yarn_params_),
+                                cudaMemcpyHostToDevice, stream_), "H2D yarn_params");
         d_logits_       = reinterpret_cast<float*>(p + o_logits);
         d_tok_ids_      = reinterpret_cast<int32_t*>(p + o_tok_ids);
         d_pos_ids_      = reinterpret_cast<int32_t*>(p + o_pos_ids);
@@ -929,10 +988,42 @@ private:
         run_fp8_linear(d_norm_, L.wk,    d_K_,    T, n_kv_ * D_, H_, true);
         run_fp8_linear(d_norm_, L.wv,    d_V_,    T, n_kv_ * D_, H_, true);
 
-        if (use_fp8_kv_) {
+        const int layer_rot_dim = kv.is_local ? D_ : 0;
+        const optc::d128_kv::YarnD128Params* d_yarn_opt = (kv.is_local && yarn_active_) ? d_yarn_params_ : nullptr;
+        if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
+            optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K4V4, true>
+                <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                    d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
+                    kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
+            optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::DEFECT, true>
+                <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                    d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
+                    kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+        } else if (d_yarn_opt != nullptr) {
+            if (use_fp8_kv_) {
+                optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K8V8, true>
+                    <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                        d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
+                        kv.K, kv.K_sc, kv.V, kv.V_sc,
+                        d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+            } else {
+                optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::BF16, true>
+                    <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                        d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
+                        kv.K, nullptr, kv.V, nullptr,
+                        d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+            }
+        } else if (use_fp8_kv_) {
             afmoe_qk_norm_rope_store_kernel<true><<<dim3(T, n_q_ + n_kv_), 64, 0, stream_>>>(
                 d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
-                kv.K, kv.K_sc, kv.V, kv.V_sc,
+                kv.K, reinterpret_cast<float*>(kv.K_sc), kv.V, reinterpret_cast<float*>(kv.V_sc),
                 d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
                 kv.is_local, /*apply_rope=*/kv.is_local, rope_theta_, eps_);
         } else {
@@ -943,30 +1034,55 @@ private:
                 kv.is_local, /*apply_rope=*/kv.is_local, rope_theta_, eps_);
         }
 
-        if (use_dev_pos && T == 1) {
+        const int layer_win = kv.is_local ? swa_win_ : 0;
+        if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
+            if (use_dev_pos && T == 1) {
+                optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V4>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            } else {
+                optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::K4V4>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            }
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
+            if (use_dev_pos && T == 1) {
+                optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::DEFECT>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            } else {
+                optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::DEFECT>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            }
+        } else if (use_dev_pos && T == 1) {
             constexpr int kSplits = 8;
             if (use_fp8_kv_) {
                 afmoe_attn_split_t1_kernel<true, kSplits><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
-                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_Q_, kv.K, reinterpret_cast<const float*>(kv.K_sc),
+                    kv.V, reinterpret_cast<const float*>(kv.V_sc),
                     d_part_m_, d_part_l_, d_part_o_,
-                    d_pos_ptr, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_pos_ptr, n_q_, n_kv_, kv.cap, layer_win, kv.is_local);
             } else {
                 afmoe_attn_split_t1_kernel<false, kSplits><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
                     d_Q_, kv.K, nullptr, kv.V, nullptr,
                     d_part_m_, d_part_l_, d_part_o_,
-                    d_pos_ptr, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_pos_ptr, n_q_, n_kv_, kv.cap, layer_win, kv.is_local);
             }
             afmoe_attn_split_reduce_t1_kernel<kSplits><<<n_q_, 128, 0, stream_>>>(
                 d_part_m_, d_part_l_, d_part_o_, d_attn_out_);
         } else {
             if (use_fp8_kv_) {
                 afmoe_attn_forward_kernel<true><<<dim3(T, n_q_), 128, 0, stream_>>>(
-                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
-                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_Q_, kv.K, reinterpret_cast<const float*>(kv.K_sc),
+                    kv.V, reinterpret_cast<const float*>(kv.V_sc),
+                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local);
             } else {
                 afmoe_attn_forward_kernel<false><<<dim3(T, n_q_), 128, 0, stream_>>>(
                     d_Q_, kv.K, nullptr, kv.V, nullptr,
-                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local);
             }
         }
 
@@ -1126,6 +1242,10 @@ private:
     float rope_theta_     = 10000.0f;
     float eps_            = 1e-5f;
     float embed_scale_    = 1.0f;
+    optc::d128_kv::KvCodecKind    kv_codec_    = optc::d128_kv::KvCodecKind::K8V8;
+    optc::d128_kv::YarnD128Config yarn_cfg_{};
+    optc::d128_kv::YarnD128Params yarn_params_{};
+    bool  yarn_active_    = false;
     bool  use_fp8_kv_     = true;
 
     // CUDA & GPU slabs
@@ -1168,6 +1288,7 @@ private:
     float*         d_part_m_         = nullptr;
     float*         d_part_l_         = nullptr;
     float*         d_part_o_         = nullptr;
+    optc::d128_kv::YarnD128Params* d_yarn_params_ = nullptr;
     float*         d_logits_         = nullptr;
     int32_t*       d_tok_ids_        = nullptr;
     int32_t*       d_pos_ids_        = nullptr;
@@ -1215,7 +1336,7 @@ std::unique_ptr<IModelRunner> create_afmoe_runner(
 PHYLOTIC_REGISTER_RUNNER(g_afmoe_runner_reg, RunnerDescriptor{
     kAfmoeArchKey,
     "Arcee AFMoE Runner #6 (M5 Tiered-EXL3 / MXFP4)",
-    {RequestedKvMode::K8v8, RequestedKvMode::Bf16},
+    {RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect},
     "qwen4",
     "qwen4_bpe",
     /*supports_vision_section=*/false,
