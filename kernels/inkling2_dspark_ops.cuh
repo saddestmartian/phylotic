@@ -4,12 +4,12 @@
 //
 // Implements exact vLLM/Thinking-Machines DSpark speculative drafter primitives:
 //   1. `dspark_mix_rmsnorm_kernel`           — DFlare softmax-weighted 4-tap fusion + RMSNorm
-//   2. `dspark_embed_block_kernel`           — Anchor target embed+norm + 7 mask_embed rows
+//   2. `dspark_embed_block_dev_kernel`       — Device-pointer anchor target embed+norm + mask_embed rows
 //   3. `dspark_k_ctx_norm_rope_store_kernel` — Context K per-head RMSNorm + neox RoPE + KV cache store
-//   4. `dspark_qk_norm_rope_store_block_kernel` — Block Q/K norm + neox RoPE + temp KV cache store
-//   5. `dspark_block_attn_kernel`            — Bidirectional block attention over [ctx_kv || block_kv]
+//   4. `dspark_qk_norm_rope_store_block_dev_kernel` — Block Q/K norm + neox RoPE + temp KV cache store
+//   5. `dspark_block_attn_split_dev_kernel`  — Shared-KV Split-KV bidirectional block attention over [ctx_kv || block_kv]
 //   6. `dspark_add_rmsnorm_kernel` / `dspark_swiglu_kernel`
-//   7. `dspark_markov_context_pack_kernel` / `dspark_markov_step_rnn_kernel` / `dspark_markov_logits_kernel`
+//   7. `dspark_markov_context_kernel` / `dspark_markov_step_rnn_fast_kernel` / `dspark_markov_logits_fp8_kernel`
 //   8. `inkling2_lm_head_fp8_batch_kernel`   — 1-read multi-token (T<=8) FP8 LM head (+ optional softcap)
 //   9. `inkling2_sconv_verify_rollback_kernel` — 100% bit-exact conv_state rollback after verify accept k in 1..8
 
@@ -64,37 +64,6 @@ __global__ void dspark_mix_rmsnorm_kernel(
     }
 }
 
-// 2. Embed block [B, H]: row 0 = rmsnorm(embed[anchor_tok], embed_norm), rows 1..B-1 = mask_embed
-__global__ void dspark_embed_block_kernel(
-    int32_t              anchor_tok,
-    const __nv_bfloat16* __restrict__ embed_w,    // [V, H]
-    const float*         __restrict__ embed_norm, // [H]
-    const __nv_bfloat16* __restrict__ mask_embed, // [H]
-    __nv_bfloat16*       __restrict__ out,        // [B, H]
-    int H, float eps
-) {
-    __shared__ float s_w[8];
-    const int b   = blockIdx.x;
-    const int tid = threadIdx.x;
-    __nv_bfloat16* dst = out + static_cast<size_t>(b) * H;
-    if (b == 0) {
-        const __nv_bfloat16* row = embed_w + static_cast<size_t>(anchor_tok) * H;
-        float ss = 0.0f;
-        for (int i = tid; i < H; i += blockDim.x) {
-            float v = __bfloat162float(row[i]);
-            ss += v * v;
-        }
-        const float inv = rsqrtf(block_sum_256(ss, s_w) / static_cast<float>(H) + eps);
-        for (int i = tid; i < H; i += blockDim.x) {
-            dst[i] = __float2bfloat16(__bfloat162float(row[i]) * inv * embed_norm[i]);
-        }
-    } else {
-        for (int i = tid; i < H; i += blockDim.x) {
-            dst[i] = mask_embed[i];
-        }
-    }
-}
-
 // 3. Context K per-head RMSNorm + neox RoPE + Store (K_ctx, V_ctx) into DSpark BF16 KV cache
 //    Grid: (T, n_kv=8), Block: 64 (2 warps = 64 pairs of D=128!)
 __global__ void dspark_k_ctx_norm_rope_store_kernel(
@@ -144,72 +113,7 @@ __global__ void dspark_k_ctx_norm_rope_store_kernel(
     vd[tid + HALF] = vr[tid + HALF];
 }
 
-// 4. Block Q/K per-head RMSNorm + neox RoPE + Store temporary block (K, V) at [anchor_pos .. anchor_pos+B-1]
-//    Grid: (B, n_q + n_kv = 32), Block: 64
-__global__ void dspark_qk_norm_rope_store_block_kernel(
-    __nv_bfloat16*       __restrict__ Q_io,    // [B, 24, 128] (in-place)
-    const __nv_bfloat16* __restrict__ K_in,    // [B, 8, 128]
-    const __nv_bfloat16* __restrict__ V_in,    // [B, 8, 128]
-    const float*         __restrict__ q_norm,  // [128]
-    const float*         __restrict__ k_norm,  // [128]
-    __nv_bfloat16*       __restrict__ K_cache, // [cap, 8, 128]
-    __nv_bfloat16*       __restrict__ V_cache, // [cap, 8, 128]
-    int anchor_pos, int cap, bool is_ring,
-    float rope_theta, float eps
-) {
-    constexpr int n_q  = 24;
-    constexpr int n_kv = 8;
-    constexpr int D    = 128;
-    constexpr int HALF = 64;
-    __shared__ float s_w[2];
-
-    const int b   = blockIdx.x;
-    const int h   = blockIdx.y; // 0..23 = Q, 24..31 = K/V
-    const int tid = threadIdx.x;
-    const int pos = anchor_pos + b;
-
-    const bool is_q = (h < n_q);
-    const int kh    = h - n_q;
-    const __nv_bfloat16* src = is_q
-        ? (Q_io + (static_cast<size_t>(b) * n_q + h) * D)
-        : (K_in + (static_cast<size_t>(b) * n_kv + kh) * D);
-    const float* nw = is_q ? q_norm : k_norm;
-
-    float x1 = __bfloat162float(src[tid]);
-    float x2 = __bfloat162float(src[tid + HALF]);
-    float ss = warp_sum(x1 * x1 + x2 * x2);
-    if ((tid & 31) == 0) s_w[tid >> 5] = ss;
-    __syncthreads();
-    const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(D) + eps);
-
-    float n1 = __bfloat162float(__float2bfloat16(x1 * inv * nw[tid]));
-    float n2 = __bfloat162float(__float2bfloat16(x2 * inv * nw[tid + HALF]));
-
-    const float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(D));
-    const float angle    = static_cast<float>(pos) * inv_freq;
-    float s, c;
-    __sincosf(angle, &s, &c);
-
-    __nv_bfloat16 o1 = __float2bfloat16(n1 * c - n2 * s);
-    __nv_bfloat16 o2 = __float2bfloat16(n2 * c + n1 * s);
-
-    if (is_q) {
-        __nv_bfloat16* qd = Q_io + (static_cast<size_t>(b) * n_q + h) * D;
-        qd[tid]        = o1;
-        qd[tid + HALF] = o2;
-    } else {
-        const int slot = is_ring ? (pos % cap) : pos;
-        __nv_bfloat16* kd = K_cache + (static_cast<size_t>(slot) * n_kv + kh) * D;
-        __nv_bfloat16* vd = V_cache + (static_cast<size_t>(slot) * n_kv + kh) * D;
-        const __nv_bfloat16* vr = V_in + (static_cast<size_t>(b) * n_kv + kh) * D;
-        kd[tid]        = o1;
-        kd[tid + HALF] = o2;
-        vd[tid]        = vr[tid];
-        vd[tid + HALF] = vr[tid + HALF];
-    }
-}
-
-// 5. Bidirectional DSpark Block Attention (Grid = (B=8, n_q=24) = 192 CTAs, Block = 128)
+// 5. Reference Bidirectional DSpark Block Attention (Grid = (B=8, n_q=24) = 192 CTAs, Block = 128)
 //    All B queries attend bidirectionally to [kv_start .. anchor_pos + B - 1]
 __global__ void dspark_block_attn_kernel(
     const __nv_bfloat16* __restrict__ Q,       // [B, 24, 128]
@@ -376,11 +280,11 @@ __global__ void dspark_markov_context_kernel(
     if (lane == 0) ctx_out[static_cast<size_t>(step) * threeR + row] = acc + rnn_b[row];
 }
 
-// 8. Markov Recurrent Step (1 CTA, 256 threads, R=256):
-//    Computes raw[3*R] = ctx[step] + rnn_w[:, :2*R] @ [state, markov_w1[prev_tok]]
-//    Updates state[R] and outputs latent[R] = tanh(raw[2*R..3*R-1])!
-__global__ void dspark_markov_step_rnn_kernel(
-    __nv_bfloat16*       __restrict__ state,      // [R] (updated in-place!)
+// 8. Multi-CTA Markov Recurrent Step (Grid=(R/4=64 CTAs), Block=128 = 4 warps/CTA, LDG.128)
+//    Uses ping-pong `state_in` -> `state_out` (zero cross-CTA race).
+__global__ void dspark_markov_step_rnn_fast_kernel(
+    const __nv_bfloat16* __restrict__ state_in,   // [R]
+    __nv_bfloat16*       __restrict__ state_out,  // [R] (distinct buffer from state_in!)
     const int32_t*       __restrict__ prev_tok,   // [1] device token ID
     const __nv_bfloat16* __restrict__ markov_w1,  // [V_unpad, R]
     const __nv_bfloat16* __restrict__ rnn_w,      // [3*R, 2*R + 2*H]
@@ -388,33 +292,78 @@ __global__ void dspark_markov_step_rnn_kernel(
     __nv_bfloat16*       __restrict__ latent_out, // [R]
     int H, int R
 ) {
-    __shared__ __nv_bfloat16 s_in[512]; // [state(256), emb(256)]
-    const int tid = threadIdx.x; // 0..255 (R=256)
+    alignas(16) __shared__ __nv_bfloat16 s_in[512]; // [state(256), emb(256)] (R == 256)
+    const int tid  = threadIdx.x; // 0..127
+    const int wid  = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31
     const int32_t pt = prev_tok[0];
-    s_in[tid]     = state[tid];
-    s_in[R + tid] = markov_w1[static_cast<size_t>(pt) * R + tid];
+
+    // 128 threads load all 512 BF16 inputs via coalesced uint2 (4 BF16s/thread -> 1 load!)
+    const uint2* st4 = reinterpret_cast<const uint2*>(state_in);
+    const uint2* w14 = reinterpret_cast<const uint2*>(markov_w1 + static_cast<size_t>(pt) * R);
+    uint2*       si4 = reinterpret_cast<uint2*>(s_in);
+    if (tid < (R >> 2)) {
+        si4[tid]            = st4[tid];
+        si4[(R >> 2) + tid] = w14[tid];
+    }
     __syncthreads();
 
+    const int i = blockIdx.x * 4 + wid;
+    if (i >= R) return;
+
     const int full_cols = 2 * R + 2 * H;
-    const int twoR = 2 * R;
+    const int twoR8     = (2 * R) >> 3; // 64 uint4 chunks for R=256 (2 per lane!)
+    const uint4* s8     = reinterpret_cast<const uint4*>(s_in);
+
+    // Preload lane's 16 BF16 input values once and reuse across all 3 gates (g=0,1,2)!
+    float in0[8], in1[8];
+    auto unpack_u4 = [](uint4 v, float (&out)[8]) {
+        float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+        float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+        float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+        float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+        out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+        out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+    };
+    const bool exact_r256 = (twoR8 == 64 && (full_cols & 7) == 0);
+    if (exact_r256) {
+        unpack_u4(s8[lane],      in0);
+        unpack_u4(s8[lane + 32], in1);
+    }
+
     float raw_v[3];
     #pragma unroll
     for (int g = 0; g < 3; ++g) {
-        const int r = g * R + tid;
+        const int r = g * R + i;
         const __nv_bfloat16* wr = rnn_w + static_cast<size_t>(r) * full_cols;
-        float acc = ctx_step[r];
-        for (int k = 0; k < twoR; ++k) {
-            acc += __bfloat162float(wr[k]) * __bfloat162float(s_in[k]);
+        float acc = 0.0f;
+        if (exact_r256) {
+            const uint4* w8 = reinterpret_cast<const uint4*>(wr);
+            float w0[8], w1[8];
+            unpack_u4(w8[lane],      w0);
+            unpack_u4(w8[lane + 32], w1);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc += w0[j] * in0[j] + w1[j] * in1[j];
+            }
+        } else {
+            const int twoR = 2 * R;
+            for (int k = lane; k < twoR; k += 32) {
+                acc += __bfloat162float(wr[k]) * __bfloat162float(s_in[k]);
+            }
         }
+        acc = warp_sum(acc) + ctx_step[r];
         raw_v[g] = __bfloat162float(__float2bfloat16(acc));
     }
 
-    float gate = 1.0f / (1.0f + expf(-raw_v[0]));
-    float cand = tanhf(raw_v[1]);
-    float st   = __bfloat162float(s_in[tid]);
-    float nst  = gate * st + (1.0f - gate) * cand;
-    state[tid]      = __float2bfloat16(nst);
-    latent_out[tid] = __float2bfloat16(tanhf(raw_v[2]));
+    if (lane == 0) {
+        float gate = 1.0f / (1.0f + expf(-raw_v[0]));
+        float cand = tanhf(raw_v[1]);
+        float st   = __bfloat162float(s_in[i]);
+        float nst  = gate * st + (1.0f - gate) * cand;
+        state_out[i]  = __float2bfloat16(nst);
+        latent_out[i] = __float2bfloat16(tanhf(raw_v[2]));
+    }
 }
 
 // 9. Markov Folded Bias + Base Logits -> Final Draft Logits (Grid = (V_unpad + 3) / 4, Block = 128)
@@ -458,8 +407,7 @@ __global__ void dspark_markov_logits_fp8_kernel(
 }
 
 // 10. Multi-token (T <= 8) Single-Read FP8 LM Head (+ optional softcap)!
-//     Reads W_fp8[V_unpad, H] ONCE from HBM and computes logits for ALL T tokens simultaneously!
-//     8x faster than running lm_head T times separately (~0.38 ms for ALL 8 tokens!)
+//     LDG.128 (uint4 = 16 FP8 weights/load) + L1-cached uint4 h_in
 template <int MAX_T>
 __global__ void inkling2_lm_head_fp8_batch_kernel(
     const __nv_bfloat16* __restrict__ h_in,   // [T, H]
@@ -473,25 +421,64 @@ __global__ void inkling2_lm_head_fp8_batch_kernel(
     const int v    = blockIdx.x * 4 + wid;
     if (v >= V_unpad) return;
 
-    const uint32_t* w4 = reinterpret_cast<const uint32_t*>(W_fp8 + static_cast<size_t>(v) * H);
-    const int H4 = H >> 2;
     float acc[MAX_T];
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
-    for (int i = lane; i < H4; i += 32) {
-        uint32_t packed = w4[i];
-        float2 f01 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed & 0xFFFFu));
-        float2 f23 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed >> 16));
-        const int base = i << 2;
-        #pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (t < T) {
-                const __nv_bfloat16* hr = h_in + static_cast<size_t>(t) * H + base;
-                acc[t] += f01.x * __bfloat162float(hr[0])
-                        + f01.y * __bfloat162float(hr[1])
-                        + f23.x * __bfloat162float(hr[2])
-                        + f23.y * __bfloat162float(hr[3]);
+    if ((H & 15) == 0) {
+        const uint4* w16 = reinterpret_cast<const uint4*>(W_fp8 + static_cast<size_t>(v) * H);
+        const int H16 = H >> 4;
+        const int H8  = H >> 3;
+        const uint4* h8_base = reinterpret_cast<const uint4*>(h_in);
+        for (int i = lane; i < H16; i += 32) {
+            const uint4 wv = w16[i];
+            float2 w0  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.x & 0xFFFFu));
+            float2 w1  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.x >> 16));
+            float2 w2  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.y & 0xFFFFu));
+            float2 w3  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.y >> 16));
+            float2 w4  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.z & 0xFFFFu));
+            float2 w5  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.z >> 16));
+            float2 w6  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.w & 0xFFFFu));
+            float2 w7  = cvt_e4m3x2_f32(static_cast<uint16_t>(wv.w >> 16));
+
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < T) {
+                    const uint4* ht = h8_base + static_cast<size_t>(t) * H8 + (i << 1);
+                    const uint4 ha = __ldg(ht);
+                    const uint4 hb = __ldg(ht + 1);
+                    float2 h0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ha.x));
+                    float2 h1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ha.y));
+                    float2 h2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ha.z));
+                    float2 h3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ha.w));
+                    float2 h4 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hb.x));
+                    float2 h5 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hb.y));
+                    float2 h6 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hb.z));
+                    float2 h7 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hb.w));
+                    acc[t] += w0.x * h0.x + w0.y * h0.y + w1.x * h1.x + w1.y * h1.y
+                            + w2.x * h2.x + w2.y * h2.y + w3.x * h3.x + w3.y * h3.y
+                            + w4.x * h4.x + w4.y * h4.y + w5.x * h5.x + w5.y * h5.y
+                            + w6.x * h6.x + w6.y * h6.y + w7.x * h7.x + w7.y * h7.y;
+                }
+            }
+        }
+    } else {
+        const uint32_t* w4 = reinterpret_cast<const uint32_t*>(W_fp8 + static_cast<size_t>(v) * H);
+        const int H4 = H >> 2;
+        for (int i = lane; i < H4; i += 32) {
+            uint32_t packed = w4[i];
+            float2 f01 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed & 0xFFFFu));
+            float2 f23 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed >> 16));
+            const int base = i << 2;
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < T) {
+                    const __nv_bfloat16* hr = h_in + static_cast<size_t>(t) * H + base;
+                    acc[t] += f01.x * __bfloat162float(hr[0])
+                            + f01.y * __bfloat162float(hr[1])
+                            + f23.x * __bfloat162float(hr[2])
+                            + f23.y * __bfloat162float(hr[3]);
+                }
             }
         }
     }
@@ -668,137 +655,6 @@ __global__ void inkling2_kv_norm_store_fp8_batch_dev_kernel(
     }
 }
 
-template <bool USE_FP8_KV>
-__global__ void inkling2_attn_forward_batch_dev_kernel(
-    const __nv_bfloat16* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ R,
-    const __nv_bfloat16* __restrict__ rel_proj,
-    const float*         __restrict__ sinks,
-    const void*          __restrict__ K_cache,
-    const float*         __restrict__ K_sc,
-    const void*          __restrict__ V_cache,
-    const float*         __restrict__ V_sc,
-    __nv_bfloat16*       __restrict__ out,
-    const int32_t*       __restrict__ d_pos,
-    int T, int cap, int window_size, bool is_ring
-) {
-    constexpr int n_q = 24;
-    constexpr int n_kv = 8;
-    constexpr int D = 128;
-    constexpr int d_rel = 16;
-    constexpr int rel_ext = 1024;
-    constexpr float attn_scale = 0.08838834764831845f;
-
-    __shared__ float s_m[4];
-    __shared__ float s_l[4];
-    __shared__ float s_o[4 * D];
-    __shared__ float s_R[d_rel];
-
-    const int t    = blockIdx.x;
-    const int qh   = blockIdx.y;
-    const int kvh  = qh / 3;
-    const int tid  = threadIdx.x;
-    const int wid  = tid >> 5;
-    const int lane = tid & 31;
-
-    const int q_pos    = d_pos[0] + t;
-    const int kv_start = (window_size > 0 && q_pos >= window_size) ? (q_pos - window_size + 1) : 0;
-    const int kv_end   = q_pos + 1;
-
-    const __nv_bfloat16* qrow = Q + (static_cast<size_t>(t) * n_q + qh) * D;
-    float q0 = __bfloat162float(qrow[lane]);
-    float q1 = __bfloat162float(qrow[lane + 32]);
-    float q2 = __bfloat162float(qrow[lane + 64]);
-    float q3 = __bfloat162float(qrow[lane + 96]);
-
-    if (tid < d_rel) s_R[tid] = __bfloat162float(R[(static_cast<size_t>(t) * n_q + qh) * d_rel + tid]);
-    __syncthreads();
-
-    float m_i = -1e30f, l_i = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-
-    const __nv_bfloat16* K_bf = reinterpret_cast<const __nv_bfloat16*>(K_cache);
-    const __nv_bfloat16* V_bf = reinterpret_cast<const __nv_bfloat16*>(V_cache);
-    const uint8_t*       K_u8 = reinterpret_cast<const uint8_t*>(K_cache);
-    const uint8_t*       V_u8 = reinterpret_cast<const uint8_t*>(V_cache);
-
-    for (int kv_pos = kv_start + wid; kv_pos < kv_end; kv_pos += 4) {
-        const int slot = is_ring ? (kv_pos % cap) : kv_pos;
-        const size_t base = (static_cast<size_t>(slot) * n_kv + kvh) * D;
-        float k0, k1, k2, k3, v0, v1, v2, v3;
-        if constexpr (USE_FP8_KV) {
-            const float ks = K_sc[static_cast<size_t>(slot) * n_kv + kvh];
-            const float vs = V_sc[static_cast<size_t>(slot) * n_kv + kvh];
-            k0 = fast_fp8_e4m3_to_f32(K_u8[base + lane])      * ks;
-            k1 = fast_fp8_e4m3_to_f32(K_u8[base + lane + 32]) * ks;
-            k2 = fast_fp8_e4m3_to_f32(K_u8[base + lane + 64]) * ks;
-            k3 = fast_fp8_e4m3_to_f32(K_u8[base + lane + 96]) * ks;
-            v0 = fast_fp8_e4m3_to_f32(V_u8[base + lane])      * vs;
-            v1 = fast_fp8_e4m3_to_f32(V_u8[base + lane + 32]) * vs;
-            v2 = fast_fp8_e4m3_to_f32(V_u8[base + lane + 64]) * vs;
-            v3 = fast_fp8_e4m3_to_f32(V_u8[base + lane + 96]) * vs;
-        } else {
-            k0 = __bfloat162float(K_bf[base + lane]);
-            k1 = __bfloat162float(K_bf[base + lane + 32]);
-            k2 = __bfloat162float(K_bf[base + lane + 64]);
-            k3 = __bfloat162float(K_bf[base + lane + 96]);
-            v0 = __bfloat162float(V_bf[base + lane]);
-            v1 = __bfloat162float(V_bf[base + lane + 32]);
-            v2 = __bfloat162float(V_bf[base + lane + 64]);
-            v3 = __bfloat162float(V_bf[base + lane + 96]);
-        }
-        float dot = warp_sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3) * attn_scale;
-        const int dist = q_pos - kv_pos;
-        if (dist >= 0 && dist < rel_ext) {
-            float rb = 0.0f;
-            if (lane < 16) rb = s_R[lane] * __bfloat162float(rel_proj[lane * rel_ext + dist]);
-            dot += warp_sum(rb);
-        }
-        float m_new = fmaxf(m_i, dot);
-        float alpha = expf(m_i - m_new);
-        float p     = expf(dot - m_new);
-        l_i = l_i * alpha + p;
-        o0  = o0 * alpha + p * v0;
-        o1  = o1 * alpha + p * v1;
-        o2  = o2 * alpha + p * v2;
-        o3  = o3 * alpha + p * v3;
-        m_i = m_new;
-    }
-
-    if (lane == 0) { s_m[wid] = m_i; s_l[wid] = l_i; }
-    s_o[wid * D + lane]      = o0;
-    s_o[wid * D + lane + 32] = o1;
-    s_o[wid * D + lane + 64] = o2;
-    s_o[wid * D + lane + 96] = o3;
-    __syncthreads();
-
-    if (wid == 0) {
-        const float sink_logit = sinks[static_cast<size_t>(t) * n_q + qh];
-        float m_all = sink_logit;
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) m_all = fmaxf(m_all, s_m[w]);
-        float l_all = expf(sink_logit - m_all);
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            if (s_l[w] > 0.0f) {
-                float sc = expf(s_m[w] - m_all);
-                l_all += s_l[w] * sc;
-                a0 += s_o[w * D + lane]      * sc;
-                a1 += s_o[w * D + lane + 32] * sc;
-                a2 += s_o[w * D + lane + 64] * sc;
-                a3 += s_o[w * D + lane + 96] * sc;
-            }
-        }
-        float inv_l = 1.0f / l_all;
-        __nv_bfloat16* dst = out + (static_cast<size_t>(t) * n_q + qh) * D;
-        dst[lane]      = __float2bfloat16(a0 * inv_l);
-        dst[lane + 32] = __float2bfloat16(a1 * inv_l);
-        dst[lane + 64] = __float2bfloat16(a2 * inv_l);
-        dst[lane + 96] = __float2bfloat16(a3 * inv_l);
-    }
-}
-
 // Fused 1-kernel rollback of ALL 48 effective layers x 4 conv_states (replaces 192 launches -> 0.02ms!)
 __global__ void inkling2_sconv_verify_rollback_all_kernel(
     const uint8_t* __restrict__ backup_slab,
@@ -945,6 +801,477 @@ __global__ void dspark_k_ctx_norm_rope_store_t1_dev_kernel(
     kd[i + half] = __float2bfloat16(k1 * c + k0 * s);
     vd[i]        = vr[i];
     vd[i + half] = vr[i + half];
+}
+
+// ============================================================================
+// 13. Device-Pointer DSpark Propose Kernels (1-Graph Propose+Verify)
+//     + Shared-KV Split-KV T<=8 Attention (8x less KV HBM reads + 8-split long-ctx)
+// ============================================================================
+__global__ void dspark_embed_block_dev_kernel(
+    const int32_t*       __restrict__ d_anchor_tok, // [1]
+    const __nv_bfloat16* __restrict__ embed_w,      // [V, H]
+    const float*         __restrict__ embed_norm,   // [H]
+    const __nv_bfloat16* __restrict__ mask_embed,   // [H]
+    __nv_bfloat16*       __restrict__ out,          // [B, H]
+    int H, float eps
+) {
+    __shared__ float s_w[8];
+    const int b   = blockIdx.x;
+    const int tid = threadIdx.x;
+    __nv_bfloat16* dst = out + static_cast<size_t>(b) * H;
+    if (b == 0) {
+        const int32_t anchor_tok = d_anchor_tok[0];
+        const __nv_bfloat16* row = embed_w + static_cast<size_t>(anchor_tok) * H;
+        float ss = 0.0f;
+        for (int i = tid; i < H; i += blockDim.x) {
+            float v = __bfloat162float(row[i]);
+            ss += v * v;
+        }
+        const float inv = rsqrtf(block_sum_256(ss, s_w) / static_cast<float>(H) + eps);
+        for (int i = tid; i < H; i += blockDim.x) {
+            dst[i] = __float2bfloat16(__bfloat162float(row[i]) * inv * embed_norm[i]);
+        }
+    } else {
+        for (int i = tid; i < H; i += blockDim.x) {
+            dst[i] = mask_embed[i];
+        }
+    }
+}
+
+__global__ void dspark_qk_norm_rope_store_block_dev_kernel(
+    __nv_bfloat16*       __restrict__ Q_io,    // [B, 24, 128]
+    const __nv_bfloat16* __restrict__ K_in,    // [B, 8, 128]
+    const __nv_bfloat16* __restrict__ V_in,    // [B, 8, 128]
+    const float*         __restrict__ q_norm,  // [128]
+    const float*         __restrict__ k_norm,  // [128]
+    __nv_bfloat16*       __restrict__ K_cache, // [cap, 8, 128]
+    __nv_bfloat16*       __restrict__ V_cache, // [cap, 8, 128]
+    const int32_t*       __restrict__ d_pos,   // [1]
+    int cap, bool is_ring, float rope_theta, float eps
+) {
+    constexpr int n_q  = 24;
+    constexpr int n_kv = 8;
+    constexpr int D    = 128;
+    constexpr int HALF = 64;
+    __shared__ float s_w[2];
+
+    const int b   = blockIdx.x;
+    const int h   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int pos = d_pos[0] + b;
+
+    const bool is_q = (h < n_q);
+    const int kh    = h - n_q;
+    const __nv_bfloat16* src = is_q
+        ? (Q_io + (static_cast<size_t>(b) * n_q + h) * D)
+        : (K_in + (static_cast<size_t>(b) * n_kv + kh) * D);
+    const float* nw = is_q ? q_norm : k_norm;
+
+    float x1 = __bfloat162float(src[tid]);
+    float x2 = __bfloat162float(src[tid + HALF]);
+    float ss = warp_sum(x1 * x1 + x2 * x2);
+    if ((tid & 31) == 0) s_w[tid >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(D) + eps);
+
+    float n1 = __bfloat162float(__float2bfloat16(x1 * inv * nw[tid]));
+    float n2 = __bfloat162float(__float2bfloat16(x2 * inv * nw[tid + HALF]));
+
+    const float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(D));
+    const float angle    = static_cast<float>(pos) * inv_freq;
+    float s, c;
+    __sincosf(angle, &s, &c);
+
+    __nv_bfloat16 o1 = __float2bfloat16(n1 * c - n2 * s);
+    __nv_bfloat16 o2 = __float2bfloat16(n2 * c + n1 * s);
+
+    if (is_q) {
+        __nv_bfloat16* qd = Q_io + (static_cast<size_t>(b) * n_q + h) * D;
+        qd[tid]        = o1;
+        qd[tid + HALF] = o2;
+    } else {
+        const int slot = is_ring ? (pos % cap) : pos;
+        __nv_bfloat16* kd = K_cache + (static_cast<size_t>(slot) * n_kv + kh) * D;
+        __nv_bfloat16* vd = V_cache + (static_cast<size_t>(slot) * n_kv + kh) * D;
+        const __nv_bfloat16* vr = V_in + (static_cast<size_t>(b) * n_kv + kh) * D;
+        kd[tid]        = o1;
+        kd[tid + HALF] = o2;
+        vd[tid]        = vr[tid];
+        vd[tid + HALF] = vr[tid + HALF];
+    }
+}
+
+// Shared-KV Split-KV Bidirectional DSpark Block Attention (Grid = (N_SPLITS=8, n_q=24), Block = 128)
+// Reads each KV slot ONCE across all B<=8 queries (8x less HBM!) + 8-way KV split for long context!
+template <int N_SPLITS, int MAX_B>
+__global__ void dspark_block_attn_split_dev_kernel(
+    const __nv_bfloat16* __restrict__ Q,       // [B, 24, 128]
+    const __nv_bfloat16* __restrict__ K_cache, // [cap, 8, 128]
+    const __nv_bfloat16* __restrict__ V_cache, // [cap, 8, 128]
+    float*               __restrict__ part_m,  // [B, 24, N_SPLITS]
+    float*               __restrict__ part_l,  // [B, 24, N_SPLITS]
+    float*               __restrict__ part_o,  // [B, 24, N_SPLITS, 128]
+    const int32_t*       __restrict__ d_pos,   // [1]
+    int B, int cap, int swa_win, bool is_ring
+) {
+    constexpr int n_q  = 24;
+    constexpr int n_kv = 8;
+    constexpr int D    = 128;
+    constexpr float attn_scale = 0.08838834764831845f;
+
+    alignas(16) __shared__ __nv_bfloat16 s_Q[MAX_B * D]; // 2 KiB
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4 * D];
+
+    const int sp   = blockIdx.x;
+    const int qh   = blockIdx.y;
+    const int kvh  = qh / 3;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const int anchor_pos = d_pos[0];
+    const int kv_start   = (is_ring && anchor_pos >= swa_win) ? (anchor_pos - swa_win) : 0;
+    const int kv_end     = anchor_pos + B;
+    const int total_kv   = kv_end - kv_start;
+    const int chunk      = (total_kv + N_SPLITS - 1) / N_SPLITS;
+    const int my_start   = kv_start + sp * chunk;
+    const int my_end     = min(kv_end, my_start + chunk);
+
+    if (my_start >= my_end) {
+        if (tid < B) {
+            const size_t idx = (static_cast<size_t>(tid) * n_q + qh) * N_SPLITS + sp;
+            part_m[idx] = -1e30f;
+            part_l[idx] = 0.0f;
+        }
+        return;
+    }
+
+    // Load Q[0..B-1, qh, 0..127] into SMEM once
+    for (int idx = tid; idx < B * (D / 4); idx += 128) {
+        const int b  = idx / (D / 4);
+        const int d4 = (idx % (D / 4)) * 4;
+        *reinterpret_cast<uint2*>(&s_Q[b * D + d4]) =
+            *reinterpret_cast<const uint2*>(Q + (static_cast<size_t>(b) * n_q + qh) * D + d4);
+    }
+    __syncthreads();
+
+    float m_i[MAX_B], l_i[MAX_B], o0[MAX_B], o1[MAX_B], o2[MAX_B], o3[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        m_i[b] = -1e30f; l_i[b] = 0.0f;
+        o0[b] = 0.0f; o1[b] = 0.0f; o2[b] = 0.0f; o3[b] = 0.0f;
+    }
+
+    for (int kv_pos = my_start + wid; kv_pos < my_end; kv_pos += 4) {
+        const int slot = is_ring ? (kv_pos % cap) : kv_pos;
+        const size_t base = (static_cast<size_t>(slot) * n_kv + kvh) * D + lane * 4;
+        const uint2 kv2 = *reinterpret_cast<const uint2*>(K_cache + base);
+        const uint2 vv2 = *reinterpret_cast<const uint2*>(V_cache + base);
+        float2 kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.x));
+        float2 kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.y));
+        float2 vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.x));
+        float2 vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.y));
+
+        #pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < B) {
+                const uint2 qv = *reinterpret_cast<const uint2*>(&s_Q[b * D + lane * 4]);
+                float2 qf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.x));
+                float2 qf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.y));
+                float dot   = warp_sum(qf0.x * kf0.x + qf0.y * kf0.y + qf1.x * kf1.x + qf1.y * kf1.y) * attn_scale;
+                float m_new = fmaxf(m_i[b], dot);
+                float alpha = expf(m_i[b] - m_new);
+                float p     = expf(dot - m_new);
+                l_i[b] = l_i[b] * alpha + p;
+                o0[b]  = o0[b] * alpha + p * vf0.x;
+                o1[b]  = o1[b] * alpha + p * vf0.y;
+                o2[b]  = o2[b] * alpha + p * vf1.x;
+                o3[b]  = o3[b] * alpha + p * vf1.y;
+                m_i[b] = m_new;
+            }
+        }
+    }
+
+    // Merge 4 warps per b using shared s_o[4*D] (only 2 KiB SMEM!)
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        if (b < B) {
+            if (lane == 0) { s_m[wid] = m_i[b]; s_l[wid] = l_i[b]; }
+            s_o[wid * D + lane * 4 + 0] = o0[b];
+            s_o[wid * D + lane * 4 + 1] = o1[b];
+            s_o[wid * D + lane * 4 + 2] = o2[b];
+            s_o[wid * D + lane * 4 + 3] = o3[b];
+            __syncthreads();
+            if (wid == 0) {
+                float m_sp = -3.402823466e+38f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (s_l[w] > 0.0f) m_sp = fmaxf(m_sp, s_m[w]);
+                }
+                float l_sp = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (s_l[w] > 0.0f) {
+                        float sc = expf(s_m[w] - m_sp);
+                        l_sp += s_l[w] * sc;
+                        a0 += s_o[w * D + lane * 4 + 0] * sc;
+                        a1 += s_o[w * D + lane * 4 + 1] * sc;
+                        a2 += s_o[w * D + lane * 4 + 2] * sc;
+                        a3 += s_o[w * D + lane * 4 + 3] * sc;
+                    }
+                }
+                const size_t idx = (static_cast<size_t>(b) * n_q + qh) * N_SPLITS + sp;
+                if (lane == 0) {
+                    part_m[idx] = m_sp;
+                    part_l[idx] = l_sp;
+                }
+                *reinterpret_cast<float4*>(part_o + idx * D + lane * 4) = make_float4(a0, a1, a2, a3);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int N_SPLITS>
+__global__ void dspark_block_attn_split_reduce_kernel(
+    const float*   __restrict__ part_m, // [B, 24, N_SPLITS]
+    const float*   __restrict__ part_l, // [B, 24, N_SPLITS]
+    const float*   __restrict__ part_o, // [B, 24, N_SPLITS, 128]
+    __nv_bfloat16* __restrict__ out     // [B, 24, 128]
+) {
+    constexpr int n_q = 24;
+    constexpr int D   = 128;
+    const int b  = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int d  = threadIdx.x; // 0..127
+    const size_t base = (static_cast<size_t>(b) * n_q + qh) * N_SPLITS;
+
+    float m_all = -3.402823466e+38f;
+    #pragma unroll
+    for (int s = 0; s < N_SPLITS; ++s) {
+        if (part_l[base + s] > 0.0f) m_all = fmaxf(m_all, part_m[base + s]);
+    }
+    float l_all = 0.0f, acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < N_SPLITS; ++s) {
+        float ls = part_l[base + s];
+        if (ls > 0.0f) {
+            float sc = expf(part_m[base + s] - m_all);
+            l_all += ls * sc;
+            acc   += part_o[(base + s) * D + d] * sc;
+        }
+    }
+    out[(static_cast<size_t>(b) * n_q + qh) * D + d] = __float2bfloat16((l_all > 0.0f) ? (acc / l_all) : 0.0f);
+}
+
+// Shared-KV Split-KV Target Verify Attention (Grid = (N_SPLITS=8, n_q=24), Block = 128)
+// Reads KV cache ONCE across all T<=8 verify tokens (8x less HBM + 8-way long-context split!)
+template <bool USE_FP8_KV, int N_SPLITS, int MAX_T>
+__global__ void inkling2_attn_split_batch_dev_kernel(
+    const __nv_bfloat16* __restrict__ Q,        // [T, 24, 128]
+    const __nv_bfloat16* __restrict__ R,        // [T, 24, 16]
+    const __nv_bfloat16* __restrict__ rel_proj, // [16, 1024]
+    const void*          __restrict__ K_cache,
+    const float*         __restrict__ K_sc,
+    const void*          __restrict__ V_cache,
+    const float*         __restrict__ V_sc,
+    float*               __restrict__ part_m,   // [T, 24, N_SPLITS]
+    float*               __restrict__ part_l,   // [T, 24, N_SPLITS]
+    float*               __restrict__ part_o,   // [T, 24, N_SPLITS, 128]
+    const int32_t*       __restrict__ d_pos,    // [1]
+    int T, int cap, int window_size, bool is_ring
+) {
+    constexpr int n_q  = 24;
+    constexpr int n_kv = 8;
+    constexpr int D    = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_ext = 1024;
+    constexpr float attn_scale = 0.08838834764831845f;
+
+    alignas(16) __shared__ __nv_bfloat16 s_Q[MAX_T * D];     // 2 KiB
+    __shared__ float s_R[MAX_T * d_rel];                     // 512 B
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4 * D];                             // 2 KiB
+
+    const int sp   = blockIdx.x;
+    const int qh   = blockIdx.y;
+    const int kvh  = qh / 3;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const int q_pos0   = d_pos[0];
+    const int kv_start = (window_size > 0 && q_pos0 >= window_size) ? (q_pos0 - window_size + 1) : 0;
+    const int kv_end   = q_pos0 + T;
+    const int total_kv = kv_end - kv_start;
+    const int chunk    = (total_kv + N_SPLITS - 1) / N_SPLITS;
+    const int my_start = kv_start + sp * chunk;
+    const int my_end   = min(kv_end, my_start + chunk);
+
+    if (my_start >= my_end) {
+        if (tid < T) {
+            const size_t idx = (static_cast<size_t>(tid) * n_q + qh) * N_SPLITS + sp;
+            part_m[idx] = -1e30f;
+            part_l[idx] = 0.0f;
+        }
+        return;
+    }
+
+    for (int idx = tid; idx < T * (D / 4); idx += 128) {
+        const int t  = idx / (D / 4);
+        const int d4 = (idx % (D / 4)) * 4;
+        *reinterpret_cast<uint2*>(&s_Q[t * D + d4]) =
+            *reinterpret_cast<const uint2*>(Q + (static_cast<size_t>(t) * n_q + qh) * D + d4);
+    }
+    for (int idx = tid; idx < T * d_rel; idx += 128) {
+        const int t = idx / d_rel;
+        const int r = idx % d_rel;
+        s_R[idx] = __bfloat162float(R[(static_cast<size_t>(t) * n_q + qh) * d_rel + r]);
+    }
+    __syncthreads();
+
+    float m_i[MAX_T], l_i[MAX_T], o0[MAX_T], o1[MAX_T], o2[MAX_T], o3[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        m_i[t] = -1e30f; l_i[t] = 0.0f;
+        o0[t] = 0.0f; o1[t] = 0.0f; o2[t] = 0.0f; o3[t] = 0.0f;
+    }
+
+    const __nv_bfloat16* K_bf = reinterpret_cast<const __nv_bfloat16*>(K_cache);
+    const __nv_bfloat16* V_bf = reinterpret_cast<const __nv_bfloat16*>(V_cache);
+    const uint8_t*       K_u8 = reinterpret_cast<const uint8_t*>(K_cache);
+    const uint8_t*       V_u8 = reinterpret_cast<const uint8_t*>(V_cache);
+
+    for (int kv_pos = my_start + wid; kv_pos < my_end; kv_pos += 4) {
+        const int slot = is_ring ? (kv_pos % cap) : kv_pos;
+        const size_t base = (static_cast<size_t>(slot) * n_kv + kvh) * D + lane * 4;
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if constexpr (USE_FP8_KV) {
+            const float ks = K_sc[static_cast<size_t>(slot) * n_kv + kvh];
+            const float vs = V_sc[static_cast<size_t>(slot) * n_kv + kvh];
+            const uint32_t kp = *reinterpret_cast<const uint32_t*>(K_u8 + base);
+            const uint32_t vp = *reinterpret_cast<const uint32_t*>(V_u8 + base);
+            float2 kf0 = cvt_e4m3x2_f32(static_cast<uint16_t>(kp & 0xFFFFu));
+            float2 kf1 = cvt_e4m3x2_f32(static_cast<uint16_t>(kp >> 16));
+            float2 vf0 = cvt_e4m3x2_f32(static_cast<uint16_t>(vp & 0xFFFFu));
+            float2 vf1 = cvt_e4m3x2_f32(static_cast<uint16_t>(vp >> 16));
+            k0 = kf0.x * ks; k1 = kf0.y * ks; k2 = kf1.x * ks; k3 = kf1.y * ks;
+            v0 = vf0.x * vs; v1 = vf0.y * vs; v2 = vf1.x * vs; v3 = vf1.y * vs;
+        } else {
+            const uint2 kv2 = *reinterpret_cast<const uint2*>(K_bf + base);
+            const uint2 vv2 = *reinterpret_cast<const uint2*>(V_bf + base);
+            float2 kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.x));
+            float2 kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.y));
+            float2 vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.x));
+            float2 vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.y));
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+            v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+        }
+
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                const int dist = (q_pos0 + t) - kv_pos;
+                if (dist >= 0 && (window_size <= 0 || dist < window_size)) {
+                    const uint2 qv = *reinterpret_cast<const uint2*>(&s_Q[t * D + lane * 4]);
+                    float2 qf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.x));
+                    float2 qf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.y));
+                    float dot = warp_sum(qf0.x * k0 + qf0.y * k1 + qf1.x * k2 + qf1.y * k3) * attn_scale;
+                    if (dist < rel_ext) {
+                        float rb = 0.0f;
+                        if (lane < 16) rb = s_R[t * d_rel + lane] * __bfloat162float(rel_proj[lane * rel_ext + dist]);
+                        dot += warp_sum(rb);
+                    }
+                    float m_new = fmaxf(m_i[t], dot);
+                    float alpha = expf(m_i[t] - m_new);
+                    float p     = expf(dot - m_new);
+                    l_i[t] = l_i[t] * alpha + p;
+                    o0[t]  = o0[t] * alpha + p * v0;
+                    o1[t]  = o1[t] * alpha + p * v1;
+                    o2[t]  = o2[t] * alpha + p * v2;
+                    o3[t]  = o3[t] * alpha + p * v3;
+                    m_i[t] = m_new;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+            if (lane == 0) { s_m[wid] = m_i[t]; s_l[wid] = l_i[t]; }
+            s_o[wid * D + lane * 4 + 0] = o0[t];
+            s_o[wid * D + lane * 4 + 1] = o1[t];
+            s_o[wid * D + lane * 4 + 2] = o2[t];
+            s_o[wid * D + lane * 4 + 3] = o3[t];
+            __syncthreads();
+            if (wid == 0) {
+                float m_sp = -3.402823466e+38f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (s_l[w] > 0.0f) m_sp = fmaxf(m_sp, s_m[w]);
+                }
+                float l_sp = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (s_l[w] > 0.0f) {
+                        float sc = expf(s_m[w] - m_sp);
+                        l_sp += s_l[w] * sc;
+                        a0 += s_o[w * D + lane * 4 + 0] * sc;
+                        a1 += s_o[w * D + lane * 4 + 1] * sc;
+                        a2 += s_o[w * D + lane * 4 + 2] * sc;
+                        a3 += s_o[w * D + lane * 4 + 3] * sc;
+                    }
+                }
+                const size_t idx = (static_cast<size_t>(t) * n_q + qh) * N_SPLITS + sp;
+                if (lane == 0) {
+                    part_m[idx] = m_sp;
+                    part_l[idx] = l_sp;
+                }
+                *reinterpret_cast<float4*>(part_o + idx * D + lane * 4) = make_float4(a0, a1, a2, a3);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int N_SPLITS>
+__global__ void inkling2_attn_split_reduce_batch_kernel(
+    const float*   __restrict__ part_m, // [T, 24, N_SPLITS]
+    const float*   __restrict__ part_l, // [T, 24, N_SPLITS]
+    const float*   __restrict__ part_o, // [T, 24, N_SPLITS, 128]
+    const float*   __restrict__ sinks,  // [T, 24]
+    __nv_bfloat16* __restrict__ out     // [T, 24, 128]
+) {
+    constexpr int n_q = 24;
+    constexpr int D   = 128;
+    const int t  = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int d  = threadIdx.x; // 0..127
+    const size_t th   = static_cast<size_t>(t) * n_q + qh;
+    const size_t base = th * N_SPLITS;
+
+    const float sink_logit = sinks[th];
+    float m_all = sink_logit;
+    #pragma unroll
+    for (int s = 0; s < N_SPLITS; ++s) {
+        if (part_l[base + s] > 0.0f) m_all = fmaxf(m_all, part_m[base + s]);
+    }
+    float l_all = expf(sink_logit - m_all);
+    float acc   = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < N_SPLITS; ++s) {
+        float ls = part_l[base + s];
+        if (ls > 0.0f) {
+            float sc = expf(part_m[base + s] - m_all);
+            l_all += ls * sc;
+            acc   += part_o[(base + s) * D + d] * sc;
+        }
+    }
+    out[th * D + d] = __float2bfloat16(acc / l_all);
 }
 
 } // namespace optc::inkling2

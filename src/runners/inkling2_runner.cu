@@ -302,7 +302,7 @@ RunnerInitParams make_inkling2_init_params(
 class Inkling2Runner final : public RunnerBase {
 public:
     static constexpr int kMaxChunk    = 1024;
-    static constexpr int kMaxMoeTiles = 640; // 128 + (1024 * 8) / 16 = 640 max BM=16 tiles
+    static constexpr int kMaxMoeTiles = 1152; // 128 + (1024 * 8) / 8 = 1152 max tile_m=8 tiles even if moe_tc_min_t_ > kMaxChunk
     static constexpr int kDsparkBlock = 8;
     static constexpr int kDsparkSpec  = 7;
     static constexpr int kDsparkRank  = 256;
@@ -361,8 +361,8 @@ public:
         eps_           = extract_json_float_after(mjson, "rms_norm_eps", 1e-6f);
 
         if (n_q_ != 24 || n_kv_ != 8 || D_ != 128 || d_rel_ != 16 || rel_ext_ != 1024 || top_k_ != 8 ||
-            H_ <= 0 || (H_ % 32) != 0 || moe_I_ <= 0 || (moe_I_ % 32) != 0 ||
-            n_exp_ <= 0 || n_exp_ > 128 || loop_rank_ <= 0 || loop_rank_ > 64 || (loop_rank_ % 4) != 0 ||
+            H_ <= 0 || (H_ % 64) != 0 || moe_I_ <= 0 || (moe_I_ % 64) != 0 ||
+            n_exp_ < top_k_ || n_exp_ > 128 || loop_rank_ <= 0 || loop_rank_ > 64 || (loop_rank_ % 4) != 0 ||
             n_blk_layers_ <= 0 || (n_layers_ / n_blk_layers_) > 5 ||
             loop_start_ < 0 || loop_end_ <= loop_start_ || loop_end_ > n_layers_ || loop_passes_ < 1 ||
             V_ <= 0 || V_unpad_ <= 0 || V_unpad_ > V_ || swa_win_ <= 0 || log_n_floor_ <= 0.0f) {
@@ -516,7 +516,7 @@ public:
         moe_tc_min_t_ = 17;
         if (const char* v = std::getenv("OPTC_INKLING2_MOE_TC_MIN_T"); v && *v) {
             const int parsed = std::atoi(v);
-            if (parsed >= 1) moe_tc_min_t_ = parsed;
+            if (parsed >= 1) moe_tc_min_t_ = std::min(parsed, kMaxChunk + 1);
         }
 
         const double boot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_boot0).count();
@@ -548,6 +548,8 @@ public:
 
     void release_resources() noexcept {
         if (stream_) cudaStreamSynchronize(stream_);
+        if (dspark_round_graph_exec_) { cudaGraphExecDestroy(dspark_round_graph_exec_); dspark_round_graph_exec_ = nullptr; }
+        if (dspark_round_graph_) { cudaGraphDestroy(dspark_round_graph_); dspark_round_graph_ = nullptr; }
         if (verify_graph_exec_) { cudaGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
         if (verify_graph_) { cudaGraphDestroy(verify_graph_); verify_graph_ = nullptr; }
         if (t1_dspark_graph_exec_) { cudaGraphExecDestroy(t1_dspark_graph_exec_); t1_dspark_graph_exec_ = nullptr; }
@@ -734,7 +736,7 @@ protected:
             bool keep_going = emit_one_token(cur_tok);
             while (keep_going && pos + B <= max_ctx_) {
                 if (adaptive && plain_cooldown > 0) {
-                    // Adaptive T=1 graphed decode with exact DSpark tap-sync (~9.0 ms/tok = ~111 t/s!)
+                    // Adaptive T=1 graphed decode with exact DSpark tap-sync (~6.6 ms/tok = ~151 t/s)
                     // Protects prose against low-acceptance DSpark overhead while keeping DSpark KV 100% live!
                     const int32_t next_tok = forward_t1_dspark_graphed(cur_tok, pos);
                     resident_tokens_.push_back(cur_tok);
@@ -752,15 +754,19 @@ protected:
                 }
 
                 const auto tr0 = std::chrono::steady_clock::now();
-                // 1) Propose (B-1) draft tokens via 3L DSpark + Markov RNN head
-                dspark_propose_block(cur_tok, pos, B);
-                if (dspark_dbg) ck_cuda(cudaStreamSynchronize(stream_), "dbg sync1");
-                const auto tr1 = std::chrono::steady_clock::now();
-
-                // 2) Graphed Target Verify of all B tokens [cur_tok, d1..d_{B-1}] + argmax + greedy spec!
-                verify_b_graphed(pos, B);
-                if (dspark_dbg) ck_cuda(cudaStreamSynchronize(stream_), "dbg sync2");
-                const auto tr2 = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point tr1 = tr0, tr2 = tr0;
+                if (dspark_dbg) {
+                    // Debug path: separate ungraphed propose + graphed verify for stage timing breakdown
+                    dspark_propose_block(cur_tok, pos, B);
+                    ck_cuda(cudaStreamSynchronize(stream_), "dbg sync1");
+                    tr1 = std::chrono::steady_clock::now();
+                    verify_b_graphed(pos, B);
+                    ck_cuda(cudaStreamSynchronize(stream_), "dbg sync2");
+                    tr2 = std::chrono::steady_clock::now();
+                } else {
+                    // Single unified CUDA Graph for entire propose + verify round
+                    dspark_round_graphed(cur_tok, pos, B);
+                }
 
                 ck_cuda(cudaMemcpyAsync(h_accept_buf_, d_n_accept_, sizeof(int32_t),
                                         cudaMemcpyDeviceToHost, stream_), "D2H n_accept");
@@ -803,11 +809,11 @@ protected:
                 st.spec_accepted += (k - 1);
                 st.spec_emitted  += k;
 
-                // Update adaptive gate: break-even for B=8 is ~2.74 e/r, for B=4 is ~2.20 e/r
+                // Update adaptive gate: calibrated for fast round_ms (~12ms / ~6.6ms = 1.85 break-even)
                 ema_emit = 0.65f * ema_emit + 0.35f * static_cast<float>(k);
-                const float gate_thr = (B >= 7) ? 2.50f : 2.15f;
-                if (adaptive && ema_emit < gate_thr && k <= 2) {
-                    plain_cooldown = 24;
+                const float gate_thr = (B >= 7) ? 2.00f : 1.75f;
+                if (adaptive && ema_emit < gate_thr && k == 1) {
+                    plain_cooldown = 16;
                 }
 
                 // 4) Emit all k verified tokens (stop cleanly if EOS/stop/max_gen hit mid-block)
@@ -1052,9 +1058,9 @@ private:
         const size_t o_tmp_h      = reserve(T * static_cast<size_t>(H_) * sizeof(__nv_bfloat16));
         const size_t o_rtr_f32    = reserve(T * static_cast<size_t>(H_) * sizeof(float));
         const size_t o_rtr_log    = reserve(T * static_cast<size_t>(n_exp_) * sizeof(float));
-        const size_t o_part_m     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_l     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_o     = reserve(static_cast<size_t>(n_q_) * 8ULL * static_cast<size_t>(D_) * sizeof(float));
+        const size_t o_part_m     = reserve(static_cast<size_t>(kDsparkBlock) * static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
+        const size_t o_part_l     = reserve(static_cast<size_t>(kDsparkBlock) * static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
+        const size_t o_part_o     = reserve(static_cast<size_t>(kDsparkBlock) * static_cast<size_t>(n_q_) * 8ULL * static_cast<size_t>(D_) * sizeof(float));
         const size_t o_sorted_tk  = reserve(T * 8ULL * sizeof(int32_t));
         const size_t o_tk_to_slot = reserve(T * 8ULL * sizeof(int32_t));
         const size_t o_moe_tiles  = reserve(static_cast<size_t>(kMaxMoeTiles) * sizeof(optc::inkling2::MoeTileDesc));
@@ -1168,11 +1174,18 @@ private:
         using namespace optc::inkling2;
         inkling2_msg_gate_prep_cat_kernel<<<T, 256, 0, stream_>>>(h_in, m_in, d_mg_cat_, H_, eps_);
         if (T == 1) {
-            inkling2_msg_gate_down_t1_kernel<<<(loop_rank_ + 3) / 4, 128, 0, stream_>>>(
+            inkling2_msg_gate_down_t1_kernel<<<loop_rank_, 128, 0, stream_>>>(
                 d_mg_cat_, ctrl.down, d_mg_mid_, 2 * H_, loop_rank_);
             inkling2_msg_gate_up_apply_t1_kernel<<<(H_ + 15) / 16, 128, 0, stream_>>>(
                 h_in, m_in, d_mg_mid_, ctrl.forget, ctrl.gain, d_tmp_h_, H_, loop_rank_);
             inkling2_rmsnorm_kernel<<<1, 256, 0, stream_>>>(d_tmp_h_, norm_w, out, H_, eps_);
+        } else if (T <= kDsparkBlock) {
+            // 512-CTA 4-warp cooperative down + 1-read up_apply
+            inkling2_msg_gate_down_batch_kernel<<<dim3(loop_rank_, T), 128, 0, stream_>>>(
+                d_mg_cat_, ctrl.down, d_mg_mid_, T, 2 * H_, loop_rank_);
+            inkling2_msg_gate_up_apply_batch_kernel<kDsparkBlock><<<(H_ + 15) / 16, 128, 0, stream_>>>(
+                h_in, m_in, d_mg_mid_, ctrl.forget, ctrl.gain, d_tmp_h_, T, H_, loop_rank_);
+            inkling2_rmsnorm_kernel<<<T, 256, 0, stream_>>>(d_tmp_h_, norm_w, out, H_, eps_);
         } else {
             const float alpha = 1.0f, beta = 0.0f;
             ck_cublas(cublasGemmEx(
@@ -1238,8 +1251,12 @@ private:
     void run_router(const __nv_bfloat16* x, const LayerWeights& L, int T) {
         using namespace optc::inkling2;
         if (T == 1) {
-            inkling2_router_dot_t1_kernel<<<(n_exp_ + 3) / 4, 128, 0, stream_>>>(
+            inkling2_router_dot_t1_kernel<<<n_exp_, 32, 0, stream_>>>(
                 x, L.router_w, d_rtr_logits_, H_, n_exp_);
+        } else if (T <= kDsparkBlock) {
+            // 1024-CTA 4-warp cooperative router dot
+            inkling2_router_dot_batch_kernel<<<dim3(n_exp_, T), 128, 0, stream_>>>(
+                x, L.router_w, d_rtr_logits_, T, H_, n_exp_);
         } else {
             const int n = T * H_;
             inkling2_bf16_to_fp32_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(x, d_rtr_f32_, n);
@@ -1455,18 +1472,22 @@ private:
             }
             inkling2_attn_split_reduce_t1_kernel<kSplits><<<n_q_, 128, 0, stream_>>>(
                 d_attn_part_m_, d_attn_part_l_, d_attn_part_o_, d_sinks_, d_attn_cat_);
-        } else if (use_dev_pos) {
+        } else if (use_dev_pos && T <= kDsparkBlock) {
+            // Shared-KV Split-KV Batch Attention (8x less KV HBM + 8-way long-context split)
+            constexpr int kSplits = 8;
             if (use_fp8_kv_) {
-                inkling2_attn_forward_batch_dev_kernel<true><<<dim3(T, n_q_), 128, 0, stream_>>>(
-                    d_Q_, d_R_, L.rel_proj, d_sinks_,
-                    kv.K, kv.K_sc, kv.V, kv.V_sc,
-                    d_attn_cat_, d_pos_ptr, T, kv.cap, L.is_full ? 0 : swa_win_, !L.is_full);
+                inkling2_attn_split_batch_dev_kernel<true, kSplits, kDsparkBlock><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
+                    d_Q_, d_R_, L.rel_proj, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_attn_part_m_, d_attn_part_l_, d_attn_part_o_,
+                    d_pos_ptr, T, kv.cap, L.is_full ? 0 : swa_win_, !L.is_full);
             } else {
-                inkling2_attn_forward_batch_dev_kernel<false><<<dim3(T, n_q_), 128, 0, stream_>>>(
-                    d_Q_, d_R_, L.rel_proj, d_sinks_,
-                    kv.K, nullptr, kv.V, nullptr,
-                    d_attn_cat_, d_pos_ptr, T, kv.cap, L.is_full ? 0 : swa_win_, !L.is_full);
+                inkling2_attn_split_batch_dev_kernel<false, kSplits, kDsparkBlock><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
+                    d_Q_, d_R_, L.rel_proj, kv.K, nullptr, kv.V, nullptr,
+                    d_attn_part_m_, d_attn_part_l_, d_attn_part_o_,
+                    d_pos_ptr, T, kv.cap, L.is_full ? 0 : swa_win_, !L.is_full);
             }
+            inkling2_attn_split_reduce_batch_kernel<kSplits><<<dim3(T, n_q_), 128, 0, stream_>>>(
+                d_attn_part_m_, d_attn_part_l_, d_attn_part_o_, d_sinks_, d_attn_cat_);
         } else if (T > 16) {
             const dim3 grid((T + 63) / 64, n_q_);
             if (use_fp8_kv_) {
@@ -1537,30 +1558,61 @@ private:
         run_router(d_mlp_in_, L, T);
         mark(prof_.router_ms);
 
-        if (T < moe_tc_min_t_) {
+        if (T == 1) {
             if (L.is_nvfp4) {
-                inkling2_moe_nvfp4_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, T * 8), 128, 0, stream_>>>(
+                inkling2_moe_nvfp4_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, 8), 128, 0, stream_>>>(
                     d_mlp_in_, d_top_idx_, L.w13_q4, L.w13_s1, L.w13_s2, d_moe_mid_,
-                    T, H_, moe_I_, gate_beta_, up_beta_);
+                    1, H_, moe_I_, gate_beta_, up_beta_);
                 mark(prof_.moe_nvfp4_w13_ms);
-                inkling2_moe_nvfp4_w2_reduce_kernel<<<dim3((H_ + 3) / 4, T), 128, 0, stream_>>>(
-                    d_moe_mid_, d_top_idx_, d_top_w_, L.w2_q4, L.w2_s1, L.w2_s2, d_mlp_out_, T, H_, moe_I_);
+                inkling2_moe_nvfp4_w2_reduce_kernel<<<dim3((H_ + 3) / 4, 1), 128, 0, stream_>>>(
+                    d_moe_mid_, d_top_idx_, d_top_w_, L.w2_q4, L.w2_s1, L.w2_s2, d_mlp_out_, 1, H_, moe_I_);
                 mark(prof_.moe_nvfp4_w2_ms);
             } else {
-                inkling2_moe_mxfp8_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, T * 8), 128, 0, stream_>>>(
+                inkling2_moe_mxfp8_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, 8), 128, 0, stream_>>>(
                     d_mlp_in_, d_top_idx_, L.w13_mx8, L.w13_mx8_sc, d_moe_mid_,
-                    T, H_, moe_I_, gate_beta_, up_beta_);
+                    1, H_, moe_I_, gate_beta_, up_beta_);
                 mark(prof_.moe_mxfp8_w13_ms);
-                inkling2_moe_mxfp8_w2_reduce_kernel<<<dim3((H_ + 3) / 4, T), 128, 0, stream_>>>(
-                    d_moe_mid_, d_top_idx_, d_top_w_, L.w2_mx8, L.w2_mx8_sc, d_mlp_out_, T, H_, moe_I_);
+                inkling2_moe_mxfp8_w2_reduce_kernel<<<dim3((H_ + 3) / 4, 1), 128, 0, stream_>>>(
+                    d_moe_mid_, d_top_idx_, d_top_w_, L.w2_mx8, L.w2_mx8_sc, d_mlp_out_, 1, H_, moe_I_);
+                mark(prof_.moe_mxfp8_w2_ms);
+            }
+        } else if (T < moe_tc_min_t_) {
+            // Expert-grouped LDG.128 MoE (`tile_m=8`, half-warp w2, m=1/2 fast paths)
+            const int total_tk  = T * 8;
+            const int max_tiles = (T <= 8)
+                ? std::min(kMaxMoeTiles, std::min(n_exp_, total_tk))
+                : std::min(kMaxMoeTiles, std::min(n_exp_, total_tk) + total_tk / 8);
+            inkling2_moe_bucket_prep_kernel<<<1, 256, 0, stream_>>>(
+                d_top_idx_, d_sorted_tk_, d_tk_to_slot_, d_moe_tiles_, d_num_tiles_, total_tk, n_exp_, max_tiles, 8);
+            if (L.is_nvfp4) {
+                inkling2_moe_nvfp4_grouped_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, max_tiles), 128, 0, stream_>>>(
+                    d_mlp_in_, d_sorted_tk_, d_moe_tiles_, d_num_tiles_,
+                    L.w13_q4, L.w13_s1, L.w13_s2, d_moe_mid_, H_, moe_I_, gate_beta_, up_beta_);
+                mark(prof_.moe_nvfp4_w13_ms);
+                inkling2_moe_nvfp4_grouped_w2_kernel<<<dim3((H_ + 7) / 8, max_tiles), 128, 0, stream_>>>(
+                    d_moe_mid_, d_moe_tiles_, d_num_tiles_,
+                    L.w2_q4, L.w2_s1, L.w2_s2, d_out_sorted_, H_, moe_I_);
+                inkling2_moe_scatter_reduce_kernel<<<T, 256, 0, stream_>>>(
+                    d_out_sorted_, d_tk_to_slot_, d_top_w_, d_mlp_out_, H_);
+                mark(prof_.moe_nvfp4_w2_ms);
+            } else {
+                inkling2_moe_mxfp8_grouped_w13_situ_kernel<<<dim3((moe_I_ + 3) / 4, max_tiles), 128, 0, stream_>>>(
+                    d_mlp_in_, d_sorted_tk_, d_moe_tiles_, d_num_tiles_,
+                    L.w13_mx8, L.w13_mx8_sc, d_moe_mid_, H_, moe_I_, gate_beta_, up_beta_);
+                mark(prof_.moe_mxfp8_w13_ms);
+                inkling2_moe_mxfp8_grouped_w2_kernel<<<dim3((H_ + 3) / 4, max_tiles), 128, 0, stream_>>>(
+                    d_moe_mid_, d_moe_tiles_, d_num_tiles_,
+                    L.w2_mx8, L.w2_mx8_sc, d_out_sorted_, H_, moe_I_);
+                inkling2_moe_scatter_reduce_kernel<<<T, 256, 0, stream_>>>(
+                    d_out_sorted_, d_tk_to_slot_, d_top_w_, d_mlp_out_, H_);
                 mark(prof_.moe_mxfp8_w2_ms);
             }
         } else {
-            // Grouped Blackwell FP16 Tensor Core MoE (`BM=32, BN=32, BK=32`, ZERO host sync!)
+            // Grouped Blackwell FP16 TC MoE (`BM=64, BN=32, BK=32`, 2x less HBM weight traffic)
             const int total_tk  = T * 8;
-            const int max_tiles = std::min(kMaxMoeTiles, n_exp_ + total_tk / 32 + 1);
+            const int max_tiles = std::min(kMaxMoeTiles, n_exp_ + total_tk / 64 + 1);
             inkling2_moe_bucket_prep_kernel<<<1, 256, 0, stream_>>>(
-                d_top_idx_, d_sorted_tk_, d_tk_to_slot_, d_moe_tiles_, d_num_tiles_, total_tk, n_exp_, max_tiles);
+                d_top_idx_, d_sorted_tk_, d_tk_to_slot_, d_moe_tiles_, d_num_tiles_, total_tk, n_exp_, max_tiles, 64);
             inkling2_moe_gather_x_kernel<<<total_tk, 256, 0, stream_>>>(
                 d_mlp_in_, d_sorted_tk_, d_x_sorted_, H_);
             if (L.is_nvfp4) {
@@ -1925,7 +1977,7 @@ private:
         const size_t o_ds_mlp_g = reserve(kDsparkBlock * static_cast<size_t>(dspark_I_) * sizeof(__nv_bfloat16));
         const size_t o_ds_mlp_u = reserve(kDsparkBlock * static_cast<size_t>(dspark_I_) * sizeof(__nv_bfloat16));
         const size_t o_ds_ctx   = reserve(kDsparkSpec * 3ULL * kDsparkRank * sizeof(float));
-        const size_t o_ds_state = reserve(kDsparkRank * sizeof(__nv_bfloat16));
+        const size_t o_ds_state = reserve(2ULL * kDsparkRank * sizeof(__nv_bfloat16)); // ping-pong [0..R-1], [R..2R-1]
         const size_t o_ds_lat   = reserve(kDsparkRank * sizeof(__nv_bfloat16));
         const size_t o_base_log = reserve(kDsparkSpec * static_cast<size_t>(V_unpad_) * sizeof(float));
         const size_t o_logits_8 = reserve(kDsparkBlock * static_cast<size_t>(V_unpad_) * sizeof(float));
@@ -2034,19 +2086,13 @@ private:
         return *h_out_tok_;
     }
 
-    void dspark_propose_block(int32_t anchor_tok, int anchor_pos, int B) {
+    void dspark_propose_body_on_stream(int B, const int32_t* d_pos_ptr) {
         using namespace optc::inkling2;
         const int n_spec = B - 1;
-        const size_t BH_bytes = static_cast<size_t>(B) * H_ * sizeof(__nv_bfloat16);
 
-        // Store anchor_tok into d_verify_toks_[0] via pinned h_step_args_
-        h_step_args_[0] = anchor_tok;
-        ck_cuda(cudaMemcpyAsync(d_verify_toks_, h_step_args_, sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream_), "H2D anchor");
-
-        // 1) Embed block: row 0 = embed_norm(embed[anchor_tok]), rows 1..7 = mask_embed
-        dspark_embed_block_kernel<<<B, 256, 0, stream_>>>(
-            anchor_tok, w_embed_, w_embed_norm_, ds_mask_embed_, d_ds_res_, H_, eps_);
+        // 1) Embed block: row 0 = embed_norm(embed[d_verify_toks_[0]]), rows 1..7 = mask_embed
+        dspark_embed_block_dev_kernel<<<B, 256, 0, stream_>>>(
+            d_verify_toks_, w_embed_, w_embed_norm_, ds_mask_embed_, d_ds_res_, H_, eps_);
 
         // 2) 3 dense DSpark layers (bidirectional block attention over [ctx_kv || block_kv])
         for (int li = 0; li < dspark_n_layers_; ++li) {
@@ -2061,12 +2107,16 @@ private:
             run_fp8_linear(d_ds_x_, dl.wk, d_K_, B, n_kv_ * D_, H_, false);
             run_fp8_linear(d_ds_x_, dl.wv, d_V_, B, n_kv_ * D_, H_, false);
 
-            dspark_qk_norm_rope_store_block_kernel<<<dim3(B, n_q_ + n_kv_), 64, 0, stream_>>>(
+            dspark_qk_norm_rope_store_block_dev_kernel<<<dim3(B, n_q_ + n_kv_), 64, 0, stream_>>>(
                 d_Q_, d_K_, d_V_, dl.q_norm, dl.k_norm, kv.K, kv.V,
-                anchor_pos, kv.cap, kv.is_local, dspark_rope_theta_, eps_);
+                d_pos_ptr, kv.cap, kv.is_local, dspark_rope_theta_, eps_);
 
-            dspark_block_attn_kernel<<<dim3(B, n_q_), 128, 0, stream_>>>(
-                d_Q_, kv.K, kv.V, d_attn_cat_, B, anchor_pos, kv.cap, dspark_swa_win_, kv.is_local);
+            constexpr int kSplits = 8;
+            dspark_block_attn_split_dev_kernel<kSplits, kDsparkBlock><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
+                d_Q_, kv.K, kv.V, d_attn_part_m_, d_attn_part_l_, d_attn_part_o_,
+                d_pos_ptr, B, kv.cap, dspark_swa_win_, kv.is_local);
+            dspark_block_attn_split_reduce_kernel<kSplits><<<dim3(B, n_q_), 128, 0, stream_>>>(
+                d_attn_part_m_, d_attn_part_l_, d_attn_part_o_, d_attn_cat_);
 
             run_fp8_linear(d_attn_cat_, dl.wo, d_ds_x_, B, H_, n_q_ * D_, false);
 
@@ -2082,7 +2132,6 @@ private:
         }
         // Final residual add + norm -> head_hidden in d_ds_x_[B, H]
         dspark_add_rmsnorm_kernel<<<B, 256, 0, stream_>>>(d_ds_x_, d_ds_res_, ds_norm_, d_ds_x_, H_, eps_);
-        (void)BH_bytes;
 
         // 3) Base logits for all n_spec mask positions [1..B-1] in ONE 440 MB lm_head read (no softcap yet!)
         inkling2_lm_head_fp8_batch_kernel<kDsparkSpec><<<(V_unpad_ + 3) / 4, 128, 0, stream_>>>(
@@ -2096,8 +2145,10 @@ private:
         ck_cuda(cudaMemsetAsync(d_ds_mk_state_, 0, kDsparkRank * sizeof(__nv_bfloat16), stream_), "zero mk state");
         for (int s = 0; s < n_spec; ++s) {
             const int32_t* prev_ptr = d_verify_toks_ + s;
-            dspark_markov_step_rnn_kernel<<<1, kDsparkRank, 0, stream_>>>(
-                d_ds_mk_state_, prev_ptr, ds_mk_w1_, ds_mk_rnn_w_,
+            const __nv_bfloat16* st_in  = d_ds_mk_state_ + ((s & 1) ? kDsparkRank : 0);
+            __nv_bfloat16*       st_out = d_ds_mk_state_ + ((s & 1) ? 0 : kDsparkRank);
+            dspark_markov_step_rnn_fast_kernel<<<(kDsparkRank + 3) / 4, 128, 0, stream_>>>(
+                st_in, st_out, prev_ptr, ds_mk_w1_, ds_mk_rnn_w_,
                 d_ds_mk_ctx_ + static_cast<size_t>(s) * (3 * kDsparkRank),
                 d_ds_mk_lat_, H_, kDsparkRank);
             dspark_markov_logits_fp8_kernel<<<(V_unpad_ + 3) / 4, 128, 0, stream_>>>(
@@ -2108,6 +2159,48 @@ private:
                 d_logits_, d_blk_val_, d_blk_idx_, d_out_tok_, 1, V_unpad_, stream_);
             dspark_store_draft_tok_kernel<<<1, 1, 0, stream_>>>(d_out_tok_, d_verify_toks_, s + 1);
         }
+    }
+
+    void dspark_propose_block(int32_t anchor_tok, int anchor_pos, int B) {
+        h_step_args_[0] = anchor_tok;
+        h_step_args_[1] = static_cast<int32_t>(anchor_pos);
+        ck_cuda(cudaMemcpyAsync(d_step_args_, h_step_args_, 2 * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_), "H2D propose args");
+        ck_cuda(cudaMemcpyAsync(d_verify_toks_, d_step_args_, sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, stream_), "D2D anchor");
+        dspark_propose_body_on_stream(B, d_step_args_ + 1);
+    }
+
+    void dspark_round_graphed(int32_t anchor_tok, int anchor_pos, int B) {
+        h_step_args_[0] = anchor_tok;
+        h_step_args_[1] = static_cast<int32_t>(anchor_pos);
+        ck_cuda(cudaMemcpyAsync(d_step_args_, h_step_args_, 2 * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_), "H2D round args");
+        if (!dspark_round_graph_exec_ || dspark_round_graph_b_ != B) {
+            if (dspark_round_graph_exec_) { cudaGraphExecDestroy(dspark_round_graph_exec_); dspark_round_graph_exec_ = nullptr; }
+            if (dspark_round_graph_)      { cudaGraphDestroy(dspark_round_graph_); dspark_round_graph_ = nullptr; }
+            ck_cuda(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "BeginCapture(dspark_round)");
+            StreamCaptureGuard cap_guard(stream_);
+            ck_cuda(cudaMemcpyAsync(d_verify_toks_, d_step_args_, sizeof(int32_t),
+                                    cudaMemcpyDeviceToDevice, stream_), "D2D anchor");
+            dspark_propose_body_on_stream(B, d_step_args_ + 1);
+            ck_cuda(cudaMemcpyAsync(d_conv_backup_, d_conv_slab_, conv_slab_bytes_,
+                                    cudaMemcpyDeviceToDevice, stream_), "backup conv");
+            forward_body_on_stream(
+                d_verify_toks_, B, 0,
+                /*use_dev_pos=*/true, /*compute_logits=*/true,
+                /*capture_taps=*/true, /*record_verify_conv=*/true);
+            optc::shared_fp8_sampler::argmax_248k(
+                d_logits_8_, d_blk_val_, d_blk_idx_, d_target_argmax_, B, V_unpad_, stream_);
+            optc::shared_fp8_sampler::verify_greedy_spec(
+                d_target_argmax_, d_verify_toks_, d_accept_toks_, d_n_accept_, B, stream_);
+            ck_cuda(cudaStreamEndCapture(stream_, &dspark_round_graph_), "EndCapture(dspark_round)");
+            cap_guard.release();
+            ck_cuda(cudaGraphInstantiate(&dspark_round_graph_exec_, dspark_round_graph_, nullptr, nullptr, 0),
+                    "GraphInst(dspark_round)");
+            dspark_round_graph_b_ = B;
+        }
+        ck_cuda(cudaGraphLaunch(dspark_round_graph_exec_, stream_), "GraphLaunch(dspark_round)");
     }
 
     void forward_t1_graphed(int32_t tok_id, int pos) {
@@ -2237,6 +2330,9 @@ private:
     cudaGraph_t     verify_graph_      = nullptr;
     cudaGraphExec_t verify_graph_exec_ = nullptr;
     int             verify_graph_b_  = 0;
+    cudaGraph_t     dspark_round_graph_      = nullptr;
+    cudaGraphExec_t dspark_round_graph_exec_ = nullptr;
+    int             dspark_round_graph_b_    = 0;
     int             dspark_block_    = kDsparkBlock;
     void*           d_weights_slab_  = nullptr;
     void*           d_kv_slab_       = nullptr;
