@@ -123,6 +123,25 @@ enum class MoeActivationKind : uint8_t {
     CLAMPED_RELU_SQ = 1, // 2 matrices: up [I, H], down [H, I]
 };
 
+enum class SlabQuantKind : uint8_t {
+    MXFP4_G32 = 0, // Native Blackwell MXFP4 (E2M1 group-32 UE8M0, 4.25 bpw)
+    EXL3_MUL1 = 1, // ExLlamaV3 mul1 (0x83DCD12D, had_k=128, had_n=128) trellis + suh/svh (1.0..8.0 bpw)
+};
+
+inline constexpr bool is_supported_exl3_bits_x2(int bits_x2) noexcept {
+    switch (bits_x2) {
+        case 2: case 3: case 4: case 5: case 6: case 7: case 8:
+        case 10: case 12: case 14: case 16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr uint64_t exl3_trellis_bytes_u64(uint64_t K, uint64_t N, int bits_x2) noexcept {
+    return (K >> 4) * (N >> 4) * static_cast<uint64_t>(8 * bits_x2) * 2ULL;
+}
+
 enum class ColdExecutionStrategy : uint8_t {
     CPU_SIMULTANEOUS_AVX2 = 0, // Multi-threaded AVX2+FMA CPU GEMV overlapped with GPU-hot
     PCIE_ASYNC_STREAM     = 1, // Pipelined async PCIe H2D to GPU scratch + GPU GEMV (0-ULP)
@@ -142,16 +161,27 @@ struct TieredMoeShape {
     int num_layers         = 1;
     int num_experts        = 512;
     int top_k              = 8;
-    int hidden_dim         = 4096; // H (must be multiple of 32)
-    int inter_dim          = 1024; // I (must be multiple of 32)
+    int hidden_dim         = 4096; // H (multiple of 32 for MXFP4, multiple of 128 for EXL3)
+    int inter_dim          = 1024; // I (multiple of 32 for MXFP4, multiple of 128 for EXL3)
     MoeActivationKind act  = MoeActivationKind::SWIGLU;
     float clamp_scale      = 16.0f;
+    SlabQuantKind quant_kind = SlabQuantKind::MXFP4_G32;
+    int exl3_bits_x2       = 0;    // Required when quant_kind == EXL3_MUL1 (e.g. 4 = 2.0 bpw)
 
     bool valid() const noexcept {
-        return num_layers > 0 && num_experts > 0 && top_k > 0 && top_k <= num_experts &&
-               hidden_dim > 0 && (hidden_dim % 32) == 0 &&
-               inter_dim > 0 && (inter_dim % 32) == 0 &&
-               (act == MoeActivationKind::SWIGLU || act == MoeActivationKind::CLAMPED_RELU_SQ);
+        if (num_layers <= 0 || num_experts <= 0 || top_k <= 0 || top_k > num_experts ||
+            hidden_dim <= 0 || inter_dim <= 0 ||
+            (act != MoeActivationKind::SWIGLU && act != MoeActivationKind::CLAMPED_RELU_SQ)) {
+            return false;
+        }
+        if (quant_kind == SlabQuantKind::MXFP4_G32) {
+            return (hidden_dim % 32) == 0 && (inter_dim % 32) == 0 && exl3_bits_x2 == 0;
+        }
+        if (quant_kind == SlabQuantKind::EXL3_MUL1) {
+            return (hidden_dim % 128) == 0 && (inter_dim % 128) == 0 &&
+                   is_supported_exl3_bits_x2(exl3_bits_x2);
+        }
+        return false;
     }
 
     uint64_t params_per_expert() const noexcept {
@@ -169,6 +199,10 @@ struct ExpertSlotLayout {
     static constexpr uint64_t kSubAlign  = 256ULL;
     static constexpr uint64_t kSlabAlign = 4096ULL; // Sector-aligned for Win32 direct NVMe IOCP
 
+    SlabQuantKind quant_kind = SlabQuantKind::MXFP4_G32;
+    int           exl3_bits_x2 = 0;
+
+    // MXFP4_G32 offsets/sizes (when quant_kind == MXFP4_G32)
     uint64_t gate_q4_off   = 0;
     uint64_t gate_q4_bytes = 0;
     uint64_t gate_sc_off   = 0;
@@ -184,6 +218,22 @@ struct ExpertSlotLayout {
     uint64_t down_sc_off   = 0;
     uint64_t down_sc_bytes = 0;
 
+    // EXL3_MUL1 offsets/sizes (when quant_kind == EXL3_MUL1)
+    uint64_t gate_trellis_off   = 0;
+    uint64_t gate_trellis_bytes = 0;
+    uint64_t gate_suh_off       = 0;
+    uint64_t gate_svh_off       = 0;
+
+    uint64_t up_trellis_off     = 0;
+    uint64_t up_trellis_bytes   = 0;
+    uint64_t up_suh_off         = 0;
+    uint64_t up_svh_off         = 0;
+
+    uint64_t down_trellis_off   = 0;
+    uint64_t down_trellis_bytes = 0;
+    uint64_t down_suh_off       = 0;
+    uint64_t down_svh_off       = 0;
+
     uint64_t slab_bytes    = 0;
 
     static constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept {
@@ -195,35 +245,73 @@ struct ExpertSlotLayout {
             throw std::invalid_argument("TieredMoeShape: invalid dimensions or top_k");
         }
         ExpertSlotLayout l{};
+        l.quant_kind   = s.quant_kind;
+        l.exl3_bits_x2 = s.exl3_bits_x2;
         uint64_t cur = 0;
         const size_t H = static_cast<size_t>(s.hidden_dim);
         const size_t I = static_cast<size_t>(s.inter_dim);
 
-        if (s.act == MoeActivationKind::SWIGLU) {
-            l.gate_q4_off   = cur;
-            l.gate_q4_bytes = optc::mxfp4_q4_bytes(I, H);
-            cur = align_up(cur + l.gate_q4_bytes, kSubAlign);
+        if (s.quant_kind == SlabQuantKind::MXFP4_G32) {
+            if (s.act == MoeActivationKind::SWIGLU) {
+                l.gate_q4_off   = cur;
+                l.gate_q4_bytes = optc::mxfp4_q4_bytes(I, H);
+                cur = align_up(cur + l.gate_q4_bytes, kSubAlign);
 
-            l.gate_sc_off   = cur;
-            l.gate_sc_bytes = optc::mxfp4_scale_bytes(I, H);
-            cur = align_up(cur + l.gate_sc_bytes, kSubAlign);
+                l.gate_sc_off   = cur;
+                l.gate_sc_bytes = optc::mxfp4_scale_bytes(I, H);
+                cur = align_up(cur + l.gate_sc_bytes, kSubAlign);
+            }
+
+            l.up_q4_off   = cur;
+            l.up_q4_bytes = optc::mxfp4_q4_bytes(I, H);
+            cur = align_up(cur + l.up_q4_bytes, kSubAlign);
+
+            l.up_sc_off   = cur;
+            l.up_sc_bytes = optc::mxfp4_scale_bytes(I, H);
+            cur = align_up(cur + l.up_sc_bytes, kSubAlign);
+
+            l.down_q4_off   = cur;
+            l.down_q4_bytes = optc::mxfp4_q4_bytes(H, I);
+            cur = align_up(cur + l.down_q4_bytes, kSubAlign);
+
+            l.down_sc_off   = cur;
+            l.down_sc_bytes = optc::mxfp4_scale_bytes(H, I);
+            cur = align_up(cur + l.down_sc_bytes, kSubAlign);
+        } else {
+            const uint64_t h_f16 = static_cast<uint64_t>(H) * 2ULL;
+            const uint64_t i_f16 = static_cast<uint64_t>(I) * 2ULL;
+            if (s.act == MoeActivationKind::SWIGLU) {
+                l.gate_trellis_off   = cur;
+                l.gate_trellis_bytes = exl3_trellis_bytes_u64(H, I, s.exl3_bits_x2);
+                cur = align_up(cur + l.gate_trellis_bytes, kSubAlign);
+
+                l.gate_suh_off = cur;
+                cur = align_up(cur + h_f16, kSubAlign);
+
+                l.gate_svh_off = cur;
+                cur = align_up(cur + i_f16, kSubAlign);
+            }
+
+            l.up_trellis_off   = cur;
+            l.up_trellis_bytes = exl3_trellis_bytes_u64(H, I, s.exl3_bits_x2);
+            cur = align_up(cur + l.up_trellis_bytes, kSubAlign);
+
+            l.up_suh_off = cur;
+            cur = align_up(cur + h_f16, kSubAlign);
+
+            l.up_svh_off = cur;
+            cur = align_up(cur + i_f16, kSubAlign);
+
+            l.down_trellis_off   = cur;
+            l.down_trellis_bytes = exl3_trellis_bytes_u64(I, H, s.exl3_bits_x2);
+            cur = align_up(cur + l.down_trellis_bytes, kSubAlign);
+
+            l.down_suh_off = cur;
+            cur = align_up(cur + i_f16, kSubAlign);
+
+            l.down_svh_off = cur;
+            cur = align_up(cur + h_f16, kSubAlign);
         }
-
-        l.up_q4_off   = cur;
-        l.up_q4_bytes = optc::mxfp4_q4_bytes(I, H);
-        cur = align_up(cur + l.up_q4_bytes, kSubAlign);
-
-        l.up_sc_off   = cur;
-        l.up_sc_bytes = optc::mxfp4_scale_bytes(I, H);
-        cur = align_up(cur + l.up_sc_bytes, kSubAlign);
-
-        l.down_q4_off   = cur;
-        l.down_q4_bytes = optc::mxfp4_q4_bytes(H, I);
-        cur = align_up(cur + l.down_q4_bytes, kSubAlign);
-
-        l.down_sc_off   = cur;
-        l.down_sc_bytes = optc::mxfp4_scale_bytes(H, I);
-        cur = align_up(cur + l.down_sc_bytes, kSubAlign);
 
         l.slab_bytes = align_up(cur, kSlabAlign);
         return l;
@@ -932,7 +1020,8 @@ private:
 // 5. Tier 2 — Direct Unbuffered IOCP / DMA Async NVMe Expert Pack (`OPMEv001`)
 // ============================================================================
 static constexpr char     kOpMePackMagic[8] = {'O', 'P', 'M', 'E', 'v', '0', '0', '1'};
-static constexpr uint32_t kOpMePackVersion  = 1u;
+static constexpr uint32_t kOpMePackVersion   = 1u;
+static constexpr uint32_t kOpMePackVersionV2 = 2u;
 
 struct alignas(8) OpMePackHeader {
     char     magic[8];
@@ -946,10 +1035,15 @@ struct alignas(8) OpMePackHeader {
     uint64_t data_offset; // >= 4096, 4096-byte aligned start of contiguous [L * E, slab_bytes] slabs
     uint64_t total_slabs;
     uint64_t header_crc_fnv1a;
-    uint8_t  reserved[448];
+    // v2 extension fields (zeros in v1 MXFP4 packs for 100% backward compatibility)
+    uint32_t quant_kind;       // 0 = MXFP4_G32, 1 = EXL3_MUL1
+    uint32_t exl3_bits_x2;     // 0 for MXFP4_G32; {2,3,4,5,6,7,8,10,12,14,16} for EXL3_MUL1
+    uint64_t ext_crc_fnv1a;    // FNV-1a-64 over [quant_kind, exl3_bits_x2] when version == 2
+    uint8_t  reserved[432];
 };
 static_assert(sizeof(OpMePackHeader) == 512, "OpMePackHeader must be exactly 512 bytes");
 static_assert(offsetof(OpMePackHeader, header_crc_fnv1a) == 56, "OpMePackHeader CRC offset mismatch");
+static_assert(offsetof(OpMePackHeader, quant_kind) == 64, "OpMePackHeader ext offset mismatch");
 
 struct Tier2NvmeReadReq {
     int   layer     = 0;
@@ -991,7 +1085,8 @@ public:
 
         OpMePackHeader hdr{};
         std::memcpy(hdr.magic, kOpMePackMagic, 8);
-        hdr.version          = kOpMePackVersion;
+        const bool is_v2     = (shape.quant_kind != SlabQuantKind::MXFP4_G32);
+        hdr.version          = is_v2 ? kOpMePackVersionV2 : kOpMePackVersion;
         hdr.act_kind         = static_cast<uint32_t>(shape.act);
         hdr.num_layers       = static_cast<uint32_t>(shape.num_layers);
         hdr.num_experts      = static_cast<uint32_t>(shape.num_experts);
@@ -1001,6 +1096,11 @@ public:
         hdr.data_offset      = 4096ULL;
         hdr.total_slabs      = total_slabs;
         hdr.header_crc_fnv1a = optc::fnv1a_64(&hdr, offsetof(OpMePackHeader, header_crc_fnv1a));
+        if (is_v2) {
+            hdr.quant_kind    = static_cast<uint32_t>(shape.quant_kind);
+            hdr.exl3_bits_x2  = static_cast<uint32_t>(shape.exl3_bits_x2);
+            hdr.ext_crc_fnv1a = optc::fnv1a_64(&hdr.quant_kind, sizeof(uint32_t) * 2ULL);
+        }
 
         std::vector<uint8_t> hdr_page(4096ULL, 0u);
         std::memcpy(hdr_page.data(), &hdr, sizeof(hdr));
@@ -1027,9 +1127,20 @@ public:
         OpMePackHeader hdr{};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
         if (!ifs.good()) return false;
-        if (std::memcmp(hdr.magic, kOpMePackMagic, 8) != 0 || hdr.version != kOpMePackVersion) return false;
+        if (std::memcmp(hdr.magic, kOpMePackMagic, 8) != 0 ||
+            (hdr.version != kOpMePackVersion && hdr.version != kOpMePackVersionV2)) {
+            return false;
+        }
         const uint64_t calc_crc = optc::fnv1a_64(&hdr, offsetof(OpMePackHeader, header_crc_fnv1a));
         if (calc_crc != hdr.header_crc_fnv1a) return false;
+        if (hdr.version == kOpMePackVersion) {
+            hdr.quant_kind   = static_cast<uint32_t>(SlabQuantKind::MXFP4_G32);
+            hdr.exl3_bits_x2 = 0u;
+        } else {
+            const uint64_t calc_ext = optc::fnv1a_64(&hdr.quant_kind, sizeof(uint32_t) * 2ULL);
+            if (calc_ext != hdr.ext_crc_fnv1a) return false;
+            if (hdr.quant_kind > static_cast<uint32_t>(SlabQuantKind::EXL3_MUL1)) return false;
+        }
 
         // Strict geometry, alignment & checked-overflow validation
         if (hdr.act_kind > 1u || hdr.num_layers == 0u || hdr.num_experts == 0u ||
@@ -1051,12 +1162,14 @@ public:
             return false;
         }
         TieredMoeShape hdr_shape{};
-        hdr_shape.num_layers  = static_cast<int>(hdr.num_layers);
-        hdr_shape.num_experts = static_cast<int>(hdr.num_experts);
-        hdr_shape.top_k       = 1;
-        hdr_shape.hidden_dim  = static_cast<int>(hdr.hidden_dim);
-        hdr_shape.inter_dim   = static_cast<int>(hdr.inter_dim);
-        hdr_shape.act         = static_cast<MoeActivationKind>(hdr.act_kind);
+        hdr_shape.num_layers   = static_cast<int>(hdr.num_layers);
+        hdr_shape.num_experts  = static_cast<int>(hdr.num_experts);
+        hdr_shape.top_k        = 1;
+        hdr_shape.hidden_dim   = static_cast<int>(hdr.hidden_dim);
+        hdr_shape.inter_dim    = static_cast<int>(hdr.inter_dim);
+        hdr_shape.act          = static_cast<MoeActivationKind>(hdr.act_kind);
+        hdr_shape.quant_kind   = static_cast<SlabQuantKind>(hdr.quant_kind);
+        hdr_shape.exl3_bits_x2 = static_cast<int>(hdr.exl3_bits_x2);
         if (!hdr_shape.valid()) return false;
         const ExpertSlotLayout expected_layout = ExpertSlotLayout::compute(hdr_shape);
         if (hdr.slab_bytes != expected_layout.slab_bytes) return false;
@@ -1152,6 +1265,8 @@ public:
     bool matches_shape(const TieredMoeShape& shape, const ExpertSlotLayout& layout) const noexcept {
         if (!open_) return false;
         return hdr_.act_kind == static_cast<uint32_t>(shape.act) &&
+               hdr_.quant_kind == static_cast<uint32_t>(shape.quant_kind) &&
+               hdr_.exl3_bits_x2 == static_cast<uint32_t>(shape.exl3_bits_x2) &&
                hdr_.num_layers == static_cast<uint32_t>(shape.num_layers) &&
                hdr_.num_experts == static_cast<uint32_t>(shape.num_experts) &&
                hdr_.hidden_dim == static_cast<uint32_t>(shape.hidden_dim) &&
@@ -1362,15 +1477,21 @@ public:
             return false;
         }
 
+        uint8_t* raw_ptr = nullptr;
         uint8_t* alloc_ptr = nullptr;
         if (use_cuda_pinned) {
+            if (total_bytes > (std::numeric_limits<size_t>::max)() - 4096ULL) {
+                return false;
+            }
             void* p = nullptr;
-            const cudaError_t ce = cudaHostAlloc(&p, total_bytes, cudaHostAllocDefault);
+            const cudaError_t ce = cudaHostAlloc(&p, total_bytes + 4096ULL, cudaHostAllocDefault);
             if (ce != cudaSuccess || p == nullptr) {
                 release();
                 return false;
             }
-            alloc_ptr    = static_cast<uint8_t*>(p);
+            raw_ptr      = static_cast<uint8_t*>(p);
+            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw_ptr) + 4095ULL) & ~static_cast<uintptr_t>(4095ULL);
+            alloc_ptr    = reinterpret_cast<uint8_t*>(aligned);
             cuda_pinned_ = true;
         } else {
             void* p = aligned_alloc_4k(total_bytes);
@@ -1378,13 +1499,15 @@ public:
                 release();
                 return false;
             }
-            alloc_ptr    = static_cast<uint8_t*>(p);
+            raw_ptr      = static_cast<uint8_t*>(p);
+            alloc_ptr    = raw_ptr;
             cuda_pinned_ = false;
         }
 
         shape_          = shape;
         layout_         = layout;
         capacity_slots_ = capacity_slots;
+        raw_alloc_ptr_  = raw_ptr;
         base_ptr_       = alloc_ptr;
         total_bytes_    = total_bytes;
         expert_to_slot_.assign(total_exp, -1);
@@ -1396,14 +1519,15 @@ public:
     }
 
     void release() noexcept {
-        if (base_ptr_ != nullptr) {
+        if (raw_alloc_ptr_ != nullptr) {
             if (cuda_pinned_) {
-                (void)cudaFreeHost(base_ptr_);
+                (void)cudaFreeHost(raw_alloc_ptr_);
             } else {
-                aligned_free_4k(base_ptr_);
+                aligned_free_4k(raw_alloc_ptr_);
             }
-            base_ptr_ = nullptr;
+            raw_alloc_ptr_ = nullptr;
         }
+        base_ptr_       = nullptr;
         cuda_pinned_    = false;
         total_bytes_    = 0;
         capacity_slots_ = 0;
@@ -1546,6 +1670,7 @@ public:
 private:
     TieredMoeShape        shape_{};
     ExpertSlotLayout      layout_{};
+    uint8_t*              raw_alloc_ptr_   = nullptr;
     uint8_t*              base_ptr_        = nullptr;
     size_t                total_bytes_     = 0;
     int                   capacity_slots_  = 0;

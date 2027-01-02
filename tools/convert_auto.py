@@ -4,12 +4,13 @@
 Unifies all Phylotic packer scripts in `tools/pack_*.py` behind a single
 deterministic, fail-closed auto-detecting CLI with zero packer logic duplication:
 
-  Target Models (5 families):
+  Target Models (6 families):
     - `qwen4_mdd`            -> `tools/pack_jane.py` (Qwen4-35B-A3B BF16/NVFP4/FP8 + `.jane` optimize)
     - `dense_hybrid`         -> `tools/pack_muse_jane.py` (Muse-Glimmer-1.5-30B ModelOpt NVFP4 / BF16)
     - `nemochonk_latent_moe` -> `tools/pack_nemochonk_exl3_jane.py` (Mistral 5 Nano 95B EXL3 mul1)
     - `flash_next_exl3`      -> `tools/pack_flash_next_exl3_jane.py` (Qwen 3.8 Flash-Next 125B EXL3 mul1 + ng3 PLE)
     - `inkling2_loop`        -> `tools/pack_inkling2_jane.py` (Inkling-2-Mini Looped MoE native NVFP4/MXFP8/FP8)
+    - `afmoe`                -> `tools/pack_afmoe_jane.py` (Arcee AFMoE Neo-Lite / Trinity-Large -> .jane + .opme)
 
   Speculative Drafters (5 families):
     - `dmtp`                 -> `tools/pack_drafter_dmtp.py` (Qwen4 MTP-T1 + 5L DMTP)
@@ -383,6 +384,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         supported_formats=("auto",),
         aliases=("inkling2_loop", "inkling2", "inkling-2", "inkling-2-mini", "inkling2_mini"),
         description="Inkling-2-Mini Looped MoE target model (native NVFP4 L0..19 + MXFP8 L20..23 + FP8 dense -> .jane v2)",
+    ),
+    "afmoe": FamilySpec(
+        family="afmoe",
+        role="target",
+        packer="pack_afmoe_jane.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto", "exl3", "mxfp4"),
+        aliases=("afmoe", "neo-lite", "neo_lite", "trinity-large", "trinity_large"),
+        description="Arcee AFMoE target model (Neo-Lite 206B-A4B / Trinity-Large -> .jane backbone + .opme M5 tiered experts)",
     ),
     "dmtp": FamilySpec(
         family="dmtp",
@@ -1263,6 +1274,15 @@ def detect_family(insp: InputInspection) -> DetectionResult:
     if ink_sigs:
         matched_targets["inkling2_loop"] = ink_sigs
 
+    # 5e) Arcee AFMoE (`afmoe` — Neo-Lite / Trinity-Large)
+    afmoe_sigs: list[str] = []
+    if any("afmoe" in a for a in arch_low):
+        afmoe_sigs.append(f"architectures={insp.architectures}")
+    if any(m == "afmoe" for m in mts):
+        afmoe_sigs.append(f"model_type={mts}")
+    if afmoe_sigs:
+        matched_targets["afmoe"] = afmoe_sigs
+
     if len(matched_targets) == 0:
         raise AutoDetectError(
             _format_fail_closed_diagnostic(
@@ -1445,6 +1465,17 @@ def build_conversion_plan(
             missing_required.append("inkling2_ckpt_dir")
             warnings.append("pack_inkling2_jane.py requires an Inkling-2 HF checkpoint directory containing config.json.")
         argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if name and not _extra_has_flag(extra, "--name"):
+            argv.extend(["--name", name])
+        if device and not _extra_has_flag(extra, "--device"):
+            argv.extend(["--device", device])
+    elif spec.family == "afmoe":
+        if not (effective_input.is_dir() and (effective_input / "config.json").is_file()):
+            missing_required.append("afmoe_ckpt_dir")
+            warnings.append("pack_afmoe_jane.py requires an AFMoE HF checkpoint directory containing config.json.")
+        argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if fmt and fmt != "auto" and not _extra_has_flag(extra, "--expert-format"):
+            argv.extend(["--expert-format", fmt])
         if name and not _extra_has_flag(extra, "--name"):
             argv.extend(["--name", name])
         if device and not _extra_has_flag(extra, "--device"):
@@ -1999,6 +2030,55 @@ def _verify_vblk(path: Path, size: int) -> dict[str, Any]:
     }
 
 
+def _verify_opme(path: Path, size: int) -> dict[str, Any]:
+    if size < 4096 or (size % SECTOR_ALIGN) != 0:
+        raise VerificationError(f"{path.name}: OPMEv001 file size {size} must be >= 4096 and 4 KiB-aligned")
+    with path.open("rb") as fh:
+        hdr_raw = fh.read(80)
+    if len(hdr_raw) < 80:
+        raise VerificationError(f"{path.name}: truncated OPMEv001 header")
+    magic, ver, act_kind, n_layers, n_exp, h_dim, i_dim, slab_b, data_off, total_slabs, crc = struct.unpack(
+        "<8sIIIIIIQQQQ", hdr_raw[:64]
+    )
+    if magic != b"OPMEv001" or ver not in (1, 2):
+        raise VerificationError(f"{path.name}: invalid OPMEv001 magic/version ({magic!r}, v={ver})")
+    calc_crc = fnv1a_64(hdr_raw[:56])
+    if calc_crc != crc:
+        raise VerificationError(f"{path.name}: OPMEv001 header CRC mismatch 0x{calc_crc:016X} != 0x{crc:016X}")
+    quant_kind, exl3_bits_x2 = 0, 0
+    if ver == 2:
+        quant_kind, exl3_bits_x2, ext_crc = struct.unpack("<IIQ", hdr_raw[64:80])
+        calc_ext = fnv1a_64(hdr_raw[64:72])
+        if calc_ext != ext_crc:
+            raise VerificationError(f"{path.name}: OPMEv001 v2 ext CRC mismatch 0x{calc_ext:016X} != 0x{ext_crc:016X}")
+        if quant_kind not in (0, 1):
+            raise VerificationError(f"{path.name}: OPMEv001 v2 unknown quant_kind={quant_kind}")
+    if data_off < 4096 or (data_off % SECTOR_ALIGN) != 0 or slab_b == 0 or (slab_b % SECTOR_ALIGN) != 0:
+        raise VerificationError(f"{path.name}: OPMEv001 invalid alignment data_off={data_off}, slab_bytes={slab_b}")
+    if total_slabs != n_layers * n_exp:
+        raise VerificationError(f"{path.name}: OPMEv001 total_slabs={total_slabs} != {n_layers}*{n_exp}")
+    expected_size = data_off + total_slabs * slab_b
+    if size < expected_size:
+        raise VerificationError(f"{path.name}: OPMEv001 truncated ({size} B < expected {expected_size} B)")
+    return {
+        "format_kind": "opme",
+        "magic_group": "opme",
+        "magic": magic.decode("ascii"),
+        "header": {
+            "version": int(ver),
+            "act_kind": int(act_kind),
+            "num_layers": int(n_layers),
+            "num_experts": int(n_exp),
+            "hidden_size": int(h_dim),
+            "moe_intermediate_size": int(i_dim),
+            "slab_bytes": int(slab_b),
+            "quant_kind": int(quant_kind),
+            "exl3_bits_x2": int(exl3_bits_x2),
+            "header_crc_fnv1a": f"0x{crc:016X}",
+        },
+    }
+
+
 def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> dict[str, Any]:
     """Verifies artifact existence, non-empty size, valid Phylotic magic/header structure, and SHA-256."""
     if not path.exists():
@@ -2022,10 +2102,12 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
         details = _verify_ple_ng3(path, size)
     elif magic == VBLK_MAGIC:
         details = _verify_vblk(path, size)
+    elif magic == b"OPMEv001":
+        details = _verify_opme(path, size)
     else:
         raise VerificationError(
             f"{path.name}: unrecognized magic header {magic!r} "
-            f"(expected JANEv001, OPTCv001, OPDF11v1, OPNG3v01, or VBLKv001)"
+            f"(expected JANEv001, OPTCv001, OPDF11v1, OPNG3v01, VBLKv001, or OPMEv001)"
         )
 
     if expected_magic_group is not None and details["magic_group"] != expected_magic_group:
@@ -2033,8 +2115,22 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
             f"{path.name}: expected magic group {expected_magic_group!r}, got {details['magic_group']!r} ({details['magic']})"
         )
 
+    # For AFMoE `.jane` containers with routed MoE layers, also verify the companion `.opme` expert pack!
+    companion_opme_info: dict[str, Any] | None = None
+    if magic in VALID_JANE_MAGICS:
+        peek = _peek_jane_header_and_meta(path)
+        meta = peek[1] if peek is not None else {}
+        if str(meta.get("arch", "")).lower() == "afmoe":
+            n_layers_m = int(meta.get("n_layers", 0))
+            n_dense_m = int(meta.get("num_dense_layers", 0))
+            if n_layers_m > n_dense_m:
+                opme_path = path.with_suffix(".opme")
+                if not opme_path.exists():
+                    raise VerificationError(f"{path.name}: missing companion AFMoE expert pack {opme_path.name}")
+                companion_opme_info = _verify_opme(opme_path, opme_path.stat().st_size)
+
     sha256_hex = compute_sha256_streaming(path)
-    return {
+    res = {
         "verified": True,
         "artifact": path.name,
         "size_bytes": int(size),
@@ -2044,6 +2140,9 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
         "magic": details["magic"],
         "header": details["header"],
     }
+    if companion_opme_info is not None:
+        res["companion_opme"] = companion_opme_info["header"]
+    return res
 
 
 def emit_sha256_and_manifest(

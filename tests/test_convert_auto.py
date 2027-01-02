@@ -826,6 +826,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "nemochonk_latent_moe",
                 "flash_next_exl3",
                 "inkling2_loop",
+                "afmoe",
                 "dmtp",
                 "muse_dflash2",
                 "nemochonk_dflash2",
@@ -837,6 +838,75 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "mxfp4_ue8m0",
             },
         )
+
+    def test_afmoe_detection_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "neo_lite"
+            d.mkdir()
+            (d / "config.json").write_text(json.dumps({
+                "architectures": ["AfmoeForCausalLM"],
+                "model_type": "afmoe",
+                "num_hidden_layers": 40,
+                "num_dense_layers": 4,
+                "hidden_size": 1920,
+                "num_experts": 512,
+                "num_experts_per_tok": 4,
+            }), encoding="utf-8")
+            for fmt in ("exl3", "mxfp4", "auto"):
+                rc, out, err = _run_cli([
+                    "--auto", str(d), "--out", str(root / f"neo_lite_{fmt}.jane"),
+                    "--format", fmt, "--dry-run", "--json",
+                ])
+                self.assertEqual(rc, 0, msg=err)
+                plan = json.loads(out)
+                self.assertEqual(plan["family"], "afmoe")
+                self.assertEqual(plan["packer"], "pack_afmoe_jane.py")
+                if fmt != "auto":
+                    self.assertIn("--expert-format", plan["argv"])
+                    self.assertIn(fmt, plan["argv"])
+                real_flags = _extract_packer_help_flags("pack_afmoe_jane.py")
+                for flg in _extract_argv_flags(plan["argv"]):
+                    self.assertIn(flg, real_flags)
+
+    def test_verify_afmoe_companion_opme(self) -> None:
+        import pack_afmoe_jane as paf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jane_p = root / "mini_afmoe.jane"
+            opme_p = root / "mini_afmoe.opme"
+            _write_mock_jane(
+                jane_p,
+                magic=ca.JANE_MAGIC,
+                metadata={"arch": "afmoe", "n_layers": 4, "num_dense_layers": 1, "schema_version": 2},
+            )
+            # 1) Missing companion .opme must fail verification
+            rc, _out, err = _run_cli(["--verify", "--out", str(jane_p)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("missing companion AFMoE expert pack", err)
+
+            # 2) Valid OPMEv001 v2 companion pack passes verification
+            layout = paf.compute_opme_layout(256, 256, paf.SLAB_QUANT_EXL3, 4)
+            hdr = paf.build_opme_header_page(3, 8, 256, 256, layout["slab_bytes"], paf.SLAB_QUANT_EXL3, 4)
+            with opme_p.open("wb") as fh:
+                fh.write(hdr)
+                fh.write(b"\x00" * (3 * 8 * layout["slab_bytes"]))
+            rc, out, err = _run_cli(["--verify", "--out", str(jane_p), "--json"])
+            self.assertEqual(rc, 0, msg=err)
+            ver = json.loads(out)
+            self.assertTrue(ver["verified"])
+            self.assertEqual(ver["companion_opme"]["version"], 2)
+            self.assertEqual(ver["companion_opme"]["quant_kind"], 1)
+            self.assertEqual(ver["companion_opme"]["exl3_bits_x2"], 4)
+
+            # 3) Corrupted OPMEv001 v2 ext CRC must fail verification
+            raw = bytearray(opme_p.read_bytes())
+            raw[68] ^= 0x01
+            opme_p.write_bytes(bytes(raw))
+            rc, _out, err = _run_cli(["--verify", "--out", str(jane_p)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("CRC mismatch", err)
 
 
 class TestVerificationAndSha256Manifest(unittest.TestCase):
