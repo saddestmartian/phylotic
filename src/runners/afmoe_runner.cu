@@ -703,9 +703,10 @@ private:
         const size_t o_moe_slots  = reserve(T * static_cast<size_t>(top_k_) * static_cast<size_t>(H_) * sizeof(float)); // enough for BF16 or FP32
         const size_t o_x_fp8      = reserve(T * static_cast<size_t>(std::max(H_, std::max(n_q_ * D_, static_cast<int>(max_mlp_i)))));
         const size_t o_x_sc       = reserve(T * sizeof(float));
-        const size_t o_part_m     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_l     = reserve(static_cast<size_t>(n_q_) * 8ULL * sizeof(float));
-        const size_t o_part_o     = reserve(static_cast<size_t>(n_q_) * 8ULL * static_cast<size_t>(D_) * sizeof(float));
+        constexpr size_t kMaxPartSplits = static_cast<size_t>(optc::shared_gqa_d128::kGqaDecodeMaxSplits);
+        const size_t o_part_m     = reserve(static_cast<size_t>(n_q_) * kMaxPartSplits * sizeof(float));
+        const size_t o_part_l     = reserve(static_cast<size_t>(n_q_) * kMaxPartSplits * sizeof(float));
+        const size_t o_part_o     = reserve(static_cast<size_t>(n_q_) * kMaxPartSplits * static_cast<size_t>(D_) * sizeof(float));
         const size_t o_logits     = reserve(static_cast<size_t>(V_) * sizeof(float));
         const size_t o_tok_ids    = reserve(T * sizeof(int32_t));
         const size_t o_pos_ids    = reserve(sizeof(int32_t));
@@ -944,29 +945,26 @@ private:
         }
 
         if (use_dev_pos && T == 1) {
-            constexpr int kSplits = 8;
             if (use_fp8_kv_) {
-                afmoe_attn_split_t1_kernel<true, kSplits><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
+                launch_afmoe_attn_decode_t1<true>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
-                    d_part_m_, d_part_l_, d_part_o_,
-                    d_pos_ptr, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local, stream_);
             } else {
-                afmoe_attn_split_t1_kernel<false, kSplits><<<dim3(kSplits, n_q_), 128, 0, stream_>>>(
+                launch_afmoe_attn_decode_t1<false>(
                     d_Q_, kv.K, nullptr, kv.V, nullptr,
-                    d_part_m_, d_part_l_, d_part_o_,
-                    d_pos_ptr, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local, stream_);
             }
-            afmoe_attn_split_reduce_t1_kernel<kSplits><<<n_q_, 128, 0, stream_>>>(
-                d_part_m_, d_part_l_, d_part_o_, d_attn_out_);
         } else {
             if (use_fp8_kv_) {
-                afmoe_attn_forward_kernel<true><<<dim3(T, n_q_), 128, 0, stream_>>>(
-                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
-                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                launch_afmoe_attn_prefill<true>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local, stream_);
             } else {
-                afmoe_attn_forward_kernel<false><<<dim3(T, n_q_), 128, 0, stream_>>>(
-                    d_Q_, kv.K, nullptr, kv.V, nullptr,
-                    d_attn_out_, T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local);
+                launch_afmoe_attn_prefill<false>(
+                    d_Q_, kv.K, nullptr, kv.V, nullptr, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, kv.is_local ? swa_win_ : 0, kv.is_local, stream_);
             }
         }
 

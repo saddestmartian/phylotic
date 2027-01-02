@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "shared_gqa_d128_ops.cuh"
 
 namespace optc::minimax_m2 {
 
@@ -548,6 +549,51 @@ __global__ void minimax_attn_forward_kernel(
         *reinterpret_cast<uint2*>(orow) = make_uint2(
             *reinterpret_cast<const uint32_t*>(&b0),
             *reinterpret_cast<const uint32_t*>(&b1));
+    }
+}
+
+// 4c. Wave M2-1 Switchable Dispatchers (GQA-Grouped FlashDecoding + 256T ldmatrix TC Prefill)
+//     OPTC_GQA_GROUPED_DECODE=0 -> bit-exact rollback to legacy minimax_attn_split_t1_kernel<8>
+//     OPTC_GQA_TC_PREFILL=0     -> bit-exact rollback to legacy minimax_attn_forward_kernel
+template <bool USE_FP8_KV>
+inline void launch_minimax_attn_decode_t1(
+    const __nv_bfloat16* Q,
+    const void* K_cache, const float* K_sc,
+    const void* V_cache, const float* V_sc,
+    float* part_m, float* part_l, float* part_o,
+    __nv_bfloat16* out,
+    const int32_t* d_pos, int pos_offset, int n_q, int n_kv, int cap,
+    cudaStream_t stream = nullptr
+) {
+    if (optc::shared_gqa_d128::optc_gqa_grouped_decode_enabled()) {
+        optc::shared_gqa_d128::launch_gqa_d128_decode_t1<USE_FP8_KV>(
+            Q, K_cache, K_sc, V_cache, V_sc, part_m, part_l, part_o, out,
+            d_pos, pos_offset, n_q, n_kv, cap, /*window_size=*/0, /*is_ring=*/false, stream);
+    } else {
+        constexpr int kLegacySplits = 8;
+        minimax_attn_split_t1_kernel<USE_FP8_KV, kLegacySplits><<<dim3(kLegacySplits, n_q), 128, 0, stream>>>(
+            Q, K_cache, K_sc, V_cache, V_sc, part_m, part_l, part_o, d_pos, n_q, n_kv);
+        minimax_attn_split_reduce_t1_kernel<kLegacySplits><<<n_q, 128, 0, stream>>>(
+            part_m, part_l, part_o, out);
+    }
+}
+
+template <bool USE_FP8_KV>
+inline void launch_minimax_attn_prefill(
+    const __nv_bfloat16* Q,
+    const void* K_cache, const float* K_sc,
+    const void* V_cache, const float* V_sc,
+    __nv_bfloat16* out,
+    int T, int pos_offset, int n_q, int n_kv, int cap,
+    cudaStream_t stream = nullptr
+) {
+    if (optc::shared_gqa_d128::optc_gqa_tc_prefill_enabled()) {
+        optc::shared_gqa_d128::launch_gqa_d128_prefill_tc<USE_FP8_KV>(
+            Q, K_cache, K_sc, V_cache, V_sc, out,
+            T, pos_offset, n_q, n_kv, cap, /*window_size=*/0, /*is_ring=*/false, stream);
+    } else {
+        minimax_attn_forward_kernel<USE_FP8_KV><<<dim3(T, n_q), 128, 0, stream>>>(
+            Q, K_cache, K_sc, V_cache, V_sc, out, pos_offset, n_q, n_kv);
     }
 }
 
