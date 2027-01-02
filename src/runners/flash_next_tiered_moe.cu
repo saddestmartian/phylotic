@@ -126,7 +126,16 @@ void FnTieredExl3Moe::init(
     }
     if (ram_slots > 0) {
         if (impl_->tier1_ram.allocate(impl_->shape, impl_->layout, ram_slots, use_cuda_pinned)) {
-            impl_->ram_pinned = use_cuda_pinned;
+            impl_->ram_pinned = impl_->tier1_ram.is_cuda_pinned();
+            if (use_cuda_pinned && !impl_->tier1_ram.is_fully_pinned()) {
+                std::fprintf(stderr,
+                    "[FLASH-NEXT] INFO: Tier-1 chunked pinned RAM pinned %d/%d slots (%.2f / %.2f GiB across %d chunks); "
+                    "remaining overflow slots use 4 KiB-aligned pageable RAM.\n",
+                    impl_->tier1_ram.cuda_pinned_slots(), impl_->tier1_ram.capacity_slots(),
+                    static_cast<double>(impl_->tier1_ram.cuda_pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(impl_->tier1_ram.allocated_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                    impl_->tier1_ram.num_chunks());
+            }
         } else {
             if (!impl_->tier1_ram.allocate(impl_->shape, impl_->layout, ram_slots, false)) {
                 throw std::runtime_error("FnTieredExl3Moe: Tier1HostExpertStore allocation failed");
@@ -140,15 +149,14 @@ void FnTieredExl3Moe::init(
     }
 
     // Preload initial hot experts [0..vram_slots_per_layer-1] into Tier-0 VRAM, and remaining cold experts into Tier-1 RAM.
-    // Mirror hot experts in Tier-1 RAM too whenever Tier-1 fits all experts so Zipf swaps NEVER fault to NVMe!
+    // Enable lossless 2-Tier VRAM<->RAM Zipf swap when OPTC_M5_2TIER_ZIPF=1 (default ON, =0 exact rollback)!
     const bool mirror_hot_in_ram = (impl_->tier1_ram.capacity_slots() >= total_experts);
-    // In pure 2-Tier 0-SSD mode where RAM holds all cold experts (`ram_slots >= cold_needed`) WITHOUT mirroring hot
-    // experts, Zipf swaps overwrite VRAM victims that have no RAM backup -> would trigger cascading NVMe faults!
-    // Default Zipf swaps ON when hot experts are mirrored in RAM OR when 3-Tier NVMe paging is already active.
-    impl_->zipf_swaps_enabled = mirror_hot_in_ram || (impl_->tier1_ram.capacity_slots() < cold_needed);
-    if (const char* v = std::getenv("OPTC_FN_ZIPF_SWAPS"); v && *v) {
-        impl_->zipf_swaps_enabled = (std::string(v) != "0");
-    }
+    const bool two_tier_zipf     = m5_2tier_zipf_enabled() &&
+                                   (vram_slots_per_layer > 0) &&
+                                   (vram_slots_per_layer < num_experts) &&
+                                   (impl_->tier1_ram.capacity_slots() > 0);
+    impl_->zipf_swaps_enabled = mirror_hot_in_ram || two_tier_zipf || (impl_->tier1_ram.capacity_slots() < cold_needed);
+    impl_->zipf_swaps_enabled = parse_m5_env_flag("OPTC_FN_ZIPF_SWAPS", impl_->zipf_swaps_enabled);
     uint8_t* stage_4k = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(impl_->layout.slab_bytes)));
     if (!stage_4k) throw std::bad_alloc();
     struct StageGuard { uint8_t* p; ~StageGuard() { aligned_free_4k(p); } } stage_guard{stage_4k};
@@ -221,14 +229,19 @@ FnTieredMoeStats FnTieredExl3Moe::stats() const noexcept {
     s.hot_slots_per_layer = impl_->tier0_pool.slots_per_layer();
     s.num_experts         = impl_->shape.num_experts;
     s.ram_slots           = impl_->tier1_ram.capacity_slots();
+    s.ram_pinned_slots    = impl_->tier1_ram.cuda_pinned_slots();
+    s.ram_chunks          = impl_->tier1_ram.num_chunks();
     s.vram_gib            = static_cast<double>(impl_->tier0_pool.vram_bytes()) / (1024.0 * 1024.0 * 1024.0);
     s.ram_gib             = static_cast<double>(impl_->tier1_ram.allocated_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    s.ram_pinned_gib      = static_cast<double>(impl_->tier1_ram.cuda_pinned_bytes()) / (1024.0 * 1024.0 * 1024.0);
     s.ram_pinned          = impl_->ram_pinned;
     s.nvme_open           = impl_->tier2_nvme.is_open();
+    s.zipf_enabled        = impl_->zipf_swaps_enabled;
     s.hot_hits            = impl_->total_hot_hits;
     s.cold_streams        = impl_->total_cold_streams;
     s.nvme_faults         = impl_->total_nvme_faults;
     s.zipf_swaps          = impl_->tier0_pool.swaps_committed();
+    s.bidir_swaps         = impl_->tier0_pool.bidir_swaps_committed();
     return s;
 }
 

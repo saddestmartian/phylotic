@@ -358,8 +358,69 @@ void test_cpu_state_machine_and_negative_guards() {
         CHECK_TRUE(ok_sum.load() == 10, "CpuWorkerPool remains usable after worker exception");
     }
 
+    // Chunked Tier-1 multi-chunk alignment/lookup + lossless 2-Tier bidirectional swap (CPU-only)
+    {
+        // 32 slots, chunk_bytes = 3 * slab_bytes -> 11 chunks (10x3 + 1x2), NO slab crosses a chunk!
+        const size_t chunk_b = static_cast<size_t>(layout.slab_bytes) * 3ULL;
+        Tier1HostExpertStore chunked_t1;
+        CHECK_TRUE(chunked_t1.allocate(shape, layout, /*capacity_slots=*/32, /*use_cuda_pinned=*/false, chunk_b),
+                   "CPU chunked Tier1 allocate");
+        CHECK_TRUE(chunked_t1.is_chunked_mode() && chunked_t1.slabs_per_chunk() == 3 &&
+                   chunked_t1.num_chunks() == 11 && chunked_t1.cuda_pinned_slots() == 0,
+                   "CPU chunked geometry mismatch");
+        for (int s = 0; s < 32; ++s) {
+            uint8_t* p = chunked_t1.slab_ptr(s);
+            CHECK_TRUE(p != nullptr && (reinterpret_cast<uintptr_t>(p) & 4095ULL) == 0ULL,
+                       "every chunked slab_ptr must be 4 KiB aligned");
+            p[0] = static_cast<uint8_t>(s ^ 0x5Au);
+            p[layout.slab_bytes - 1] = static_cast<uint8_t>((s * 7) & 0xFF);
+        }
+        for (int s = 0; s < 32; ++s) {
+            const uint8_t* p = chunked_t1.slot_ptr(s);
+            CHECK_TRUE(p[0] == static_cast<uint8_t>(s ^ 0x5Au) &&
+                       p[layout.slab_bytes - 1] == static_cast<uint8_t>((s * 7) & 0xFF),
+                       "multi-chunk slab contents must stay isolated and exact");
+        }
+
+        // Lossless 2-Tier CPU bidirectional swap: VRAM holds [0..7], RAM holds ONLY [8..31] (NO hot mirror!)
+        TieredMoeShape sh2 = shape;
+        sh2.num_layers  = 1;
+        sh2.num_experts = 32;
+        Tier0VramExpertPool t0_2t;
+        Tier1HostExpertStore t1_2t;
+        CHECK_TRUE(t0_2t.allocate(sh2, layout, /*slots_per_layer=*/8, /*cold_scratch=*/4, /*allocate_gpu=*/false),
+                   "CPU 2-tier t0 alloc");
+        CHECK_TRUE(t1_2t.allocate(sh2, layout, /*capacity_slots=*/24, /*use_cuda_pinned=*/false, chunk_b),
+                   "CPU 2-tier t1 alloc");
+        std::vector<uint8_t> dummy(static_cast<size_t>(layout.slab_bytes), 0u);
+        for (int e = 0; e < 8; ++e) CHECK_TRUE(t0_2t.preload_expert_sync(0, e, e, dummy.data()), "preload 2t hot");
+        for (int e = 8; e < 32; ++e) CHECK_TRUE(t1_2t.bind_or_alloc_slot(0, e) != nullptr, "bind 2t cold");
+
+        for (int step = 0; step < 20; ++step) {
+            int32_t ids[4] = {0, 1, 20, 21};
+            t0_2t.tracker().record_access(0, ids, 4, nullptr);
+        }
+        int32_t act[4] = {0, 1, 20, 21};
+        const int n_sw = t0_2t.schedule_zipf_verify_swaps(0, t1_2t, act, 4, nullptr, /*max_swaps=*/2);
+        CHECK_TRUE(n_sw == 2 && t0_2t.has_inflight_bidir_swap(0), "CPU 2-tier must schedule 2 bidirectional swaps");
+        const int n_cm = t0_2t.flush_layer_swaps(0);
+        CHECK_TRUE(n_cm == 2 && t0_2t.bidir_swaps_committed() == 2 && t1_2t.pinned_slot_total() == 0,
+                   "CPU 2-tier must commit 2 bidirectional swaps & release pins");
+        // Partition invariant: EVERY expert 0..31 lives in EXACTLY ONE tier (VRAM XOR RAM)!
+        int in_vram = 0, in_ram = 0;
+        for (int e = 0; e < 32; ++e) {
+            const bool v = (t0_2t.lookup_hot_slot(0, e) >= 0);
+            const bool r = (t1_2t.find_slot(0, e) >= 0);
+            CHECK_TRUE(v != r, "2-tier lossless invariant violated: expert missing or duplicated!");
+            if (v) ++in_vram;
+            if (r) ++in_ram;
+        }
+        CHECK_TRUE(in_vram == 8 && in_ram == 24 && t0_2t.lookup_hot_slot(0, 20) >= 0 && t0_2t.lookup_hot_slot(0, 21) >= 0,
+                   "CPU 2-tier promoted 20,21 to VRAM and preserved evicted victims in RAM!");
+    }
+
     std::printf("[PASS] CPU-2: Zipf tracker, lending overlap guard, duplicate preload guard, "
-                "Tier-1 pinning/rollback & pool exception safety\n");
+                "Tier-1 chunked/pinning/rollback, 2-tier bidir invariant & pool exception safety\n");
 }
 
 // ============================================================================
@@ -875,6 +936,95 @@ void test_gpu_parity_swap_and_leak(int num_threads) {
         std::error_code ec;
         std::filesystem::remove(tmp_pack, ec);
         std::printf("[PASS] GPU-6d: 3-Tier NVMe IOCP -> Pinned RAM -> GPU (layer=1) 0-ULP exact (4 hot + 4 NVMe faults)\n");
+    }
+
+    // 6d2) Chunked Pinned Tier-1 (Partial Pin + Pageable Overflow) + 100+ Forced 2-Tier Lossless
+    //      VRAM<->RAM Bidirectional Zipf Swaps (ZERO NVMe reads, 0-ULP bit-exact vs All-VRAM!)
+    {
+        TieredMoeShape sh2 = shape;
+        sh2.num_layers  = 1;
+        sh2.num_experts = 32;
+        const ExpertSlotLayout lay2 = ExpertSlotLayout::compute(sh2);
+        const int kVram2 = 8;
+        const int kRam2  = 24; // Exact cold_needed: NO hot mirroring, NO Tier-2 NVMe!
+
+        // Force multi-chunk (3 slabs/chunk -> 8 chunks) with pinned budget = 5 chunks (15 pinned + 9 pageable)!
+        const size_t chunk_b  = static_cast<size_t>(lay2.slab_bytes) * 3ULL;
+        const int64_t pin_cap = static_cast<int64_t>(chunk_b * 5ULL);
+        Tier1HostExpertStore t1_chunked;
+        CHECK_TRUE(t1_chunked.allocate(sh2, lay2, kRam2, /*use_cuda_pinned=*/true, chunk_b, pin_cap),
+                   "chunked partial-pinned Tier1 alloc");
+        CHECK_TRUE(t1_chunked.is_chunked_mode() && t1_chunked.num_chunks() == 8 &&
+                   t1_chunked.slabs_per_chunk() == 3 && t1_chunked.cuda_pinned_slots() == 15 &&
+                   t1_chunked.cuda_pinned_bytes() == static_cast<size_t>(pin_cap) &&
+                   t1_chunked.is_cuda_pinned() && !t1_chunked.is_fully_pinned(),
+                   "chunked partial-pinned geometry/budget accounting mismatch");
+        for (int s = 0; s < kRam2; ++s) {
+            CHECK_TRUE((reinterpret_cast<uintptr_t>(t1_chunked.slab_ptr(s)) & 4095ULL) == 0ULL,
+                       "chunked GPU slab_ptr 4 KiB aligned");
+            CHECK_TRUE(t1_chunked.is_slot_cuda_pinned(s) == (s < 15),
+                       "first 15 slots must be CUDA-pinned and tail 9 pageable");
+        }
+
+        Tier0VramExpertPool t0_2tier;
+        CHECK_TRUE(t0_2tier.allocate(sh2, lay2, kVram2, /*cold_scratch=*/8, true), "2-tier t0 alloc");
+        for (int e = 0; e < kVram2; ++e) {
+            CHECK_TRUE(t0_2tier.preload_expert_sync(0, e, e, tier1.expert_ptr(0, e)), "2-tier hot preload");
+        }
+        for (int e = kVram2; e < sh2.num_experts; ++e) {
+            uint8_t* dst = t1_chunked.bind_or_alloc_slot(0, e);
+            CHECK_TRUE(dst != nullptr, "2-tier cold bind");
+            std::memcpy(dst, tier1.expert_ptr(0, e), static_cast<size_t>(lay2.slab_bytes));
+        }
+
+        // Drive drifting hot topics across 640 steps -> forces >= 100 lossless bidirectional swaps with tier2_opt == nullptr!
+        for (int step = 0; step < 640; ++step) {
+            const int topic = (kVram2 + (step / 16) * 8) % sh2.num_experts;
+            int32_t ids[8]{};
+            for (int k = 0; k < 8; ++k) ids[k] = (topic + k) % sh2.num_experts;
+
+            TieredMoeDispatchParams sp{};
+            sp.layer = 0; sp.d_X = d_X; sp.h_x_f32_opt = x_f32.data(); sp.T = 1;
+            sp.topk_ids = ids; sp.topk_wts = wts; sp.st_compute = st_comp;
+            sp.strategy = ColdExecutionStrategy::PCIE_ASYNC_STREAM; sp.d_Y_out_f32 = d_Y_ref;
+            CHECK_TRUE(runner.dispatch_layer(sp, ref_pool, tier1, cpu_exec), "2tier ref");
+            CHECK_CUDA(cudaMemcpy(h_ref.data(), d_Y_ref, static_cast<size_t>(sh2.hidden_dim) * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+
+            TieredMoeStepStats st2{};
+            sp.d_Y_out_f32        = d_Y_got;
+            sp.tier2_opt          = nullptr; // STRICT 0 NVMe BACKING!
+            sp.enable_async_swap  = true;
+            sp.max_swaps_per_step = 2;
+            sp.sync_end           = true;
+            sp.out_stats          = &st2;
+            CHECK_TRUE(runner.dispatch_layer(sp, t0_2tier, t1_chunked, cpu_exec), "2tier bidir dispatch");
+            CHECK_CUDA(cudaMemcpy(h_got.data(), d_Y_got, static_cast<size_t>(sh2.hidden_dim) * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+            CHECK_TRUE(st2.nvme_faults == 0, "2-tier lossless swap must have 0 NVMe faults");
+
+            std::vector<float> r1(h_ref.begin(), h_ref.begin() + sh2.hidden_dim);
+            std::vector<float> g1(h_got.begin(), h_got.begin() + sh2.hidden_dim);
+            const DiffMetrics dm = compare_vectors(r1, g1);
+            CHECK_TRUE(dm.exact_f32_diffs == 0 && dm.exact_bf16_diffs == 0,
+                       "2-tier lossless VRAM<->RAM Zipf swap MUST be 0-ULP bit-exact vs All-VRAM!");
+        }
+        t0_2tier.flush_swaps();
+        CHECK_TRUE(t0_2tier.bidir_swaps_committed() >= 100ULL,
+                   "2-tier stress must commit >= 100 lossless bidirectional swaps!");
+        CHECK_TRUE(t1_chunked.pinned_slot_total() == 0, "all Tier-1 pins released after 100+ bidir swaps");
+
+        // Verify exact partition invariant after 100+ live GPU swaps: every expert 0..31 in VRAM XOR RAM!
+        for (int e = 0; e < sh2.num_experts; ++e) {
+            const bool v = (t0_2tier.lookup_hot_slot(0, e) >= 0);
+            const bool r = (t1_chunked.find_slot(0, e) >= 0);
+            CHECK_TRUE(v != r, "after 100+ GPU bidir swaps, every expert must reside in VRAM XOR RAM!");
+        }
+        std::printf("[PASS] GPU-6d2: Chunked Pinned Tier-1 (15/24 pinned across 8 chunks) + %llu Lossless 2-Tier "
+                    "VRAM<->RAM Zipf Swaps (0 NVMe reads, 0 F32 bit diffs!)\n",
+                    static_cast<unsigned long long>(t0_2tier.bidir_swaps_committed()));
+        t0_2tier.release();
+        t1_chunked.release();
     }
 
     CHECK_CUDA(cudaFree(d_X));

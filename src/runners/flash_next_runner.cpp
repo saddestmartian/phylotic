@@ -1362,9 +1362,10 @@ public:
             const auto ms = tiered_moe_->stats();
             std::printf(
                 "[FLASH-NEXT] M5 Tiered-EXL3 ACTIVE (%s, bits_x2=%d): hot=%d/%d/L VRAM (%.2f GiB), "
-                "ram=%d slots (%.2f GiB, pinned=%d), nvme=%d | eager DFlash-2/SAM mode\n",
+                "ram=%d slots (%.2f GiB, pinned=%d/%d %.2f GiB, chunks=%d), nvme=%d, zipf=%d | eager DFlash-2/SAM mode\n",
                 opme_path.c_str(), ms.bits_x2, ms.hot_slots_per_layer, ms.num_experts, ms.vram_gib,
-                ms.ram_slots, ms.ram_gib, ms.ram_pinned ? 1 : 0, ms.nvme_open ? 1 : 0);
+                ms.ram_slots, ms.ram_gib, ms.ram_pinned_slots, ms.ram_slots, ms.ram_pinned_gib,
+                ms.ram_chunks, ms.nvme_open ? 1 : 0, ms.zipf_enabled ? 1 : 0);
         }
 
         // 7b) Initialize Online Bayesian Speculation Controller & Persistent NVMe Disk KV Cache

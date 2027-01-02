@@ -741,6 +741,150 @@ static void test_m5_exl3_mcg_invariance() {
 }
 
 // ============================================================================
+// Test 6b: M5 EXL3_MCG Chunked Pinned RAM + 100+ Forced 2-Tier Lossless VRAM<->RAM
+//          Zipf Swaps (Zero-Extra-H2D Fast Path, 0 NVMe reads, 0-ULP, 0 B leak!)
+// ============================================================================
+static void test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps() {
+    using namespace optc::tiered_moe;
+    TieredMoeShape sh{};
+    sh.num_layers   = 2;
+    sh.num_experts  = 24;
+    sh.top_k        = 4;
+    sh.hidden_dim   = 256;
+    sh.inter_dim    = 128;
+    sh.act          = MoeActivationKind::SWIGLU;
+    sh.quant_kind   = SlabQuantKind::EXL3_MCG;
+    sh.exl3_bits_x2 = 4;
+    const ExpertSlotLayout lay = ExpertSlotLayout::compute(sh);
+
+    const auto p = temp_opme_path("m5_mcg_2t_bidir");
+    CHECK(Tier2NvmeExpertStore::write_pack_file(p, sh, lay, [&](int l, int e, uint8_t* dst) {
+        fill_exl3_slab(sh, lay, l, e, dst);
+    }), "write_pack_file failed");
+
+    uint64_t seed = 0x888ULL;
+    std::vector<__nv_bfloat16> h_X(sh.hidden_dim);
+    for (auto& v : h_X) v = to_bf16(rand_f(seed, 0.5f));
+
+    __nv_bfloat16 *d_X = nullptr, *d_Y_ref = nullptr, *d_Y_got = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_X, h_X.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_ref, sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_got, sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMemcpy(d_X, h_X.data(), h_X.size() * 2, cudaMemcpyHostToDevice));
+
+    // Warm CUDA allocator before leak measurement
+    {
+        Tier0VramExpertPool warm;
+        CHECK(warm.allocate(sh, lay, 6, 8, true), "warm pool");
+        warm.release();
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_before = 0, total_b = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_b));
+
+    {
+        Tier2NvmeExpertStore t2;
+        CHECK(t2.open(p), "open t2");
+
+        // All-VRAM reference pool
+        Tier0VramExpertPool ref_pool;
+        Tier1HostExpertStore ref_t1;
+        CHECK(ref_pool.allocate(sh, lay, sh.num_experts, 8, true), "ref pool");
+        // 2-Tier pool: 6 VRAM slots/layer + 36 RAM slots total (exact cold_needed = 2*(24-6), NO hot mirror!)
+        const int kVramSlots = 6;
+        const int kRamSlots  = sh.num_layers * (sh.num_experts - kVramSlots); // 36
+        Tier0VramExpertPool pool2;
+        CHECK(pool2.allocate(sh, lay, kVramSlots, 8, true), "2tier pool");
+        // Chunked pinned Tier-1: 4 slabs/chunk (9 chunks), pin 6 chunks (24 pinned + 12 pageable overflow)
+        const size_t chunk_b  = static_cast<size_t>(lay.slab_bytes) * 4ULL;
+        const int64_t pin_cap = static_cast<int64_t>(chunk_b * 6ULL);
+        Tier1HostExpertStore t1_2;
+        CHECK(t1_2.allocate(sh, lay, kRamSlots, true, chunk_b, pin_cap), "2tier chunked t1");
+        CHECK(t1_2.num_chunks() == 9 && t1_2.cuda_pinned_slots() == 24 && t1_2.is_chunked_mode(),
+              "2tier chunked pinned stats mismatch");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(lay.slab_bytes)));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                CHECK(t2.read_expert_sync(l, e, stage, nullptr), "read slab");
+                CHECK(ref_pool.preload_expert_sync(l, e, e, stage), "ref preload");
+                if (e < kVramSlots) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "2tier hot preload");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "2tier cold bind");
+                    std::memcpy(dst, stage, static_cast<size_t>(lay.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2.close(); // CLOSE NVMe COMPLETELY! 100% impossible to read from NVMe during execution!
+
+        optc::exl3_mcg::TieredExl3McgDispatcher disp_ref, disp_2t;
+        disp_ref.init(sh, lay, 4, 8);
+        disp_2t.init(sh, lay, 4, 8);
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+        std::vector<uint16_t> y_ref(sh.top_k * sh.hidden_dim), y_got(sh.top_k * sh.hidden_dim);
+        for (int step = 0; step < 260; ++step) {
+            const int topic = ((step / 10) * 4) % sh.num_experts;
+            int32_t ids[4] = {
+                (topic + 0) % sh.num_experts,
+                (topic + 1) % sh.num_experts,
+                (topic + 2) % sh.num_experts,
+                (topic + 3) % sh.num_experts
+            };
+            for (int l = 0; l < sh.num_layers; ++l) {
+                TieredMoeStepStats sr{}, s2{};
+                disp_ref.run_layer(l, 1, d_X, nullptr, ids, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, &sr);
+                disp_2t.run_layer(l, 1, d_X, nullptr, ids, d_Y_got, pool2, t1_2, nullptr, st, true, &s2);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK(s2.nvme_faults == 0, "2-tier EXL3_MCG must have 0 NVMe faults");
+
+                CHECK_CUDA(cudaMemcpy(y_ref.data(), d_Y_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(y_got.data(), d_Y_got, y_got.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK(y_ref == y_got, "2-tier EXL3_MCG lossless bidir Zipf swap MUST be 0-ULP bit-exact!");
+            }
+        }
+        pool2.flush_swaps();
+        CHECK(pool2.bidir_swaps_committed() >= 100ULL, "EXL3_MCG 2-tier must commit >= 100 lossless bidir swaps");
+        CHECK(t1_2.pinned_slot_total() == 0, "EXL3_MCG 2-tier leaked Tier-1 pins");
+
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                const bool in_v = (pool2.lookup_hot_slot(l, e) >= 0);
+                const bool in_r = (t1_2.find_slot(l, e) >= 0);
+                CHECK(in_v != in_r, "EXL3_MCG 2-tier partition invariant violated (expert lost or duplicated)");
+            }
+        }
+        const uint64_t bidir_n = pool2.bidir_swaps_committed();
+        CHECK_CUDA(cudaStreamDestroy(st));
+        disp_2t.release();
+        disp_ref.release();
+        pool2.release();
+        ref_pool.release();
+        t1_2.release();
+        ref_t1.release();
+
+        std::printf("[PASS] test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps (%llu lossless bidir swaps, 24/36 pinned across 9 chunks, 0 NVMe, 0-ULP!)\n",
+                    static_cast<unsigned long long>(bidir_n));
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_after = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_after, &total_b));
+    CHECK(free_after == free_before, "test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps leaked VRAM");
+
+    CHECK_CUDA(cudaFree(d_X));
+    CHECK_CUDA(cudaFree(d_Y_ref));
+    CHECK_CUDA(cudaFree(d_Y_got));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+// ============================================================================
 // Test 7: Embed + BF16 Residual Add + MoE Reduce+Add + Router Tie-Break / E=512 / No-Bias
 // ============================================================================
 static void test_helpers_and_router_edge_cases() {
@@ -1222,8 +1366,9 @@ int main() {
     test_router_e256_top8();
     test_exl3_mcg_dense_gemm();
     test_m5_exl3_mcg_invariance();
+    test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps();
     test_helpers_and_router_edge_cases();
     test_wave_m2_1_gqa_grouped_decode_and_tc_prefill();
-    std::printf("[ALL PASS] test_minimax_m2_ops (8/8 tests passed)\n");
+    std::printf("[ALL PASS] test_minimax_m2_ops (9/9 tests passed)\n");
     return 0;
 }
