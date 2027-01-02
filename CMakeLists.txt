@@ -177,6 +177,12 @@ endif()
 
 set(PHYLOTIC_VISION_SOURCES src/vision/vision_encoder.cu)
 
+if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64")
+    set_source_files_properties(src/runners/exl3_mcg_ops.cu PROPERTIES
+        COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/arch:AVX2>"
+    )
+endif()
+
 add_library(phylotic-runners OBJECT
     src/runners/runner_factory.cpp
     src/runners/template_runner_ref.cpp
@@ -1112,6 +1118,14 @@ if(PHYLOTIC_BUILD_TESTS)
             PHYLOTIC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         )
         target_link_libraries(test_minimax_m2_spec PRIVATE CUDA::cublas)
+
+        phylotic_add_cuda_test(test_exl3_mcg_cpu_exec tests/test_exl3_mcg_cpu_exec.cu inner minimax_m2)
+        target_sources(test_exl3_mcg_cpu_exec PRIVATE src/runners/exl3_mcg_ops.cu)
+        if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64")
+            set_source_files_properties(tests/test_exl3_mcg_cpu_exec.cu PROPERTIES
+                COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/arch:AVX2>"
+            )
+        endif()
     endif()
 
     if(_scope_minimax_m2 OR _scope_afmoe)
