@@ -24,6 +24,7 @@ struct ParsedModelMeta {
     size_t default_arena_bytes = 0;
     int default_max_ctx = 0;
     int schema_version = 1;
+    std::string tiered_opme_file;
 };
 
 namespace detail {
@@ -93,7 +94,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (s == "qwen4_exp") return ArchFamily::QWEN4_EXP;
         if (s == "dense_hybrid") return ArchFamily::DENSE_HYBRID;
         if (s == "nemochonk_latent_moe") return ArchFamily::NEMOCHONK_LATENT_MOE;
-        if (s == "flash_next_exl3") return ArchFamily::FLASH_NEXT_EXL3;
+        if (s == "flash_next_exl3" || s == "agnes_pro" || s == "agnes_pro_text") return ArchFamily::FLASH_NEXT_EXL3;
         if (s == "inkling2_loop" || s == "inkling2") return ArchFamily::INKLING2_LOOP;
         if (s == "afmoe" || s == "neo_lite" || s == "neo-lite" || s == "trinity_large" || s == "trinity-large") return ArchFamily::AFMOE;
         throw std::invalid_argument("unknown arch_family: " + v.str);
@@ -677,6 +678,21 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
             throw std::invalid_argument("metadata field 'rope_theta' must be > 0");
         }
     }
+    if (const JsonVal* v = get_field_or_root("rope_factor")) {
+        s.rope_factor = detail::parse_meta_float(*v, "rope_factor");
+        if (!std::isfinite(s.rope_factor) || s.rope_factor < 1.0f) {
+            throw std::invalid_argument("metadata field 'rope_factor' must be finite and >= 1.0");
+        }
+    }
+    if (const JsonVal* v = get_field_or_root("rope_orig_max_pos")) {
+        s.rope_orig_max_pos = detail::parse_meta_int(*v, "rope_orig_max_pos");
+        if (s.rope_orig_max_pos < 0) {
+            throw std::invalid_argument("metadata field 'rope_orig_max_pos' must be >= 0");
+        }
+    }
+    if (s.rope_factor > 1.0f && s.rope_orig_max_pos <= 0) {
+        throw std::invalid_argument("metadata field 'rope_orig_max_pos' must be > 0 when 'rope_factor' > 1.0");
+    }
 
     if (const JsonVal* v = get_field("output_gate"))         s.output_gate         = detail::parse_output_gate(*v);
     if (const JsonVal* v = get_field("hnorm_scope"))         s.hnorm_scope         = detail::parse_hnorm_scope(*v);
@@ -1003,6 +1019,16 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         if (val <= 0) throw std::invalid_argument("default_max_ctx must be > 0");
         out.default_max_ctx = val;
     }
+    if (const JsonVal* of = get_field_or_root("tiered_opme_file")) {
+        const std::string fname = detail::parse_meta_string(*of, "tiered_opme_file");
+        if (!fname.empty()) {
+            if (fname.find('/') != std::string::npos || fname.find('\\') != std::string::npos ||
+                fname.find("..") != std::string::npos || fname.find(':') != std::string::npos) {
+                throw std::invalid_argument("metadata field 'tiered_opme_file' must be a bare sibling filename");
+            }
+            out.tiered_opme_file = fname;
+        }
+    }
 
     out.shape = std::move(s);
     return out;
@@ -1059,6 +1085,8 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"idx_budget\":" << s.idx_budget
         << ",\"rope_rot_dim\":" << s.rope_rot_dim
         << ",\"rope_theta\":" << s.rope_theta
+        << ",\"rope_factor\":" << s.rope_factor
+        << ",\"rope_orig_max_pos\":" << s.rope_orig_max_pos
         << ",\"output_gate\":\"" << output_gate_name(s.output_gate) << "\""
         << ",\"hnorm_scope\":" << static_cast<int>(s.hnorm_scope)
         << std::setprecision(9)

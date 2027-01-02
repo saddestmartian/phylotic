@@ -1464,6 +1464,185 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
             self.assertEqual(plan_ds_ov["family"], "inkling2_dspark")
             self.assertTrue(plan_ds_ov["input_validation"]["ok"])
 
+    def test_agnes_pro_56l_exl3_dflash2_and_tiered_opme_verify(self) -> None:
+        import pack_afmoe_jane as paf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Agnes-3.1-Pro EXL3 -> flash_next_exl3
+            ag_exl3 = root / "agnes_pro_exl3"
+            ag_exl3.mkdir()
+            (ag_exl3 / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["AgnesProForConditionalGeneration"],
+                        "model_type": "agnes_pro",
+                        "quantization_config": {"quant_method": "exl3", "codebook": "mul1"},
+                        "text_config": {
+                            "model_type": "agnes_pro_text",
+                            "num_hidden_layers": 56,
+                            "hidden_size": 2560,
+                            "num_experts": 512,
+                            "num_experts_per_tok": 10,
+                            "hc_count": 4,
+                            "linear_num_key_heads": 16,
+                            "rope_parameters": {
+                                "rope_type": "yarn",
+                                "factor": 4.0,
+                                "original_max_position_embeddings": 262144,
+                                "partial_rotary_factor": 0.25,
+                                "rope_theta": 10000000.0,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plan_ag = ca.build_conversion_plan(
+                input_path=ag_exl3,
+                out_path=root / "agnes-pro.jane",
+                ple_out=root / "agnes-pro-ng3.ple",
+                extra_packer_args=["--tiered-opme", str(root / "agnes-pro.opme")],
+            )
+            self.assertEqual(plan_ag["family"], "flash_next_exl3")
+            self.assertEqual(plan_ag["packer"], "pack_flash_next_exl3_jane.py")
+            help_fn = _extract_packer_help_flags("pack_flash_next_exl3_jane.py")
+            for fl in _extract_argv_flags(plan_ag["argv"]):
+                self.assertIn(fl, help_fn)
+
+            # 2) Agnes-3.1-Pro BF16 (non-EXL3) fails closed on source_format (does NOT silently route to 35B qwen4_mdd)
+            ag_bf16 = root / "agnes_pro_bf16"
+            ag_bf16.mkdir()
+            (ag_bf16 / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["AgnesProForConditionalGeneration"],
+                        "model_type": "agnes_pro",
+                        "text_config": {
+                            "model_type": "agnes_pro_text",
+                            "dtype": "bfloat16",
+                            "num_hidden_layers": 56,
+                            "hidden_size": 2560,
+                            "num_experts": 512,
+                            "hc_count": 4,
+                            "linear_num_key_heads": 16,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _write_safetensors(ag_bf16 / "model.safetensors", {"embed_tokens.weight": ("BF16", [16, 16], b"\x00" * 512)})
+            with self.assertRaises(ca.AutoDetectError):
+                ca.build_conversion_plan(input_path=ag_bf16, out_path=root / "bad.jane")
+
+            # 3) Dyluhn/Agnes-3.1-Pro-DFlash2 auto-detection -> flash_next_dflash2
+            ag_df = root / "agnes_pro_dflash2"
+            ag_df.mkdir()
+            (ag_df / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["DFlashDraftModel"],
+                        "hidden_size": 2560,
+                        "vocab_size": 248320,
+                        "dflash_config": {
+                            "block_size": 8,
+                            "mask_token_id": 248077,
+                            "target_layer_ids": [5, 15, 33, 43, 53],
+                            "conv_kernel_size": 2,
+                            "selector_top_k": 16,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plan_df = ca.build_conversion_plan(input_path=ag_df, out_path=root / "agnes-dflash2.jane")
+            self.assertEqual(plan_df["family"], "flash_next_dflash2")
+            self.assertEqual(plan_df["packer"], "pack_flash_next_dflash2.py")
+
+            # 4) Tiered Flash-Next `.jane` verifies companion `.opme` and fails closed if missing
+            t_jane = root / "tiered_fn.jane"
+            t_opme = root / "tiered_fn.opme"
+            _write_mock_jane(
+                t_jane,
+                metadata={
+                    "arch": "flash_next_exl3",
+                    "arch_family": "flash_next_exl3",
+                    "schema_version": 2,
+                    "expert_tier": "pinned_ram_rotation",
+                    "tiered_opme_file": t_opme.name,
+                },
+            )
+            with self.assertRaises(ca.VerificationError):
+                ca.verify_artifact(t_jane, expected_magic_group="jane")
+            layout = paf.compute_opme_layout(256, 128, paf.SLAB_QUANT_EXL3, exl3_bits_x2=4, act_kind=0)
+            hdr = paf.build_opme_header_page(4, 2, 256, 128, layout["slab_bytes"], paf.SLAB_QUANT_EXL3, exl3_bits_x2=4)
+            t_opme.write_bytes(hdr + bytes(4 * 2 * layout["slab_bytes"]))
+            v_ok = ca.verify_artifact(t_jane, expected_magic_group="jane")
+            self.assertTrue(v_ok["verified"])
+            self.assertIn("companion_opme", v_ok)
+            self.assertEqual(v_ok["companion_opme"]["exl3_bits_x2"], 4)
+
+            # 5) Path-traversal & header-mismatch fail-closed checks on companion tiered_opme_file
+            bad_trav = root / "bad_trav.jane"
+            _write_mock_jane(
+                bad_trav,
+                metadata={
+                    "arch": "flash_next_exl3",
+                    "arch_family": "flash_next_exl3",
+                    "schema_version": 2,
+                    "expert_tier": "pinned_ram_rotation",
+                    "tiered_opme_file": "../escape.opme",
+                },
+            )
+            with self.assertRaises(ca.VerificationError):
+                ca.verify_artifact(bad_trav, expected_magic_group="jane")
+
+            bad_bits = root / "bad_bits.jane"
+            _write_mock_jane(
+                bad_bits,
+                metadata={
+                    "arch": "flash_next_exl3",
+                    "arch_family": "flash_next_exl3",
+                    "schema_version": 2,
+                    "expert_tier": "pinned_ram_rotation",
+                    "tiered_opme_file": t_opme.name,
+                    "tiered_opme_bits_x2": 5,  # mismatch vs t_opme bits_x2=4!
+                },
+            )
+            with self.assertRaises(ca.VerificationError):
+                ca.verify_artifact(bad_bits, expected_magic_group="jane")
+
+            # 6) quant_agnes_pro_exl3_b300.py plan flags validated against real in-repo tool --help flags
+            import argparse
+            import quant_agnes_pro_exl3_b300 as qap
+
+            plan_b300 = qap.build_pipeline_plan(
+                argparse.Namespace(
+                    repo=qap.DEFAULT_REPO,
+                    dflash2_repo=qap.DEFAULT_DFLASH2_REPO,
+                    work_dir=root / "b300_work",
+                    exl3_repo=None,
+                    name=None,
+                    bpw=2.5,
+                    dense_bpw=4.5,
+                    lm_head_bpw=4.0,
+                )
+            )
+            in_repo_packers = {
+                "convert_auto.py": _extract_packer_help_flags("convert_auto.py"),
+                "pack_flash_next_exl3_jane.py": _extract_packer_help_flags("pack_flash_next_exl3_jane.py"),
+                "pack_flash_next_dflash2.py": _extract_packer_help_flags("pack_flash_next_dflash2.py"),
+            }
+            checked_steps = 0
+            for step in plan_b300["steps"]:
+                cmd = step["cmd"]
+                if len(cmd) >= 2 and Path(cmd[1]).name in in_repo_packers:
+                    help_fl = in_repo_packers[Path(cmd[1]).name]
+                    for fl in _extract_argv_flags(cmd):
+                        self.assertIn(fl, help_fl, f"Step {step['id']} passed unknown flag {fl} to {Path(cmd[1]).name}")
+                    checked_steps += 1
+            self.assertEqual(checked_steps, 6)  # steps 1, 5, 6, 7a, 7b, 7c
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

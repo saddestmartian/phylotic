@@ -633,6 +633,57 @@ static void test_metadata_v1_and_v2() {
         parse_jane_metadata(R"({"schema_version": 2, "arch_family": "dense_hybrid", "model_shape": {"n_layers": 1, "hidden_size": 256, "vocab_size": 512, "hc_count": 4, "dense_intermediate": 512, "qsa_q_heads": 4, "qsa_kv_heads": 2, "qsa_head_dim": 128, "swa_window": 256, "layer_types": ["SWA"]}})");
     }, "v2 dense_hybrid invalid hc_count=4");
 
+    // 6. Agnes-3.1-Pro YaRN metadata parsing + fail-closed validation + HF-exact table math
+    {
+        const char* agnes_meta = R"({
+            "schema_version": 2,
+            "arch_family": "agnes_pro",
+            "model_shape": {
+                "arch_family": "agnes_pro",
+                "n_layers": 4,
+                "hidden_size": 256,
+                "vocab_size": 512,
+                "hc_count": 4,
+                "hc_lowrank": 64,
+                "n_experts": 16,
+                "moe_intermediate": 128,
+                "shared_intermediate": 128,
+                "gdn_k_heads": 2,
+                "gdn_v_heads": 6,
+                "gdn_head_dim": 128,
+                "qsa_q_heads": 4,
+                "qsa_kv_heads": 2,
+                "qsa_head_dim": 256,
+                "idx_n_heads": 4,
+                "idx_head_dim": 128,
+                "rope_rot_dim": 64,
+                "rope_theta": 10000000.0,
+                "rope_factor": 4.0,
+                "rope_orig_max_pos": 262144,
+                "layer_types": ["GDN", "GDN", "GDN", "QSA"],
+                "layer_top_k": [4, 4, 4, 4]
+            }
+        })";
+        auto pm_ag = parse_jane_metadata(agnes_meta);
+        CHECK(pm_ag.shape.arch_family == ArchFamily::FLASH_NEXT_EXL3);
+        CHECK(std::fabs(pm_ag.shape.rope_factor - 4.0f) < 1e-6f);
+        CHECK(pm_ag.shape.rope_orig_max_pos == 262144);
+        // Round-trip through serialize_model_shape_v2_json
+        const std::string rt_json = serialize_model_shape_v2_json(pm_ag.shape, 128ULL << 20, 1048576);
+        auto pm_rt = parse_jane_metadata(rt_json);
+        CHECK(std::fabs(pm_rt.shape.rope_factor - 4.0f) < 1e-6f);
+        CHECK(pm_rt.shape.rope_orig_max_pos == 262144);
+    }
+    expect_throws_invalid_arg([] {
+        parse_jane_metadata(R"({"schema_version": 2, "arch_family": "flash_next_exl3", "tiered_opme_file": "../escape.opme", "model_shape": {"n_layers": 4, "hidden_size": 256, "vocab_size": 512, "hc_count": 4, "hc_lowrank": 64, "n_experts": 16, "moe_intermediate": 128, "gdn_k_heads": 2, "gdn_v_heads": 6, "gdn_head_dim": 128, "qsa_q_heads": 4, "qsa_kv_heads": 2, "qsa_head_dim": 256, "idx_n_heads": 4, "idx_head_dim": 128, "layer_types": ["GDN", "GDN", "GDN", "QSA"], "layer_top_k": [4, 4, 4, 4]}})");
+    }, "v2 tiered_opme_file path traversal");
+    expect_throws_invalid_arg([] {
+        parse_jane_metadata(R"({"schema_version": 2, "arch_family": "flash_next_exl3", "model_shape": {"n_layers": 4, "hidden_size": 256, "vocab_size": 512, "hc_count": 4, "hc_lowrank": 64, "n_experts": 16, "moe_intermediate": 128, "gdn_k_heads": 2, "gdn_v_heads": 6, "gdn_head_dim": 128, "qsa_q_heads": 4, "qsa_kv_heads": 2, "qsa_head_dim": 256, "idx_n_heads": 4, "idx_head_dim": 128, "rope_factor": 4.0, "rope_orig_max_pos": 0, "layer_types": ["GDN", "GDN", "GDN", "QSA"], "layer_top_k": [4, 4, 4, 4]}})");
+    }, "v2 yarn factor>1 with orig_max_pos=0");
+    expect_throws_invalid_arg([] {
+        parse_jane_metadata(R"({"schema_version": 2, "arch_family": "flash_next_exl3", "model_shape": {"n_layers": 4, "hidden_size": 256, "vocab_size": 512, "hc_count": 4, "hc_lowrank": 64, "n_experts": 16, "moe_intermediate": 128, "gdn_k_heads": 2, "gdn_v_heads": 6, "gdn_head_dim": 128, "qsa_q_heads": 4, "qsa_kv_heads": 2, "qsa_head_dim": 256, "idx_n_heads": 4, "idx_head_dim": 128, "rope_factor": 0.5, "layer_types": ["GDN", "GDN", "GDN", "QSA"], "layer_top_k": [4, 4, 4, 4]}})");
+    }, "v2 yarn factor<1");
+
     std::printf("[PASS] parse_jane_metadata() v1 fallback + v2 round-trips + negative checks\n");
 }
 

@@ -37,6 +37,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "yarn_rope_table.cuh"
 #if defined(__CUDACC__)
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -715,12 +716,23 @@ __global__ void __launch_bounds__(128, 6) qsa_fused_norm_rope_scatter_k4v4_kerne
             const float neg_log2_theta = -log2f(rope_theta);
             const float inv_nrot       = 2.0f / static_cast<float>(N_ROT);
             const float pos_f          = static_cast<float>(pos);
+            const double pos_d         = static_cast<double>(pos);
+            const bool  yarn_on        = (N_ROT == 64 && optc::kernels::yarn_rope::c_yarn_rope.active != 0);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const float partner = __shfl_xor_sync(0x000000FFu, v[k], 4);
-                const float freq    = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
                 float s, c;
-                __sincosf(pos_f * freq, &s, &c);
+                if (yarn_on) {
+                    constexpr double kInvTwoPi = 0.15915494309189533577;
+                    constexpr double kTwoPi    = 6.28318530717958647692;
+                    const double turns = pos_d * optc::kernels::yarn_rope::c_yarn_rope.inv_freq[pair_base + k] * kInvTwoPi;
+                    __sincosf(static_cast<float>((turns - rint(turns)) * kTwoPi), &s, &c);
+                    const float sc = optc::kernels::yarn_rope::c_yarn_rope.attn_scale;
+                    s *= sc; c *= sc;
+                } else {
+                    const float freq = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
+                    __sincosf(pos_f * freq, &s, &c);
+                }
                 const float x0 = is_lo ? v[k]    : partner;
                 const float x1 = is_lo ? partner : v[k];
                 v[k] = is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);
@@ -774,12 +786,23 @@ __global__ void __launch_bounds__(128, 6) qsa_fused_norm_rope_scatter_k4v4_kerne
         const float neg_log2_theta = -log2f(rope_theta);
         const float inv_nrot       = 2.0f / static_cast<float>(N_ROT);
         const float pos_f          = static_cast<float>(pos);
+        const double pos_d         = static_cast<double>(pos);
+        const bool  yarn_on        = (N_ROT == 64 && optc::kernels::yarn_rope::c_yarn_rope.active != 0);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const float partner = __shfl_xor_sync(0x000000FFu, kf[k], 4);
-            const float freq    = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
             float s, c;
-            __sincosf(pos_f * freq, &s, &c);
+            if (yarn_on) {
+                constexpr double kInvTwoPi = 0.15915494309189533577;
+                constexpr double kTwoPi    = 6.28318530717958647692;
+                const double turns = pos_d * optc::kernels::yarn_rope::c_yarn_rope.inv_freq[pair_base + k] * kInvTwoPi;
+                __sincosf(static_cast<float>((turns - rint(turns)) * kTwoPi), &s, &c);
+                const float sc = optc::kernels::yarn_rope::c_yarn_rope.attn_scale;
+                s *= sc; c *= sc;
+            } else {
+                const float freq = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
+                __sincosf(pos_f * freq, &s, &c);
+            }
             const float x0 = is_lo ? kf[k]   : partner;
             const float x1 = is_lo ? partner : kf[k];
             kf[k] = is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);
@@ -4443,12 +4466,23 @@ __device__ __forceinline__ void apply_qsa_rmsnorm_rope_vec8(
             const float neg_log2_theta = -log2f(rope_theta);
             const float inv_nrot       = 2.0f / static_cast<float>(N_ROT);
             const float pos_f          = static_cast<float>(pos);
+            const double pos_d         = static_cast<double>(pos);
+            const bool  yarn_on        = (N_ROT == 64 && optc::kernels::yarn_rope::c_yarn_rope.active != 0);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const float partner = __shfl_xor_sync(rot_mask, v[k], 4);
-                const float freq    = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
                 float s, c;
-                __sincosf(pos_f * freq, &s, &c);
+                if (yarn_on) {
+                    constexpr double kInvTwoPi = 0.15915494309189533577;
+                    constexpr double kTwoPi    = 6.28318530717958647692;
+                    const double turns = pos_d * optc::kernels::yarn_rope::c_yarn_rope.inv_freq[pair_base + k] * kInvTwoPi;
+                    __sincosf(static_cast<float>((turns - rint(turns)) * kTwoPi), &s, &c);
+                    const float sc = optc::kernels::yarn_rope::c_yarn_rope.attn_scale;
+                    s *= sc; c *= sc;
+                } else {
+                    const float freq = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
+                    __sincosf(pos_f * freq, &s, &c);
+                }
                 const float x0 = is_lo ? v[k]    : partner;
                 const float x1 = is_lo ? partner : v[k];
                 v[k] = is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);

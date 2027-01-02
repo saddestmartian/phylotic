@@ -236,6 +236,8 @@ struct ModelShape {
     int idx_budget = 2048;
     int rope_rot_dim = 64;         // IMRoPE n_rot=64
     float rope_theta = 1000000.0f; // 1e7 for real Qwen4-35B / Flash-Next; 1e6 default for legacy mini tests
+    float rope_factor = 1.0f;      // >1.0 enables YaRN scaling (e.g. 4.0 for Agnes-3.1-Pro 1M ctx)
+    int rope_orig_max_pos = 0;     // YaRN original_max_position_embeddings (e.g. 262144 for Agnes-3.1-Pro)
 
     // Axis 7-8: Gates, norms & PLE
     OutputGateType output_gate = OutputGateType::SILU; // SIGMOID for real Qwen4-35B; SILU default for legacy mini tests

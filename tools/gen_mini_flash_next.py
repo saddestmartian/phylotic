@@ -55,6 +55,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+import pack_afmoe_jane as paf
 import pack_flash_next_dflash2 as pfnd
 import pack_flash_next_exl3_jane as pfn
 import pack_muse_jane as pm
@@ -251,6 +252,8 @@ def run_mini_flash_next_reference(
     Hq, Hkv, Dq = int(ms["qsa_q_heads"]), int(ms["qsa_kv_heads"]), int(ms["qsa_head_dim"])
     n_rot = int(ms["rope_rot_dim"])
     rope_theta = float(ms["rope_theta"])
+    rope_factor = float(ms.get("rope_factor", 1.0))
+    rope_orig_max = int(ms.get("rope_orig_max_pos", 0))
     eps = float(ms["rms_norm_eps"])
     top_k = int(ms["layer_top_k"][0])
     E = int(ms["n_experts"])
@@ -330,12 +333,24 @@ def run_mini_flash_next_reference(
     prev1, prev2 = eos_id, eos_id
 
     inv_freq = 1.0 / (rope_theta ** (np.arange(0, n_rot, 2, dtype=np.float64) / float(n_rot)))
+    attn_scaling = 1.0
+    if rope_factor > 1.0 and rope_orig_max > 0:
+        def _find_corr_dim(num_rot: float) -> float:
+            return (n_rot * math.log(rope_orig_max / (num_rot * 2.0 * math.pi))) / (2.0 * math.log(rope_theta))
+        low = max(int(math.floor(_find_corr_dim(32.0))), 0)
+        high = min(int(math.ceil(_find_corr_dim(1.0))), n_rot - 1)
+        if low == high:
+            high += 0.001
+        ramp = np.clip((np.arange(n_rot // 2, dtype=np.float64) - low) / (high - low), 0.0, 1.0)
+        extrap_factor = 1.0 - ramp
+        inv_freq = (inv_freq / rope_factor) * (1.0 - extrap_factor) + inv_freq * extrap_factor
+        attn_scaling = 0.1 * math.log(rope_factor) + 1.0
 
     def apply_partial_rope(x_h: np.ndarray, pos: int) -> np.ndarray:
         out = x_h.astype(np.float64).copy()
         ang = float(pos) * inv_freq
-        c = np.cos(ang)
-        s = np.sin(ang)
+        c = np.cos(ang) * attn_scaling
+        s = np.sin(ang) * attn_scaling
         half = n_rot // 2
         x0 = out[..., :half]
         x1 = out[..., half:n_rot]
@@ -493,21 +508,29 @@ def generate_mini_flash_next(
     out_jane: Path,
     out_ple: Path,
     *,
+    out_tiered_opme: Path | None = None,
     out_dflash2: Path | None = None,
     out_golden: Path | None = None,
+    n_layers: int = 4,
+    uniform_expert_bits_x2: int | None = None,
+    yarn_factor: float = 1.0,
+    yarn_orig_max: int = 0,
     hc_dtype: str = "int8",
     dflash2_quant: str = "nvfp4",
     seed: int = 20261225,
     magic: bytes = po.JANE_MAGIC,
     verify: bool = False,
 ) -> dict[str, Any]:
-    """Generates deterministic 4L Flash-Next `.jane` + `OPNG3v01` `.ple` (+ optional mini DFlash-2 & golden JSON)."""
+    """Generates deterministic 4L/8L Flash-Next/Agnes-Pro `.jane` + `.ple` (+ optional M5 `.opme`, DFlash-2 & golden)."""
     assert hc_dtype in ("int8", "bf16", "fp16")
     assert dflash2_quant in ("nvfp4", "bf16")
+    assert n_layers >= 4 and (n_layers % 4) == 0, f"n_layers must be a multiple of 4, got {n_layers}"
+    if out_tiered_opme is not None and uniform_expert_bits_x2 is None:
+        uniform_expert_bits_x2 = 4
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
 
-    L = 4
+    L = int(n_layers)
     H, R, V = 256, 64, 512
     hc_count = 4
     E, top_k, I_moe = 16, 4, 128
@@ -587,16 +610,21 @@ def generate_mini_flash_next(
         add_raw(f"{base}.svh", pfn.FMT_FP16, [n_dim], svh.tobytes())
         return tr, suh, svh
 
-    def add_exl3_bank(base: str, k_dim: int, n_dim: int, bits_x2: int, scale: float = 0.05) -> None:
+    def add_exl3_bank(base: str, k_dim: int, n_dim: int, bits_x2: int, scale: float = 0.05) -> list[tuple[bytes, bytes, bytes]]:
+        triplets: list[tuple[bytes, bytes, bytes]] = []
         t_parts, u_parts, v_parts = [], [], []
         for _ in range(E):
             tr, suh, svh = _make_exl3_triplet(rng, k_dim, n_dim, bits_x2, scale)
-            t_parts.append(tr.tobytes())
-            u_parts.append(suh.tobytes())
-            v_parts.append(svh.tobytes())
-        add_raw(f"{base}.trellis", pfn.FMT_EXL3_MUL1, [E, k_dim // 16, n_dim // 16, 8 * bits_x2], b"".join(t_parts))
-        add_raw(f"{base}.suh", pfn.FMT_FP16, [E, k_dim], b"".join(u_parts))
-        add_raw(f"{base}.svh", pfn.FMT_FP16, [E, n_dim], b"".join(v_parts))
+            tb, ub, vb = tr.tobytes(), suh.tobytes(), svh.tobytes()
+            triplets.append((tb, ub, vb))
+            t_parts.append(tb)
+            u_parts.append(ub)
+            v_parts.append(vb)
+        if out_tiered_opme is None:
+            add_raw(f"{base}.trellis", pfn.FMT_EXL3_MUL1, [E, k_dim // 16, n_dim // 16, 8 * bits_x2], b"".join(t_parts))
+            add_raw(f"{base}.suh", pfn.FMT_FP16, [E, k_dim], b"".join(u_parts))
+            add_raw(f"{base}.svh", pfn.FMT_FP16, [E, n_dim], b"".join(v_parts))
+        return triplets
 
     # Top-level
     emb_tr = _make_ring_trellis(rng, V, 256, 4, scale=0.18)  # [512, 65] I16
@@ -625,10 +653,11 @@ def generate_mini_flash_next(
     ple_cw += rng.standard_normal((hc_count * H, 4)).astype(np.float32) * 0.04
     add_fp16("ple.conv_w", ple_cw)
 
-    # 4 Decoder layers (L0, L1, L2 = GDN; L3 = QSA)
-    layer_types = ["GDN", "GDN", "GDN", "QSA"]
+    # Decoder layers (3 GDN + 1 QSA repeating every 4 layers)
+    layer_types = ["QSA" if ((i + 1) % 4 == 0) else "GDN" for i in range(L)]
     c_qkv = (2 * Hk + Hv) * Dg  # 1280
     c_z = Hv * Dg               # 768
+    opme_layers_data: list[tuple[list[tuple[bytes, bytes, bytes]], list[tuple[bytes, bytes, bytes]], list[tuple[bytes, bytes, bytes]]]] = []
 
     for li in range(L):
         op = f"layers.{li}"
@@ -668,13 +697,26 @@ def generate_mini_flash_next(
         add_exl3(f"{op}.mlp.shared_expert.up_proj", H, I_moe, bits_x2=10, scale=0.06)
         add_exl3(f"{op}.mlp.shared_expert.down_proj", I_moe, H, bits_x2=10, scale=0.06)
 
-        exp_bx2 = 4 if li in (0, 3) else 3  # 2.0 bpw on L0, L3; 1.5 bpw on L1, L2
-        add_exl3_bank(f"{op}.mlp.experts_gate", H, I_moe, bits_x2=exp_bx2, scale=0.05)
-        add_exl3_bank(f"{op}.mlp.experts_up", H, I_moe, bits_x2=exp_bx2, scale=0.05)
-        add_exl3_bank(f"{op}.mlp.experts_down", I_moe, H, bits_x2=exp_bx2, scale=0.05)
+        if uniform_expert_bits_x2 is not None:
+            exp_bx2 = int(uniform_expert_bits_x2)
+        else:
+            exp_bx2 = 4 if li in (0, L - 1) else 3  # 2.0 bpw on endpoints; 1.5 bpw on middle
+        g_trip = add_exl3_bank(f"{op}.mlp.experts_gate", H, I_moe, bits_x2=exp_bx2, scale=0.05)
+        u_trip = add_exl3_bank(f"{op}.mlp.experts_up", H, I_moe, bits_x2=exp_bx2, scale=0.05)
+        d_trip = add_exl3_bank(f"{op}.mlp.experts_down", I_moe, H, bits_x2=exp_bx2, scale=0.05)
+        if out_tiered_opme is not None:
+            opme_layers_data.append((g_trip, u_trip, d_trip))
+
+    tap_layers = [0, 1, 2, 3] if L == 4 else [0, 2, 5, L - 1]
+    opme_layout: dict[str, int] | None = None
+    if out_tiered_opme is not None:
+        assert uniform_expert_bits_x2 is not None
+        opme_layout = paf.compute_opme_layout(
+            H, I_moe, paf.SLAB_QUANT_EXL3, exl3_bits_x2=int(uniform_expert_bits_x2), act_kind=0
+        )
 
     model_shape_v2 = pfn.build_flash_next_v2_model_shape_meta(
-        name="Qwen3.8-Flash-Next-Mini-4L",
+        name=f"Qwen3.8-Flash-Next-Mini-{L}L" if yarn_factor <= 1.0 else f"Agnes-3.1-Pro-Mini-{L}L",
         n_layers=L,
         hidden_size=H,
         vocab_size=V,
@@ -696,6 +738,8 @@ def generate_mini_flash_next(
         idx_budget=idx_budget,
         rope_rot_dim=64,
         rope_theta=10000000.0,
+        rope_factor=yarn_factor,
+        rope_orig_max_pos=yarn_orig_max,
         rms_norm_eps=1e-6,
         ple_layer_idx=ple_layer_idx,
         ple_embed_dim=ple_edim,
@@ -705,8 +749,9 @@ def generate_mini_flash_next(
         ple_ng3_heads=ple_heads,
         ple_ng3_head_dim=ple_hdim,
         ple_ng3_row_bytes=62,
+        expert_tier="pinned_ram_rotation" if out_tiered_opme is not None else "vram_resident",
         layer_types=layer_types,
-        tap_layers=[0, 1, 2, 3],
+        tap_layers=tap_layers,
         drafter_layers=2,
         drafter_hidden=H,
         drafter_mask_token_id=MINI_MASK_TOKEN_ID,
@@ -739,6 +784,8 @@ def generate_mini_flash_next(
         "hc_quant": hc_quant_id,
         "default_arena_bytes": 128 * 1024 * 1024,
         "default_max_ctx": 512,
+        "rope_factor": float(yarn_factor),
+        "rope_orig_max_pos": int(yarn_orig_max),
         "ple_file": out_ple.name,
         "ple_params": {
             "format": "opng3_v1",
@@ -760,6 +807,12 @@ def generate_mini_flash_next(
         },
         "model_shape": model_shape_v2,
     }
+    if out_tiered_opme is not None:
+        assert opme_layout is not None and uniform_expert_bits_x2 is not None
+        meta["expert_tier"] = "pinned_ram_rotation"
+        meta["tiered_opme_file"] = out_tiered_opme.name
+        meta["tiered_opme_bits_x2"] = int(uniform_expert_bits_x2)
+        meta["tiered_opme_slab_bytes"] = int(opme_layout["slab_bytes"])
 
     sw = pfn._StreamingJaneWriter(out_jane, magic=magic)
     for name, fmt, shape, raw in items:
@@ -769,6 +822,37 @@ def generate_mini_flash_next(
         sw.write_next(name, raw)
     w_stats = sw.finish()
 
+    if out_tiered_opme is not None:
+        assert opme_layout is not None and uniform_expert_bits_x2 is not None
+        slab_b = int(opme_layout["slab_bytes"])
+        out_tiered_opme.parent.mkdir(parents=True, exist_ok=True)
+        opme_hdr = paf.build_opme_header_page(
+            num_layers=L,
+            num_experts=E,
+            hidden_dim=H,
+            inter_dim=I_moe,
+            slab_bytes=slab_b,
+            quant_kind=paf.SLAB_QUANT_EXL3,
+            exl3_bits_x2=int(uniform_expert_bits_x2),
+            act_kind=0,
+        )
+        slab_buf = bytearray(slab_b)
+        slab_mv = memoryview(slab_buf)
+        with out_tiered_opme.open("wb") as ofh:
+            ofh.write(opme_hdr)
+            for g_trip, u_trip, d_trip in opme_layers_data:
+                for e in range(E):
+                    slab_buf[:] = b"\x00" * slab_b
+                    for (tb, ub, vb), tk, uk, vk in (
+                        (g_trip[e], "gate_trellis_off", "gate_suh_off", "gate_svh_off"),
+                        (u_trip[e], "up_trellis_off", "up_suh_off", "up_svh_off"),
+                        (d_trip[e], "down_trellis_off", "down_suh_off", "down_svh_off"),
+                    ):
+                        slab_mv[opme_layout[tk] : opme_layout[tk] + len(tb)] = tb
+                        slab_mv[opme_layout[uk] : opme_layout[uk] + len(ub)] = ub
+                        slab_mv[opme_layout[vk] : opme_layout[vk] + len(vb)] = vb
+                    ofh.write(slab_buf)
+
     # 3) Optional companion mini DFlash-2 `.jane` (with Top-256 NVFP4 draft_head from target lm_head!)
     dflash2_info: dict[str, Any] | None = None
     if out_dflash2 is not None:
@@ -777,6 +861,7 @@ def generate_mini_flash_next(
             lm_tr=lm_tr,
             lm_suh=lm_suh,
             lm_svh=lm_svh,
+            taps=tap_layers,
             quant=dflash2_quant,
             seed=seed + 1,
             magic=magic,
@@ -784,7 +869,7 @@ def generate_mini_flash_next(
 
     # 4) Optional golden reference logits & greedy tokens
     golden_info: dict[str, Any] | None = None
-    if out_golden is not None:
+    if out_golden is not None and out_tiered_opme is None:
         golden_info = run_mini_flash_next_reference(out_jane, out_ple, prompt_tokens=[33, 65, 97, 48], gen_steps=4)
         out_golden.parent.mkdir(parents=True, exist_ok=True)
         out_golden.write_text(json.dumps(golden_info, indent=2), encoding="utf-8")
@@ -813,6 +898,7 @@ def generate_mini_flash_next_dflash2(
     lm_tr: np.ndarray | None = None,
     lm_suh: np.ndarray | None = None,
     lm_svh: np.ndarray | None = None,
+    taps: list[int] | None = None,
     quant: str = "nvfp4",
     seed: int = 20261226,
     magic: bytes = po.JANE_MAGIC,
@@ -824,7 +910,8 @@ def generate_mini_flash_next_dflash2(
     L, H, I, V = 2, 256, 512, 512
     Hq, Hkv, D = 4, 2, 128
     Cq, Ckv = Hq * D, Hkv * D
-    taps = [0, 1, 2, 3]
+    if taps is None:
+        taps = [0, 1, 2, 3]
     conv_k, conv_g, sel_r, sel_top_k = 2, 16, 32, 16
     kp_rows = 2 * conv_k * (H // conv_g)  # 64
 
@@ -1061,9 +1148,14 @@ def run_self_test() -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate deterministic 4L Flash-Next mini .jane + .ple + DFlash-2 + golden")
+    ap = argparse.ArgumentParser(description="Generate deterministic Flash-Next / Agnes-3.1-Pro mini .jane + .ple + optional .opme + DFlash-2 + golden")
     ap.add_argument("--output", type=Path, default=None, help="Output target .jane path")
     ap.add_argument("--ple-out", type=Path, default=None, help="Output OPNG3v01 .ple path")
+    ap.add_argument("--tiered-opme", type=Path, default=None, help="Optional output OPMEv001 v2 .opme path for M5 tiered experts")
+    ap.add_argument("--n-layers", type=int, default=4, help="Number of decoder layers (multiple of 4; default 4)")
+    ap.add_argument("--uniform-bits-x2", type=int, default=None, help="Force uniform routed expert bits_x2 across all layers (e.g., 4 for 2.0 bpw)")
+    ap.add_argument("--yarn-factor", type=float, default=1.0, help="Optional YaRN RoPE scaling factor (e.g., 4.0 for Agnes-3.1-Pro)")
+    ap.add_argument("--yarn-orig-max", type=int, default=0, help="Optional YaRN original_max_position_embeddings (e.g., 262144)")
     ap.add_argument("--dflash2-out", type=Path, default=None, help="Optional output mini DFlash-2 .jane path")
     ap.add_argument("--golden-out", type=Path, default=None, help="Optional output golden logits/tokens JSON path")
     ap.add_argument("--hc-dtype", choices=["int8", "bf16", "fp16"], default="int8", help="HC mixer weight format")
@@ -1095,8 +1187,13 @@ def main() -> int:
     generate_mini_flash_next(
         args.output,
         args.ple_out,
+        out_tiered_opme=args.tiered_opme,
         out_dflash2=args.dflash2_out,
         out_golden=args.golden_out,
+        n_layers=args.n_layers,
+        uniform_expert_bits_x2=args.uniform_bits_x2,
+        yarn_factor=args.yarn_factor,
+        yarn_orig_max=args.yarn_orig_max,
         hc_dtype=args.hc_dtype,
         dflash2_quant=args.dflash2_quant,
         seed=args.seed,

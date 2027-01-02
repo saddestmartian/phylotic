@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "yarn_rope_table.cuh"
 
 namespace optc::kernels::fn_batch {
 
@@ -245,6 +246,9 @@ __device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val)
 
 // Exact FP64 `1e7^(-2*p/64)` table + [-pi, +pi] range reduction matching solo `flash_next_ops.cuh`
 __device__ __forceinline__ double inv_freq_nrot64_f64(int p, float rope_theta) {
+    if (optc::kernels::yarn_rope::c_yarn_rope.active != 0) {
+        return optc::kernels::yarn_rope::c_yarn_rope.inv_freq[p];
+    }
     if (rope_theta == 10000000.0f) {
         static constexpr double kInvFreq1e7[32] = {
             1.00000000000000000e+00, 6.04296390238132830e-01, 3.65174127254837705e-01, 2.20673406908458980e-01,
@@ -267,6 +271,11 @@ __device__ __forceinline__ void rope_sincos_f32(double pos_d, double inv_freq, f
     const double turns = pos_d * inv_freq * kInvTwoPi;
     const float  ang   = static_cast<float>((turns - rint(turns)) * kTwoPi);
     __sincosf(ang, &sv, &cv);
+    if (optc::kernels::yarn_rope::c_yarn_rope.active != 0) {
+        const float sc = optc::kernels::yarn_rope::c_yarn_rope.attn_scale;
+        sv *= sc;
+        cv *= sc;
+    }
 }
 
 // In-warp normalized H256 across 32 lanes x 8 consecutive dims/lane (ZERO SMEM, matches `qsa_k4v4.cuh`)

@@ -30,6 +30,7 @@
 
 #include "flash_next_launchers.hpp"
 #include "flash_next_batch_launchers.hpp"
+#include "flash_next_tiered_moe.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1020,6 +1021,11 @@ public:
                 kv_mode_ = KvMode::K4v4;
                 break;
             case RequestedKvMode::Defect:
+                if (shape_.rope_factor > 1.0f) {
+                    throw std::runtime_error(
+                        "FlashNextRunner: KV mode 'defect' is not yet supported with YaRN RoPE (rope_factor > 1.0); "
+                        "use 'k4v4', 'k6v4', or 'nvfp4'.");
+                }
                 kv_mode_ = KvMode::Defect;
                 break;
             case RequestedKvMode::Nvfp4:
@@ -1181,6 +1187,9 @@ public:
         OPTC_CK(cudaEventCreateWithFlags(&ev_restore_target_,  cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_restore_dflash_,  cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_hydra_h0_,        cudaEventDisableTiming));
+        // Configure YaRN RoPE constant tables (factor <= 1.0f sets active=0 -> 100% exact legacy bit-for-bit!)
+        OPTC_CK(fn_launch::set_yarn_rope_params(qsa_rope_theta_, shape_.rope_factor, shape_.rope_orig_max_pos));
+        OPTC_CK(fn_batch::set_yarn_rope_params(qsa_rope_theta_, shape_.rope_factor, shape_.rope_orig_max_pos));
         auto t_cu1 = std::chrono::steady_clock::now();
 
         // 5) Allocate weight arenas + bind pointers + stream weights overlapped with runtime arena!
@@ -1277,7 +1286,8 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             // Wave F2 + SS-2: Pre-warm bucketed greedy SAM / Hydra / Warm-Suffix graphs (`T={4,8,16,24,32,48,64}`)
             // & VRAM-ckpt restore graph on real models (`V >= 4096`) so first hit pays 0 ms `cudaGraphInstantiate` stall!
-            if (fn_prewarm_graphs_enabled() && V_ >= 4096 && use_fast_ops_) {
+            // Skip graph pre-warm when M5 Tiered-MoE is active (host-driven PCIe expert streaming runs eagerly).
+            if (!tiered_moe_enabled_ && fn_prewarm_graphs_enabled() && V_ >= 4096 && use_fast_ops_) {
                 if (vram_ckpt_.allocated) {
                     ensure_vckpt_restore_graph();
                 }
@@ -1343,7 +1353,21 @@ public:
                 boot_ms_, eff_gbps);
         }
 
-        // 7) Initialize Online Bayesian Speculation Controller & Persistent NVMe Disk KV Cache
+        // 7) Initialize M5 2-Tier VRAM+RAM EXL3 Routed Experts (when backbone .jane delegates experts to .opme!)
+        if (tiered_moe_enabled_) {
+            const std::string opme_path = resolve_tiered_opme_path();
+            const int tiered_max_T = (std::max)(prefill_chunk_, fn_launch::kMaxSpecCap);
+            tiered_moe_ = std::make_unique<fn_tiered::FnTieredExl3Moe>();
+            tiered_moe_->init(opme_path, n_layers_, E_, top_k_, H_, moe_inter_, tiered_max_T);
+            const auto ms = tiered_moe_->stats();
+            std::printf(
+                "[FLASH-NEXT] M5 Tiered-EXL3 ACTIVE (%s, bits_x2=%d): hot=%d/%d/L VRAM (%.2f GiB), "
+                "ram=%d slots (%.2f GiB, pinned=%d), nvme=%d | eager DFlash-2/SAM mode\n",
+                opme_path.c_str(), ms.bits_x2, ms.hot_slots_per_layer, ms.num_experts, ms.vram_gib,
+                ms.ram_slots, ms.ram_gib, ms.ram_pinned ? 1 : 0, ms.nvme_open ? 1 : 0);
+        }
+
+        // 7b) Initialize Online Bayesian Speculation Controller & Persistent NVMe Disk KV Cache
         init_bayesian_spec_controller();
 
         // 8) Populate RunnerInfo
@@ -1354,7 +1378,11 @@ public:
         info_.vocab_size    = V_;
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
-        info_.supported_kv_modes = {"k4v4", "defect", "nvfp4", "k6v4"};
+        if (shape_.rope_factor > 1.0f) {
+            info_.supported_kv_modes = {"k4v4", "nvfp4", "k6v4"};
+        } else {
+            info_.supported_kv_modes = {"k4v4", "defect", "nvfp4", "k6v4"};
+        }
         auto kv_base_label = [&]() -> std::string {
             const bool vmm = vmm_kv_active_any();
             const std::string pfx = vmm ? "VMM-Lazy " : "";
@@ -1379,7 +1407,7 @@ public:
                               std::to_string(tail_pages_ * 512) +
                               "t)" +
                               (kv_retrieve_stride_ > 1 ? (" + StrideKV(s=" + std::to_string(kv_retrieve_stride_) + ")") : "") +
-                              " + 36L GDN + " +
+                              " + " + std::to_string(n_gdn_layers_) + "L GDN + " +
                               (ple_ram ? "RAM-Resident PLE (" : "Direct-NVMe PLE (") +
                               std::to_string(ple_cache_bytes_ >> 20) +
                               (ple_ram ? " MiB RAM)" : " MiB CLOCK)");
@@ -1423,8 +1451,13 @@ public:
     ~FlashNextRunner() override {
         sync_pending_snapshot_locked();
         sync_pending_restore_locked();
-        if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
-        if (st_main_)  (void)cudaStreamSynchronize(st_main_);
+        if (st_hydra_)  (void)cudaStreamSynchronize(st_hydra_);
+        if (st_shared_) (void)cudaStreamSynchronize(st_shared_);
+        if (st_main_)   (void)cudaStreamSynchronize(st_main_);
+        if (tiered_moe_) {
+            tiered_moe_->release();
+            tiered_moe_.reset();
+        }
         if (optc::l2::persist_window_enabled()) {
             optc::l2::reset_persisting_l2_and_limit();
         }
@@ -1664,12 +1697,28 @@ public:
             static_cast<unsigned long long>(disk_kv_hits_),
             static_cast<unsigned long long>(disk_kv_warm_loads_));
         std::string out(buf);
+        if (tiered_moe_enabled_ && tiered_moe_) {
+            const auto ms = tiered_moe_->stats();
+            char m5buf[384];
+            std::snprintf(m5buf, sizeof(m5buf),
+                ",\"m5_tiered_moe\":true,\"m5_bits_x2\":%d,\"m5_hot_slots_per_layer\":%d,\"m5_num_experts\":%d,"
+                "\"m5_ram_slots\":%d,\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
+                "\"m5_zipf_swaps\":%llu,\"yarn_factor\":%.2f",
+                ms.bits_x2, ms.hot_slots_per_layer, ms.num_experts, ms.ram_slots,
+                static_cast<unsigned long long>(ms.hot_hits),
+                static_cast<unsigned long long>(ms.cold_streams),
+                static_cast<unsigned long long>(ms.nvme_faults),
+                static_cast<unsigned long long>(ms.zipf_swaps),
+                static_cast<double>(shape_.rope_factor));
+            out += m5buf;
+        }
         out += router_telemetry_json_fragment();
         return out;
     }
 
     void clear_caches_and_reset_sampling() override {
         std::lock_guard<std::mutex> lk(mu_);
+        if (tiered_moe_) tiered_moe_->reset_conversation();
         sync_pending_snapshot_locked();
         sync_pending_restore_locked();
         prefix_pool_.clear([&](auto& evicted) {
@@ -2202,9 +2251,14 @@ private:
             L.shared_gate_proj = ql(lp + ".mlp.shared_expert.gate_proj", H_, shared_inter_);
             L.shared_up_proj   = ql(lp + ".mlp.shared_expert.up_proj",   H_, shared_inter_);
             L.shared_down_proj = ql(lp + ".mlp.shared_expert.down_proj", shared_inter_, H_);
-            L.experts_gate     = qb(lp + ".mlp.experts_gate", E_, H_, moe_inter_);
-            L.experts_up       = qb(lp + ".mlp.experts_up",   E_, H_, moe_inter_);
-            L.experts_down     = qb(lp + ".mlp.experts_down", E_, moe_inter_, H_);
+            if (l == 0 && !rd.has(lp + ".mlp.experts_gate.trellis")) {
+                tiered_moe_enabled_ = true;
+            }
+            if (!tiered_moe_enabled_) {
+                L.experts_gate = qb(lp + ".mlp.experts_gate", E_, H_, moe_inter_);
+                L.experts_up   = qb(lp + ".mlp.experts_up",   E_, H_, moe_inter_);
+                L.experts_down = qb(lp + ".mlp.experts_down", E_, moe_inter_, H_);
+            }
         }
 
         if (contiguous_base == nullptr && !jobs.empty()) {
@@ -4931,60 +4985,72 @@ private:
             }
             run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, moe_active_T, sparse_pp_pod);
 
-            const int max_slots = T * top_k_;
-            const int max_active = (std::min)(E_, max_slots);
-            fn_launch::Exl3MoeCsrDescPod csr{};
-            csr.d_u_active  = d_moe_U_active_;
-            csr.active_exp  = d_moe_active_exp_;
-            csr.tok_offsets = d_moe_tok_offsets_;
-            csr.tok_ids     = d_moe_tok_ids_;
-            csr.max_active  = max_active;
-
-            auto make_ew = [](const Exl3ExpertBankW& b) -> fn_launch::Exl3ExpertWeightsPod {
-                fn_launch::Exl3ExpertWeightsPod ew{};
-                ew.trellis_base              = b.trellis;
-                ew.suh_base                  = b.suh;
-                ew.svh_base                  = b.svh;
-                ew.trellis_expert_stride_u16 = b.trellis_expert_stride_u16;
-                return ew;
-            };
-            const fn_launch::Exl3ExpertWeightsPod ew_gate = make_ew(L.experts_gate);
-            const fn_launch::Exl3ExpertWeightsPod ew_up   = make_ew(L.experts_up);
-            const fn_launch::Exl3ExpertWeightsPod ew_down = make_ew(L.experts_down);
-
-            fn_launch::Exl3MoeCsrDescPod csr_down = csr;
-            csr_down.tok_ids = d_moe_identity_slots_;
-
-            if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
-                const bool use_amax_chain = (max_slots >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
-                float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
-                OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
-                    d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots, H_, moe_inter_,
-                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr));
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
-                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    /*x_is_pre_rotated=*/true, /*in_row_amax=*/amax_ptr));
+            if (tiered_moe_enabled_) {
+                tiered_moe_->run_layer(
+                    l, T, d_h_in_, d_moe_raw_exp_, d_moe_down_, stream, /*allow_zipf_swaps=*/(T <= 16));
+                if (ops_active_T_fwd != nullptr) {
+                    fn_launch::moe_csr_reduce_active(
+                        d_moe_down_, d_moe_identity_slots_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, ops_active_T_fwd, stream);
+                } else {
+                    fn_launch::moe_csr_reduce(
+                        d_moe_down_, d_moe_identity_slots_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+                }
             } else {
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_h_in_, ew_gate, csr, d_moe_gate_, max_slots, H_, moe_inter_,
-                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_h_in_, ew_up, csr, d_moe_up_, max_slots, H_, moe_inter_,
-                    L.experts_up.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-                const int moe_act_elems = max_slots * moe_inter_;
-                fn_launch::swiglu_half(d_moe_gate_, d_moe_up_, d_moe_act_, moe_act_elems, stream);
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
-                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-            }
+                const int max_slots = T * top_k_;
+                const int max_active = (std::min)(E_, max_slots);
+                fn_launch::Exl3MoeCsrDescPod csr{};
+                csr.d_u_active  = d_moe_U_active_;
+                csr.active_exp  = d_moe_active_exp_;
+                csr.tok_offsets = d_moe_tok_offsets_;
+                csr.tok_ids     = d_moe_tok_ids_;
+                csr.max_active  = max_active;
 
-            if (ops_active_T_fwd != nullptr) {
-                fn_launch::moe_csr_reduce_active(
-                    d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, ops_active_T_fwd, stream);
-            } else {
-                fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+                auto make_ew = [](const Exl3ExpertBankW& b) -> fn_launch::Exl3ExpertWeightsPod {
+                    fn_launch::Exl3ExpertWeightsPod ew{};
+                    ew.trellis_base              = b.trellis;
+                    ew.suh_base                  = b.suh;
+                    ew.svh_base                  = b.svh;
+                    ew.trellis_expert_stride_u16 = b.trellis_expert_stride_u16;
+                    return ew;
+                };
+                const fn_launch::Exl3ExpertWeightsPod ew_gate = make_ew(L.experts_gate);
+                const fn_launch::Exl3ExpertWeightsPod ew_up   = make_ew(L.experts_up);
+                const fn_launch::Exl3ExpertWeightsPod ew_down = make_ew(L.experts_down);
+
+                fn_launch::Exl3MoeCsrDescPod csr_down = csr;
+                csr_down.tok_ids = d_moe_identity_slots_;
+
+                if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
+                    const bool use_amax_chain = (max_slots >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
+                    float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
+                    OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
+                        d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots, H_, moe_inter_,
+                        L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                        &ew_down, amax_ptr));
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
+                        L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                        /*x_is_pre_rotated=*/true, /*in_row_amax=*/amax_ptr));
+                } else {
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_h_in_, ew_gate, csr, d_moe_gate_, max_slots, H_, moe_inter_,
+                        L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_h_in_, ew_up, csr, d_moe_up_, max_slots, H_, moe_inter_,
+                        L.experts_up.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                    const int moe_act_elems = max_slots * moe_inter_;
+                    fn_launch::swiglu_half(d_moe_gate_, d_moe_up_, d_moe_act_, moe_act_elems, stream);
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
+                        L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                }
+
+                if (ops_active_T_fwd != nullptr) {
+                    fn_launch::moe_csr_reduce_active(
+                        d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, ops_active_T_fwd, stream);
+                } else {
+                    fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+                }
             }
 
             // E) Join overlapped `st_shared_` (or run inline when overlap disabled)
@@ -7567,7 +7633,7 @@ private:
         // Reuses pre-warmed `ensure_sam_graph(bucket in {8,16,32,64})` (`is_spec_verify=true`: GDN/PLE read-only!)
         // followed by exact-`total` `launch_spec_commit_linear` + exact-`total` DFlash-2 ingest -> ZERO state corruption,
         // ZERO eager WDDM gaps (`-5.29 ms` on Warm 16K!), and ZERO first-hit `cudaGraphInstantiate` stall!
-        if (total > 1 && total <= fn_launch::kMaxSpecCap && compute_final_logits &&
+        if (!tiered_moe_enabled_ && total > 1 && total <= fn_launch::kMaxSpecCap && compute_final_logits &&
             fn_short_pf_graphs_enabled() && fn_sam_graphs_enabled()) {
             const int bucket = choose_sam_bucket(total);
             if (bucket >= 0) {
@@ -7628,7 +7694,7 @@ private:
         }
 
         // Exact-T cached graph fallback for `T == 1` or `!compute_final_logits` small chunks (`T <= 32`)
-        const bool use_short_pf_gr = (total > 0 && total <= 32 && fn_short_pf_graphs_enabled()) &&
+        const bool use_short_pf_gr = (!tiered_moe_enabled_ && total > 0 && total <= 32 && fn_short_pf_graphs_enabled()) &&
             (total <= 8 || (++short_pf_seen_counts_[static_cast<size_t>(total)] >= 2));
         if (use_short_pf_gr) {
             ensure_vmm_kv_committed_for_len_locked(cur_pos_ + total);
@@ -7861,7 +7927,9 @@ private:
         GpuTokenLogprobPod* out_logprob = nullptr
     ) {
         ensure_vmm_kv_committed_for_len_locked(cur_pos_ + 1);
-        ensure_decode_graph(greedy);
+        if (!tiered_moe_enabled_) {
+            ensure_decode_graph(greedy);
+        }
         const bool want_lp = (logprobs_top_k >= 0 && out_logprob != nullptr && d_logits_ != nullptr);
         if (want_lp) {
             ensure_gpu_logprobs_scratch_locked();
@@ -7880,7 +7948,22 @@ private:
 
         volatile int32_t* out_slot = &h_mapped_io_->out_tok[0];
         *out_slot = -1;
-        OPTC_CK(cudaGraphLaunch(greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_, st_main_));
+        if (tiered_moe_enabled_) {
+            forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
+                           /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
+                           /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/false,
+                           nullptr, nullptr, /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
+            if (drafter_enabled_) dflash2_ingest_ctx_kv(/*T=*/1, d_pos_ids_, st_main_);
+            fn_launch::sample_logits(
+                d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
+                d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
+                /*T=*/1, V_, greedy, st_main_);
+            if (kv_retrieve_stride_ > 1 && d_stride_step_ != nullptr) {
+                fn_launch::deepselect_v2_advance_step(d_stride_step_, st_main_, 1);
+            }
+        } else {
+            OPTC_CK(cudaGraphLaunch(greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_, st_main_));
+        }
         if (hydra_enabled_) {
             extract_hydra_h0_locked(0, prefill_chunk_, st_main_);
         }
@@ -7999,7 +8082,7 @@ private:
         const int32_t zpen = 0;
         bool ran_graphed = false;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        const int bucket = fn_sam_graphs_enabled() ? choose_sam_bucket(T) : -1;
+        const int bucket = (!tiered_moe_enabled_ && fn_sam_graphs_enabled()) ? choose_sam_bucket(T) : -1;
         if (bucket >= 0) {
             const int T_b = sam_bucket_size(bucket);
             if (cur_pos_ + T_b <= max_ctx_) {
@@ -8173,7 +8256,7 @@ private:
         const int32_t zpen = 0;
         bool ran_graphed = false;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        const int bucket = fn_sam_graphs_enabled() ? choose_sam_bucket(T) : -1;
+        const int bucket = (!tiered_moe_enabled_ && fn_sam_graphs_enabled()) ? choose_sam_bucket(T) : -1;
         if (bucket >= 0) {
             const int T_b = sam_bucket_size(bucket);
             if (cur_pos_ + T_b <= max_ctx_) {
@@ -8782,7 +8865,7 @@ public:
             SamMatchInfo sinfo{};
             int sam_k_run = 0;
             SpecActionKind chosen_action = SpecActionKind::PLAIN;
-            const bool dflash_step_ready = can_use_dflash && fn_spec_while_enabled() &&
+            const bool dflash_step_ready = can_use_dflash && (tiered_moe_enabled_ || fn_spec_while_enabled()) &&
                                            chunk_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_;
 
             if (!has_fsm && bayesian_active) {
@@ -8949,7 +9032,66 @@ public:
             // When `req.logprobs == true`, routes to single-round `g_spec_greedy_exec_` / `g_spec_sample_exec_`
             // (`is_while=false`, `use_phase_rot=false`) so `d_logits_[0..B_verify-1]` stays 100% intact!
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-            if (dflash_step_ready && (!bayesian_active || chosen_action == SpecActionKind::DRAFTER)) {
+            if (dflash_step_ready && tiered_moe_enabled_ && (!bayesian_active || chosen_action == SpecActionKind::DRAFTER)) {
+                // Eager DFlash-2 linear draft + eager verify for M5 Tiered-MoE (zero CUDA Graph capture, TVD=0!)
+                const int k_cap = (std::min)({dflash_cfg_.block_size - 1, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 15});
+                if (k_cap >= 1) {
+                    int32_t d_raw[fn_launch::kMaxSpecCap];
+                    std::vector<int32_t> cand_ids;
+                    int cand_k = 0;
+                    const int n_dr = draft_dflash2_linear_to_host_locked(
+                        next_tok, cur_pos_, d_raw, k_cap, cand_ids, cand_k);
+                    if (n_dr >= 1) {
+                        int32_t emitted[64];
+                        std::array<GpuTokenLogprobPod, fn_launch::kMaxSpecCap> df_lp_pods{};
+                        int accepted = 0;
+                        const int32_t anchor = next_tok;
+                        const auto t_df0 = std::chrono::steady_clock::now();
+                        const int n_commit = sam_verify_burst_locked(
+                            anchor, d_raw, n_dr, sp, greedy, emitted, accepted,
+                            req.logprobs ? req.top_logprobs : -1,
+                            req.logprobs ? df_lp_pods.data() : nullptr);
+                        const double df_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_df0).count();
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += n_dr;
+                        st.spec_accepted += accepted;
+                        st.spec_emitted  += n_commit;
+                        if (bayesian_active) {
+                            SpecStepOutcome out{};
+                            out.action              = SpecActionKind::DRAFTER;
+                            out.width_k             = n_dr;
+                            out.n_accepted          = accepted;
+                            out.is_sampled          = !greedy;
+                            out.observed_latency_ms = df_ms;
+                            bayesian_spec_.observe_outcome(out);
+                        }
+                        if (live_valid_) {
+                            live_tokens_.push_back(anchor);
+                            for (int k = 0; k < accepted; ++k) live_tokens_.push_back(d_raw[k]);
+                            if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
+                        }
+                        for (int k = 0; k < n_commit; ++k) {
+                            next_tok = emitted[k];
+                            if (!emit_token(next_tok, req.logprobs ? &df_lp_pods[k] : nullptr) ||
+                                st.completion_tokens >= max_gen) break;
+                        }
+                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                            st.completion_tokens + wrap_cost + 1 < max_gen) {
+                            hit_eos = false;
+                            next_tok = inject_think_wrap(-1);
+                            if (client_ok && st.completion_tokens < max_gen) (void)emit_token(next_tok);
+                        }
+                        if (can_promote_now(/*need_wrap_now=*/false, client_ok)) {
+                            promoted_out = true;
+                            promote_anchor_tok = next_tok;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if (dflash_step_ready && !tiered_moe_enabled_ && (!bayesian_active || chosen_action == SpecActionKind::DRAFTER)) {
                 const bool use_spec_while = !req.logprobs;
                 ensure_spec_graph_impl(greedy, /*is_while=*/use_spec_while);
 
@@ -9233,7 +9375,7 @@ public:
             }
 
             // Path B: Plain T=1 WHILE CUDA Graph (when drafter OFF!)
-            if (!req.logprobs && !has_fsm && !drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
+            if (!tiered_moe_enabled_ && !req.logprobs && !has_fsm && !drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
                 hydra_.invalidate_h0();
                 ensure_while_graph(greedy);
                 const int steps = (std::min)({
@@ -9688,7 +9830,7 @@ public:
 
         // 2) Lossless DFlash-2 parity (Plain T=1 == DFlash-2 Spec!) when drafter attached
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        if (drafter_enabled_) {
+        if (drafter_enabled_ && !tiered_moe_enabled_) {
             const int B = use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size;
             ensure_spec_graph_impl(/*greedy=*/true, /*is_while=*/false);
 
@@ -12779,55 +12921,62 @@ private:
 
             run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream, nullptr);
 
-            const int max_slots_moe  = T * top_k_;
-            const int max_active_moe = (std::min)(E_, max_slots_moe);
-            fn_launch::Exl3MoeCsrDescPod csr{};
-            csr.d_u_active  = d_moe_U_active_;
-            csr.active_exp  = d_moe_active_exp_;
-            csr.tok_offsets = d_moe_tok_offsets_;
-            csr.tok_ids     = d_moe_tok_ids_;
-            csr.max_active  = max_active_moe;
-
-            auto make_ew = [](const Exl3ExpertBankW& b) -> fn_launch::Exl3ExpertWeightsPod {
-                fn_launch::Exl3ExpertWeightsPod ew{};
-                ew.trellis_base              = b.trellis;
-                ew.suh_base                  = b.suh;
-                ew.svh_base                  = b.svh;
-                ew.trellis_expert_stride_u16 = b.trellis_expert_stride_u16;
-                return ew;
-            };
-            const fn_launch::Exl3ExpertWeightsPod ew_gate = make_ew(L.experts_gate);
-            const fn_launch::Exl3ExpertWeightsPod ew_up   = make_ew(L.experts_up);
-            const fn_launch::Exl3ExpertWeightsPod ew_down = make_ew(L.experts_down);
-
-            fn_launch::Exl3MoeCsrDescPod csr_down = csr;
-            csr_down.tok_ids = d_moe_identity_slots_;
-
-            if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
-                const bool use_amax_chain = (max_slots_moe >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
-                float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
-                OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
-                    d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots_moe, H_, moe_inter_,
-                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr));
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
-                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    /*x_is_pre_rotated=*/true, /*in_row_amax=*/amax_ptr));
+            if (tiered_moe_enabled_) {
+                tiered_moe_->run_layer(
+                    l, T, d_h_in_, d_moe_raw_exp_, d_moe_down_, stream, /*allow_zipf_swaps=*/(T <= 16));
+                fn_launch::moe_csr_reduce(
+                    d_moe_down_, d_moe_identity_slots_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
             } else {
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_h_in_, ew_gate, csr, d_moe_gate_, max_slots_moe, H_, moe_inter_,
-                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_h_in_, ew_up, csr, d_moe_up_, max_slots_moe, H_, moe_inter_,
-                    L.experts_up.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-                fn_launch::swiglu_half(d_moe_gate_, d_moe_up_, d_moe_act_, max_slots_moe * moe_inter_, stream);
-                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
-                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
-                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
-            }
+                const int max_slots_moe  = T * top_k_;
+                const int max_active_moe = (std::min)(E_, max_slots_moe);
+                fn_launch::Exl3MoeCsrDescPod csr{};
+                csr.d_u_active  = d_moe_U_active_;
+                csr.active_exp  = d_moe_active_exp_;
+                csr.tok_offsets = d_moe_tok_offsets_;
+                csr.tok_ids     = d_moe_tok_ids_;
+                csr.max_active  = max_active_moe;
 
-            fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+                auto make_ew = [](const Exl3ExpertBankW& b) -> fn_launch::Exl3ExpertWeightsPod {
+                    fn_launch::Exl3ExpertWeightsPod ew{};
+                    ew.trellis_base              = b.trellis;
+                    ew.suh_base                  = b.suh;
+                    ew.svh_base                  = b.svh;
+                    ew.trellis_expert_stride_u16 = b.trellis_expert_stride_u16;
+                    return ew;
+                };
+                const fn_launch::Exl3ExpertWeightsPod ew_gate = make_ew(L.experts_gate);
+                const fn_launch::Exl3ExpertWeightsPod ew_up   = make_ew(L.experts_up);
+                const fn_launch::Exl3ExpertWeightsPod ew_down = make_ew(L.experts_down);
+
+                fn_launch::Exl3MoeCsrDescPod csr_down = csr;
+                csr_down.tok_ids = d_moe_identity_slots_;
+
+                if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
+                    const bool use_amax_chain = (max_slots_moe >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
+                    float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
+                    OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
+                        d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots_moe, H_, moe_inter_,
+                        L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                        &ew_down, amax_ptr));
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
+                        L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                        /*x_is_pre_rotated=*/true, /*in_row_amax=*/amax_ptr));
+                } else {
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_h_in_, ew_gate, csr, d_moe_gate_, max_slots_moe, H_, moe_inter_,
+                        L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_h_in_, ew_up, csr, d_moe_up_, max_slots_moe, H_, moe_inter_,
+                        L.experts_up.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                    fn_launch::swiglu_half(d_moe_gate_, d_moe_up_, d_moe_act_, max_slots_moe * moe_inter_, stream);
+                    OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                        d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
+                        L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                }
+
+                fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+            }
 
             if (overlap_shared) {
                 OPTC_CK(cudaStreamWaitEvent(stream, ev_shared_done_, 0));
@@ -13413,7 +13562,7 @@ private:
         }
         const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap));
         const bool has_fsm_mask = (fsm_mask != nullptr && fsm_mask->n_active_rows > 0);
-        const bool use_graph = (bucket_idx >= 0) && !pen_will_overflow && (n_lp_pen_rows == 0) && !has_fsm_mask && !fn_batch_no_graph();
+        const bool use_graph = !tiered_moe_enabled_ && (bucket_idx >= 0) && !pen_will_overflow && (n_lp_pen_rows == 0) && !has_fsm_mask && !fn_batch_no_graph();
         if (use_graph) {
             // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
             ensure_batch_decode_graph_locked(bucket_idx, kv_desc, slab);
@@ -14130,7 +14279,7 @@ private:
         const bool sparse_mode       = (max_pos_in_step < 0) || (max_pos_in_step >= eff_idx_budget);
         const bool cold_kv_active    = cold_kv_enabled_ && (batch_cold_kv_v2_ != nullptr);
         const bool pen_will_overflow = (pen_entries.size() > static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap));
-        const bool use_spec_graph    = !pen_will_overflow && !fn_batch_no_graph() && fn_batch_spec_graph();
+        const bool use_spec_graph    = !tiered_moe_enabled_ && !pen_will_overflow && !fn_batch_no_graph() && fn_batch_spec_graph();
         cudaGraphExec_t spec_pre_exec  = nullptr;
         cudaGraphExec_t spec_post_exec = nullptr;
         if (use_spec_graph) {
@@ -16624,6 +16773,32 @@ private:
                     thinkingless_effort_gate_name(tl_gate_),
                     static_cast<unsigned long long>(tl_fingerprint_));
     }
+
+    std::string resolve_tiered_opme_path() const {
+        if (auto it = cfg_.sections.find("moe_pack"); it != cfg_.sections.end() && !it->second.empty()) {
+            return it->second;
+        }
+        if (const char* env_p = std::getenv("OPTC_FN_OPME_PATH"); env_p && *env_p) {
+            return std::string(env_p);
+        }
+        std::filesystem::path mp(cfg_.model_path);
+        if (!meta_.tiered_opme_file.empty()) {
+            std::filesystem::path declared = mp.parent_path() / meta_.tiered_opme_file;
+            if (std::filesystem::exists(declared)) return declared.string();
+        }
+        std::filesystem::path sib = mp;
+        sib.replace_extension(".opme");
+        if (std::filesystem::exists(sib)) return sib.string();
+        std::filesystem::path alt = mp.parent_path() / (mp.stem().string() + "-experts.opme");
+        if (std::filesystem::exists(alt)) return alt.string();
+        throw std::runtime_error(
+            "FlashNextRunner: .jane omits VRAM routed experts (tiered mode) but companion .opme pack not found "
+            "(expected '" + sib.string() + "' or --section moe_pack=<path> or OPTC_FN_OPME_PATH)");
+    }
+
+    // M5 2-Tier VRAM+RAM EXL3 Routed Expert Subsystem (active when .jane delegates routed experts to .opme)
+    bool                                        tiered_moe_enabled_ = false;
+    std::unique_ptr<fn_tiered::FnTieredExl3Moe> tiered_moe_;
 
     // Opt-in Zero-Tax Inline Rank-1 Thinkingless Steering
     bool                   tl_loaded_                    = false;

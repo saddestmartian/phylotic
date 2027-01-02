@@ -881,4 +881,7 @@ extern void launch_fn_migrate_solo_qsa_kv_to_paged_cold(
     int32_t                            k4v4_tail_pages,
     cudaStream_t                       stream = nullptr);
 
+// YaRN RoPE constant-memory initializer for batched kernels (`factor <= 1.0f` disables YaRN)
+extern cudaError_t set_yarn_rope_params(float rope_theta, float factor, int orig_max_pos);
+
 } // namespace optc::fn_batch

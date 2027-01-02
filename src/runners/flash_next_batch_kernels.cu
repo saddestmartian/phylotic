@@ -1919,4 +1919,8 @@ void launch_fn_migrate_solo_qsa_kv_to_paged_cold(
         idx_head_dim, idx_raw_ring_mask, k4v4_tail_pages);
 }
 
+cudaError_t set_yarn_rope_params(float rope_theta, float factor, int orig_max_pos) {
+    return optc::kernels::yarn_rope::upload_yarn_rope_params_this_tu(rope_theta, factor, orig_max_pos);
+}
+
 } // namespace optc::fn_batch
