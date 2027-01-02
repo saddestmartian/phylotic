@@ -252,6 +252,10 @@ RunnerInitParams make_minimax_init_params(
 {
     RunnerInitParams p;
     p.cfg                     = cfg;
+    if (effective_requested_kv_mode(p.cfg) == RequestedKvMode::K4v4 &&
+        optc::d128_kv::optc_d128_k4v2_env_enabled()) {
+        apply_requested_kv_mode(p.cfg, RequestedKvMode::K4v2);
+    }
     p.tokenizer               = std::move(tok);
     p.finish_tok_load         = std::move(finish_tok_load);
     p.chat_template           = std::move(chat_tmpl);
@@ -264,6 +268,7 @@ RunnerInitParams make_minimax_init_params(
         RequestedKvMode::K8v8,
         RequestedKvMode::Bf16,
         RequestedKvMode::K4v4,
+        RequestedKvMode::K4v2,
         RequestedKvMode::Defect,
     };
     p.default_kv_mode         = RequestedKvMode::K8v8;
@@ -284,8 +289,10 @@ RunnerInitParams make_minimax_init_params(
 
 class MinimaxM2Runner final : public RunnerBase {
 public:
-    static constexpr int kMaxChunk        = 512;
-    static constexpr int kMaxVerifyTokens = kGenericMaxVerifyTokens;
+    static constexpr int kDefaultPrefillChunk = 1024;
+    static constexpr int kMinPrefillChunk     = 256;
+    static constexpr int kMaxPrefillChunk     = 2048;
+    static constexpr int kMaxVerifyTokens     = kGenericMaxVerifyTokens;
 
     MinimaxM2Runner(
         const ServerConfig& cfg,
@@ -318,6 +325,7 @@ public:
         switch (active_kv_mode_) {
             case RequestedKvMode::Bf16:   kv_codec_ = optc::d128_kv::KvCodecKind::BF16;   break;
             case RequestedKvMode::K4v4:   kv_codec_ = optc::d128_kv::KvCodecKind::K4V4;   break;
+            case RequestedKvMode::K4v2:   kv_codec_ = optc::d128_kv::KvCodecKind::K4V2;   break;
             case RequestedKvMode::Defect: kv_codec_ = optc::d128_kv::KvCodecKind::DEFECT; break;
             case RequestedKvMode::K8v8:
             default:                      kv_codec_ = optc::d128_kv::KvCodecKind::K8V8;   break;
@@ -374,11 +382,12 @@ public:
             yarn_cfg_.beta_fast, yarn_cfg_.beta_slow, yarn_cfg_.mscale, yarn_cfg_.mscale_all_dim);
         yarn_active_ = (yarn_params_.active != 0);
         if ((kv_codec_ == optc::d128_kv::KvCodecKind::K4V4 ||
+             kv_codec_ == optc::d128_kv::KvCodecKind::K4V2 ||
              kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT || yarn_active_) &&
             !(rotary_dim_ == 0 || rotary_dim_ == 8 || rotary_dim_ == 16 ||
               rotary_dim_ == 32 || rotary_dim_ == 64 || rotary_dim_ == 128)) {
             throw std::runtime_error(
-                "MinimaxM2Runner: K4V4/DEFECT/YaRN requires rotary_dim in {0,8,16,32,64,128}, got " +
+                "MinimaxM2Runner: K4V4/K4V2/DEFECT/YaRN requires rotary_dim in {0,8,16,32,64,128}, got " +
                 std::to_string(rotary_dim_));
         }
 
@@ -489,6 +498,7 @@ public:
 
         // 4) Allocate KV cache & activation scratch FIRST so we know exact free VRAM for Tier-0 hot experts!
         allocate_kv_slab();
+        select_prefill_chunk();
         allocate_scratch_slab();
 
         // 5) Open companion `OPMEv001` routed expert pack (EXL3_MCG / EXL3_MUL1 / MXFP4_G32)
@@ -506,7 +516,7 @@ public:
         }
         std::fprintf(stderr,
             "[MINIMAX-M2] Loaded %s (%zu backbone tensors %.2f GiB, KV %.2f GiB [%s max_ctx=%d%s], "
-            "%dL GQA %dQ/%dKV D=%d rot=%d + %dE top-%d, M5 %s [hot=%d/%d/L VRAM %.2f GiB, "
+            "chunk=%d (scratch %.1f MiB), %dL GQA %dQ/%dKV D=%d rot=%d + %dE top-%d, M5 %s [hot=%d/%d/L VRAM %.2f GiB, "
             "ram=%d slots %.2f GiB (pinned=%d/%d %.2f GiB, chunks=%d), nvme=%d, zipf=%d]) "
             "in %.2fs | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(),
@@ -516,6 +526,8 @@ public:
             kv_mode_name(active_kv_mode_),
             max_ctx_,
             yarn_tag,
+            prefill_chunk_,
+            static_cast<double>(scratch_slab_bytes_) / (1024.0 * 1024.0),
             n_layers_, n_q_, n_kv_, D_, rotary_dim_, n_exp_, top_k_,
             qkind_str,
             tier0_pool_.slots_per_layer(), n_exp_,
@@ -585,7 +597,7 @@ public:
             "\"moe_quant\":\"%s\",\"moe_bits_x2\":%d,\"m5_hot_slots_per_layer\":%d,\"m5_num_experts\":%d,"
             "\"m5_ram_slots\":%d,\"m5_ram_pinned_slots\":%d,\"m5_ram_pinned_gib\":%.2f,"
             "\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
-            "\"m5_zipf_swaps\":%llu,\"m5_bidir_swaps\":%llu,\"yarn_factor\":%.3f,"
+            "\"m5_zipf_swaps\":%llu,\"m5_bidir_swaps\":%llu,\"yarn_factor\":%.3f,\"prefill_chunk\":%d,"
             "\"sam_enabled\":%s,\"sam_max_k\":%d,\"sam_min_match\":%d,\"n5_enabled\":%s,"
             "\"spec_rounds\":%llu,\"sam_rounds\":%llu,\"n5_rounds\":%llu,"
             "\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"mean_accept\":%.3f",
@@ -606,6 +618,7 @@ public:
             static_cast<unsigned long long>(tier0_pool_.swaps_committed()),
             static_cast<unsigned long long>(tier0_pool_.bidir_swaps_committed()),
             yarn_active_ ? yarn_cfg_.factor : 1.0f,
+            prefill_chunk_,
             spec_cfg_.sam_enabled ? "true" : "false",
             spec_cfg_.sam_enabled ? spec_cfg_.sam_max_k : 0,
             spec_cfg_.sam_min_match,
@@ -687,7 +700,7 @@ protected:
         const auto t_pf0 = std::chrono::steady_clock::now();
         int pos = cached_n;
         while (pos < prompt_len) {
-            const int chunk = std::min(kMaxChunk, prompt_len - pos);
+            const int chunk = std::min(prefill_chunk_, prompt_len - pos);
             const bool is_last = (pos + chunk == prompt_len);
             forward_chunk(prompt_ids.data() + pos, chunk, pos, /*compute_logits=*/is_last);
             pos += chunk;
@@ -983,22 +996,27 @@ private:
     void allocate_kv_slab() {
         kv_slices_.resize(static_cast<size_t>(n_layers_));
         size_t off = 0;
-        const size_t data_per_ht = optc::d128_kv::kv_data_bytes_per_head_token(kv_codec_);
-        const size_t sc_per_ht   = optc::d128_kv::kv_scale_bytes_per_head_token(kv_codec_);
-        const bool   has_scales  = (sc_per_ht > 0ULL);
+        const size_t k_data_ht = optc::d128_kv::kv_k_data_bytes_per_head_token(kv_codec_);
+        const size_t v_data_ht = optc::d128_kv::kv_v_data_bytes_per_head_token(kv_codec_);
+        const size_t k_sc_ht   = optc::d128_kv::kv_k_scale_bytes_per_head_token(kv_codec_);
+        const size_t v_sc_ht   = optc::d128_kv::kv_v_scale_bytes_per_head_token(kv_codec_);
+        const bool   has_k_sc  = (k_sc_ht > 0ULL);
+        const bool   has_v_sc  = (v_sc_ht > 0ULL);
         struct OffRec { size_t k, ksc, v, vsc; };
         std::vector<OffRec> recs(static_cast<size_t>(n_layers_));
 
         for (int li = 0; li < n_layers_; ++li) {
             auto& kv = kv_slices_[static_cast<size_t>(li)];
             kv.cap = max_ctx_;
-            const size_t data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * data_per_ht;
-            const size_t sc_b   = has_scales ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * sc_per_ht) : 0ULL;
+            const size_t k_data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * k_data_ht;
+            const size_t v_data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * v_data_ht;
+            const size_t k_sc_b   = has_k_sc ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * k_sc_ht) : 0ULL;
+            const size_t v_sc_b   = has_v_sc ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * v_sc_ht) : 0ULL;
 
-            off = align256(off); recs[static_cast<size_t>(li)].k = off; off += data_b;
-            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += sc_b; }
-            off = align256(off); recs[static_cast<size_t>(li)].v = off; off += data_b;
-            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += sc_b; }
+            off = align256(off); recs[static_cast<size_t>(li)].k = off; off += k_data_b;
+            if (has_k_sc) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += k_sc_b; }
+            off = align256(off); recs[static_cast<size_t>(li)].v = off; off += v_data_b;
+            if (has_v_sc) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += v_sc_b; }
         }
         kv_slab_bytes_ = align256(off);
         size_t free_b = 0, total_b = 0;
@@ -1008,7 +1026,7 @@ private:
                 std::to_string(kv_slab_bytes_ / (1024ULL * 1024ULL)) + " MiB for max_ctx=" +
                 std::to_string(max_ctx_) + ", kv_mode=" + kv_mode_name(active_kv_mode_) +
                 ") exceeds available VRAM (" + std::to_string(free_b / (1024ULL * 1024ULL)) +
-                " MiB free). Lower --max-ctx or use --kv-mode k4v4 / --kv-mode defect.");
+                " MiB free). Lower --max-ctx or use --kv-mode k4v4 / k4v2 / defect.");
         }
         ck_cuda(cudaMalloc(&d_kv_slab_, kv_slab_bytes_), "cudaMalloc(kv_slab)");
         uint8_t* base = static_cast<uint8_t*>(d_kv_slab_);
@@ -1016,9 +1034,65 @@ private:
             auto& kv = kv_slices_[static_cast<size_t>(li)];
             kv.K = base + recs[static_cast<size_t>(li)].k;
             kv.V = base + recs[static_cast<size_t>(li)].v;
-            if (has_scales) {
-                kv.K_sc = base + recs[static_cast<size_t>(li)].ksc;
-                kv.V_sc = base + recs[static_cast<size_t>(li)].vsc;
+            if (has_k_sc) kv.K_sc = base + recs[static_cast<size_t>(li)].ksc;
+            if (has_v_sc) kv.V_sc = base + recs[static_cast<size_t>(li)].vsc;
+        }
+    }
+
+    size_t estimate_chunk_vram_bytes(int chunk) const noexcept {
+        const size_t T = static_cast<size_t>(chunk);
+        const int max_qkv_dim = std::max(H_, n_q_ * D_);
+        // Exact activation scratch slab proportional bytes + fixed head/vocab buffers
+        size_t scratch =
+            T * (static_cast<size_t>(H_) * 2ULL * 3ULL +
+                 static_cast<size_t>(n_q_ * D_) * 2ULL * 2ULL +
+                 static_cast<size_t>(n_kv_ * D_) * 2ULL * 2ULL +
+                 static_cast<size_t>(H_) * 4ULL +
+                 static_cast<size_t>(n_exp_) * 4ULL +
+                 static_cast<size_t>(top_k_) * 8ULL +
+                 static_cast<size_t>(top_k_) * static_cast<size_t>(H_) * 4ULL +
+                 static_cast<size_t>(max_qkv_dim) + 8ULL)
+            + static_cast<size_t>(kMaxVerifyTokens) * static_cast<size_t>(V_) * 4ULL
+            + static_cast<size_t>(V_) * 4ULL
+            + (32ULL << 20);
+        if (any_exl3_dense_) {
+            const int lm_max_sk      = ((V_ >> 7) >= 170) ? 1 : 16;
+            const size_t need_dec_lm = optc::exl3_mcg::decode_workspace_bytes(kMaxVerifyTokens, H_, V_, lm_max_sk);
+            const size_t need_dec_d  = optc::exl3_mcg::decode_workspace_bytes(64, max_qkv_dim, max_qkv_dim, 16);
+            const size_t need_pf_d   = optc::exl3_mcg::prefill_workspace_bytes(chunk, max_qkv_dim, std::min(max_qkv_dim, 2048));
+            scratch += align256(std::max({need_dec_lm, need_dec_d, need_pf_d, (8ULL << 20)}));
+        }
+        // Conservative upper bound for EXL3_MCG/MUL1 MoE dispatcher workspace + d_mid
+        const size_t max_d = static_cast<size_t>(std::max(H_, moe_I_));
+        const size_t max_slots = T * static_cast<size_t>(top_k_);
+        const size_t disp_ws = std::max<size_t>(
+            64ULL << 20,
+            2ULL * max_slots * max_d * sizeof(half) + (8ULL << 20));
+        const size_t disp_mid = max_slots * static_cast<size_t>(moe_I_) * sizeof(__nv_bfloat16);
+        return scratch + disp_ws + disp_mid + (16ULL << 20);
+    }
+
+    void select_prefill_chunk() {
+        size_t free_b = 0, total_b = 0;
+        const bool have_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+
+        if (const char* env_c = std::getenv("OPTC_MINIMAX_PREFILL_CHUNK"); env_c && *env_c) {
+            prefill_chunk_ = parse_env_int_strict(
+                "OPTC_MINIMAX_PREFILL_CHUNK", env_c, kMinPrefillChunk, kMaxPrefillChunk);
+            return;
+        }
+        if (cfg_.prefill_chunk_override > 0) {
+            prefill_chunk_ = std::clamp(cfg_.prefill_chunk_override, kMinPrefillChunk, kMaxPrefillChunk);
+            return;
+        }
+        // Default 1024 when VRAM headroom allows (>= 2.0 GiB left for reserve + Tier-0 hot experts);
+        // gracefully step down 1024 -> 512 -> 256 on tight VRAM budgets.
+        prefill_chunk_ = kDefaultPrefillChunk;
+        if (have_mem) {
+            constexpr size_t kMinHeadroomFor1024 = 2048ULL << 20;
+            constexpr size_t kMinHeadroomFor512  = 1536ULL << 20;
+            if (estimate_chunk_vram_bytes(1024) + kMinHeadroomFor1024 > free_b) {
+                prefill_chunk_ = (estimate_chunk_vram_bytes(512) + kMinHeadroomFor512 <= free_b) ? 512 : 256;
             }
         }
     }
@@ -1031,7 +1105,7 @@ private:
             off += bytes;
             return p;
         };
-        const size_t T = static_cast<size_t>(kMaxChunk);
+        const size_t T = static_cast<size_t>(prefill_chunk_);
         const int max_qkv_dim = std::max(H_, n_q_ * D_);
 
         const size_t o_h          = reserve(T * static_cast<size_t>(H_) * sizeof(__nv_bfloat16));
@@ -1067,7 +1141,8 @@ private:
         const size_t o_tok_counts = reserve(static_cast<size_t>(V_) * sizeof(int32_t));
         const size_t o_step_args  = reserve(4ULL * sizeof(int32_t));
 
-        ck_cuda(cudaMalloc(&d_scratch_slab_, align256(off)), "cudaMalloc(scratch)");
+        scratch_slab_bytes_ = align256(off);
+        ck_cuda(cudaMalloc(&d_scratch_slab_, scratch_slab_bytes_), "cudaMalloc(scratch)");
         uint8_t* p = static_cast<uint8_t*>(d_scratch_slab_);
 
         d_h_              = reinterpret_cast<__nv_bfloat16*>(p + o_h);
@@ -1104,7 +1179,7 @@ private:
             const int lm_max_sk      = ((V_ >> 7) >= 170) ? 1 : 16;
             const size_t need_dec_lm = optc::exl3_mcg::decode_workspace_bytes(kMaxVerifyTokens, H_, V_, lm_max_sk);
             const size_t need_dec_d  = optc::exl3_mcg::decode_workspace_bytes(64, max_qkv_dim, max_qkv_dim, 16);
-            const size_t need_pf_d   = optc::exl3_mcg::prefill_workspace_bytes(kMaxChunk, max_qkv_dim, std::min(max_qkv_dim, 2048));
+            const size_t need_pf_d   = optc::exl3_mcg::prefill_workspace_bytes(prefill_chunk_, max_qkv_dim, std::min(max_qkv_dim, 2048));
             exl3_dense_ws_bytes_     = align256(std::max({need_dec_lm, need_dec_d, need_pf_d, (8ULL << 20)}));
             ck_cuda(cudaMalloc(&d_exl3_dense_ws_, exl3_dense_ws_bytes_), "cudaMalloc(exl3_dense_ws)");
         }
@@ -1146,12 +1221,12 @@ private:
         const int cold_scratch_slots = 32; // 2x16 ping-pong cold scratch slots
         size_t disp_est_bytes = 0;
         if (moe_shape_.quant_kind == SlabQuantKind::EXL3_MCG) {
-            disp_est_bytes = optc::exl3_mcg::tiered_moe_workspace_bytes(moe_shape_, kMaxChunk)
-                           + static_cast<size_t>(kMaxChunk) * static_cast<size_t>(top_k_) * static_cast<size_t>(moe_I_) * sizeof(__nv_bfloat16)
+            disp_est_bytes = optc::exl3_mcg::tiered_moe_workspace_bytes(moe_shape_, prefill_chunk_)
+                           + static_cast<size_t>(prefill_chunk_) * static_cast<size_t>(top_k_) * static_cast<size_t>(moe_I_) * sizeof(__nv_bfloat16)
                            + (16ULL << 20);
         } else if (moe_shape_.quant_kind == SlabQuantKind::EXL3_MUL1) {
-            disp_est_bytes = optc::afmoe::TieredExl3MoeDispatcher::workspace_bytes(moe_shape_, kMaxChunk)
-                           + static_cast<size_t>(kMaxChunk) * static_cast<size_t>(top_k_) * static_cast<size_t>(moe_I_) * sizeof(__nv_bfloat16)
+            disp_est_bytes = optc::afmoe::TieredExl3MoeDispatcher::workspace_bytes(moe_shape_, prefill_chunk_)
+                           + static_cast<size_t>(prefill_chunk_) * static_cast<size_t>(top_k_) * static_cast<size_t>(moe_I_) * sizeof(__nv_bfloat16)
                            + (16ULL << 20);
         }
         const size_t reserve_vram = (1536ULL << 20)
@@ -1262,9 +1337,9 @@ private:
         }
 
         if (moe_shape_.quant_kind == SlabQuantKind::EXL3_MCG) {
-            exl3_mcg_disp_.init(moe_shape_, moe_layout_, kMaxChunk, cold_scratch_slots);
+            exl3_mcg_disp_.init(moe_shape_, moe_layout_, prefill_chunk_, cold_scratch_slots);
         } else if (moe_shape_.quant_kind == SlabQuantKind::EXL3_MUL1) {
-            exl3_mul1_disp_.init(moe_shape_, moe_layout_, kMaxChunk, cold_scratch_slots);
+            exl3_mul1_disp_.init(moe_shape_, moe_layout_, prefill_chunk_, cold_scratch_slots);
         } else {
             if (!mxfp4_runner_.allocate(moe_shape_, /*max_T=*/1)) {
                 throw std::runtime_error("MinimaxM2Runner: TieredMoeLayerRunner allocate failed");
@@ -1347,6 +1422,13 @@ private:
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
                     /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V2) {
+            optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K4V2, false>
+                <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                    d_Q_, d_K_, d_V_, nullptr, nullptr,
+                    kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                    /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::DEFECT, false>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
@@ -1403,6 +1485,27 @@ private:
                 }
             } else {
                 optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::K4V4>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, /*window_size=*/0, /*is_ring=*/false, stream_);
+            }
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V2) {
+            if (T == 1) {
+                optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V2>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, /*window_size=*/0, /*is_ring=*/false, stream_);
+            } else if (use_codec_verify_split) {
+                const size_t q_stride = static_cast<size_t>(n_q_) * static_cast<size_t>(D_);
+                for (int t = 0; t < T; ++t) {
+                    optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V2>(
+                        d_Q_ + static_cast<size_t>(t) * q_stride,
+                        kv.K, kv.K_sc, kv.V, kv.V_sc,
+                        d_part_m_, d_part_l_, d_part_o_,
+                        d_attn_out_ + static_cast<size_t>(t) * q_stride,
+                        nullptr, pos_offset + t, n_q_, n_kv_, kv.cap, /*window_size=*/0, /*is_ring=*/false, stream_);
+                }
+            } else {
+                optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::K4V2>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
                     T, pos_offset, n_q_, n_kv_, kv.cap, /*window_size=*/0, /*is_ring=*/false, stream_);
             }
@@ -1646,6 +1749,7 @@ private:
     int   top_k_      = 8;
     int   rotary_dim_ = 64;
     int   max_ctx_    = 32768;
+    int   prefill_chunk_ = kDefaultPrefillChunk;
     float rope_theta_ = 5000000.0f;
     float eps_        = 1e-6f;
     optc::d128_kv::KvCodecKind    kv_codec_    = optc::d128_kv::KvCodecKind::K8V8;
@@ -1665,6 +1769,7 @@ private:
     void*          d_kv_slab_           = nullptr;
     size_t         kv_slab_bytes_       = 0;
     void*          d_scratch_slab_      = nullptr;
+    size_t         scratch_slab_bytes_  = 0;
     void*          d_exl3_dense_ws_     = nullptr;
     size_t         exl3_dense_ws_bytes_ = 0;
     int32_t*       h_out_tok_           = nullptr;
@@ -1768,7 +1873,7 @@ void minimax_m2_debug_forward_verify_logits(
 PHYLOTIC_REGISTER_RUNNER(g_minimax_m2_runner_reg, RunnerDescriptor{
     kMinimaxM2ArchKey,
     "MiniMax-M2 Runner #7 (M5 Tiered-EXL3-MCG / EXL3-MUL1 / MXFP4)",
-    {RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect},
+    {RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::K4v2, RequestedKvMode::Defect},
     "minimax_m2",
     "qwen4_bpe",
     /*supports_vision_section=*/false,
