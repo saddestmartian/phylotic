@@ -228,6 +228,10 @@ RunnerInitParams make_afmoe_init_params(
 {
     RunnerInitParams p;
     p.cfg                     = cfg;
+    if (effective_requested_kv_mode(p.cfg) == RequestedKvMode::K4v4 &&
+        optc::d128_kv::optc_d128_k4v2_env_enabled()) {
+        apply_requested_kv_mode(p.cfg, RequestedKvMode::K4v2);
+    }
     p.tokenizer               = std::move(tok);
     p.finish_tok_load         = std::move(finish_tok_load);
     p.chat_template           = std::move(chat_tmpl);
@@ -240,6 +244,7 @@ RunnerInitParams make_afmoe_init_params(
         RequestedKvMode::K8v8,
         RequestedKvMode::Bf16,
         RequestedKvMode::K4v4,
+        RequestedKvMode::K4v2,
         RequestedKvMode::Defect,
     };
     p.default_kv_mode         = RequestedKvMode::K8v8;
@@ -271,6 +276,7 @@ public:
         switch (active_kv_mode_) {
             case RequestedKvMode::Bf16:   kv_codec_ = optc::d128_kv::KvCodecKind::BF16;   break;
             case RequestedKvMode::K4v4:   kv_codec_ = optc::d128_kv::KvCodecKind::K4V4;   break;
+            case RequestedKvMode::K4v2:   kv_codec_ = optc::d128_kv::KvCodecKind::K4V2;   break;
             case RequestedKvMode::Defect: kv_codec_ = optc::d128_kv::KvCodecKind::DEFECT; break;
             case RequestedKvMode::K8v8:
             default:                      kv_codec_ = optc::d128_kv::KvCodecKind::K8V8;   break;
@@ -704,9 +710,12 @@ private:
     void allocate_kv_slab() {
         kv_slices_.resize(static_cast<size_t>(n_layers_));
         size_t off = 0;
-        const size_t data_per_ht = optc::d128_kv::kv_data_bytes_per_head_token(kv_codec_);
-        const size_t sc_per_ht   = optc::d128_kv::kv_scale_bytes_per_head_token(kv_codec_);
-        const bool   has_scales  = (sc_per_ht > 0ULL);
+        const size_t k_data_ht = optc::d128_kv::kv_k_data_bytes_per_head_token(kv_codec_);
+        const size_t v_data_ht = optc::d128_kv::kv_v_data_bytes_per_head_token(kv_codec_);
+        const size_t k_sc_ht   = optc::d128_kv::kv_k_scale_bytes_per_head_token(kv_codec_);
+        const size_t v_sc_ht   = optc::d128_kv::kv_v_scale_bytes_per_head_token(kv_codec_);
+        const bool   has_k_sc  = (k_sc_ht > 0ULL);
+        const bool   has_v_sc  = (v_sc_ht > 0ULL);
         struct OffRec { size_t k, ksc, v, vsc; };
         std::vector<OffRec> recs(static_cast<size_t>(n_layers_));
 
@@ -715,13 +724,15 @@ private:
             kv.is_local = layers_[static_cast<size_t>(li)].is_local;
             // Ring capacity >= swa_win + kMaxChunk guarantees zero slot collisions across an entire prefill chunk
             kv.cap      = kv.is_local ? (swa_win_ + kMaxChunk) : max_ctx_;
-            const size_t data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * data_per_ht;
-            const size_t sc_b   = has_scales ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * sc_per_ht) : 0ULL;
+            const size_t k_data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * k_data_ht;
+            const size_t v_data_b = static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * v_data_ht;
+            const size_t k_sc_b   = has_k_sc ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * k_sc_ht) : 0ULL;
+            const size_t v_sc_b   = has_v_sc ? (static_cast<size_t>(kv.cap) * static_cast<size_t>(n_kv_) * v_sc_ht) : 0ULL;
 
-            off = align256(off); recs[static_cast<size_t>(li)].k = off; off += data_b;
-            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += sc_b; }
-            off = align256(off); recs[static_cast<size_t>(li)].v = off; off += data_b;
-            if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += sc_b; }
+            off = align256(off); recs[static_cast<size_t>(li)].k = off; off += k_data_b;
+            if (has_k_sc) { off = align256(off); recs[static_cast<size_t>(li)].ksc = off; off += k_sc_b; }
+            off = align256(off); recs[static_cast<size_t>(li)].v = off; off += v_data_b;
+            if (has_v_sc) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += v_sc_b; }
         }
         kv_slab_bytes_ = align256(off);
         size_t free_b = 0, total_b = 0;
@@ -731,7 +742,7 @@ private:
                 std::to_string(kv_slab_bytes_ / (1024ULL * 1024ULL)) + " MiB for max_ctx=" +
                 std::to_string(max_ctx_) + ", kv_mode=" + kv_mode_name(active_kv_mode_) +
                 ") exceeds available VRAM (" + std::to_string(free_b / (1024ULL * 1024ULL)) +
-                " MiB free). Lower --max-ctx or use --kv-mode k4v4 / --kv-mode defect.");
+                " MiB free). Lower --max-ctx or use --kv-mode k4v4 / k4v2 / defect.");
         }
         ck_cuda(cudaMalloc(&d_kv_slab_, kv_slab_bytes_), "cudaMalloc(kv_slab)");
         uint8_t* base = static_cast<uint8_t*>(d_kv_slab_);
@@ -739,10 +750,8 @@ private:
             auto& kv = kv_slices_[static_cast<size_t>(li)];
             kv.K = base + recs[static_cast<size_t>(li)].k;
             kv.V = base + recs[static_cast<size_t>(li)].v;
-            if (has_scales) {
-                kv.K_sc = base + recs[static_cast<size_t>(li)].ksc;
-                kv.V_sc = base + recs[static_cast<size_t>(li)].vsc;
-            }
+            if (has_k_sc) kv.K_sc = base + recs[static_cast<size_t>(li)].ksc;
+            if (has_v_sc) kv.V_sc = base + recs[static_cast<size_t>(li)].vsc;
         }
     }
 
@@ -1032,6 +1041,13 @@ private:
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
                     kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V2) {
+            optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K4V2, true>
+                <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
+                    d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
+                    kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
+                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::DEFECT, true>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
@@ -1078,6 +1094,17 @@ private:
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
             } else {
                 optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::K4V4>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
+                    T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            }
+        } else if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V2) {
+            if (T == 1) {
+                optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V2>(
+                    d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
+                    d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
+                    d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
+            } else {
+                optc::d128_kv::launch_d128_kv_codec_prefill<optc::d128_kv::KvCodecKind::K4V2>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc, d_attn_out_,
                     T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
             }
@@ -1370,7 +1397,7 @@ std::unique_ptr<IModelRunner> create_afmoe_runner(
 PHYLOTIC_REGISTER_RUNNER(g_afmoe_runner_reg, RunnerDescriptor{
     kAfmoeArchKey,
     "Arcee AFMoE Runner #6 (M5 Tiered-EXL3 / MXFP4)",
-    {RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect},
+    {RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::K4v2, RequestedKvMode::Defect},
     "qwen4",
     "qwen4_bpe",
     /*supports_vision_section=*/false,

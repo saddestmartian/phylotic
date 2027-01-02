@@ -54,6 +54,8 @@ static void test_parse_kv_mode_and_names() {
         {"K6V4",       RequestedKvMode::K6v4,   "k6v4"},
         {"k4v4",       RequestedKvMode::K4v4,   "k4v4"},
         {"K4V4",       RequestedKvMode::K4v4,   "k4v4"},
+        {"k4v2",       RequestedKvMode::K4v2,   "k4v2"},
+        {"K4V2",       RequestedKvMode::K4v2,   "k4v2"},
         {"defect",     RequestedKvMode::Defect, "defect"},
         {"DEFECT",     RequestedKvMode::Defect, "defect"},
         {"defect2",    RequestedKvMode::Defect, "defect"},
@@ -123,11 +125,11 @@ static void test_supported_modes_table() {
 
     const auto afmoe = supported_kv_modes_for_arch(ArchFamily::AFMOE);
     CHECK(afmoe == (std::vector<RequestedKvMode>{
-        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::K4v2, RequestedKvMode::Defect}));
 
     const auto mm2 = supported_kv_modes_for_arch(ArchFamily::MINIMAX_M2);
     CHECK(mm2 == (std::vector<RequestedKvMode>{
-        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::K4v2, RequestedKvMode::Defect}));
 
     const auto muse_names = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
     CHECK(muse_names == (std::vector<std::string>{"bf16", "k8v8", "nvfp4", "k6v4", "k4v4"}));
@@ -143,6 +145,8 @@ static void test_validate_kv_mode_matrix() {
         ArchFamily::DENSE_HYBRID,
         ArchFamily::NEMOCHONK_LATENT_MOE,
         ArchFamily::FLASH_NEXT_EXL3,
+        ArchFamily::AFMOE,
+        ArchFamily::MINIMAX_M2,
     };
     const RequestedKvMode all_modes[] = {
         RequestedKvMode::Auto,
@@ -152,6 +156,7 @@ static void test_validate_kv_mode_matrix() {
         RequestedKvMode::Nvfp4,
         RequestedKvMode::K6v4,
         RequestedKvMode::K4v4,
+        RequestedKvMode::K4v2,
         RequestedKvMode::Defect,
     };
 
@@ -185,13 +190,21 @@ static void test_validate_kv_mode_matrix() {
 
     // Explicit regression assertions for Wave 2 E8-2/E8-3 parity + fail-closed unsupported modes:
     std::string err;
-    // E8-2/E8-3: NVFP4 and K6V4 are now accepted across ALL 4 architectures!
-    for (ArchFamily arch : all_arches) {
+    // E8-2/E8-3: NVFP4 and K6V4 are now accepted across ALL 4 legacy architectures!
+    for (ArchFamily arch : {ArchFamily::QWEN4_EXP, ArchFamily::DENSE_HYBRID,
+                            ArchFamily::NEMOCHONK_LATENT_MOE, ArchFamily::FLASH_NEXT_EXL3}) {
         CHECK(validate_kv_mode_for_arch(arch, RequestedKvMode::Nvfp4, err));
         CHECK(err.empty());
         CHECK(validate_kv_mode_for_arch(arch, RequestedKvMode::K6v4, err));
         CHECK(err.empty());
+        // K4V2 is D=128 codec specific (AFMoE / MiniMax-M2) and must fail-closed on non-D128 arches
+        CHECK(!validate_kv_mode_for_arch(arch, RequestedKvMode::K4v2, err));
+        CHECK(err.find("k4v2") != std::string::npos);
     }
+    CHECK(validate_kv_mode_for_arch(ArchFamily::AFMOE, RequestedKvMode::K4v2, err));
+    CHECK(err.empty());
+    CHECK(validate_kv_mode_for_arch(ArchFamily::MINIMAX_M2, RequestedKvMode::K4v2, err));
+    CHECK(err.empty());
     // Unsupported pairs MUST still fail closed with full supported-mode enumeration:
     // Qwen4 + fp16
     CHECK(!validate_kv_mode_for_arch(ArchFamily::QWEN4_EXP, RequestedKvMode::Fp16, err));
@@ -258,6 +271,11 @@ static void test_server_config_sync_and_d3a_fields() {
     CHECK(cfg.requested_kv_mode == RequestedKvMode::K6v4);
     CHECK(!cfg.nvfp4_kv && !cfg.defect_kv && !cfg.k4v4_only_kv && !cfg.k8v8_only_kv && cfg.k8v8_only_explicit_off);
     CHECK(effective_requested_kv_mode(cfg) == RequestedKvMode::K6v4);
+
+    apply_requested_kv_mode(cfg, RequestedKvMode::K4v2);
+    CHECK(cfg.requested_kv_mode == RequestedKvMode::K4v2);
+    CHECK(!cfg.nvfp4_kv && !cfg.defect_kv && !cfg.k4v4_only_kv && !cfg.k8v8_only_kv && cfg.k8v8_only_explicit_off);
+    CHECK(effective_requested_kv_mode(cfg) == RequestedKvMode::K4v2);
 
     apply_requested_kv_mode(cfg, RequestedKvMode::Auto);
     CHECK(cfg.requested_kv_mode == RequestedKvMode::Auto);
