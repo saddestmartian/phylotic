@@ -534,6 +534,14 @@ static void test_sam_tvd0_equivalence(const MiniModelArtifacts& art, const char*
     // 1) First discover what greedy tokens the synthetic model generates on a seed prompt,
     //    then craft a prompt-copy / code-repetition prompt that contains that EXACT sequence so
     //    SAM triggers real multi-token hits AND also test a non-matching prompt!
+    {
+        ScopedEnv e1("OPTC_MINIMAX_SAM", "");
+        ScopedEnv e2("OPTC_MINIMAX_SAM_MAX_K", "");
+        ScopedEnv e3("OPTC_MINIMAX_SAM_MIN_MATCH", "");
+        auto r_def = load_mini_runner(art, RequestedKvMode::K8v8, /*disable_sam=*/false);
+        CHECK(r_def->info().drafter_label == "SessionSam K=4",
+              "MiniMax-M2 default drafter_label must be SessionSam K=4");
+    }
     std::unique_ptr<IModelRunner> r_off, r_on;
     {
         ScopedEnv e1("OPTC_MINIMAX_SAM", "0");

@@ -279,7 +279,7 @@ RunnerInitParams make_minimax_init_params(
         cfg,
         "OPTC_MINIMAX_SAM", "OPTC_MINIMAX_SAM_MAX_K", "OPTC_MINIMAX_SAM_MIN_MATCH",
         "OPTC_MINIMAX_N5", "OPTC_MINIMAX_N5_MAX_K",
-        /*default_sam_max_k=*/8, /*default_sam_min_match=*/3);
+        /*default_sam_max_k=*/4, /*default_sam_min_match=*/4);
     p.drafter_label           = sc.drafter_label();
     p.prefix_chunk_tokens     = 1;
     p.default_prefix_ram_mb   = 256;
@@ -309,7 +309,7 @@ public:
             cfg_,
             "OPTC_MINIMAX_SAM", "OPTC_MINIMAX_SAM_MAX_K", "OPTC_MINIMAX_SAM_MIN_MATCH",
             "OPTC_MINIMAX_N5", "OPTC_MINIMAX_N5_MAX_K",
-            /*default_sam_max_k=*/8, /*default_sam_min_match=*/3);
+            /*default_sam_max_k=*/4, /*default_sam_min_match=*/4);
         {
             for (int32_t eid : parsed_meta_.shape.eos_token_ids) {
                 if (std::find(runner_eos_ids_.begin(), runner_eos_ids_.end(), eid) == runner_eos_ids_.end()) {
@@ -597,7 +597,7 @@ public:
             "\"moe_quant\":\"%s\",\"moe_bits_x2\":%d,\"m5_hot_slots_per_layer\":%d,\"m5_num_experts\":%d,"
             "\"m5_ram_slots\":%d,\"m5_ram_pinned_slots\":%d,\"m5_ram_pinned_gib\":%.2f,"
             "\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
-            "\"m5_zipf_swaps\":%llu,\"m5_bidir_swaps\":%llu,\"yarn_factor\":%.3f,\"prefill_chunk\":%d,"
+            "\"m5_zipf_swaps\":%llu,\"m5_bidir_swaps\":%llu,\"m5_prefill_zipf_swaps\":%llu,\"yarn_factor\":%.3f,\"prefill_chunk\":%d,"
             "\"sam_enabled\":%s,\"sam_max_k\":%d,\"sam_min_match\":%d,\"n5_enabled\":%s,"
             "\"spec_rounds\":%llu,\"sam_rounds\":%llu,\"n5_rounds\":%llu,"
             "\"spec_drafted\":%llu,\"spec_accepted\":%llu,\"mean_accept\":%.3f",
@@ -617,6 +617,7 @@ public:
             static_cast<unsigned long long>(total_nvme_faults_),
             static_cast<unsigned long long>(tier0_pool_.swaps_committed()),
             static_cast<unsigned long long>(tier0_pool_.bidir_swaps_committed()),
+            static_cast<unsigned long long>(total_prefill_zipf_swaps_),
             yarn_active_ ? yarn_cfg_.factor : 1.0f,
             prefill_chunk_,
             spec_cfg_.sam_enabled ? "true" : "false",
@@ -683,6 +684,11 @@ protected:
             }
             if (lcp > 0) {
                 cached_n = lcp;
+                if ((prompt_len - cached_n) >= 256 && cached_n * 2 < prompt_len) {
+                    // New long document sharing only a small boilerplate/chat-template prefix:
+                    // reset EMA tracker (keeping resident VRAM mappings) so prefill Zipf ranks this document!
+                    tier0_pool_.reset_conversation(/*clear_resident_mappings=*/false);
+                }
             } else {
                 tier0_pool_.reset_conversation(/*clear_resident_mappings=*/false);
             }
@@ -706,10 +712,20 @@ protected:
             pos += chunk;
         }
         ck_cuda(cudaStreamSynchronize(stream_), "prefill sync");
-        // Lever #2: Prefill-tracked Zipf bulk promotion so decode immediately starts ~75-85% hot!
-        if (zipf_swaps_enabled_ && (prompt_len - cached_n) > 1) {
-            (void)optc::tiered_moe::promote_prefill_hot_experts(
+        // Lever #2: Prefill-tracked Zipf bulk promotion so decode immediately starts domain-hot!
+        const int new_prefill_tokens = prompt_len - cached_n;
+        if (zipf_swaps_enabled_ && new_prefill_tokens >= 256) {
+            const auto t_zp0 = std::chrono::steady_clock::now();
+            const int pf_swaps = optc::tiered_moe::promote_prefill_hot_experts(
                 n_layers_, tier0_pool_, tier1_ram_, stream_, /*max_swaps_per_layer=*/32);
+            const double zp_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_zp0).count();
+            if (pf_swaps > 0) {
+                total_prefill_zipf_swaps_ += static_cast<uint64_t>(pf_swaps);
+            }
+            std::fprintf(stderr,
+                "[MINIMAX-M2] Prefill Zipf promotion: %d swaps in %.1f ms (new_tokens=%d)\n",
+                pf_swaps, zp_ms, new_prefill_tokens);
         }
         const auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -1246,7 +1262,7 @@ private:
             throw std::runtime_error("MinimaxM2Runner: Tier0VramExpertPool allocation failed");
         }
 
-        // Tier-1 Pinned Host RAM: hold ALL remaining cold experts in pinned RAM (<= 31 GiB auto cap on 48 GB host!)
+        // Tier-1 Pinned Host RAM: hold ALL remaining cold experts in pinned RAM (<= 32 GiB auto cap on 48 GB host!)
         const int total_experts = n_layers_ * n_exp_;
         const int cold_needed   = total_experts - (n_layers_ * vram_slots_per_layer);
         int ram_slots = (cold_needed > 0) ? std::max(cold_needed, std::min(total_experts, 64)) : 0;
@@ -1254,7 +1270,7 @@ private:
             const int min_ram = (cold_needed > 0) ? top_k_ : 0;
             ram_slots = parse_env_int_strict("OPTC_MINIMAX_RAM_SLOTS", v, min_ram, total_experts);
         } else if (ram_slots > 0) {
-            const size_t max_auto_ram_bytes = 31ULL << 30;
+            const size_t max_auto_ram_bytes = 32ULL << 30;
             const int max_auto_slots = std::max(32, static_cast<int>(max_auto_ram_bytes / static_cast<size_t>(moe_layout_.slab_bytes)));
             ram_slots = std::min(ram_slots, max_auto_slots);
         }
@@ -1825,9 +1841,10 @@ private:
     optc::tiered_moe::ColdExecutionStrategy    mxfp4_cold_strategy_ =
         optc::tiered_moe::ColdExecutionStrategy::PCIE_ASYNC_STREAM;
 
-    uint64_t total_hot_hits_     = 0;
-    uint64_t total_cold_streams_ = 0;
-    uint64_t total_nvme_faults_  = 0;
+    uint64_t total_hot_hits_           = 0;
+    uint64_t total_cold_streams_       = 0;
+    uint64_t total_nvme_faults_        = 0;
+    uint64_t total_prefill_zipf_swaps_ = 0;
 
     // Lever #5: SAM Suffix Automaton + N5 Zero-Sync Grammar-Collapsed Speculation
     GenericSamSpecConfig       spec_cfg_{};

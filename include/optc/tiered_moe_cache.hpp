@@ -3148,8 +3148,8 @@ public:
                 act_slots,
                 t1_avail.data(),
                 eff_max,
-                /*hysteresis_ratio=*/1.10f,
-                /*min_promote_score=*/1.5f,
+                /*hysteresis_ratio=*/1.05f,
+                /*min_promote_score=*/1.0f,
                 /*min_residency_steps=*/0ULL);
             if (proposals.empty()) continue;
 
