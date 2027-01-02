@@ -689,8 +689,7 @@ std::vector<CatalogEntry> scan_models_catalog(
             ce.capabilities.supports_sam = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
             ce.capabilities.supports_drafter = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
             ce.capabilities.supports_k4v4 =
-                (pm.shape.arch_family != ArchFamily::INKLING2_LOOP && pm.shape.arch_family != ArchFamily::AFMOE &&
-                 pm.shape.arch_family != ArchFamily::MINIMAX_M2);
+                (pm.shape.arch_family != ArchFamily::INKLING2_LOOP);
             ce.capabilities.supports_thinking = (pm.shape.arch_family != ArchFamily::DENSE_HYBRID);
             ce.capabilities.max_ctx = ce.default_max_ctx;
             models.push_back(std::move(ce));

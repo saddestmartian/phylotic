@@ -4,10 +4,10 @@
 //
 // Wave M2-1 (`TVD=0` Pure Speed):
 //   1. GQA-Grouped Split-KV FlashDecoding (`T=1`, `K8V8` FP8-E4M3 & `BF16`, full & SWA ring/linear):
-//      - 1 CTA per `(kv_head, split)` loads K & V ONCE into registers and reuses across ALL `gqa = n_q / n_kv`
-//        Q-heads (`6x` KV bandwidth & dequant reduction on MiniMax-M2.7 / Trinity-Large, `4x` on Neo-Lite).
-//      - Dynamic on-GPU `eff_splits` (up to 32 splits -> 256 CTAs saturating RTX 5090 170 SMs; CUDA-Graph safe).
-//      - Deterministic ascending split reduction, `2,080 B` static SMEM, `0 B` spills, `0 B` stack.
+//      - 1 CTA per `(kv_head, split)` (1 warp per Q-head in 32-token L1-lockstep + 4-token unrolled prefetch)
+//        shares K/V loads across ALL `gqa = n_q / n_kv` Q-heads (`6x` KV BW cut on MiniMax-M2.7/Trinity, `4x` on Neo-Lite).
+//      - Dynamic on-GPU `eff_splits` (up to 64 splits -> 512 CTAs = 3.01 CTAs/SM on RTX 5090; CUDA-Graph safe).
+//      - Deterministic ascending split reduction, `0 B` static SMEM, `0` epilogue barriers, `0 B` spills, `0 B` stack.
 //      - Gated by `OPTC_GQA_GROUPED_DECODE` (default ON; `=0` bit-exact rollback to legacy per-Q-head split-KV).
 //   2. `256T ldmatrix` Tensor-Core FlashAttention Prefill (`K8V8` FP8-E4M3 & `BF16`, causal + optional `swa_window` & ring):
 //      - 256 threads (8 warps x 16 Q-vectors = `BQ=128`, `BKV=32`) sharing XOR-swizzled K/V tiles across GQA heads

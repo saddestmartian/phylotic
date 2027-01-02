@@ -174,11 +174,15 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
             return {
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Bf16,
+                RequestedKvMode::K4v4,
+                RequestedKvMode::Defect,
             };
         case ArchFamily::MINIMAX_M2:
             return {
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Bf16,
+                RequestedKvMode::K4v4,
+                RequestedKvMode::Defect,
             };
     }
     return {};

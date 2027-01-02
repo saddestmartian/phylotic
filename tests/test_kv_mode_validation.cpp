@@ -121,6 +121,14 @@ static void test_supported_modes_table() {
     CHECK(fn == (std::vector<RequestedKvMode>{
         RequestedKvMode::Nvfp4, RequestedKvMode::K6v4, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
 
+    const auto afmoe = supported_kv_modes_for_arch(ArchFamily::AFMOE);
+    CHECK(afmoe == (std::vector<RequestedKvMode>{
+        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+
+    const auto mm2 = supported_kv_modes_for_arch(ArchFamily::MINIMAX_M2);
+    CHECK(mm2 == (std::vector<RequestedKvMode>{
+        RequestedKvMode::K8v8, RequestedKvMode::Bf16, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+
     const auto muse_names = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
     CHECK(muse_names == (std::vector<std::string>{"bf16", "k8v8", "nvfp4", "k6v4", "k4v4"}));
 
