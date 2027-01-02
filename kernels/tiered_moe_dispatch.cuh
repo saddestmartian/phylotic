@@ -923,6 +923,13 @@ public:
                 swaps_started = tier0.schedule_zipf_verify_swaps(
                     p.layer, tier1, p.topk_ids, K, p.st_compute, p.max_swaps_per_step,
                     1.25f, 1.5f, (n_hints > 0) ? hints : nullptr, n_hints);
+                // Re-record `ev_scratch_done_[c]` after any D2D reads from `d_cold_scratch_[c]` on `p.st_compute`
+                // so the next step's `st_cold_h2d_` cannot overwrite `d_cold_scratch_` before D2D finishes!
+                if (swaps_started > 0 && n_hints > 0) {
+                    for (int c = 0; c < n_hints; ++c) {
+                        if (cudaEventRecord(ev_scratch_done_[c], p.st_compute) != cudaSuccess) return false;
+                    }
+                }
             }
         } else {
             // Keep pinned staging & PCIe Tier-1 source slots safe until GPU DMA completes!

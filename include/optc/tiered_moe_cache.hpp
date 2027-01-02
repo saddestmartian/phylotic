@@ -122,14 +122,16 @@ inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
 inline bool parse_m5_env_flag(const char* env_name, bool default_val) noexcept {
     const char* v = std::getenv(env_name);
     if (!v || !*v) return default_val;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
     std::string s(v);
+    const size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return default_val;
+    const size_t last = s.find_last_not_of(" \t\r\n");
+    s = s.substr(first, last - first + 1);
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    if (s == "false" || s == "off" || s == "no") return false;
-    if (s == "true"  || s == "on"  || s == "yes") return true;
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true"  || s == "on"  || s == "yes") return true;
     return default_val;
 }
 

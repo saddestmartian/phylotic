@@ -156,9 +156,7 @@ void FnTieredExl3Moe::init(
                                    (vram_slots_per_layer < num_experts) &&
                                    (impl_->tier1_ram.capacity_slots() > 0);
     impl_->zipf_swaps_enabled = mirror_hot_in_ram || two_tier_zipf || (impl_->tier1_ram.capacity_slots() < cold_needed);
-    if (const char* v = std::getenv("OPTC_FN_ZIPF_SWAPS"); v && *v) {
-        impl_->zipf_swaps_enabled = (std::string(v) != "0");
-    }
+    impl_->zipf_swaps_enabled = parse_m5_env_flag("OPTC_FN_ZIPF_SWAPS", impl_->zipf_swaps_enabled);
     uint8_t* stage_4k = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(impl_->layout.slab_bytes)));
     if (!stage_4k) throw std::bad_alloc();
     struct StageGuard { uint8_t* p; ~StageGuard() { aligned_free_4k(p); } } stage_guard{stage_4k};
