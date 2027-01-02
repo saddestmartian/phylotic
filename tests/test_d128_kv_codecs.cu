@@ -194,6 +194,12 @@ static void test_memory_budgets() {
     CHECK(kv_scale_bytes_per_head_token(KvCodecKind::K4V4)  == 4ULL,  "K4V4 scale must be 4 B");
     CHECK(kv_total_bytes_per_head_token_kv(KvCodecKind::K4V4) == 136ULL, "K4V4 K+V must be 136 B");
 
+    CHECK(kv_k_data_bytes_per_head_token(KvCodecKind::K4V2)   == 64ULL, "K4V2 K data must be 64 B");
+    CHECK(kv_k_scale_bytes_per_head_token(KvCodecKind::K4V2)  == 4ULL,  "K4V2 K scale must be 4 B");
+    CHECK(kv_v_data_bytes_per_head_token(KvCodecKind::K4V2)   == 32ULL, "K4V2 V data must be 32 B");
+    CHECK(kv_v_scale_bytes_per_head_token(KvCodecKind::K4V2)  == 2ULL,  "K4V2 V scale must be 2 B");
+    CHECK(kv_total_bytes_per_head_token_kv(KvCodecKind::K4V2) == 102ULL, "K4V2 K+V must be 102 B (51 B/tensor)");
+
     CHECK(kv_data_bytes_per_head_token(KvCodecKind::DEFECT)  == 32ULL, "DEFECT data must be 32 B");
     CHECK(kv_scale_bytes_per_head_token(KvCodecKind::DEFECT) == 2ULL,  "DEFECT scale must be 2 B");
     CHECK(kv_total_bytes_per_head_token_kv(KvCodecKind::DEFECT) == 68ULL, "DEFECT K+V must be 68 B");
@@ -206,18 +212,23 @@ static void test_memory_budgets() {
     const double k8_200k  = gib(62, 8, 204800, KvCodecKind::K8V8);
     const double k4_200k  = gib(62, 8, 204800, KvCodecKind::K4V4);
     const double k4_64k   = gib(62, 8,  65536, KvCodecKind::K4V4);
+    const double k42_200k = gib(62, 8, 204800, KvCodecKind::K4V2);
+    const double k42_128k = gib(62, 8, 131072, KvCodecKind::K4V2);
     const double df_200k  = gib(62, 8, 204800, KvCodecKind::DEFECT);
     const double df_128k  = gib(62, 8, 131072, KvCodecKind::DEFECT);
 
-    CHECK(std::fabs(k8_200k - 24.976) < 0.02, "K8V8 200K GiB mismatch");
-    CHECK(std::fabs(k4_200k - 12.866) < 0.02, "K4V4 200K GiB mismatch");
-    CHECK(std::fabs(k4_64k  -  4.117) < 0.02, "K4V4 64K GiB mismatch");
-    CHECK(std::fabs(df_200k -  6.433) < 0.02, "DEFECT 200K GiB mismatch");
-    CHECK(std::fabs(df_128k -  4.117) < 0.02, "DEFECT 128K GiB mismatch");
+    CHECK(std::fabs(k8_200k  - 24.976) < 0.02, "K8V8 200K GiB mismatch");
+    CHECK(std::fabs(k4_200k  - 12.866) < 0.02, "K4V4 200K GiB mismatch");
+    CHECK(std::fabs(k4_64k   -  4.117) < 0.02, "K4V4 64K GiB mismatch");
+    CHECK(std::fabs(k42_200k -  9.650) < 0.02, "K4V2 200K GiB mismatch");
+    CHECK(std::fabs(k42_128k -  6.176) < 0.02, "K4V2 128K GiB mismatch");
+    CHECK(k42_128k <= 6.20, "K4V2 128K KV must fit in <= 6.2 GiB");
+    CHECK(std::fabs(df_200k  -  6.433) < 0.02, "DEFECT 200K GiB mismatch");
+    CHECK(std::fabs(df_128k  -  4.117) < 0.02, "DEFECT 128K GiB mismatch");
 
     std::printf("[PASS] test_memory_budgets (MiniMax-M2.7 62L 8KV: K8V8@200K=%.2f GiB, K4V4@200K=%.2f GiB [64K=%.2f GiB], "
-                "DEFECT@200K=%.2f GiB [128K=%.2f GiB])\n",
-                k8_200k, k4_200k, k4_64k, df_200k, df_128k);
+                "K4V2@200K=%.2f GiB [128K=%.2f GiB], DEFECT@200K=%.2f GiB [128K=%.2f GiB])\n",
+                k8_200k, k4_200k, k4_64k, k42_200k, k42_128k, df_200k, df_128k);
 }
 
 // ============================================================================
@@ -447,10 +458,12 @@ static void test_yarn_hf_exact_parity() {
 // Helper: Accuracy Metrics (Cosine Similarity & Max Abs Error vs FP64 Oracle)
 // ============================================================================
 struct AccMetrics {
-    double cos_sim  = 0.0;
-    double max_err  = 0.0;
-    double rmse     = 0.0;
+    double cos_sim     = 0.0;
+    double max_err     = 0.0;
+    double rmse        = 0.0;
     double split_vs_pf = 0.0;
+    double tc_vs_leg   = 0.0;
+    double tc_leg_cos  = 1.0;
 };
 
 static AccMetrics run_attention_codec_case(
@@ -495,10 +508,13 @@ static AccMetrics run_attention_codec_case(
         }
     }
 
-    const size_t data_ht = kv_data_bytes_per_head_token(codec);
-    const size_t sc_ht   = kv_scale_bytes_per_head_token(codec);
+    const size_t k_data_ht = kv_k_data_bytes_per_head_token(codec);
+    const size_t v_data_ht = kv_v_data_bytes_per_head_token(codec);
+    const size_t k_sc_ht   = kv_k_scale_bytes_per_head_token(codec);
+    const size_t v_sc_ht   = kv_v_scale_bytes_per_head_token(codec);
 
-    __nv_bfloat16 *dQ = nullptr, *dK = nullptr, *dV = nullptr, *dOutT1 = nullptr, *dOutPf = nullptr;
+    __nv_bfloat16 *dQ = nullptr, *dK = nullptr, *dV = nullptr;
+    __nv_bfloat16 *dOutT1 = nullptr, *dOutPfTc = nullptr, *dOutPfLeg = nullptr;
     void *dKc = nullptr, *dKsc = nullptr, *dVc = nullptr, *dVsc = nullptr;
     float *dPm = nullptr, *dPl = nullptr, *dPo = nullptr;
     int32_t* dPos = nullptr;
@@ -507,22 +523,28 @@ static AccMetrics run_attention_codec_case(
     CHECK_CUDA(cudaMalloc(&dK, hK.size() * 2));
     CHECK_CUDA(cudaMalloc(&dV, hV.size() * 2));
     CHECK_CUDA(cudaMalloc(&dOutT1, n_q * D * 2));
-    CHECK_CUDA(cudaMalloc(&dOutPf, hQ.size() * 2));
-    CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(cap) * n_kv * data_ht));
-    CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(cap) * n_kv * data_ht));
-    CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(cap) * n_kv * sc_ht));
-    CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(cap) * n_kv * sc_ht));
+    CHECK_CUDA(cudaMalloc(&dOutPfTc, hQ.size() * 2));
+    CHECK_CUDA(cudaMalloc(&dOutPfLeg, hQ.size() * 2));
+    CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(cap) * n_kv * k_data_ht));
+    CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(cap) * n_kv * v_data_ht));
+    CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(cap) * n_kv * k_sc_ht));
+    CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(cap) * n_kv * v_sc_ht));
     CHECK_CUDA(cudaMalloc(&dPm, n_q * kDefaultCodecSplits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dPl, n_q * kDefaultCodecSplits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dPo, n_q * kDefaultCodecSplits * D * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&dPos, sizeof(int32_t)));
 
-    // 0xFF NaN-poison partial buffers & outputs before execution!
+    // 0xFF NaN-poison partial buffers, KV cache padding & outputs before execution!
     CHECK_CUDA(cudaMemset(dPm, 0xFF, n_q * kDefaultCodecSplits * sizeof(float)));
     CHECK_CUDA(cudaMemset(dPl, 0xFF, n_q * kDefaultCodecSplits * sizeof(float)));
     CHECK_CUDA(cudaMemset(dPo, 0xFF, n_q * kDefaultCodecSplits * D * sizeof(float)));
+    CHECK_CUDA(cudaMemset(dKc,  0xFF, static_cast<size_t>(cap) * n_kv * k_data_ht));
+    CHECK_CUDA(cudaMemset(dVc,  0xFF, static_cast<size_t>(cap) * n_kv * v_data_ht));
+    CHECK_CUDA(cudaMemset(dKsc, 0xFF, static_cast<size_t>(cap) * n_kv * k_sc_ht));
+    CHECK_CUDA(cudaMemset(dVsc, 0xFF, static_cast<size_t>(cap) * n_kv * v_sc_ht));
     CHECK_CUDA(cudaMemset(dOutT1, 0xFF, n_q * D * 2));
-    CHECK_CUDA(cudaMemset(dOutPf, 0xFF, hQ.size() * 2));
+    CHECK_CUDA(cudaMemset(dOutPfTc, 0xFF, hQ.size() * 2));
+    CHECK_CUDA(cudaMemset(dOutPfLeg, 0xFF, hQ.size() * 2));
 
     CHECK_CUDA(cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(dK, hK.data(), hK.size() * 2, cudaMemcpyHostToDevice));
@@ -531,30 +553,41 @@ static AccMetrics run_attention_codec_case(
     const int32_t last_pos = pos_offset + S - 1;
     CHECK_CUDA(cudaMemcpy(dPos, &last_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
 
+    auto run_dispatch = [&]<KvCodecKind C>() {
+        // When testing SWA ring-wrap at pos_offset > 0, populate the preceding `swa_window` history
+        // slots `[pos_offset - swa_window .. pos_offset - 1]` while leaving the extra 64 ring slots
+        // 0xFF NaN-poisoned so any out-of-window read is caught immediately!
+        if (is_ring && pos_offset > 0 && swa_window > 0) {
+            const int pre_len = std::min(pos_offset, swa_window);
+            const int pre_off = pos_offset - pre_len;
+            d128_post_rope_kv_store_kernel<C><<<dim3(pre_len, n_kv), 32>>>(
+                dK, dV, dKc, dKsc, dVc, dVsc, nullptr, pre_off, n_kv, cap, is_ring);
+        }
+        d128_post_rope_kv_store_kernel<C><<<dim3(S, n_kv), 32>>>(
+            dK, dV, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_kv, cap, is_ring);
+        launch_d128_kv_codec_decode_t1<C>(
+            dQ + static_cast<size_t>(S - 1) * n_q * D,
+            dKc, dKsc, dVc, dVsc, dPm, dPl, dPo, dOutT1,
+            dPos, 0, n_q, n_kv, cap, swa_window, is_ring, nullptr);
+        if (check_prefill_parity) {
+            const bool prev_tc = optc_d128_codec_tc_prefill_enabled();
+            optc_set_d128_codec_tc_prefill(true);
+            launch_d128_kv_codec_prefill<C>(
+                dQ, dKc, dKsc, dVc, dVsc, dOutPfTc,
+                S, pos_offset, n_q, n_kv, cap, swa_window, is_ring, nullptr);
+            optc_set_d128_codec_tc_prefill(false);
+            launch_d128_kv_codec_prefill<C>(
+                dQ, dKc, dKsc, dVc, dVsc, dOutPfLeg,
+                S, pos_offset, n_q, n_kv, cap, swa_window, is_ring, nullptr);
+            optc_set_d128_codec_tc_prefill(prev_tc);
+        }
+    };
     if (codec == KvCodecKind::K4V4) {
-        d128_post_rope_kv_store_kernel<KvCodecKind::K4V4><<<dim3(S, n_kv), 32>>>(
-            dK, dV, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_kv, cap, is_ring);
-        launch_d128_kv_codec_decode_t1<KvCodecKind::K4V4>(
-            dQ + static_cast<size_t>(S - 1) * n_q * D,
-            dKc, dKsc, dVc, dVsc, dPm, dPl, dPo, dOutT1,
-            dPos, 0, n_q, n_kv, cap, swa_window, is_ring, nullptr);
-        if (check_prefill_parity) {
-            launch_d128_kv_codec_prefill<KvCodecKind::K4V4>(
-                dQ, dKc, dKsc, dVc, dVsc, dOutPf,
-                S, pos_offset, n_q, n_kv, cap, swa_window, is_ring, nullptr);
-        }
+        run_dispatch.template operator()<KvCodecKind::K4V4>();
+    } else if (codec == KvCodecKind::K4V2) {
+        run_dispatch.template operator()<KvCodecKind::K4V2>();
     } else {
-        d128_post_rope_kv_store_kernel<KvCodecKind::DEFECT><<<dim3(S, n_kv), 32>>>(
-            dK, dV, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_kv, cap, is_ring);
-        launch_d128_kv_codec_decode_t1<KvCodecKind::DEFECT>(
-            dQ + static_cast<size_t>(S - 1) * n_q * D,
-            dKc, dKsc, dVc, dVsc, dPm, dPl, dPo, dOutT1,
-            dPos, 0, n_q, n_kv, cap, swa_window, is_ring, nullptr);
-        if (check_prefill_parity) {
-            launch_d128_kv_codec_prefill<KvCodecKind::DEFECT>(
-                dQ, dKc, dKsc, dVc, dVsc, dOutPf,
-                S, pos_offset, n_q, n_kv, cap, swa_window, is_ring, nullptr);
-        }
+        run_dispatch.template operator()<KvCodecKind::DEFECT>();
     }
     CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -562,12 +595,30 @@ static AccMetrics run_attention_codec_case(
     CHECK_CUDA(cudaMemcpy(gT1.data(), dOutT1, n_q * D * 2, cudaMemcpyDeviceToHost));
 
     double split_vs_pf = 0.0;
+    double tc_vs_leg   = 0.0;
+    double tc_leg_cos  = 1.0;
     if (check_prefill_parity) {
-        std::vector<__nv_bfloat16> gPf(n_q * D);
-        CHECK_CUDA(cudaMemcpy(gPf.data(), dOutPf + static_cast<size_t>(S - 1) * n_q * D, n_q * D * 2, cudaMemcpyDeviceToHost));
+        std::vector<__nv_bfloat16> gPfTc(hQ.size()), gPfLeg(hQ.size());
+        CHECK_CUDA(cudaMemcpy(gPfTc.data(), dOutPfTc, hQ.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(gPfLeg.data(), dOutPfLeg, hQ.size() * 2, cudaMemcpyDeviceToHost));
+        // Check EVERY token [0..S-1] for NaN-poison cleanliness & TC vs legacy rollback parity!
+        double dot_tl = 0.0, nt_tl = 0.0, nl_tl = 0.0;
+        for (size_t i = 0; i < hQ.size(); ++i) {
+            const float vt = from_bf16(gPfTc[i]);
+            const float vl = from_bf16(gPfLeg[i]);
+            CHECK(std::isfinite(vt), "TC prefill output non-finite (NaN poison check failed!)");
+            CHECK(std::isfinite(vl), "Legacy rollback prefill output non-finite");
+            tc_vs_leg = std::max<double>(tc_vs_leg, std::fabs(vt - vl));
+            dot_tl += static_cast<double>(vt) * static_cast<double>(vl);
+            nt_tl  += static_cast<double>(vt) * static_cast<double>(vt);
+            nl_tl  += static_cast<double>(vl) * static_cast<double>(vl);
+        }
+        tc_leg_cos = dot_tl / std::sqrt(std::max(1e-30, nt_tl * nl_tl));
+        const size_t last_off = static_cast<size_t>(S - 1) * n_q * D;
         for (int i = 0; i < n_q * D; ++i) {
-            CHECK(std::isfinite(from_bf16(gPf[i])), "Prefill output non-finite");
-            split_vs_pf = std::max<double>(split_vs_pf, std::fabs(from_bf16(gT1[i]) - from_bf16(gPf[i])));
+            split_vs_pf = std::max<double>(
+                split_vs_pf,
+                std::fabs(from_bf16(gT1[i]) - from_bf16(gPfTc[last_off + i])));
         }
     }
 
@@ -614,8 +665,10 @@ static AccMetrics run_attention_codec_case(
     out.max_err     = max_err;
     out.rmse        = std::sqrt(sq_err / static_cast<double>(n_q * D));
     out.split_vs_pf = split_vs_pf;
+    out.tc_vs_leg   = tc_vs_leg;
+    out.tc_leg_cos  = tc_leg_cos;
 
-    cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dOutT1); cudaFree(dOutPf);
+    cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dOutT1); cudaFree(dOutPfTc); cudaFree(dOutPfLeg);
     cudaFree(dKc); cudaFree(dVc); cudaFree(dKsc); cudaFree(dVsc);
     cudaFree(dPm); cudaFree(dPl); cudaFree(dPo); cudaFree(dPos);
     return out;
@@ -639,31 +692,55 @@ static void test_kv_codecs_accuracy_and_parity() {
         {"AFMoE S=512 SWA-128 ring wrap",    512, 32, 8, 128, true,  600, false, true},
         {"Outlier-12x S=512 full",           512, 48, 8,   0, false,   0, true,  true},
         {"NaN-Poison S=3 (<32 splits)",        3, 48, 8,   0, false,   0, false, true},
+        {"NaN-Poison S=1 (<16 warp rows)",     1, 48, 8,   0, false,   0, false, true},
     };
 
     for (const auto& sp : specs) {
-        const AccMetrics m_k4 = run_attention_codec_case(
-            KvCodecKind::K4V4, sp.S, sp.n_q, sp.n_kv, sp.swa_win, sp.is_ring, sp.pos_offset, sp.outliers, sp.check_pf);
-        const AccMetrics m_df = run_attention_codec_case(
+        const AccMetrics m_k4  = run_attention_codec_case(
+            KvCodecKind::K4V4,   sp.S, sp.n_q, sp.n_kv, sp.swa_win, sp.is_ring, sp.pos_offset, sp.outliers, sp.check_pf);
+        const AccMetrics m_k42 = run_attention_codec_case(
+            KvCodecKind::K4V2,   sp.S, sp.n_q, sp.n_kv, sp.swa_win, sp.is_ring, sp.pos_offset, sp.outliers, sp.check_pf);
+        const AccMetrics m_df  = run_attention_codec_case(
             KvCodecKind::DEFECT, sp.S, sp.n_q, sp.n_kv, sp.swa_win, sp.is_ring, sp.pos_offset, sp.outliers, sp.check_pf);
 
         std::printf("  [%s]\n"
-                    "    K4V4   : cos=%.6f  rmse=%.5f  max_err=%.4f  split_vs_pf=%.5f\n"
-                    "    DEFECT : cos=%.6f  rmse=%.5f  max_err=%.4f  split_vs_pf=%.5f\n",
+                    "    K4V4   : cos=%.6f  rmse=%.5f  max_err=%.4f  split_vs_tc=%.5f  tc_vs_leg=%.5f (cos=%.6f)\n"
+                    "    K4V2   : cos=%.6f  rmse=%.5f  max_err=%.4f  split_vs_tc=%.5f  tc_vs_leg=%.5f (cos=%.6f)\n"
+                    "    DEFECT : cos=%.6f  rmse=%.5f  max_err=%.4f  split_vs_tc=%.5f  tc_vs_leg=%.5f (cos=%.6f)\n",
                     sp.label,
-                    m_k4.cos_sim, m_k4.rmse, m_k4.max_err, m_k4.split_vs_pf,
-                    m_df.cos_sim, m_df.rmse, m_df.max_err, m_df.split_vs_pf);
+                    m_k4.cos_sim,  m_k4.rmse,  m_k4.max_err,  m_k4.split_vs_pf,  m_k4.tc_vs_leg,  m_k4.tc_leg_cos,
+                    m_k42.cos_sim, m_k42.rmse, m_k42.max_err, m_k42.split_vs_pf, m_k42.tc_vs_leg, m_k42.tc_leg_cos,
+                    m_df.cos_sim,  m_df.rmse,  m_df.max_err,  m_df.split_vs_pf,  m_df.tc_vs_leg,  m_df.tc_leg_cos);
 
-        const double k4_min_cos = sp.outliers ? 0.985 : 0.990;
-        const double df_min_cos = sp.outliers ? 0.840 : 0.920;
-        CHECK(m_k4.cos_sim > k4_min_cos, "K4V4 cosine similarity below threshold");
-        CHECK(m_df.cos_sim > df_min_cos, "DEFECT 2-bit cosine similarity below threshold");
+        const double k4_min_cos  = sp.outliers ? 0.985 : 0.990;
+        const double k42_min_cos = sp.outliers ? 0.920 : 0.935;
+        const double df_min_cos  = sp.outliers ? 0.840 : 0.920;
+        CHECK(m_k4.cos_sim  > k4_min_cos,  "K4V4 cosine similarity below threshold");
+        CHECK(m_k42.cos_sim > k42_min_cos, "K4V2 cosine similarity below threshold");
+        if (sp.S > 1) {
+            CHECK(m_k42.cos_sim > m_df.cos_sim, "K4V2 must strictly beat DEFECT cosine similarity");
+        }
+        CHECK(m_df.cos_sim  > df_min_cos,  "DEFECT 2-bit cosine similarity below threshold");
         if (sp.check_pf) {
-            CHECK(m_k4.split_vs_pf < 0.015, "K4V4 Split-KV T=1 vs Prefill mismatch");
-            CHECK(m_df.split_vs_pf < 0.015, "DEFECT Split-KV T=1 vs Prefill mismatch");
+            CHECK(m_k4.tc_leg_cos  > 0.9995, "K4V4 TC vs legacy prefill cosine < 0.9995");
+            CHECK(m_k42.tc_leg_cos > 0.9995, "K4V2 TC vs legacy prefill cosine < 0.9995");
+            CHECK(m_df.tc_leg_cos  > 0.9995, "DEFECT TC vs legacy prefill cosine < 0.9995");
+            if (!sp.outliers) {
+                CHECK(m_k4.split_vs_pf  < 0.020, "K4V4 Split-KV T=1 vs TC Prefill mismatch");
+                CHECK(m_k42.split_vs_pf < 0.020, "K4V2 Split-KV T=1 vs TC Prefill mismatch");
+                CHECK(m_df.split_vs_pf  < 0.020, "DEFECT Split-KV T=1 vs TC Prefill mismatch");
+                CHECK(m_k4.tc_vs_leg    < 0.025, "K4V4 TC vs legacy prefill rollback mismatch");
+                CHECK(m_k42.tc_vs_leg   < 0.025, "K4V2 TC vs legacy prefill rollback mismatch");
+                CHECK(m_df.tc_vs_leg    < 0.025, "DEFECT TC vs legacy prefill rollback mismatch");
+            } else {
+                // Under 12x outliers (V amplitude ~15-25), BF16 TC ULP is ~0.12-0.20 (still >0.9995 cos!)
+                CHECK(m_k4.split_vs_pf  < 0.25, "K4V4 Outlier Split-KV T=1 vs TC Prefill mismatch");
+                CHECK(m_k42.split_vs_pf < 0.25, "K4V2 Outlier Split-KV T=1 vs TC Prefill mismatch");
+                CHECK(m_df.split_vs_pf  < 0.25, "DEFECT Outlier Split-KV T=1 vs TC Prefill mismatch");
+            }
         }
     }
-    std::printf("[PASS] test_kv_codecs_accuracy_and_parity (all S=3/64/512/2048 + SWA-128 + Outliers + NaN-Poison)\n");
+    std::printf("[PASS] test_kv_codecs_accuracy_and_parity (all S=3/64/512/2048 + SWA-128 + Outliers + NaN-Poison + TC=1/0)\n");
 }
 
 // ============================================================================
@@ -708,8 +785,10 @@ static void test_fused_rope_store_end_to_end() {
             ? compute_yarn_d128_params(theta, rot_dim, 2.0f, 131072)
             : YarnD128Params{};
 
-        const size_t data_ht = kv_data_bytes_per_head_token(codec);
-        const size_t sc_ht   = kv_scale_bytes_per_head_token(codec);
+        const size_t k_data_ht = kv_k_data_bytes_per_head_token(codec);
+        const size_t v_data_ht = kv_v_data_bytes_per_head_token(codec);
+        const size_t k_sc_ht   = kv_k_scale_bytes_per_head_token(codec);
+        const size_t v_sc_ht   = kv_v_scale_bytes_per_head_token(codec);
 
         __nv_bfloat16 *dQ = nullptr, *dK = nullptr, *dV = nullptr, *dOut = nullptr;
         float *dQn = nullptr, *dKn = nullptr, *dPm = nullptr, *dPl = nullptr, *dPo = nullptr;
@@ -722,10 +801,10 @@ static void test_fused_rope_store_end_to_end() {
         CHECK_CUDA(cudaMalloc(&dOut, n_q * D * 2));
         CHECK_CUDA(cudaMalloc(&dQn, D * 4));
         CHECK_CUDA(cudaMalloc(&dKn, D * 4));
-        CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(cap) * n_kv * data_ht));
-        CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(cap) * n_kv * data_ht));
-        CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(cap) * n_kv * sc_ht));
-        CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(cap) * n_kv * sc_ht));
+        CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(cap) * n_kv * k_data_ht));
+        CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(cap) * n_kv * v_data_ht));
+        CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(cap) * n_kv * k_sc_ht));
+        CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(cap) * n_kv * v_sc_ht));
         CHECK_CUDA(cudaMalloc(&dPm, n_q * kDefaultCodecSplits * 4));
         CHECK_CUDA(cudaMalloc(&dPl, n_q * kDefaultCodecSplits * 4));
         CHECK_CUDA(cudaMalloc(&dPo, n_q * kDefaultCodecSplits * D * 4));
@@ -742,28 +821,24 @@ static void test_fused_rope_store_end_to_end() {
         CHECK_CUDA(cudaMemcpy(dPos, &last_pos, 4, cudaMemcpyHostToDevice));
         const YarnD128Params* d_yp_opt = use_yarn ? dYp : nullptr;
 
+        auto launch_e2e = [&]<KvCodecKind C>() {
+            if (per_head_norm) {
+                d128_rope_kv_store_kernel<C, true><<<dim3(S, n_q + n_kv), 32>>>(
+                    dQ, dK, dV, dQn, dKn, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
+            } else {
+                d128_rope_kv_store_kernel<C, false><<<dim3(S, n_q + n_kv), 32>>>(
+                    dQ, dK, dV, nullptr, nullptr, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
+            }
+            launch_d128_kv_codec_decode_t1<C>(
+                dQ + static_cast<size_t>(S - 1) * n_q * D, dKc, dKsc, dVc, dVsc,
+                dPm, dPl, dPo, dOut, dPos, 0, n_q, n_kv, cap, swa_win, is_ring, nullptr);
+        };
         if (codec == KvCodecKind::K4V4) {
-            if (per_head_norm) {
-                d128_rope_kv_store_kernel<KvCodecKind::K4V4, true><<<dim3(S, n_q + n_kv), 32>>>(
-                    dQ, dK, dV, dQn, dKn, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
-            } else {
-                d128_rope_kv_store_kernel<KvCodecKind::K4V4, false><<<dim3(S, n_q + n_kv), 32>>>(
-                    dQ, dK, dV, nullptr, nullptr, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
-            }
-            launch_d128_kv_codec_decode_t1<KvCodecKind::K4V4>(
-                dQ + static_cast<size_t>(S - 1) * n_q * D, dKc, dKsc, dVc, dVsc,
-                dPm, dPl, dPo, dOut, dPos, 0, n_q, n_kv, cap, swa_win, is_ring, nullptr);
+            launch_e2e.template operator()<KvCodecKind::K4V4>();
+        } else if (codec == KvCodecKind::K4V2) {
+            launch_e2e.template operator()<KvCodecKind::K4V2>();
         } else {
-            if (per_head_norm) {
-                d128_rope_kv_store_kernel<KvCodecKind::DEFECT, true><<<dim3(S, n_q + n_kv), 32>>>(
-                    dQ, dK, dV, dQn, dKn, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
-            } else {
-                d128_rope_kv_store_kernel<KvCodecKind::DEFECT, false><<<dim3(S, n_q + n_kv), 32>>>(
-                    dQ, dK, dV, nullptr, nullptr, dKc, dKsc, dVc, dVsc, nullptr, pos_offset, n_q, n_kv, cap, is_ring, rot_dim, theta, eps, d_yp_opt);
-            }
-            launch_d128_kv_codec_decode_t1<KvCodecKind::DEFECT>(
-                dQ + static_cast<size_t>(S - 1) * n_q * D, dKc, dKsc, dVc, dVsc,
-                dPm, dPl, dPo, dOut, dPos, 0, n_q, n_kv, cap, swa_win, is_ring, nullptr);
+            launch_e2e.template operator()<KvCodecKind::DEFECT>();
         }
         CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -827,7 +902,9 @@ static void test_fused_rope_store_end_to_end() {
         }
         const double cos_sim = dot_ab / std::sqrt(std::max(1e-30, na * nb));
         std::printf("  [FUSED E2E] %-34s: cos=%.6f\n", label, cos_sim);
-        CHECK(cos_sim > (codec == KvCodecKind::K4V4 ? 0.990 : 0.920), "Fused E2E cosine similarity too low");
+        const double min_cos = (codec == KvCodecKind::K4V4) ? 0.990
+                             : (codec == KvCodecKind::K4V2) ? 0.940 : 0.920;
+        CHECK(cos_sim > min_cos, "Fused E2E cosine similarity too low");
 
         cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dOut);
         cudaFree(dQn); cudaFree(dKn); cudaFree(dKc); cudaFree(dVc);
@@ -836,14 +913,96 @@ static void test_fused_rope_store_end_to_end() {
     };
 
     run_e2e("MiniMax K4V4 rot=64 + YaRN 2x",     KvCodecKind::K4V4,   false,  64, 5000000.0f, true,   0, false);
+    run_e2e("MiniMax K4V2 rot=64 + YaRN 2x",     KvCodecKind::K4V2,   false,  64, 5000000.0f, true,   0, false);
     run_e2e("MiniMax DEFECT rot=64 + YaRN 2x",   KvCodecKind::DEFECT, false,  64, 5000000.0f, true,   0, false);
     run_e2e("AFMoE SWA K4V4 rot=128 + YaRN 2x",  KvCodecKind::K4V4,   true,  128,   10000.0f, true,  32, true);
+    run_e2e("AFMoE SWA K4V2 rot=128 + YaRN 2x",  KvCodecKind::K4V2,   true,  128,   10000.0f, true,  32, true);
     run_e2e("AFMoE Global DEFECT NoPE",          KvCodecKind::DEFECT, true,    0,   10000.0f, false,  0, false);
     std::printf("[PASS] test_fused_rope_store_end_to_end\n");
 }
 
 // ============================================================================
-// Test 5: RTX 5090 T=1 Decode Microbenchmark (`48Q/8KV D=128`, S=2048 & 32768)
+// Test 5: RTX 5090 S=4096 256T TC Prefill vs Legacy Rollback Microbenchmark
+// ============================================================================
+static void test_prefill_tc_microbenchmark() {
+    using namespace optc::d128_kv;
+    constexpr int n_q = 48, n_kv = 8, D = 128;
+    constexpr int S = 4096;
+
+    auto bench_prefill = [&](KvCodecKind codec, const char* name, int T, int pos_offset) {
+        const size_t k_data_ht = kv_k_data_bytes_per_head_token(codec);
+        const size_t v_data_ht = kv_v_data_bytes_per_head_token(codec);
+        const size_t k_sc_ht   = kv_k_scale_bytes_per_head_token(codec);
+        const size_t v_sc_ht   = kv_v_scale_bytes_per_head_token(codec);
+
+        __nv_bfloat16 *dQ = nullptr, *dOut = nullptr;
+        void *dKc = nullptr, *dVc = nullptr, *dKsc = nullptr, *dVsc = nullptr;
+        CHECK_CUDA(cudaMalloc(&dQ,   static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMalloc(&dOut, static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(S) * n_kv * k_data_ht));
+        CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(S) * n_kv * v_data_ht));
+        CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(S) * n_kv * k_sc_ht));
+        CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(S) * n_kv * v_sc_ht));
+        CHECK_CUDA(cudaMemset(dQ,   0,    static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMemset(dKc,  0x88, static_cast<size_t>(S) * n_kv * k_data_ht));
+        CHECK_CUDA(cudaMemset(dVc,  0x88, static_cast<size_t>(S) * n_kv * v_data_ht));
+        CHECK_CUDA(cudaMemset(dKsc, 0,    static_cast<size_t>(S) * n_kv * k_sc_ht));
+        CHECK_CUDA(cudaMemset(dVsc, 0,    static_cast<size_t>(S) * n_kv * v_sc_ht));
+
+        auto run_once = [&]() {
+            if (codec == KvCodecKind::K4V4) {
+                launch_d128_kv_codec_prefill<KvCodecKind::K4V4>(
+                    dQ, dKc, dKsc, dVc, dVsc, dOut, T, pos_offset, n_q, n_kv, S, 0, false, nullptr);
+            } else if (codec == KvCodecKind::K4V2) {
+                launch_d128_kv_codec_prefill<KvCodecKind::K4V2>(
+                    dQ, dKc, dKsc, dVc, dVsc, dOut, T, pos_offset, n_q, n_kv, S, 0, false, nullptr);
+            } else {
+                launch_d128_kv_codec_prefill<KvCodecKind::DEFECT>(
+                    dQ, dKc, dKsc, dVc, dVsc, dOut, T, pos_offset, n_q, n_kv, S, 0, false, nullptr);
+            }
+        };
+
+        auto measure_ms = [&](bool tc_en, int iters) -> double {
+            const bool prev = optc_d128_codec_tc_prefill_enabled();
+            optc_set_d128_codec_tc_prefill(tc_en);
+            for (int w = 0; w < 3; ++w) run_once();
+            CHECK_CUDA(cudaDeviceSynchronize());
+            cudaEvent_t ev0, ev1;
+            CHECK_CUDA(cudaEventCreate(&ev0));
+            CHECK_CUDA(cudaEventCreate(&ev1));
+            CHECK_CUDA(cudaEventRecord(ev0));
+            for (int it = 0; it < iters; ++it) run_once();
+            CHECK_CUDA(cudaEventRecord(ev1));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            optc_set_d128_codec_tc_prefill(prev);
+            return static_cast<double>(ms) / iters;
+        };
+
+        const double ms_tc  = measure_ms(true,  20);
+        const double ms_leg = measure_ms(false, 5);
+        const double speedup = ms_leg / std::max(1e-6, ms_tc);
+        std::printf("  [PREFILL S=%d T=%4d off=%4d] %-6s: TC=%6.3f ms vs Legacy=%7.3f ms -> %.2fx speedup\n",
+                    S, T, pos_offset, name, ms_tc, ms_leg, speedup);
+        CHECK(speedup >= 4.0, "256T TC prefill speedup below 4.0x floor on S=4096");
+
+        cudaFree(dQ); cudaFree(dOut); cudaFree(dKc); cudaFree(dVc); cudaFree(dKsc); cudaFree(dVsc);
+    };
+
+    bench_prefill(KvCodecKind::K4V4,   "K4V4",   4096, 0);
+    bench_prefill(KvCodecKind::K4V2,   "K4V2",   4096, 0);
+    bench_prefill(KvCodecKind::DEFECT, "DEFECT", 4096, 0);
+    bench_prefill(KvCodecKind::K4V4,   "K4V4",   1024, 3072);
+    bench_prefill(KvCodecKind::K4V2,   "K4V2",   1024, 3072);
+    bench_prefill(KvCodecKind::DEFECT, "DEFECT", 1024, 3072);
+    std::printf("[PASS] test_prefill_tc_microbenchmark\n");
+}
+
+// ============================================================================
+// Test 6: RTX 5090 T=1 Decode Microbenchmark (`48Q/8KV D=128`, S=2048 & 32768)
 // ============================================================================
 static void test_decode_microbenchmark() {
     using namespace optc::d128_kv;
@@ -852,33 +1011,39 @@ static void test_decode_microbenchmark() {
 
     for (int S : seq_lens) {
         auto bench_codec = [&](KvCodecKind codec, const char* name) {
-            const size_t data_ht = kv_data_bytes_per_head_token(codec);
-            const size_t sc_ht   = kv_scale_bytes_per_head_token(codec);
+            const size_t k_data_ht = kv_k_data_bytes_per_head_token(codec);
+            const size_t v_data_ht = kv_v_data_bytes_per_head_token(codec);
+            const size_t k_sc_ht   = kv_k_scale_bytes_per_head_token(codec);
+            const size_t v_sc_ht   = kv_v_scale_bytes_per_head_token(codec);
             __nv_bfloat16 *dQ = nullptr, *dOut = nullptr;
             void *dKc = nullptr, *dVc = nullptr, *dKsc = nullptr, *dVsc = nullptr;
             float *dPm = nullptr, *dPl = nullptr, *dPo = nullptr;
             int32_t* dPos = nullptr;
             CHECK_CUDA(cudaMalloc(&dQ, n_q * D * 2));
             CHECK_CUDA(cudaMalloc(&dOut, n_q * D * 2));
-            CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(S) * n_kv * data_ht));
-            CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(S) * n_kv * data_ht));
-            CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(S) * n_kv * sc_ht));
-            CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(S) * n_kv * sc_ht));
+            CHECK_CUDA(cudaMalloc(&dKc,  static_cast<size_t>(S) * n_kv * k_data_ht));
+            CHECK_CUDA(cudaMalloc(&dVc,  static_cast<size_t>(S) * n_kv * v_data_ht));
+            CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(S) * n_kv * k_sc_ht));
+            CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(S) * n_kv * v_sc_ht));
             CHECK_CUDA(cudaMalloc(&dPm, n_q * kDefaultCodecSplits * sizeof(float)));
             CHECK_CUDA(cudaMalloc(&dPl, n_q * kDefaultCodecSplits * sizeof(float)));
             CHECK_CUDA(cudaMalloc(&dPo, n_q * kDefaultCodecSplits * D * sizeof(float)));
             CHECK_CUDA(cudaMalloc(&dPos, sizeof(int32_t)));
             CHECK_CUDA(cudaMemset(dQ, 0, n_q * D * 2));
-            CHECK_CUDA(cudaMemset(dKc, 0x88, static_cast<size_t>(S) * n_kv * data_ht));
-            CHECK_CUDA(cudaMemset(dVc, 0x88, static_cast<size_t>(S) * n_kv * data_ht));
-            CHECK_CUDA(cudaMemset(dKsc, 0, static_cast<size_t>(S) * n_kv * sc_ht));
-            CHECK_CUDA(cudaMemset(dVsc, 0, static_cast<size_t>(S) * n_kv * sc_ht));
+            CHECK_CUDA(cudaMemset(dKc, 0x88, static_cast<size_t>(S) * n_kv * k_data_ht));
+            CHECK_CUDA(cudaMemset(dVc, 0x88, static_cast<size_t>(S) * n_kv * v_data_ht));
+            CHECK_CUDA(cudaMemset(dKsc, 0, static_cast<size_t>(S) * n_kv * k_sc_ht));
+            CHECK_CUDA(cudaMemset(dVsc, 0, static_cast<size_t>(S) * n_kv * v_sc_ht));
             const int32_t last_pos = S - 1;
             CHECK_CUDA(cudaMemcpy(dPos, &last_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
 
             auto run_once = [&]() {
                 if (codec == KvCodecKind::K4V4) {
                     launch_d128_kv_codec_decode_t1<KvCodecKind::K4V4>(
+                        dQ, dKc, dKsc, dVc, dVsc, dPm, dPl, dPo, dOut,
+                        dPos, 0, n_q, n_kv, S, 0, false, nullptr);
+                } else if (codec == KvCodecKind::K4V2) {
+                    launch_d128_kv_codec_decode_t1<KvCodecKind::K4V2>(
                         dQ, dKc, dKsc, dVc, dVsc, dPm, dPl, dPo, dOut,
                         dPos, 0, n_q, n_kv, S, 0, false, nullptr);
                 } else {
@@ -911,6 +1076,7 @@ static void test_decode_microbenchmark() {
             cudaFree(dKsc); cudaFree(dVsc); cudaFree(dPm); cudaFree(dPl); cudaFree(dPo); cudaFree(dPos);
         };
         bench_codec(KvCodecKind::K4V4,   "K4V4");
+        bench_codec(KvCodecKind::K4V2,   "K4V2");
         bench_codec(KvCodecKind::DEFECT, "DEFECT");
     }
     std::printf("[PASS] test_decode_microbenchmark\n");
@@ -924,6 +1090,7 @@ int main() {
     test_yarn_hf_exact_parity();
     test_kv_codecs_accuracy_and_parity();
     test_fused_rope_store_end_to_end();
+    test_prefill_tc_microbenchmark();
     test_decode_microbenchmark();
     std::printf("[ALL PASS] test_d128_kv_codecs\n");
     return 0;

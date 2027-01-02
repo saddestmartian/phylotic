@@ -686,7 +686,7 @@ std::vector<CatalogEntry> scan_models_catalog(
             }
             ce.active = (!active_canon.empty() && canonical_path_key(jp) == active_canon);
             ce.hf_repo_url = hf_repo_for_family(ce.family, fname);
-            ce.capabilities.supports_sam = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
+            ce.capabilities.supports_sam = true;
             ce.capabilities.supports_drafter = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
             ce.capabilities.supports_k4v4 =
                 (pm.shape.arch_family != ArchFamily::INKLING2_LOOP);

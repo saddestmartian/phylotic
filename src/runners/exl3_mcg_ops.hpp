@@ -86,6 +86,11 @@ public:
         bool                 allow_zipf_swaps = true,
         optc::tiered_moe::TieredMoeStepStats* out_stats = nullptr);
 
+    uint64_t bounce_copies() const noexcept;
+    uint64_t mapped_poll_hits() const noexcept;
+    uint64_t mapped_poll_fallbacks() const noexcept;
+    uint64_t deferred_unpins() const noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

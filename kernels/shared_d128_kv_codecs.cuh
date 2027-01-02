@@ -6,11 +6,12 @@
 // Serves BOTH Runner #7 (`minimax_m2`: 48Q/8KV D=128, full-proj QK-norm, partial RoPE rot=64)
 // AND Runner #6 (`afmoe`: 32Q/48Q / 8KV D=128, per-head QK-norm, SWA RoPE rot=128 + Global NoPE).
 //
-// Memory footprints per head-token (per K or V tensor; double for K+V):
-//   - BF16   : 256 B data + 0 B scale = 256 B  (512 B K+V)
-//   - K8V8   : 128 B data + 4 B FP32  = 132 B  (264 B K+V)
-//   - K4V4   :  64 B data + 4 B FP32  =  68 B  (136 B K+V -> 1.94x smaller than K8V8; 200K MiniMax = 12.87 GiB!)
-//   - DEFECT :  32 B data + 2 B FP16  =  34 B  ( 68 B K+V -> 3.88x smaller than K8V8; 200K MiniMax =  6.43 GiB!)
+// Memory footprints per head-token (K + V total; average per K/V tensor in parens):
+//   - BF16   : 512 B K+V (256 B/tensor)
+//   - K8V8   : 264 B K+V (132 B/tensor)
+//   - K4V4   : 136 B K+V ( 68 B/tensor -> 1.94x smaller than K8V8; 200K MiniMax = 12.87 GiB!)
+//   - K4V2   : 102 B K+V ( 51 B/tensor -> 4-bit H128 K + 2-bit H128 V; 128K MiniMax = 6.18 GiB, 200K = 9.65 GiB!)
+//   - DEFECT :  68 B K+V ( 34 B/tensor -> 3.88x smaller than K8V8; 200K MiniMax =  6.43 GiB!)
 //
 // Mathematical & Hardware Invariants:
 //   - Orthogonal Rademacher-Hadamard transform `Q_rot = H128 * (D_128 * Q)`:
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace optc::d128_kv {
@@ -43,6 +45,7 @@ enum class KvCodecKind : uint8_t {
     K8V8   = 1,
     K4V4   = 2,
     DEFECT = 3,
+    K4V2   = 4,
 };
 
 static constexpr int kHeadDim            = 128;
@@ -50,28 +53,62 @@ static constexpr int kK4V4U32PerHead     = 16;  // 16 * 4 B = 64 B (128 x 4-bit 
 static constexpr int kDefectU32PerHead   = 8;   //  8 * 4 B = 32 B (128 x 2-bit Lloyd-Max)
 static constexpr int kDefaultCodecSplits = 32;  // 32 splits x 8 KV heads = 256 CTAs on 170-SM RTX 5090
 
-__host__ __device__ constexpr size_t kv_data_bytes_per_head_token(KvCodecKind kind) noexcept {
+__host__ __device__ constexpr size_t kv_k_data_bytes_per_head_token(KvCodecKind kind) noexcept {
     switch (kind) {
         case KvCodecKind::BF16:   return 256ULL;
         case KvCodecKind::K8V8:   return 128ULL;
         case KvCodecKind::K4V4:   return 64ULL;
+        case KvCodecKind::K4V2:   return 64ULL;
         case KvCodecKind::DEFECT: return 32ULL;
     }
     return 128ULL;
 }
 
-__host__ __device__ constexpr size_t kv_scale_bytes_per_head_token(KvCodecKind kind) noexcept {
+__host__ __device__ constexpr size_t kv_v_data_bytes_per_head_token(KvCodecKind kind) noexcept {
+    switch (kind) {
+        case KvCodecKind::BF16:   return 256ULL;
+        case KvCodecKind::K8V8:   return 128ULL;
+        case KvCodecKind::K4V4:   return 64ULL;
+        case KvCodecKind::K4V2:   return 32ULL;
+        case KvCodecKind::DEFECT: return 32ULL;
+    }
+    return 128ULL;
+}
+
+__host__ __device__ constexpr size_t kv_k_scale_bytes_per_head_token(KvCodecKind kind) noexcept {
     switch (kind) {
         case KvCodecKind::BF16:   return 0ULL;
         case KvCodecKind::K8V8:   return sizeof(float);  // 4 B
         case KvCodecKind::K4V4:   return sizeof(float);  // 4 B
+        case KvCodecKind::K4V2:   return sizeof(float);  // 4 B
         case KvCodecKind::DEFECT: return sizeof(__half); // 2 B
     }
     return 0ULL;
 }
 
+__host__ __device__ constexpr size_t kv_v_scale_bytes_per_head_token(KvCodecKind kind) noexcept {
+    switch (kind) {
+        case KvCodecKind::BF16:   return 0ULL;
+        case KvCodecKind::K8V8:   return sizeof(float);  // 4 B
+        case KvCodecKind::K4V4:   return sizeof(float);  // 4 B
+        case KvCodecKind::K4V2:   return sizeof(__half); // 2 B
+        case KvCodecKind::DEFECT: return sizeof(__half); // 2 B
+    }
+    return 0ULL;
+}
+
+// Backward-compatible symmetric helpers (use `_k_` / `_v_` helpers above for asymmetric codecs like K4V2).
+__host__ __device__ constexpr size_t kv_data_bytes_per_head_token(KvCodecKind kind) noexcept {
+    return kv_k_data_bytes_per_head_token(kind);
+}
+
+__host__ __device__ constexpr size_t kv_scale_bytes_per_head_token(KvCodecKind kind) noexcept {
+    return kv_k_scale_bytes_per_head_token(kind);
+}
+
 __host__ __device__ constexpr size_t kv_total_bytes_per_head_token_kv(KvCodecKind kind) noexcept {
-    return 2ULL * (kv_data_bytes_per_head_token(kind) + kv_scale_bytes_per_head_token(kind));
+    return kv_k_data_bytes_per_head_token(kind) + kv_k_scale_bytes_per_head_token(kind)
+         + kv_v_data_bytes_per_head_token(kind) + kv_v_scale_bytes_per_head_token(kind);
 }
 
 // ============================================================================
@@ -218,6 +255,76 @@ static constexpr float    kNegInf             = -3.402823466e+38f;
 static constexpr float    kLm2Thresh          = 0.9815988f;
 static constexpr uint32_t kLm2LoBits          = 0x3EE7D2C5u; // +0.4527800f
 static constexpr uint32_t kLm2HiBits          = 0x3FC1555Eu; // +1.5104176f
+
+inline bool parse_env_bool_flag(const char* name, bool default_val) noexcept {
+    const char* raw = std::getenv(name);
+    if (!raw) return default_val;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+    const char* end = raw + std::strlen(raw);
+    while (end > raw && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    const size_t len = static_cast<size_t>(end - raw);
+    if (len == 0) return default_val;
+
+    auto eq_ci = [&](const char* lit) noexcept -> bool {
+        const size_t n = std::strlen(lit);
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = raw[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+        }
+        return true;
+    };
+    if (eq_ci("0") || eq_ci("false") || eq_ci("off") || eq_ci("no") || eq_ci("f") || eq_ci("n")) return false;
+    if (eq_ci("1") || eq_ci("true")  || eq_ci("on")  || eq_ci("yes") || eq_ci("t") || eq_ci("y")) return true;
+    return default_val;
+}
+
+// XOR-swizzled SMEM offset for D=128 BF16 (16 chunks of 16B per row -> 0 bank conflicts on ldmatrix!)
+__device__ __forceinline__ int swz128_chunk(int row, int c8) {
+    return (c8 ^ (row & 7)) << 3;
+}
+
+__device__ __forceinline__ void ldmatrix_x4_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+        : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_trans_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+        : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t pack_f2_bf162_u32(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
 
 __device__ __forceinline__ float ex2_approx(float x) {
     float y;
@@ -390,6 +497,36 @@ __device__ __forceinline__ void unpack4_lm2_u8(uint32_t u8, float (&out)[4]) {
     out[3] = decode_lm2_1((u8 >> 6) & 3u);
 }
 
+// Fast 8-dim dequantize straight into 16B BF16 `uint4` for XOR-swizzled TC SMEM tiles
+__device__ __forceinline__ uint4 unpack8_s4_scaled_bf16x8(uint32_t w, float sc) {
+    auto pair_bf16 = [&](uint32_t lo_nib, uint32_t hi_nib) -> uint32_t {
+        const float f0 = static_cast<float>(static_cast<int>(lo_nib) - 8) * sc;
+        const float f1 = static_cast<float>(static_cast<int>(hi_nib) - 8) * sc;
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
+        return *reinterpret_cast<const uint32_t*>(&b);
+    };
+    return make_uint4(
+        pair_bf16((w      ) & 0xFu, (w >>  4) & 0xFu),
+        pair_bf16((w >>  8) & 0xFu, (w >> 12) & 0xFu),
+        pair_bf16((w >> 16) & 0xFu, (w >> 20) & 0xFu),
+        pair_bf16((w >> 24) & 0xFu, (w >> 28) & 0xFu));
+}
+
+__device__ __forceinline__ uint4 unpack8_lm2_scaled_bf16x8(uint16_t w, float sc) {
+    const uint32_t u = static_cast<uint32_t>(w);
+    auto pair_bf16 = [&](uint32_t c0, uint32_t c1) -> uint32_t {
+        const float f0 = decode_lm2_1(c0) * sc;
+        const float f1 = decode_lm2_1(c1) * sc;
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
+        return *reinterpret_cast<const uint32_t*>(&b);
+    };
+    return make_uint4(
+        pair_bf16((u      ) & 3u, (u >>  2) & 3u),
+        pair_bf16((u >>  4) & 3u, (u >>  6) & 3u),
+        pair_bf16((u >>  8) & 3u, (u >> 10) & 3u),
+        pair_bf16((u >> 12) & 3u, (u >> 14) & 3u));
+}
+
 // ----------------------------------------------------------------------------
 // 2M-Safe Double-Precision Phase Reduction & Warp Neox RoPE (rotary_dim = 0/32/64/128)
 // ----------------------------------------------------------------------------
@@ -532,6 +669,26 @@ __device__ __forceinline__ void encode_store_kv_warp_4(
         uint32_t* vd = reinterpret_cast<uint32_t*>(V_cache) + head_tok_idx * kK4V4U32PerHead;
         store_warp_u16_as_u32x16(kd, k16, lane);
         store_warp_u16_as_u32x16(vd, v16, lane);
+    } else if constexpr (CODEC == KvCodecKind::K4V2) {
+        // Asymmetric high-SNR K4V2: 4-bit H128 K (FP32 scale) + 2-bit Lloyd-Max H128 V (FP16 scale)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) kf[i] = __bfloat162float(__float2bfloat16(kf[i]));
+        hadamard_rademacher_fwd_warp_4(kf, lane);
+        hadamard_rademacher_fwd_warp_4(vf, lane);
+
+        const float  ksc   = compute_k4v4_scale_warp_4(kf);
+        const float  vsc_f = compute_defect_rms_warp_4(vf);
+        const __half vsc_h = __float2half_rn(vsc_f);
+        if (lane == 0) {
+            reinterpret_cast<float*>(K_sc)[head_tok_idx]  = ksc;
+            reinterpret_cast<__half*>(V_sc)[head_tok_idx] = vsc_h;
+        }
+        const uint16_t k16 = pack4_s4_u16(kf, 1.0f / ksc);
+        const uint8_t  v8  = pack4_lm2_u8(vf, 1.0f / fmaxf(__half2float(vsc_h), 1e-7f));
+        uint32_t* kd = reinterpret_cast<uint32_t*>(K_cache) + head_tok_idx * kK4V4U32PerHead;
+        uint32_t* vd = reinterpret_cast<uint32_t*>(V_cache) + head_tok_idx * kDefectU32PerHead;
+        store_warp_u16_as_u32x16(kd, k16, lane);
+        store_warp_u8_as_u32x8(vd, v8, lane);
     } else if constexpr (CODEC == KvCodecKind::DEFECT) {
         // Round post-RoPE K to BF16, then apply H128 * D_128 + 2-bit Lloyd-Max + FP16 scale
         #pragma unroll
@@ -658,11 +815,31 @@ __global__ void __launch_bounds__(32, 16) d128_post_rope_kv_store_kernel(
 }
 
 // ============================================================================
-// 2. GQA-Aware Split-KV T=1 FlashDecoding for K4V4 & 2-Bit DEFECT (H128)
+// Runtime Feature Switches (whitespace-trimmed exact whole-token match)
+//   - OPTC_D128_CODEC_TC_PREFILL=1 (default ON; =0 exact rollback to legacy prefill)
+//   - OPTC_D128_K4V2=1             (optional env promotion of K4V4 -> K4V2)
+// ============================================================================
+inline bool& optc_d128_codec_tc_prefill_state() noexcept {
+    static bool enabled = detail::parse_env_bool_flag("OPTC_D128_CODEC_TC_PREFILL", true);
+    return enabled;
+}
+inline bool optc_d128_codec_tc_prefill_enabled() noexcept {
+    return optc_d128_codec_tc_prefill_state();
+}
+inline void optc_set_d128_codec_tc_prefill(bool en) noexcept {
+    optc_d128_codec_tc_prefill_state() = en;
+}
+
+inline bool optc_d128_k4v2_env_enabled() noexcept {
+    return detail::parse_env_bool_flag("OPTC_D128_K4V2", false);
+}
+
+// ============================================================================
+// 2. GQA-Aware Split-KV T=1 FlashDecoding for K4V4, K4V2 & 2-Bit DEFECT (H128)
 //
 //    Grid:  dim3(N_SPLITS, n_kv, (gqa + 7) / 8)
 //    Block: (gqa <= 4) ? 128 : 256  (1 warp per Q head in GQA group!)
-//    SMEM:  K4V4 = 4,352 B | DEFECT = 2,304 B  (<= 4.25 KiB!)
+//    SMEM:  K4V4 = 4,352 B | K4V2 = 3,328 B | DEFECT = 2,304 B  (<= 4.25 KiB!)
 //
 //    All Q heads sharing `kvh` read EACH KV token from VRAM ONCE via SMEM!
 //    Q is rotated ONCE via `H128 * D_128`; K never needs inverse FWHT;
@@ -672,22 +849,25 @@ template <KvCodecKind CODEC, int N_SPLITS>
 __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
     const __nv_bfloat16* __restrict__ Q,       // [n_q, 128]
     const void*          __restrict__ K_cache, // [cap, n_kv, 16 or 8] uint32_t
-    const void*          __restrict__ K_sc,    // [cap, n_kv] float (K4V4) or __half (DEFECT)
+    const void*          __restrict__ K_sc,    // [cap, n_kv] float (K4V4/K4V2) or __half (DEFECT)
     const void*          __restrict__ V_cache, // [cap, n_kv, 16 or 8] uint32_t
-    const void*          __restrict__ V_sc,    // [cap, n_kv] float (K4V4) or __half (DEFECT)
+    const void*          __restrict__ V_sc,    // [cap, n_kv] float (K4V4) or __half (DEFECT/K4V2)
     float*               __restrict__ part_m,  // [n_q, N_SPLITS]
     float*               __restrict__ part_l,  // [n_q, N_SPLITS]
     float*               __restrict__ part_o,  // [n_q, N_SPLITS, 128] (rotated space!)
     const int32_t*       __restrict__ d_pos,   // [1] device pos ptr (nullptr => pos_offset)
     int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring
 ) {
-    static_assert(CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::DEFECT,
-                  "d128_kv_codec_split_t1_kernel supports K4V4 and DEFECT");
-    constexpr int BKV     = 32;
-    constexpr int kWords  = (CODEC == KvCodecKind::K4V4) ? kK4V4U32PerHead : kDefectU32PerHead;
+    static_assert(CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::DEFECT || CODEC == KvCodecKind::K4V2,
+                  "d128_kv_codec_split_t1_kernel supports K4V4, K4V2, and DEFECT");
+    constexpr int  BKV      = 32;
+    constexpr bool kKIs4Bit = (CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::K4V2);
+    constexpr bool kVIs4Bit = (CODEC == KvCodecKind::K4V4);
+    constexpr int  kKWords  = kKIs4Bit ? kK4V4U32PerHead : kDefectU32PerHead;
+    constexpr int  kVWords  = kVIs4Bit ? kK4V4U32PerHead : kDefectU32PerHead;
 
-    __shared__ uint32_t s_k[BKV * kWords];
-    __shared__ uint32_t s_v[BKV * kWords];
+    __shared__ uint32_t s_k[BKV * kKWords];
+    __shared__ uint32_t s_v[BKV * kVWords];
     __shared__ float    s_ksc[BKV];
     __shared__ float    s_vsc[BKV];
 
@@ -738,20 +918,30 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
     const __half*   K_sh  = reinterpret_cast<const __half*>(K_sc);
     const __half*   V_sh  = reinterpret_cast<const __half*>(V_sc);
 
-    const int total_words = BKV * kWords;
+    const int total_k_words = BKV * kKWords;
+    const int total_v_words = BKV * kVWords;
 
     for (int tile_start = my_start; tile_start < my_end; tile_start += BKV) {
         const int tile_n = min(BKV, my_end - tile_start);
 
         // Cooperatively load `tile_n` packed K & V tokens into SMEM (1x global load for ALL `gqa` heads!)
-        for (int idx = tid; idx < total_words; idx += blockDim.x) {
-            const int j = idx / kWords;
-            const int w = idx - j * kWords;
+        for (int idx = tid; idx < total_k_words; idx += blockDim.x) {
+            const int j = idx / kKWords;
+            const int w = idx - j * kKWords;
             if (j < tile_n) {
                 const int kv_pos = tile_start + j;
                 const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
-                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kWords + w;
+                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kKWords + w;
                 s_k[idx] = __ldg(K_u32 + off);
+            }
+        }
+        for (int idx = tid; idx < total_v_words; idx += blockDim.x) {
+            const int j = idx / kVWords;
+            const int w = idx - j * kVWords;
+            if (j < tile_n) {
+                const int kv_pos = tile_start + j;
+                const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
+                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kVWords + w;
                 s_v[idx] = __ldg(V_u32 + off);
             }
         }
@@ -759,11 +949,14 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
             const int kv_pos = tile_start + tid;
             const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
             const size_t sc_off = static_cast<size_t>(slot) * n_kv + kvh;
-            if constexpr (CODEC == KvCodecKind::K4V4) {
+            if constexpr (kKIs4Bit) {
                 s_ksc[tid] = __ldg(K_sf + sc_off);
-                s_vsc[tid] = __ldg(V_sf + sc_off);
             } else {
                 s_ksc[tid] = __half2float(__ldg(K_sh + sc_off));
+            }
+            if constexpr (kVIs4Bit) {
+                s_vsc[tid] = __ldg(V_sf + sc_off);
+            } else {
                 s_vsc[tid] = __half2float(__ldg(V_sh + sc_off));
             }
         }
@@ -775,21 +968,32 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
             for (; j + 3 < tile_n; j += 4) {
                 float kf0[4], kf1[4], kf2[4], kf3[4];
                 float vf0[4], vf1[4], vf2[4], vf3[4];
-                if constexpr (CODEC == KvCodecKind::K4V4) {
+                if constexpr (kKIs4Bit) {
                     const int woff = lane >> 1;
                     const bool hi  = (lane & 1) != 0;
-                    const uint32_t kw0 = s_k[(j + 0) * kWords + woff];
-                    const uint32_t kw1 = s_k[(j + 1) * kWords + woff];
-                    const uint32_t kw2 = s_k[(j + 2) * kWords + woff];
-                    const uint32_t kw3 = s_k[(j + 3) * kWords + woff];
+                    const uint32_t kw0 = s_k[(j + 0) * kKWords + woff];
+                    const uint32_t kw1 = s_k[(j + 1) * kKWords + woff];
+                    const uint32_t kw2 = s_k[(j + 2) * kKWords + woff];
+                    const uint32_t kw3 = s_k[(j + 3) * kKWords + woff];
                     detail::unpack4_s4_u16(hi ? (kw0 >> 16) : (kw0 & 0xFFFFu), kf0);
                     detail::unpack4_s4_u16(hi ? (kw1 >> 16) : (kw1 & 0xFFFFu), kf1);
                     detail::unpack4_s4_u16(hi ? (kw2 >> 16) : (kw2 & 0xFFFFu), kf2);
                     detail::unpack4_s4_u16(hi ? (kw3 >> 16) : (kw3 & 0xFFFFu), kf3);
-                    const uint32_t vw0 = s_v[(j + 0) * kWords + woff];
-                    const uint32_t vw1 = s_v[(j + 1) * kWords + woff];
-                    const uint32_t vw2 = s_v[(j + 2) * kWords + woff];
-                    const uint32_t vw3 = s_v[(j + 3) * kWords + woff];
+                } else {
+                    const int woff = lane >> 2;
+                    const int sh   = (lane & 3) * 8;
+                    detail::unpack4_lm2_u8((s_k[(j + 0) * kKWords + woff] >> sh) & 0xFFu, kf0);
+                    detail::unpack4_lm2_u8((s_k[(j + 1) * kKWords + woff] >> sh) & 0xFFu, kf1);
+                    detail::unpack4_lm2_u8((s_k[(j + 2) * kKWords + woff] >> sh) & 0xFFu, kf2);
+                    detail::unpack4_lm2_u8((s_k[(j + 3) * kKWords + woff] >> sh) & 0xFFu, kf3);
+                }
+                if constexpr (kVIs4Bit) {
+                    const int woff = lane >> 1;
+                    const bool hi  = (lane & 1) != 0;
+                    const uint32_t vw0 = s_v[(j + 0) * kVWords + woff];
+                    const uint32_t vw1 = s_v[(j + 1) * kVWords + woff];
+                    const uint32_t vw2 = s_v[(j + 2) * kVWords + woff];
+                    const uint32_t vw3 = s_v[(j + 3) * kVWords + woff];
                     detail::unpack4_s4_u16(hi ? (vw0 >> 16) : (vw0 & 0xFFFFu), vf0);
                     detail::unpack4_s4_u16(hi ? (vw1 >> 16) : (vw1 & 0xFFFFu), vf1);
                     detail::unpack4_s4_u16(hi ? (vw2 >> 16) : (vw2 & 0xFFFFu), vf2);
@@ -797,14 +1001,10 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
                 } else {
                     const int woff = lane >> 2;
                     const int sh   = (lane & 3) * 8;
-                    detail::unpack4_lm2_u8((s_k[(j + 0) * kWords + woff] >> sh) & 0xFFu, kf0);
-                    detail::unpack4_lm2_u8((s_k[(j + 1) * kWords + woff] >> sh) & 0xFFu, kf1);
-                    detail::unpack4_lm2_u8((s_k[(j + 2) * kWords + woff] >> sh) & 0xFFu, kf2);
-                    detail::unpack4_lm2_u8((s_k[(j + 3) * kWords + woff] >> sh) & 0xFFu, kf3);
-                    detail::unpack4_lm2_u8((s_v[(j + 0) * kWords + woff] >> sh) & 0xFFu, vf0);
-                    detail::unpack4_lm2_u8((s_v[(j + 1) * kWords + woff] >> sh) & 0xFFu, vf1);
-                    detail::unpack4_lm2_u8((s_v[(j + 2) * kWords + woff] >> sh) & 0xFFu, vf2);
-                    detail::unpack4_lm2_u8((s_v[(j + 3) * kWords + woff] >> sh) & 0xFFu, vf3);
+                    detail::unpack4_lm2_u8((s_v[(j + 0) * kVWords + woff] >> sh) & 0xFFu, vf0);
+                    detail::unpack4_lm2_u8((s_v[(j + 1) * kVWords + woff] >> sh) & 0xFFu, vf1);
+                    detail::unpack4_lm2_u8((s_v[(j + 2) * kVWords + woff] >> sh) & 0xFFu, vf2);
+                    detail::unpack4_lm2_u8((s_v[(j + 3) * kVWords + woff] >> sh) & 0xFFu, vf3);
                 }
 
                 float d0 = fmaf(q[0], kf0[0], fmaf(q[1], kf0[1], fmaf(q[2], kf0[2], q[3] * kf0[3])));
@@ -845,18 +1045,22 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_split_t1_kernel(
             }
             for (; j < tile_n; ++j) {
                 float kf[4], vf[4];
-                if constexpr (CODEC == KvCodecKind::K4V4) {
-                    const uint32_t kw  = s_k[j * kWords + (lane >> 1)];
-                    const uint32_t vw  = s_v[j * kWords + (lane >> 1)];
+                if constexpr (kKIs4Bit) {
+                    const uint32_t kw  = s_k[j * kKWords + (lane >> 1)];
                     const uint32_t k16 = (lane & 1) ? (kw >> 16) : (kw & 0xFFFFu);
-                    const uint32_t v16 = (lane & 1) ? (vw >> 16) : (vw & 0xFFFFu);
                     detail::unpack4_s4_u16(k16, kf);
-                    detail::unpack4_s4_u16(v16, vf);
                 } else {
-                    const uint32_t kw = s_k[j * kWords + (lane >> 2)];
-                    const uint32_t vw = s_v[j * kWords + (lane >> 2)];
+                    const uint32_t kw = s_k[j * kKWords + (lane >> 2)];
                     const int sh      = (lane & 3) * 8;
                     detail::unpack4_lm2_u8((kw >> sh) & 0xFFu, kf);
+                }
+                if constexpr (kVIs4Bit) {
+                    const uint32_t vw  = s_v[j * kVWords + (lane >> 1)];
+                    const uint32_t v16 = (lane & 1) ? (vw >> 16) : (vw & 0xFFFFu);
+                    detail::unpack4_s4_u16(v16, vf);
+                } else {
+                    const uint32_t vw = s_v[j * kVWords + (lane >> 2)];
+                    const int sh      = (lane & 3) * 8;
                     detail::unpack4_lm2_u8((vw >> sh) & 0xFFu, vf);
                 }
 
@@ -939,30 +1143,34 @@ __global__ void __launch_bounds__(32, 16) d128_kv_codec_split_reduce_t1_kernel(
 }
 
 // ============================================================================
-// 3. GQA-Aware Causal Prefill for K4V4 & 2-Bit DEFECT (H128)
-//    Supports `window_size == 0` (full causal) and `window_size > 0` (SWA ring/linear).
+// 3a. Legacy GQA-Aware Causal Prefill for K4V4, K4V2 & 2-Bit DEFECT (H128)
+//     Supports `window_size == 0` (full causal) and `window_size > 0` (SWA ring/linear).
+//     Retained as `OPTC_D128_CODEC_TC_PREFILL=0` bit-exact rollback path.
 //
-//    Grid:  dim3(T, n_kv, (gqa + 7) / 8)
-//    Block: (gqa <= 4) ? 128 : 256 (1 warp per Q head in GQA group!)
-//    SMEM:  K4V4 = 4,352 B | DEFECT = 2,304 B
+//     Grid:  dim3(T, n_kv, (gqa + 7) / 8)
+//     Block: (gqa <= 4) ? 128 : 256 (1 warp per Q head in GQA group!)
+//     SMEM:  K4V4 = 4,352 B | K4V2 = 3,328 B | DEFECT = 2,304 B
 // ============================================================================
 template <KvCodecKind CODEC>
 __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
     const __nv_bfloat16* __restrict__ Q,       // [T, n_q, 128]
     const void*          __restrict__ K_cache, // [cap, n_kv, 16 or 8] uint32_t
-    const void*          __restrict__ K_sc,    // [cap, n_kv] float or __half
+    const void*          __restrict__ K_sc,    // [cap, n_kv] float (K4V4/K4V2) or __half (DEFECT)
     const void*          __restrict__ V_cache, // [cap, n_kv, 16 or 8] uint32_t
-    const void*          __restrict__ V_sc,    // [cap, n_kv] float or __half
+    const void*          __restrict__ V_sc,    // [cap, n_kv] float (K4V4) or __half (DEFECT/K4V2)
     __nv_bfloat16*       __restrict__ out,     // [T, n_q, 128]
     int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring
 ) {
-    static_assert(CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::DEFECT,
-                  "d128_kv_codec_prefill_kernel supports K4V4 and DEFECT");
-    constexpr int BKV    = 32;
-    constexpr int kWords = (CODEC == KvCodecKind::K4V4) ? kK4V4U32PerHead : kDefectU32PerHead;
+    static_assert(CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::DEFECT || CODEC == KvCodecKind::K4V2,
+                  "d128_kv_codec_prefill_kernel supports K4V4, K4V2, and DEFECT");
+    constexpr int  BKV      = 32;
+    constexpr bool kKIs4Bit = (CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::K4V2);
+    constexpr bool kVIs4Bit = (CODEC == KvCodecKind::K4V4);
+    constexpr int  kKWords  = kKIs4Bit ? kK4V4U32PerHead : kDefectU32PerHead;
+    constexpr int  kVWords  = kVIs4Bit ? kK4V4U32PerHead : kDefectU32PerHead;
 
-    __shared__ uint32_t s_k[BKV * kWords];
-    __shared__ uint32_t s_v[BKV * kWords];
+    __shared__ uint32_t s_k[BKV * kKWords];
+    __shared__ uint32_t s_v[BKV * kVWords];
     __shared__ float    s_ksc[BKV];
     __shared__ float    s_vsc[BKV];
 
@@ -999,19 +1207,29 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
     const __half*   K_sh  = reinterpret_cast<const __half*>(K_sc);
     const __half*   V_sh  = reinterpret_cast<const __half*>(V_sc);
 
-    const int total_words = BKV * kWords;
+    const int total_k_words = BKV * kKWords;
+    const int total_v_words = BKV * kVWords;
 
     for (int tile_start = kv_start; tile_start < kv_end; tile_start += BKV) {
         const int tile_n = min(BKV, kv_end - tile_start);
 
-        for (int idx = tid; idx < total_words; idx += blockDim.x) {
-            const int j = idx / kWords;
-            const int w = idx - j * kWords;
+        for (int idx = tid; idx < total_k_words; idx += blockDim.x) {
+            const int j = idx / kKWords;
+            const int w = idx - j * kKWords;
             if (j < tile_n) {
                 const int kv_pos = tile_start + j;
                 const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
-                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kWords + w;
+                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kKWords + w;
                 s_k[idx] = __ldg(K_u32 + off);
+            }
+        }
+        for (int idx = tid; idx < total_v_words; idx += blockDim.x) {
+            const int j = idx / kVWords;
+            const int w = idx - j * kVWords;
+            if (j < tile_n) {
+                const int kv_pos = tile_start + j;
+                const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
+                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kVWords + w;
                 s_v[idx] = __ldg(V_u32 + off);
             }
         }
@@ -1019,11 +1237,14 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
             const int kv_pos = tile_start + tid;
             const int slot   = is_ring ? (kv_pos % cap) : kv_pos;
             const size_t sc_off = static_cast<size_t>(slot) * n_kv + kvh;
-            if constexpr (CODEC == KvCodecKind::K4V4) {
+            if constexpr (kKIs4Bit) {
                 s_ksc[tid] = __ldg(K_sf + sc_off);
-                s_vsc[tid] = __ldg(V_sf + sc_off);
             } else {
                 s_ksc[tid] = __half2float(__ldg(K_sh + sc_off));
+            }
+            if constexpr (kVIs4Bit) {
+                s_vsc[tid] = __ldg(V_sf + sc_off);
+            } else {
                 s_vsc[tid] = __half2float(__ldg(V_sh + sc_off));
             }
         }
@@ -1034,21 +1255,32 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
             for (; j + 3 < tile_n; j += 4) {
                 float kf0[4], kf1[4], kf2[4], kf3[4];
                 float vf0[4], vf1[4], vf2[4], vf3[4];
-                if constexpr (CODEC == KvCodecKind::K4V4) {
+                if constexpr (kKIs4Bit) {
                     const int woff = lane >> 1;
                     const bool hi  = (lane & 1) != 0;
-                    const uint32_t kw0 = s_k[(j + 0) * kWords + woff];
-                    const uint32_t kw1 = s_k[(j + 1) * kWords + woff];
-                    const uint32_t kw2 = s_k[(j + 2) * kWords + woff];
-                    const uint32_t kw3 = s_k[(j + 3) * kWords + woff];
+                    const uint32_t kw0 = s_k[(j + 0) * kKWords + woff];
+                    const uint32_t kw1 = s_k[(j + 1) * kKWords + woff];
+                    const uint32_t kw2 = s_k[(j + 2) * kKWords + woff];
+                    const uint32_t kw3 = s_k[(j + 3) * kKWords + woff];
                     detail::unpack4_s4_u16(hi ? (kw0 >> 16) : (kw0 & 0xFFFFu), kf0);
                     detail::unpack4_s4_u16(hi ? (kw1 >> 16) : (kw1 & 0xFFFFu), kf1);
                     detail::unpack4_s4_u16(hi ? (kw2 >> 16) : (kw2 & 0xFFFFu), kf2);
                     detail::unpack4_s4_u16(hi ? (kw3 >> 16) : (kw3 & 0xFFFFu), kf3);
-                    const uint32_t vw0 = s_v[(j + 0) * kWords + woff];
-                    const uint32_t vw1 = s_v[(j + 1) * kWords + woff];
-                    const uint32_t vw2 = s_v[(j + 2) * kWords + woff];
-                    const uint32_t vw3 = s_v[(j + 3) * kWords + woff];
+                } else {
+                    const int woff = lane >> 2;
+                    const int sh   = (lane & 3) * 8;
+                    detail::unpack4_lm2_u8((s_k[(j + 0) * kKWords + woff] >> sh) & 0xFFu, kf0);
+                    detail::unpack4_lm2_u8((s_k[(j + 1) * kKWords + woff] >> sh) & 0xFFu, kf1);
+                    detail::unpack4_lm2_u8((s_k[(j + 2) * kKWords + woff] >> sh) & 0xFFu, kf2);
+                    detail::unpack4_lm2_u8((s_k[(j + 3) * kKWords + woff] >> sh) & 0xFFu, kf3);
+                }
+                if constexpr (kVIs4Bit) {
+                    const int woff = lane >> 1;
+                    const bool hi  = (lane & 1) != 0;
+                    const uint32_t vw0 = s_v[(j + 0) * kVWords + woff];
+                    const uint32_t vw1 = s_v[(j + 1) * kVWords + woff];
+                    const uint32_t vw2 = s_v[(j + 2) * kVWords + woff];
+                    const uint32_t vw3 = s_v[(j + 3) * kVWords + woff];
                     detail::unpack4_s4_u16(hi ? (vw0 >> 16) : (vw0 & 0xFFFFu), vf0);
                     detail::unpack4_s4_u16(hi ? (vw1 >> 16) : (vw1 & 0xFFFFu), vf1);
                     detail::unpack4_s4_u16(hi ? (vw2 >> 16) : (vw2 & 0xFFFFu), vf2);
@@ -1056,14 +1288,10 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
                 } else {
                     const int woff = lane >> 2;
                     const int sh   = (lane & 3) * 8;
-                    detail::unpack4_lm2_u8((s_k[(j + 0) * kWords + woff] >> sh) & 0xFFu, kf0);
-                    detail::unpack4_lm2_u8((s_k[(j + 1) * kWords + woff] >> sh) & 0xFFu, kf1);
-                    detail::unpack4_lm2_u8((s_k[(j + 2) * kWords + woff] >> sh) & 0xFFu, kf2);
-                    detail::unpack4_lm2_u8((s_k[(j + 3) * kWords + woff] >> sh) & 0xFFu, kf3);
-                    detail::unpack4_lm2_u8((s_v[(j + 0) * kWords + woff] >> sh) & 0xFFu, vf0);
-                    detail::unpack4_lm2_u8((s_v[(j + 1) * kWords + woff] >> sh) & 0xFFu, vf1);
-                    detail::unpack4_lm2_u8((s_v[(j + 2) * kWords + woff] >> sh) & 0xFFu, vf2);
-                    detail::unpack4_lm2_u8((s_v[(j + 3) * kWords + woff] >> sh) & 0xFFu, vf3);
+                    detail::unpack4_lm2_u8((s_v[(j + 0) * kVWords + woff] >> sh) & 0xFFu, vf0);
+                    detail::unpack4_lm2_u8((s_v[(j + 1) * kVWords + woff] >> sh) & 0xFFu, vf1);
+                    detail::unpack4_lm2_u8((s_v[(j + 2) * kVWords + woff] >> sh) & 0xFFu, vf2);
+                    detail::unpack4_lm2_u8((s_v[(j + 3) * kVWords + woff] >> sh) & 0xFFu, vf3);
                 }
 
                 float d0 = fmaf(q[0], kf0[0], fmaf(q[1], kf0[1], fmaf(q[2], kf0[2], q[3] * kf0[3])));
@@ -1104,18 +1332,22 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
             }
             for (; j < tile_n; ++j) {
                 float kf[4], vf[4];
-                if constexpr (CODEC == KvCodecKind::K4V4) {
-                    const uint32_t kw  = s_k[j * kWords + (lane >> 1)];
-                    const uint32_t vw  = s_v[j * kWords + (lane >> 1)];
+                if constexpr (kKIs4Bit) {
+                    const uint32_t kw  = s_k[j * kKWords + (lane >> 1)];
                     const uint32_t k16 = (lane & 1) ? (kw >> 16) : (kw & 0xFFFFu);
-                    const uint32_t v16 = (lane & 1) ? (vw >> 16) : (vw & 0xFFFFu);
                     detail::unpack4_s4_u16(k16, kf);
-                    detail::unpack4_s4_u16(v16, vf);
                 } else {
-                    const uint32_t kw = s_k[j * kWords + (lane >> 2)];
-                    const uint32_t vw = s_v[j * kWords + (lane >> 2)];
+                    const uint32_t kw = s_k[j * kKWords + (lane >> 2)];
                     const int sh      = (lane & 3) * 8;
                     detail::unpack4_lm2_u8((kw >> sh) & 0xFFu, kf);
+                }
+                if constexpr (kVIs4Bit) {
+                    const uint32_t vw  = s_v[j * kVWords + (lane >> 1)];
+                    const uint32_t v16 = (lane & 1) ? (vw >> 16) : (vw & 0xFFFFu);
+                    detail::unpack4_s4_u16(v16, vf);
+                } else {
+                    const uint32_t vw = s_v[j * kVWords + (lane >> 2)];
+                    const int sh      = (lane & 3) * 8;
                     detail::unpack4_lm2_u8((vw >> sh) & 0xFFu, vf);
                 }
 
@@ -1144,6 +1376,404 @@ __global__ void __launch_bounds__(256, 4) d128_kv_codec_prefill_kernel(
         const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         detail::hadamard_rademacher_inv_warp_4(o, lane, inv_l);
         detail::store_bf16_4(out + (static_cast<size_t>(t) * n_q + qh) * 128ULL, lane, o);
+    }
+}
+
+// ============================================================================
+// 3b. `256T ldmatrix` Tensor-Core FlashAttention Prefill for K4V4, K4V2 & DEFECT
+//     - 256 threads (8 warps x 16 Q-vectors = `BQ=128`, `BKV=32`, `D=128`).
+//     - Applies `H128 * D_128` ONCE to Q on load into XOR-swizzled `sh_qe.q`.
+//     - Dequantizes packed K4/K2 & V4/V2 straight into XOR-swizzled BF16 `sh_k`/`sh_v`.
+//     - Runs `m16n8k16` BF16 TC with FP32 accumulators (`Q@K^T` and `P@V`).
+//     - Applies inverse `D_128 * H128` ONCE to normalized FP32 output `O` in epilogue!
+//     - Supports BOTH full causal (`window_size == 0`) AND SWA ring/linear (`window_size > 0`).
+//     - Exact `49,152 B` (48.0 KiB) static SMEM (2 CTAs/SM), `0 B` spills, `0 B` stack!
+//     - Gated by `OPTC_D128_CODEC_TC_PREFILL=1` (default ON; `=0` rollback to 3a).
+// ============================================================================
+template <KvCodecKind CODEC>
+__global__ void __launch_bounds__(256, 2) d128_kv_codec_prefill_tc_256t_kernel(
+    const __nv_bfloat16* __restrict__ Q,       // [T, n_q, 128]
+    const void*          __restrict__ K_cache, // [cap, n_kv, 16 or 8] uint32_t
+    const void*          __restrict__ K_sc,    // [cap, n_kv] float (K4V4/K4V2) or __half (DEFECT)
+    const void*          __restrict__ V_cache, // [cap, n_kv, 16 or 8] uint32_t
+    const void*          __restrict__ V_sc,    // [cap, n_kv] float (K4V4) or __half (DEFECT/K4V2)
+    __nv_bfloat16*       __restrict__ out,     // [T, n_q, 128]
+    int T, int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring
+) {
+    static_assert(CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::DEFECT || CODEC == KvCodecKind::K4V2,
+                  "d128_kv_codec_prefill_tc_256t_kernel supports K4V4, K4V2, and DEFECT");
+    constexpr int  kWarps   = 8;
+    constexpr int  BQ       = kWarps * 16; // 128 Q-vectors per CTA
+    constexpr int  BKV      = 32;          // 32 KV tokens per tile
+    constexpr int  D        = kHeadDim;
+    constexpr bool kKIs4Bit = (CODEC == KvCodecKind::K4V4 || CODEC == KvCodecKind::K4V2);
+    constexpr bool kVIs4Bit = (CODEC == KvCodecKind::K4V4);
+
+    const int gqa     = n_q / n_kv;
+    const int total_q = T * gqa;
+    const int q_base  = static_cast<int>(blockIdx.x) * BQ;
+    const int kvh     = static_cast<int>(blockIdx.y);
+    if (q_base >= total_q || kvh >= n_kv) return;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int wp   = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+    const int g    = lane >> 2;   // 0..7
+    const int t4   = lane & 3;    // 0..3
+
+    // Exact 49,152 B (48.0 KiB) static SMEM: 32 KiB Q/epilogue union + 8 KiB K + 8 KiB V!
+    __shared__ union {
+        alignas(16) __nv_bfloat16 q[kWarps][16][D]; // 32,768 B
+        alignas(16) float         ep[kWarps][8][D]; // 32,768 B
+    } sh_qe;
+    __shared__ alignas(16) __nv_bfloat16 sh_k[BKV][D]; // 8,192 B
+    __shared__ alignas(16) __nv_bfloat16 sh_v[BKV][D]; // 8,192 B
+
+    // 1. Each warp loads & rotates its 16 Q-vectors ONCE via `H128 * D_128` into XOR-swizzled `sh_qe.q`
+    {
+        const int c8   = lane >> 1;       // 0..15 (16B chunk = 8 BF16)
+        const int half = (lane & 1) << 2; // 0 or 4 BF16 offset within chunk
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int q_idx = q_base + wp * 16 + r;
+            uint2 q_packed = make_uint2(0u, 0u);
+            if (q_idx < total_q) {
+                const int qt = q_idx / gqa;
+                const int lq = q_idx - qt * gqa;
+                const int hq = kvh * gqa + lq;
+                float qf[4];
+                detail::load_bf16_4(Q + (static_cast<size_t>(qt) * n_q + hq) * D, lane, qf);
+                detail::hadamard_rademacher_fwd_warp_4(qf, lane);
+                const __nv_bfloat162 b0 = __floats2bfloat162_rn(qf[0], qf[1]);
+                const __nv_bfloat162 b1 = __floats2bfloat162_rn(qf[2], qf[3]);
+                q_packed = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&b0),
+                    *reinterpret_cast<const uint32_t*>(&b1));
+            }
+            const int swz_col = detail::swz128_chunk(r, c8) + half;
+            *reinterpret_cast<uint2*>(&sh_qe.q[wp][r][swz_col]) = q_packed;
+        }
+    }
+    __syncwarp();
+
+    // 2. CTA-level, warp-level, and per-lane row causal + SWA bounds
+    const int q_first       = q_base;
+    const int q_last        = min(total_q - 1, q_base + BQ - 1);
+    const int q_pos_cta_min = pos_offset + (q_first / gqa);
+    const int q_pos_cta_max = pos_offset + (q_last / gqa);
+    const int kv_beg_cta    = (window_size > 0 && q_pos_cta_min >= window_size)
+                            ? (q_pos_cta_min - window_size + 1) : 0;
+    const int kv_end_cta    = q_pos_cta_max + 1;
+
+    const int  w_first      = q_base + wp * 16;
+    const bool w_valid      = (w_first < total_q);
+    const bool w_full       = (w_first + 15 < total_q);
+    const int  w_last       = w_valid ? min(total_q - 1, w_first + 15) : 0;
+    const int  w_q_pos_min  = w_valid ? (pos_offset + (w_first / gqa)) : 0;
+    const int  w_q_pos_max  = w_valid ? (pos_offset + (w_last / gqa)) : -1;
+    const int  w_kv_beg_min = (w_valid && window_size > 0 && w_q_pos_min >= window_size)
+                            ? (w_q_pos_min - window_size + 1) : 0;
+    const int  w_kv_beg_max = (w_valid && window_size > 0 && w_q_pos_max >= window_size)
+                            ? (w_q_pos_max - window_size + 1) : 0;
+
+    const int q_idx_lo  = w_first + g;
+    const int q_idx_hi  = q_idx_lo + 8;
+    const int q_pos_lo  = (q_idx_lo < total_q) ? (pos_offset + (q_idx_lo / gqa)) : -1;
+    const int q_pos_hi  = (q_idx_hi < total_q) ? (pos_offset + (q_idx_hi / gqa)) : -1;
+    const int kv_beg_lo = (q_pos_lo >= 0)
+                        ? ((window_size > 0 && q_pos_lo >= window_size) ? (q_pos_lo - window_size + 1) : 0)
+                        : 0x3fffffff;
+    const int kv_beg_hi = (q_pos_hi >= 0)
+                        ? ((window_size > 0 && q_pos_hi >= window_size) ? (q_pos_hi - window_size + 1) : 0)
+                        : 0x3fffffff;
+
+    // Online softmax state (log2 domain -> 1-instruction MUFU.EX2) & FP32 accumulators (in H128 domain)
+    float m_lo = -1e30f, l_lo = 0.0f;
+    float m_hi = -1e30f, l_hi = 0.0f;
+    float o[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o[dt][0] = 0.0f; o[dt][1] = 0.0f; o[dt][2] = 0.0f; o[dt][3] = 0.0f;
+    }
+
+    const uint32_t* K_u32 = reinterpret_cast<const uint32_t*>(K_cache);
+    const uint16_t* K_u16 = reinterpret_cast<const uint16_t*>(K_cache);
+    const uint32_t* V_u32 = reinterpret_cast<const uint32_t*>(V_cache);
+    const uint16_t* V_u16 = reinterpret_cast<const uint16_t*>(V_cache);
+    const float*    K_sf  = reinterpret_cast<const float*>(K_sc);
+    const float*    V_sf  = reinterpret_cast<const float*>(V_sc);
+    const __half*   K_sh  = reinterpret_cast<const __half*>(K_sc);
+    const __half*   V_sh  = reinterpret_cast<const __half*>(V_sc);
+
+    const int ld_c8 = tid & 15; // 0..15
+    const int ld_r0 = tid >> 4; // 0..15
+    const int rq    = lane & 15;
+    const int cq_h  = lane >> 4;
+    const int rk    = lane & 7;
+    const int ck_h  = (lane >> 3) & 1;
+    const int rv    = lane & 15;
+
+    // 3. Main BKV=32 KV tile loop
+    for (int tile_kv0 = kv_beg_cta; tile_kv0 < kv_end_cta; tile_kv0 += BKV) {
+        const int tile_n = min(BKV, kv_end_cta - tile_kv0);
+
+        // 3a) 256 threads cooperatively dequantize packed K4/K2 & V4/V2 into XOR-swizzled BF16 SMEM
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int tk = p * 16 + ld_r0;
+            uint4 kv_val = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv_val = make_uint4(0u, 0u, 0u, 0u);
+            if (tk < tile_n) {
+                const int kv_pos   = tile_kv0 + tk;
+                const int slot     = is_ring ? (kv_pos % cap) : kv_pos;
+                const size_t kv_id = static_cast<size_t>(slot) * n_kv + kvh;
+                if constexpr (kKIs4Bit) {
+                    const float    ks = __ldg(K_sf + kv_id);
+                    const uint32_t kw = __ldg(K_u32 + kv_id * 16ULL + ld_c8);
+                    kv_val = detail::unpack8_s4_scaled_bf16x8(kw, ks);
+                } else {
+                    const float    ks = __half2float(__ldg(K_sh + kv_id));
+                    const uint16_t kw = __ldg(K_u16 + kv_id * 16ULL + ld_c8);
+                    kv_val = detail::unpack8_lm2_scaled_bf16x8(kw, ks);
+                }
+                if constexpr (kVIs4Bit) {
+                    const float    vs = __ldg(V_sf + kv_id);
+                    const uint32_t vw = __ldg(V_u32 + kv_id * 16ULL + ld_c8);
+                    vv_val = detail::unpack8_s4_scaled_bf16x8(vw, vs);
+                } else {
+                    const float    vs = __half2float(__ldg(V_sh + kv_id));
+                    const uint16_t vw = __ldg(V_u16 + kv_id * 16ULL + ld_c8);
+                    vv_val = detail::unpack8_lm2_scaled_bf16x8(vw, vs);
+                }
+            }
+            const int swz_c = detail::swz128_chunk(tk, ld_c8);
+            *reinterpret_cast<uint4*>(&sh_k[tk][swz_c]) = kv_val;
+            *reinterpret_cast<uint4*>(&sh_v[tk][swz_c]) = vv_val;
+        }
+        __syncthreads();
+
+        // 3b) Warp-uniform tile overlap skip
+        const bool warp_active = w_valid && (tile_kv0 <= w_q_pos_max) && ((tile_kv0 + tile_n - 1) >= w_kv_beg_min);
+        if (warp_active) {
+            // S[16, 32] = Q_rot[16, 128] @ K_rot[32, 128]^T via ldmatrix + m16n8k16 FP32-accum TC
+            float s[4][4] = {};
+            #pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                uint32_t a0, a1, a2, a3;
+                const uint32_t aq = static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh_qe.q[wp][rq][detail::swz128_chunk(rq, kd * 2 + cq_h)]));
+                detail::ldmatrix_x4_bf16(a0, a1, a2, a3, aq);
+
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    uint32_t b0, b1;
+                    const int r_k = nt * 8 + rk;
+                    const uint32_t ak = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        &sh_k[r_k][detail::swz128_chunk(r_k, kd * 2 + ck_h)]));
+                    detail::ldmatrix_x2_bf16(b0, b1, ak);
+                    detail::mma_m16n8k16_bf16(
+                        s[nt][0], s[nt][1], s[nt][2], s[nt][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+
+            // Online softmax (unmasked interior fast-path vs exact causal/SWA boundary path)
+            uint32_t pa[2][4];
+            const bool fully_unmasked = w_full && (tile_n == BKV) &&
+                                        (tile_kv0 >= w_kv_beg_max) &&
+                                        ((tile_kv0 + BKV - 1) <= w_q_pos_min);
+            if (fully_unmasked) {
+                float mt_lo = -1e30f;
+                float mt_hi = -1e30f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    s[nt][0] *= detail::kAttnScaleD128Log2E;
+                    s[nt][1] *= detail::kAttnScaleD128Log2E;
+                    s[nt][2] *= detail::kAttnScaleD128Log2E;
+                    s[nt][3] *= detail::kAttnScaleD128Log2E;
+                    mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                    mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+                }
+                mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 1));
+                mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 2));
+                mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 1));
+                mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 2));
+
+                const float mn_lo = fmaxf(m_lo, mt_lo);
+                const float mn_hi = fmaxf(m_hi, mt_hi);
+                const float al_lo = (l_lo > 0.0f) ? detail::ex2_approx(m_lo - mn_lo) : 0.0f;
+                const float al_hi = (l_hi > 0.0f) ? detail::ex2_approx(m_hi - mn_hi) : 0.0f;
+
+                if (l_lo > 0.0f || l_hi > 0.0f) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        o[dt][0] *= al_lo; o[dt][1] *= al_lo;
+                        o[dt][2] *= al_hi; o[dt][3] *= al_hi;
+                    }
+                }
+
+                float ps_lo = 0.0f, ps_hi = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int n0 = ks * 2;
+                    const int n1 = n0 + 1;
+                    const float p00 = detail::ex2_approx(s[n0][0] - mn_lo);
+                    const float p01 = detail::ex2_approx(s[n0][1] - mn_lo);
+                    const float p10 = detail::ex2_approx(s[n1][0] - mn_lo);
+                    const float p11 = detail::ex2_approx(s[n1][1] - mn_lo);
+                    ps_lo += (p00 + p01) + (p10 + p11);
+
+                    const float p02 = detail::ex2_approx(s[n0][2] - mn_hi);
+                    const float p03 = detail::ex2_approx(s[n0][3] - mn_hi);
+                    const float p12 = detail::ex2_approx(s[n1][2] - mn_hi);
+                    const float p13 = detail::ex2_approx(s[n1][3] - mn_hi);
+                    ps_hi += (p02 + p03) + (p12 + p13);
+
+                    pa[ks][0] = detail::pack_f2_bf162_u32(p00, p01);
+                    pa[ks][1] = detail::pack_f2_bf162_u32(p02, p03);
+                    pa[ks][2] = detail::pack_f2_bf162_u32(p10, p11);
+                    pa[ks][3] = detail::pack_f2_bf162_u32(p12, p13);
+                }
+                ps_lo += __shfl_xor_sync(0xFFFFFFFFu, ps_lo, 1);
+                ps_lo += __shfl_xor_sync(0xFFFFFFFFu, ps_lo, 2);
+                ps_hi += __shfl_xor_sync(0xFFFFFFFFu, ps_hi, 1);
+                ps_hi += __shfl_xor_sync(0xFFFFFFFFu, ps_hi, 2);
+                l_lo = fmaf(l_lo, al_lo, ps_lo);
+                m_lo = mn_lo;
+                l_hi = fmaf(l_hi, al_hi, ps_hi);
+                m_hi = mn_hi;
+            } else {
+                float mt_lo = -1e30f;
+                float mt_hi = -1e30f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int tk0 = nt * 8 + t4 * 2;
+                    const int tk1 = tk0 + 1;
+                    const int p0  = tile_kv0 + tk0;
+                    const int p1  = tile_kv0 + tk1;
+                    const bool v0_lo = (tk0 < tile_n) && (p0 >= kv_beg_lo) && (p0 <= q_pos_lo);
+                    const bool v1_lo = (tk1 < tile_n) && (p1 >= kv_beg_lo) && (p1 <= q_pos_lo);
+                    const bool v0_hi = (tk0 < tile_n) && (p0 >= kv_beg_hi) && (p0 <= q_pos_hi);
+                    const bool v1_hi = (tk1 < tile_n) && (p1 >= kv_beg_hi) && (p1 <= q_pos_hi);
+                    s[nt][0] = v0_lo ? (s[nt][0] * detail::kAttnScaleD128Log2E) : -1e30f;
+                    s[nt][1] = v1_lo ? (s[nt][1] * detail::kAttnScaleD128Log2E) : -1e30f;
+                    s[nt][2] = v0_hi ? (s[nt][2] * detail::kAttnScaleD128Log2E) : -1e30f;
+                    s[nt][3] = v1_hi ? (s[nt][3] * detail::kAttnScaleD128Log2E) : -1e30f;
+                    mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                    mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+                }
+                mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 1));
+                mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 2));
+                mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 1));
+                mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 2));
+
+                const bool  any_lo = (mt_lo > -1e29f);
+                const bool  any_hi = (mt_hi > -1e29f);
+                const float mn_lo  = any_lo ? fmaxf(m_lo, mt_lo) : m_lo;
+                const float mn_hi  = any_hi ? fmaxf(m_hi, mt_hi) : m_hi;
+                const float al_lo  = any_lo ? ((l_lo > 0.0f) ? detail::ex2_approx(m_lo - mn_lo) : 0.0f) : 1.0f;
+                const float al_hi  = any_hi ? ((l_hi > 0.0f) ? detail::ex2_approx(m_hi - mn_hi) : 0.0f) : 1.0f;
+
+                if ((any_lo && l_lo > 0.0f) || (any_hi && l_hi > 0.0f)) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        o[dt][0] *= al_lo; o[dt][1] *= al_lo;
+                        o[dt][2] *= al_hi; o[dt][3] *= al_hi;
+                    }
+                }
+
+                float ps_lo = 0.0f, ps_hi = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int n0 = ks * 2;
+                    const int n1 = n0 + 1;
+                    const float p00 = (s[n0][0] > -1e29f) ? detail::ex2_approx(s[n0][0] - mn_lo) : 0.0f;
+                    const float p01 = (s[n0][1] > -1e29f) ? detail::ex2_approx(s[n0][1] - mn_lo) : 0.0f;
+                    const float p10 = (s[n1][0] > -1e29f) ? detail::ex2_approx(s[n1][0] - mn_lo) : 0.0f;
+                    const float p11 = (s[n1][1] > -1e29f) ? detail::ex2_approx(s[n1][1] - mn_lo) : 0.0f;
+                    ps_lo += (p00 + p01) + (p10 + p11);
+
+                    const float p02 = (s[n0][2] > -1e29f) ? detail::ex2_approx(s[n0][2] - mn_hi) : 0.0f;
+                    const float p03 = (s[n0][3] > -1e29f) ? detail::ex2_approx(s[n0][3] - mn_hi) : 0.0f;
+                    const float p12 = (s[n1][2] > -1e29f) ? detail::ex2_approx(s[n1][2] - mn_hi) : 0.0f;
+                    const float p13 = (s[n1][3] > -1e29f) ? detail::ex2_approx(s[n1][3] - mn_hi) : 0.0f;
+                    ps_hi += (p02 + p03) + (p12 + p13);
+
+                    pa[ks][0] = detail::pack_f2_bf162_u32(p00, p01);
+                    pa[ks][1] = detail::pack_f2_bf162_u32(p02, p03);
+                    pa[ks][2] = detail::pack_f2_bf162_u32(p10, p11);
+                    pa[ks][3] = detail::pack_f2_bf162_u32(p12, p13);
+                }
+                ps_lo += __shfl_xor_sync(0xFFFFFFFFu, ps_lo, 1);
+                ps_lo += __shfl_xor_sync(0xFFFFFFFFu, ps_lo, 2);
+                ps_hi += __shfl_xor_sync(0xFFFFFFFFu, ps_hi, 1);
+                ps_hi += __shfl_xor_sync(0xFFFFFFFFu, ps_hi, 2);
+                if (any_lo) {
+                    l_lo = fmaf(l_lo, al_lo, ps_lo);
+                    m_lo = mn_lo;
+                }
+                if (any_hi) {
+                    l_hi = fmaf(l_hi, al_hi, ps_hi);
+                    m_hi = mn_hi;
+                }
+            }
+
+            // O_rot[16, 128] += P[16, 32] @ V_rot[32, 128] via ldmatrix.x2.trans + m16n8k16 FP32-accum TC
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int r_v = ks * 16 + rv;
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    uint32_t vb0, vb1;
+                    const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        &sh_v[r_v][detail::swz128_chunk(r_v, dt)]));
+                    detail::ldmatrix_x2_trans_bf16(vb0, vb1, av);
+                    detail::mma_m16n8k16_bf16(
+                        o[dt][0], o[dt][1], o[dt][2], o[dt][3],
+                        pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], vb0, vb1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Ensure all warps finished reading `sh_qe.q` before aliasing `sh_qe.ep`
+    __syncthreads();
+
+    if (!w_valid) return;
+
+    // 4. Epilogue: normalize FP32 `O_rot`, apply single inverse `D_128 * H128`, coalesced BF16 store!
+    const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+    const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const bool live_l = (half == 0) ? (l_lo > 0.0f) : (l_hi > 0.0f);
+        const float inv   = (half == 0) ? inv_lo : inv_hi;
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            const float v0 = (half == 0) ? o[dt][0] : o[dt][2];
+            const float v1 = (half == 0) ? o[dt][1] : o[dt][3];
+            sh_qe.ep[wp][g][dt * 8 + t4 * 2 + 0] = live_l ? (v0 * inv) : 0.0f;
+            sh_qe.ep[wp][g][dt * 8 + t4 * 2 + 1] = live_l ? (v1 * inv) : 0.0f;
+        }
+        __syncwarp();
+        for (int r = 0; r < 8; ++r) {
+            const int q_idx = w_first + half * 8 + r;
+            if (q_idx >= total_q) break; // Warp-uniform break: all 32 lanes execute FWHT together!
+            const int qt = q_idx / gqa;
+            const int lq = q_idx - qt * gqa;
+            const int hq = kvh * gqa + lq;
+
+            float ov[4] = {
+                sh_qe.ep[wp][r][lane * 4 + 0],
+                sh_qe.ep[wp][r][lane * 4 + 1],
+                sh_qe.ep[wp][r][lane * 4 + 2],
+                sh_qe.ep[wp][r][lane * 4 + 3]
+            };
+            detail::hadamard_rademacher_inv_warp_4(ov, lane, 1.0f);
+            detail::store_bf16_4(out + (static_cast<size_t>(qt) * n_q + hq) * D, lane, ov);
+        }
+        __syncwarp();
     }
 }
 
@@ -1182,13 +1812,22 @@ inline void launch_d128_kv_codec_prefill(
     int n_q, int n_kv, int cap, int window_size, bool is_ring,
     cudaStream_t stream
 ) {
-    const int gqa        = n_q / n_kv;
-    const int gqa_groups = (gqa + 7) / 8;
-    const int block_t    = (gqa <= 4) ? 128 : 256;
-    d128_kv_codec_prefill_kernel<CODEC>
-        <<<dim3(T, n_kv, gqa_groups), block_t, 0, stream>>>(
+    if (T <= 0 || n_q <= 0 || n_kv <= 0 || (n_q % n_kv) != 0) return;
+    const int gqa = n_q / n_kv;
+    if (optc_d128_codec_tc_prefill_enabled()) {
+        const int total_q = T * gqa;
+        const dim3 grid((total_q + 127) / 128, n_kv);
+        d128_kv_codec_prefill_tc_256t_kernel<CODEC><<<grid, 256, 0, stream>>>(
             Q, K_cache, K_sc, V_cache, V_sc, out,
-            pos_offset, n_q, n_kv, cap, window_size, is_ring);
+            T, pos_offset, n_q, n_kv, cap, window_size, is_ring);
+    } else {
+        const int gqa_groups = (gqa + 7) / 8;
+        const int block_t    = (gqa <= 4) ? 128 : 256;
+        d128_kv_codec_prefill_kernel<CODEC>
+            <<<dim3(T, n_kv, gqa_groups), block_t, 0, stream>>>(
+                Q, K_cache, K_sc, V_cache, V_sc, out,
+                pos_offset, n_q, n_kv, cap, window_size, is_ring);
+    }
 }
 
 } // namespace optc::d128_kv

@@ -79,8 +79,8 @@ inline std::unique_ptr<JsonSchemaFsm> create_configured_fsm(
 
     if (!use_raw_prompt && enable_thinking && arch_family != nullptr) {
         const std::string_view fam(arch_family);
-        if (fam == "qwen4_exp" || fam == "flash_next_exl3") {
-            // Qwen4ChatTemplate pre-opens `<think>\n` when enable_thinking == true.
+        if (fam == "qwen4_exp" || fam == "flash_next_exl3" || fam == "minimax_m2" || fam == "afmoe") {
+            // Qwen4 / MiniMax-M2 chat templates pre-open `<think>\n` when enable_thinking == true.
             fsm->allow_thinking_prefix("</think>");
         } else if (fam == "nemochonk_latent_moe") {
             // MistralChatTemplate ends at `[/INST]` without pre-opening `[THINK]`: allow OPTIONAL `[THINK]...[/THINK]`.

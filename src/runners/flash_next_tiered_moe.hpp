@@ -66,6 +66,9 @@ public:
 
     void reset_conversation() noexcept;
 
+    // Lever #2: Bulk-promote prefill-tracked domain-hot experts into Tier-0 VRAM right after prefill.
+    int promote_prefill_hot_experts(cudaStream_t stream, int max_swaps_per_layer = 32);
+
     FnTieredMoeStats stats() const noexcept;
 
 private:

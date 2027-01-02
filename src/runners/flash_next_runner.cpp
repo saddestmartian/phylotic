@@ -8623,6 +8623,11 @@ public:
         }
         if (need_sync) OPTC_CK(cudaStreamSynchronize(st_main_));
 
+        // Lever #2: Prefill-tracked Zipf bulk promotion so decode immediately starts ~75-85% hot!
+        if (tiered_moe_enabled_ && tiered_moe_ && (prompt_n - st.cache_n) > 1) {
+            (void)tiered_moe_->promote_prefill_hot_experts(st_main_, /*max_swaps_per_layer=*/32);
+        }
+
         if (has_fsm) {
             // Apply TVD=0 FSM mask onto raw prefill logits and re-sample token 0 (never cache masked logits!).
             if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V_, st_main_)) {

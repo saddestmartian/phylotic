@@ -677,6 +677,30 @@ inline void launch_afmoe_attn_prefill(
     }
 }
 
+template <bool USE_FP8_KV>
+inline void launch_afmoe_attn_verify(
+    const __nv_bfloat16* Q,
+    const void* K_cache, const float* K_sc,
+    const void* V_cache, const float* V_sc,
+    float* part_m, float* part_l, float* part_o,
+    __nv_bfloat16* out,
+    int T, int pos_offset, int n_q, int n_kv, int cap, int window_size, bool is_ring,
+    cudaStream_t stream = nullptr
+) {
+    const int eff_kv_len = (window_size > 0 && pos_offset >= window_size) ? window_size : pos_offset;
+    if (T >= 2 && T <= optc::shared_gqa_d128::kGqaVerifyMaxTokens &&
+        eff_kv_len >= optc::shared_gqa_d128::optc_gqa_verify_split_min_ctx() &&
+        optc::shared_gqa_d128::optc_gqa_verify_split_enabled()) {
+        optc::shared_gqa_d128::launch_gqa_d128_verify_split<USE_FP8_KV>(
+            Q, K_cache, K_sc, V_cache, V_sc, part_m, part_l, part_o, out,
+            T, pos_offset, n_q, n_kv, cap, window_size, is_ring, stream);
+    } else {
+        launch_afmoe_attn_prefill<USE_FP8_KV>(
+            Q, K_cache, K_sc, V_cache, V_sc, out,
+            T, pos_offset, n_q, n_kv, cap, window_size, is_ring, stream);
+    }
+}
+
 // ============================================================================
 // 5. Elementwise Helpers: Sigmoid Attn Gate, SwiGLU, BF16->FP32
 // ============================================================================
@@ -929,6 +953,60 @@ __global__ void afmoe_lm_head_fp8_kernel(
     const float val = warp_sum(acc) * W_sc[v];
     if (lane == 0) {
         logits[v] = val;
+    }
+}
+
+// Batched FP8-E4M3 LM Head (`[T, H] -> [T, V]` FP32, Grid: dim3((V+3)/4, T), Block: 128, 0 B SMEM/spills)
+__global__ void afmoe_lm_head_fp8_batch_kernel(
+    const __nv_bfloat16* __restrict__ h_in,   // [T, H]
+    const uint8_t*       __restrict__ W_fp8,  // [V, H]
+    const float*         __restrict__ W_sc,   // [V]
+    float*               __restrict__ logits, // [T, V] FP32
+    int V, int H
+) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v    = blockIdx.x * 4 + wid;
+    const int t    = blockIdx.y;
+    if (v >= V) return;
+
+    const __nv_bfloat16* hr = h_in + static_cast<size_t>(t) * H;
+    float acc = 0.0f;
+    if ((H & 15) == 0) {
+        const uint4* w16 = reinterpret_cast<const uint4*>(W_fp8 + static_cast<size_t>(v) * H);
+        const uint4* h8  = reinterpret_cast<const uint4*>(hr);
+        const int H16    = H >> 4;
+        for (int i = lane; i < H16; i += 32) {
+            const uint4 wv = w16[i];
+            const uint4 ha = __ldg(h8 + (i << 1));
+            const uint4 hb = __ldg(h8 + (i << 1) + 1);
+            auto dot4 = [](uint32_t wp, uint32_t hx, uint32_t hy) -> float {
+                float2 f01 = cvt_e4m3x2_f32(static_cast<uint16_t>(wp & 0xFFFFu));
+                float2 f23 = cvt_e4m3x2_f32(static_cast<uint16_t>(wp >> 16));
+                float2 h01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hx));
+                float2 h23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hy));
+                return f01.x * h01.x + f01.y * h01.y + f23.x * h23.x + f23.y * h23.y;
+            };
+            acc += dot4(wv.x, ha.x, ha.y) + dot4(wv.y, ha.z, ha.w)
+                 + dot4(wv.z, hb.x, hb.y) + dot4(wv.w, hb.z, hb.w);
+        }
+    } else {
+        const uint32_t* w4 = reinterpret_cast<const uint32_t*>(W_fp8 + static_cast<size_t>(v) * H);
+        const int H4 = H >> 2;
+        for (int i = lane; i < H4; i += 32) {
+            const uint32_t packed = w4[i];
+            float2 f01 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed & 0xFFFFu));
+            float2 f23 = cvt_e4m3x2_f32(static_cast<uint16_t>(packed >> 16));
+            const int base = i << 2;
+            acc += f01.x * __bfloat162float(hr[base + 0])
+                 + f01.y * __bfloat162float(hr[base + 1])
+                 + f23.x * __bfloat162float(hr[base + 2])
+                 + f23.y * __bfloat162float(hr[base + 3]);
+        }
+    }
+    const float val = warp_sum(acc) * W_sc[v];
+    if (lane == 0) {
+        logits[static_cast<size_t>(t) * V + v] = val;
     }
 }
 

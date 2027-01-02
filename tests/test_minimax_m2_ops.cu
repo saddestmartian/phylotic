@@ -1357,6 +1357,278 @@ static void test_wave_m2_1_gqa_grouped_decode_and_tc_prefill() {
                 pf_bf_leg_us, pf_bf_new_us, pf_bf_leg_us / std::max(pf_bf_new_us, 1e-6));
 }
 
+struct ScopedEnvM2 {
+    std::string name;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnvM2(const char* n, const char* val) : name(n) {
+        if (const char* p = std::getenv(n)) { had_prev = true; prev = p; }
+        set_v(val);
+    }
+    ~ScopedEnvM2() { set_v(had_prev ? prev.c_str() : nullptr); }
+    void set_v(const char* v) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v) setenv(name.c_str(), v, 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+};
+
+// ============================================================================
+// Test 9: Levers #1a + #1b + #2 + #3 on MiniMax-M2 EXL3_MCG Dispatcher
+//   - Round-robin per-layer pinned Tier-1 (+ =0 rollback)
+//   - AVX2 pinned bounce staging for pageable slabs (0-ULP + =0 rollback)
+//   - Prefill-tracked bulk Zipf promotion (0-ULP + cold->100% hot + =0 rollback)
+//   - Mapped generation flag poll + deferred unpin ring (0-ULP + 0 fallbacks + =0 rollback)
+//   - Strict 0 B VRAM leak + 0 leaked Tier-1 pins
+// ============================================================================
+static void test_m5_levers123_rr_pin_bounce_prefill_mapped_poll() {
+    using namespace optc::tiered_moe;
+    TieredMoeShape sh{};
+    sh.num_layers   = 4;
+    sh.num_experts  = 24;
+    sh.top_k        = 4;
+    sh.hidden_dim   = 256;
+    sh.inter_dim    = 128;
+    sh.act          = MoeActivationKind::SWIGLU;
+    sh.quant_kind   = SlabQuantKind::EXL3_MCG;
+    sh.exl3_bits_x2 = 4;
+    const ExpertSlotLayout lay = ExpertSlotLayout::compute(sh);
+
+    const int kVram = 6;
+    const int kColdPerL = sh.num_experts - kVram; // 18
+    const int kRam = sh.num_layers * kColdPerL;   // 72
+    const size_t chunk_b = static_cast<size_t>(lay.slab_bytes) * 6ULL; // 12 chunks
+    const int64_t pin_cap = static_cast<int64_t>(chunk_b * 9ULL);      // 54 pinned (75%) + 18 pageable (25%)
+
+    const auto p = temp_opme_path("m5_mcg_levers123");
+    CHECK(Tier2NvmeExpertStore::write_pack_file(p, sh, lay, [&](int l, int e, uint8_t* dst) {
+        fill_exl3_slab(sh, lay, l, e, dst);
+    }), "write_pack_file levers123");
+
+    const int T_pf = 16;
+    uint64_t seed = 0x12345678ULL;
+    std::vector<__nv_bfloat16> h_X(static_cast<size_t>(T_pf) * sh.hidden_dim);
+    for (auto& v : h_X) v = to_bf16(rand_f(seed, 0.5f));
+
+    __nv_bfloat16 *d_X = nullptr, *d_Y_ref = nullptr, *d_Y_got = nullptr;
+    int32_t* d_top_idx = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_X, h_X.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_ref, static_cast<size_t>(T_pf) * sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_got, static_cast<size_t>(T_pf) * sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_top_idx, static_cast<size_t>(T_pf) * sh.top_k * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpy(d_X, h_X.data(), h_X.size() * 2, cudaMemcpyHostToDevice));
+
+    // Warm CUDA allocator before leak measurement
+    {
+        Tier0VramExpertPool warm;
+        CHECK(warm.allocate(sh, lay, kVram, 8, true), "warm levers123");
+        warm.release();
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_before = 0, total_b = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_b));
+
+    {
+        // Verify OPTC_M5_ROUND_ROBIN_PIN=0 rollback reproduces legacy cliff
+        {
+            ScopedEnvM2 g_rr0("OPTC_M5_ROUND_ROBIN_PIN", "0");
+            Tier1HostExpertStore t1_leg;
+            CHECK(t1_leg.allocate(sh, lay, kRam, true, chunk_b, pin_cap), "t1_leg alloc");
+            for (int l = 0; l < sh.num_layers; ++l) {
+                for (int e = kVram; e < sh.num_experts; ++e) CHECK(t1_leg.bind_or_alloc_slot(l, e) != nullptr, "leg bind");
+            }
+            CHECK(t1_leg.layer_cuda_pinned_slots(0) == 18 && t1_leg.layer_cuda_pinned_slots(3) == 0,
+                  "OPTC_M5_ROUND_ROBIN_PIN=0 must leave layer 3 0% pinned");
+            t1_leg.release();
+        }
+
+        ScopedEnvM2 g_rr1("OPTC_M5_ROUND_ROBIN_PIN", "1");
+        ScopedEnvM2 g_bn1("OPTC_M5_AVX2_BOUNCE", "1");
+        ScopedEnvM2 g_pz1("OPTC_M5_PREFILL_ZIPF", "1");
+        ScopedEnvM2 g_mp1("OPTC_M5_MAPPED_POLL", "1");
+
+        Tier2NvmeExpertStore t2;
+        CHECK(t2.open(p), "open t2 levers123");
+        Tier0VramExpertPool ref_pool, pool2;
+        Tier1HostExpertStore ref_t1, t1_2;
+        CHECK(ref_pool.allocate(sh, lay, sh.num_experts, 8, true), "ref_pool alloc");
+        CHECK(pool2.allocate(sh, lay, kVram, 8, true), "pool2 alloc");
+        CHECK(t1_2.allocate(sh, lay, kRam, true, chunk_b, pin_cap), "t1_2 alloc");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(lay.slab_bytes)));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                CHECK(t2.read_expert_sync(l, e, stage, nullptr), "read slab levers123");
+                CHECK(ref_pool.preload_expert_sync(l, e, e, stage), "ref preload");
+                if (e < kVram) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "pool2 hot preload");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "t1_2 cold bind");
+                    std::memcpy(dst, stage, static_cast<size_t>(lay.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2.close(); // Strict 0 NVMe backing!
+
+        // Lever #1a check: 54 pinned / 4 layers = {14, 14, 13, 13}
+        CHECK(t1_2.layer_cuda_pinned_slots(0) == 14 && t1_2.layer_cuda_pinned_slots(1) == 14 &&
+              t1_2.layer_cuda_pinned_slots(2) == 13 && t1_2.layer_cuda_pinned_slots(3) == 13,
+              "Lever #1a round-robin pinned distribution across 4 layers mismatch");
+
+        optc::exl3_mcg::TieredExl3McgDispatcher disp_ref, disp_2t;
+        disp_ref.init(sh, lay, T_pf, 8);
+        disp_2t.init(sh, lay, T_pf, 8);
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+        // 1) Lever #1b (AVX2 bounce on pageable slabs) + Lever #3 (mapped flag poll on device d_top_idx + deferred unpin)
+        // Pick mix of hot + pinned cold + pageable cold experts in every layer (T=1 and T=4)!
+        std::vector<uint16_t> y_ref(static_cast<size_t>(4) * sh.top_k * sh.hidden_dim);
+        std::vector<uint16_t> y_got(static_cast<size_t>(4) * sh.top_k * sh.hidden_dim);
+        for (int T_test : {1, 4}) {
+            std::vector<int32_t> h_ids(static_cast<size_t>(T_test) * sh.top_k);
+            for (int l = 0; l < sh.num_layers; ++l) {
+                // Collect 2 pageable cold experts + 1 pinned cold + 1 hot for layer `l`
+                int pg0 = -1, pg1 = -1, pn0 = -1;
+                for (int e = kVram; e < sh.num_experts; ++e) {
+                    const int s = t1_2.find_slot(l, e);
+                    if (s >= 0 && !t1_2.is_slot_pinned(s)) {
+                        if (pg0 < 0) pg0 = e;
+                        else if (pg1 < 0) pg1 = e;
+                    } else if (s >= 0 && pn0 < 0) {
+                        pn0 = e;
+                    }
+                }
+                CHECK(pg0 >= 0 && pg1 >= 0 && pn0 >= 0, "expected both pinned and pageable cold experts in every layer");
+                for (int t = 0; t < T_test; ++t) {
+                    h_ids[static_cast<size_t>(t) * 4 + 0] = 0;
+                    h_ids[static_cast<size_t>(t) * 4 + 1] = pn0;
+                    h_ids[static_cast<size_t>(t) * 4 + 2] = pg0;
+                    h_ids[static_cast<size_t>(t) * 4 + 3] = pg1;
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_top_idx, h_ids.data(), h_ids.size() * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                disp_ref.run_layer(l, T_test, d_X, d_top_idx, nullptr, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+                TieredMoeStepStats s2{};
+                disp_2t.run_layer(l, T_test, d_X, d_top_idx, nullptr, d_Y_got, pool2, t1_2, nullptr, st, false, &s2);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK(s2.nvme_faults == 0, "levers123 decode must have 0 NVMe faults");
+                const size_t n_el = static_cast<size_t>(T_test) * sh.top_k * sh.hidden_dim;
+                CHECK_CUDA(cudaMemcpy(y_ref.data(), d_Y_ref, n_el * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(y_got.data(), d_Y_got, n_el * 2, cudaMemcpyDeviceToHost));
+                CHECK(std::memcmp(y_ref.data(), y_got.data(), n_el * 2) == 0,
+                      "EXL3_MCG Lever #1b bounce + Lever #3 mapped poll MUST be 0-ULP bit-exact vs All-VRAM!");
+            }
+        }
+        CHECK(disp_2t.bounce_copies() >= 16ULL, "Lever #1b AVX2 bounce must fire on pageable slabs");
+        CHECK(disp_2t.mapped_poll_hits() >= 8ULL && disp_2t.mapped_poll_fallbacks() == 0ULL,
+              "Lever #3 mapped poll must hit with 0 timeout fallbacks");
+        CHECK(disp_2t.deferred_unpins() >= 8ULL, "Lever #3 deferred unpin must fire");
+        CHECK(t1_2.pinned_slot_total() == 0, "Lever #3 deferred unpin leaked Tier-1 pins after stream sync");
+
+        // 2) Verify =0 rollbacks for OPTC_M5_AVX2_BOUNCE=0 and OPTC_M5_MAPPED_POLL=0 (0-ULP bit-exact + no new counter bumps!)
+        {
+            const uint64_t b0 = disp_2t.bounce_copies();
+            const uint64_t m0 = disp_2t.mapped_poll_hits();
+            const uint64_t u0 = disp_2t.deferred_unpins();
+            ScopedEnvM2 g_bn0("OPTC_M5_AVX2_BOUNCE", "0");
+            ScopedEnvM2 g_mp0("OPTC_M5_MAPPED_POLL", "0");
+            int32_t rb_ids[4] = {0, 10, 22, 23};
+            CHECK_CUDA(cudaMemcpyAsync(d_top_idx, rb_ids, sizeof(rb_ids), cudaMemcpyHostToDevice, st));
+            disp_ref.run_layer(3, 1, d_X, d_top_idx, nullptr, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+            disp_2t.run_layer(3, 1, d_X, d_top_idx, nullptr, d_Y_got, pool2, t1_2, nullptr, st, false, nullptr);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            const size_t n_el = static_cast<size_t>(sh.top_k) * sh.hidden_dim;
+            CHECK_CUDA(cudaMemcpy(y_ref.data(), d_Y_ref, n_el * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(y_got.data(), d_Y_got, n_el * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(y_ref.data(), y_got.data(), n_el * 2) == 0, "Rollback =0 must be 0-ULP bit-exact!");
+            CHECK(disp_2t.bounce_copies() == b0 && disp_2t.mapped_poll_hits() == m0 && disp_2t.deferred_unpins() == u0,
+                  "Rollback =0 must bypass bounce, mapped poll, and deferred unpin");
+        }
+
+        // 3) Lever #2: Prefill chunk (T=16, allow_zipf_swaps=false) targeting cold experts {18,19,20,21}
+        pool2.reset_conversation(false);
+        std::vector<int32_t> pf_ids(static_cast<size_t>(T_pf) * sh.top_k);
+        for (int t = 0; t < T_pf; ++t) {
+            pf_ids[static_cast<size_t>(t) * 4 + 0] = 18;
+            pf_ids[static_cast<size_t>(t) * 4 + 1] = 19;
+            pf_ids[static_cast<size_t>(t) * 4 + 2] = 20;
+            pf_ids[static_cast<size_t>(t) * 4 + 3] = 21;
+        }
+        CHECK_CUDA(cudaMemcpyAsync(d_top_idx, pf_ids.data(), pf_ids.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            disp_2t.run_layer(l, T_pf, d_X, d_top_idx, nullptr, d_Y_got, pool2, t1_2, nullptr, st, /*allow_zipf=*/false, nullptr);
+        }
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        // OPTC_M5_PREFILL_ZIPF=0 rollback must promote 0
+        {
+            ScopedEnvM2 g_pz0("OPTC_M5_PREFILL_ZIPF", "0");
+            CHECK(promote_prefill_hot_experts(sh.num_layers, pool2, t1_2, st, 8) == 0,
+                  "OPTC_M5_PREFILL_ZIPF=0 rollback must promote 0 experts");
+        }
+        // Default ON must bulk-promote all 4 cold experts across all 4 layers (16 total)
+        const int n_prom = promote_prefill_hot_experts(sh.num_layers, pool2, t1_2, st, 8);
+        CHECK(n_prom == 16, "Lever #2 prefill bulk promotion must promote 16 cold experts across 4 layers");
+        CHECK(t1_2.pinned_slot_total() == 0, "Lever #2 prefill bulk promotion leaked Tier-1 pins");
+
+        // Next decode step targeting {18,19,20,21} MUST start 100% hot in VRAM and be 0-ULP bit-exact!
+        int32_t dec_ids[4] = {18, 19, 20, 21};
+        CHECK_CUDA(cudaMemcpyAsync(d_top_idx, dec_ids, sizeof(dec_ids), cudaMemcpyHostToDevice, st));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            TieredMoeStepStats sd{};
+            disp_ref.run_layer(l, 1, d_X, d_top_idx, nullptr, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+            disp_2t.run_layer(l, 1, d_X, d_top_idx, nullptr, d_Y_got, pool2, t1_2, nullptr, st, true, &sd);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK(sd.hot_count == 4 && sd.cold_pcie == 0 && sd.nvme_faults == 0,
+                  "Decode step 0 after Lever #2 prefill bulk promotion must hit 100% Tier-0 VRAM!");
+            const size_t n_el = static_cast<size_t>(sh.top_k) * sh.hidden_dim;
+            CHECK_CUDA(cudaMemcpy(y_ref.data(), d_Y_ref, n_el * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(y_got.data(), d_Y_got, n_el * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(y_ref.data(), y_got.data(), n_el * 2) == 0,
+                  "Decode step 0 after Lever #2 prefill promotion MUST be 0-ULP bit-exact!");
+            for (int e = 0; e < sh.num_experts; ++e) {
+                CHECK((pool2.lookup_hot_slot(l, e) >= 0) != (t1_2.find_slot(l, e) >= 0),
+                      "Partition invariant violated after Lever #2 prefill promotion");
+            }
+        }
+
+        const uint64_t bc = disp_2t.bounce_copies();
+        const uint64_t mp = disp_2t.mapped_poll_hits();
+        const uint64_t du = disp_2t.deferred_unpins();
+        CHECK_CUDA(cudaStreamDestroy(st));
+        disp_2t.release();
+        disp_ref.release();
+        pool2.release();
+        ref_pool.release();
+        t1_2.release();
+        ref_t1.release();
+        std::printf("[PASS] test_m5_levers123_rr_pin_bounce_prefill_mapped_poll "
+                    "(RR-pin 14/14/13/13, bounce=%llu, prefill_prom=%d, mapped_poll=%llu/0fb, defer_unpin=%llu, 0-ULP!)\n",
+                    static_cast<unsigned long long>(bc), n_prom,
+                    static_cast<unsigned long long>(mp), static_cast<unsigned long long>(du));
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_after = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_after, &total_b));
+    CHECK(free_after == free_before, "test_m5_levers123_rr_pin_bounce_prefill_mapped_poll leaked VRAM");
+
+    CHECK_CUDA(cudaFree(d_X));
+    CHECK_CUDA(cudaFree(d_Y_ref));
+    CHECK_CUDA(cudaFree(d_Y_got));
+    CHECK_CUDA(cudaFree(d_top_idx));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1369,6 +1641,7 @@ int main() {
     test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps();
     test_helpers_and_router_edge_cases();
     test_wave_m2_1_gqa_grouped_decode_and_tc_prefill();
-    std::printf("[ALL PASS] test_minimax_m2_ops (9/9 tests passed)\n");
+    test_m5_levers123_rr_pin_bounce_prefill_mapped_poll();
+    std::printf("[ALL PASS] test_minimax_m2_ops (10/10 tests passed)\n");
     return 0;
 }

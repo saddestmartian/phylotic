@@ -11,8 +11,10 @@
 
 #include "runner_sdk.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace optc {
 
@@ -24,6 +26,15 @@ std::unique_ptr<IModelRunner> create_minimax_m2_runner(
     std::function<void()> finish_tok_load,
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta& parsed_meta);
+
+// Test/verification helper: runs `forward_verify_batch(tokens, K, pos_start)` on a `MinimaxM2Runner`
+// instance and returns `[K, V]` FP32 logits (throws if `runner` is not a `MinimaxM2Runner`).
+void minimax_m2_debug_forward_verify_logits(
+    IModelRunner& runner,
+    const int32_t* h_tokens,
+    int K,
+    int pos_start,
+    std::vector<float>& out_logits);
 
 // Explicit symbol anchor against MSVC/linker dead-stripping of static registrar.
 bool minimax_m2_runner_registered() noexcept;

@@ -46,6 +46,7 @@ enum class RequestedKvMode : uint8_t {
     K6v4   = 5,
     K4v4   = 6,
     Defect = 7,
+    K4v2   = 8,
 };
 
 inline const char* kv_mode_name(RequestedKvMode m) noexcept {
@@ -58,6 +59,7 @@ inline const char* kv_mode_name(RequestedKvMode m) noexcept {
         case RequestedKvMode::K6v4:   return "k6v4";
         case RequestedKvMode::K4v4:   return "k4v4";
         case RequestedKvMode::Defect: return "defect";
+        case RequestedKvMode::K4v2:   return "k4v2";
     }
     return "unknown";
 }
@@ -121,6 +123,10 @@ inline bool parse_kv_mode(std::string_view s, RequestedKvMode& out) noexcept {
         out = RequestedKvMode::K4v4;
         return true;
     }
+    if (detail::kv_mode_iequals(s, "k4v2")) {
+        out = RequestedKvMode::K4v2;
+        return true;
+    }
     if (detail::kv_mode_iequals(s, "defect") ||
         detail::kv_mode_iequals(s, "defect2") ||
         detail::kv_mode_iequals(s, "defect-544")) {
@@ -175,6 +181,7 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Bf16,
                 RequestedKvMode::K4v4,
+                RequestedKvMode::K4v2,
                 RequestedKvMode::Defect,
             };
         case ArchFamily::MINIMAX_M2:
@@ -182,6 +189,7 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Bf16,
                 RequestedKvMode::K4v4,
+                RequestedKvMode::K4v2,
                 RequestedKvMode::Defect,
             };
     }
@@ -400,6 +408,7 @@ inline void apply_requested_kv_mode(ServerConfig& cfg, RequestedKvMode mode) noe
         case RequestedKvMode::Bf16:
         case RequestedKvMode::Fp16:
         case RequestedKvMode::K6v4:
+        case RequestedKvMode::K4v2:
             cfg.k8v8_only_explicit_off = true;
             break;
         case RequestedKvMode::K8v8:

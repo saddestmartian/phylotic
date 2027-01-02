@@ -677,6 +677,31 @@ void test_cpu_avx2_parity_and_bw(int num_threads) {
     }
 }
 
+struct ScopedEnvGuard {
+    std::string name;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnvGuard(const char* n, const char* val) : name(n) {
+        if (const char* p = std::getenv(n)) {
+            had_prev = true;
+            prev = p;
+        }
+        set_val(val);
+    }
+    ~ScopedEnvGuard() {
+        if (had_prev) set_val(prev.c_str());
+        else set_val(nullptr);
+    }
+    void set_val(const char* v) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v) setenv(name.c_str(), v, 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+};
+
 // ============================================================================
 // GPU Test 6: Comprehensive Parity (0-ULP PCIe, D2H & Host-X CPU-AVX2, ACT_MODE=1,
 //             layer>0, UE8M0=0x00/0xFF, sync_end=false), Swap Stress, 3-Tier, 0 B Leak
@@ -1025,6 +1050,115 @@ void test_gpu_parity_swap_and_leak(int num_threads) {
                     static_cast<unsigned long long>(t0_2tier.bidir_swaps_committed()));
         t0_2tier.release();
         t1_chunked.release();
+    }
+
+    // 6d3) Lever #1a Round-Robin Multi-Layer Pinned Tier-1 + Lazy Warm-Victim Pin Migration +
+    //      Lever #2 GPU Prefill Bulk Zipf Promotion (0-ULP bit-exact vs All-VRAM + =0 rollback!)
+    {
+        TieredMoeShape sh4 = shape;
+        sh4.num_layers  = 4;
+        sh4.num_experts = 16;
+        const ExpertSlotLayout lay4 = ExpertSlotLayout::compute(sh4);
+        const int kVram4 = 4;
+        const int kRam4  = sh4.num_layers * (sh4.num_experts - kVram4); // 48 cold slots
+        const size_t chunk4 = static_cast<size_t>(lay4.slab_bytes) * 6ULL; // 8 chunks
+        const int64_t pin4  = static_cast<int64_t>(chunk4 * 6ULL);         // 36 pinned (75%) + 12 pageable (25%)
+
+        // Verify OPTC_M5_ROUND_ROBIN_PIN=0 legacy linear cliff (layers 0..2 = 12 pinned, layer 3 = 0 pinned!)
+        {
+            ScopedEnvGuard g_rr0("OPTC_M5_ROUND_ROBIN_PIN", "0");
+            Tier1HostExpertStore t1_leg;
+            CHECK_TRUE(t1_leg.allocate(sh4, lay4, kRam4, true, chunk4, pin4), "rr0 t1 alloc");
+            for (int l = 0; l < sh4.num_layers; ++l) {
+                for (int e = kVram4; e < sh4.num_experts; ++e) {
+                    CHECK_TRUE(t1_leg.bind_or_alloc_slot(l, e) != nullptr, "rr0 bind");
+                }
+            }
+            CHECK_TRUE(t1_leg.layer_cuda_pinned_slots(0) == 12 && t1_leg.layer_cuda_pinned_slots(3) == 0,
+                       "OPTC_M5_ROUND_ROBIN_PIN=0 rollback must reproduce legacy sequential pinning");
+            t1_leg.release();
+        }
+
+        // Verify OPTC_M5_ROUND_ROBIN_PIN=1 even distribution (9 pinned + 3 pageable in EVERY layer!)
+        ScopedEnvGuard g_rr1("OPTC_M5_ROUND_ROBIN_PIN", "1");
+        Tier1HostExpertStore t1_rr;
+        CHECK_TRUE(t1_rr.allocate(sh4, lay4, kRam4, true, chunk4, pin4), "rr1 t1 alloc");
+        Tier0VramExpertPool t0_rr;
+        CHECK_TRUE(t0_rr.allocate(sh4, lay4, kVram4, /*cold_scratch=*/8, true), "rr1 t0 alloc");
+        Tier0VramExpertPool ref4;
+        CHECK_TRUE(ref4.allocate(sh4, lay4, sh4.num_experts, 8, true), "ref4 alloc");
+
+        std::vector<uint8_t> tmp_slab(static_cast<size_t>(lay4.slab_bytes));
+        for (int l = 0; l < sh4.num_layers; ++l) {
+            for (int e = 0; e < sh4.num_experts; ++e) {
+                fill_deterministic_mxfp4_slab(sh4, lay4, l, e, tmp_slab.data());
+                CHECK_TRUE(ref4.preload_expert_sync(l, e, e, tmp_slab.data()), "ref4 preload");
+                if (e < kVram4) {
+                    CHECK_TRUE(t0_rr.preload_expert_sync(l, e, e, tmp_slab.data()), "t0_rr preload");
+                } else {
+                    uint8_t* dst = t1_rr.bind_or_alloc_slot(l, e);
+                    CHECK_TRUE(dst != nullptr, "t1_rr bind");
+                    std::memcpy(dst, tmp_slab.data(), static_cast<size_t>(lay4.slab_bytes));
+                }
+            }
+        }
+        for (int l = 0; l < sh4.num_layers; ++l) {
+            CHECK_TRUE(t1_rr.layer_cuda_pinned_slots(l) == 9,
+                       "OPTC_M5_ROUND_ROBIN_PIN=1 must give every layer exactly 9/12 pinned slots");
+        }
+
+        // Find the 3 pageable cold experts in layer 3, heat them during simulated prefill, and bulk-promote!
+        // Because they live in pageable RAM while layer 3 has 9 unhit pinned RAM experts, lazy migration
+        // MUST move 3 coldest pinned experts to pageable RAM so the evicted VRAM victims land in PINNED RAM!
+        std::vector<int32_t> l3_pageable;
+        for (int e = kVram4; e < sh4.num_experts; ++e) {
+            const int s = t1_rr.find_slot(3, e);
+            if (s >= 0 && !t1_rr.is_slot_pinned(s)) l3_pageable.push_back(e);
+        }
+        CHECK_TRUE(l3_pageable.size() == 3, "layer 3 must have 3 pageable cold experts");
+        for (int step = 0; step < 10; ++step) {
+            t0_rr.tracker().record_access(3, l3_pageable.data(), static_cast<int>(l3_pageable.size()), nullptr);
+        }
+        // Also give VRAM experts 0..2 score=1.0 so they are strictly warmer than unhit pinned RAM experts (score=0.0)
+        int32_t vram_warm[3] = {0, 1, 2};
+        t0_rr.tracker().record_access(3, vram_warm, 3, nullptr);
+
+        const int promoted = promote_prefill_hot_experts(sh4.num_layers, t0_rr, t1_rr, st_comp, 16);
+        CHECK_TRUE(promoted == 3, "GPU prefill bulk promotion must promote all 3 hot pageable experts in layer 3");
+        CHECK_TRUE(t0_rr.tier1_pin_migrations() >= 2ULL, "evicted warm VRAM victims must trigger lazy pinned migration");
+        CHECK_TRUE(t1_rr.pinned_slot_total() == 0, "GPU prefill bulk promotion leaked Tier-1 pins");
+
+        // Verify 0-ULP bit-exact GPU execution on layer 3 for BOTH promoted experts & evicted-to-RAM experts!
+        int32_t check_ids[8] = {l3_pageable[0], l3_pageable[1], l3_pageable[2], 3, 0, 1, 2, 4};
+        TieredMoeLayerRunner runner4;
+        CHECK_TRUE(runner4.allocate(sh4, 1), "runner4 alloc");
+        TieredMoeDispatchParams dp4{};
+        dp4.layer = 3; dp4.d_X = d_X; dp4.h_x_f32_opt = x_f32.data(); dp4.T = 1;
+        dp4.topk_ids = check_ids; dp4.topk_wts = wts; dp4.st_compute = st_comp;
+        dp4.strategy = ColdExecutionStrategy::PCIE_ASYNC_STREAM;
+        dp4.d_Y_out_f32 = d_Y_ref;
+        CHECK_TRUE(runner4.dispatch_layer(dp4, ref4, t1_rr, cpu_exec), "gpu6d3 ref");
+        CHECK_CUDA(cudaMemcpy(h_ref.data(), d_Y_ref, static_cast<size_t>(sh4.hidden_dim) * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        TieredMoeStepStats st4{};
+        dp4.d_Y_out_f32 = d_Y_got;
+        dp4.out_stats   = &st4;
+        CHECK_TRUE(runner4.dispatch_layer(dp4, t0_rr, t1_rr, cpu_exec), "gpu6d3 got");
+        CHECK_CUDA(cudaMemcpy(h_got.data(), d_Y_got, static_cast<size_t>(sh4.hidden_dim) * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        CHECK_TRUE(st4.hot_count == 4 && st4.cold_pcie == 4 && st4.nvme_faults == 0,
+                   "promoted layer-3 experts must now hit Tier-0 VRAM hot");
+        std::vector<float> r4(h_ref.begin(), h_ref.begin() + sh4.hidden_dim);
+        std::vector<float> g4(h_got.begin(), h_got.begin() + sh4.hidden_dim);
+        CHECK_TRUE(compare_vectors(r4, g4).exact_f32_diffs == 0,
+                   "GPU prefill bulk promotion + lazy pinned migration MUST be 0-ULP bit-exact!");
+        std::printf("[PASS] GPU-6d3: Lever #1a Round-Robin Pinned (9/12 every layer, %llu pin migrations) + "
+                    "Lever #2 GPU Prefill Bulk Zipf (0-ULP exact, 0 NVMe!)\n",
+                    static_cast<unsigned long long>(t0_rr.tier1_pin_migrations()));
+        runner4.release();
+        t0_rr.release();
+        ref4.release();
+        t1_rr.release();
     }
 
     CHECK_CUDA(cudaFree(d_X));
@@ -1494,6 +1628,91 @@ void run_silicon_benchmark(const std::string& shape_tag, int iters, int num_thre
     tier1.release();
 }
 
+void test_cpu_m5_levers12_roundrobin_avx2_prefill_zipf(int num_threads) {
+    TieredMoeShape sh{};
+    sh.num_layers  = 4;
+    sh.num_experts = 16;
+    sh.top_k       = 4;
+    sh.hidden_dim  = 128;
+    sh.inter_dim   = 64;
+    sh.act         = MoeActivationKind::SWIGLU;
+    const ExpertSlotLayout lay = ExpertSlotLayout::compute(sh);
+    const int kVram = 4;
+    const int kColdPerLayer = sh.num_experts - kVram; // 12
+    const int kRam = sh.num_layers * kColdPerLayer;   // 48
+    const size_t chunk_b = static_cast<size_t>(lay.slab_bytes) * 6ULL; // 8 chunks total
+    // Use non-CUDA-pinned? No: allocate with use_cuda_pinned=false for --cpu-only if no GPU;
+    // Actually in CPU-only mode we still test round-robin when cuda_pinned_slots > 0 if CUDA exists,
+    // plus AVX2 parallel copy and prefill bulk promotion (which work 100% in CPU-only mode!).
+
+    // 1) Parallel AVX2 non-temporal copy bit-exact verification across small & 3.57 MiB slabs
+    {
+        CpuWorkerPool pool(num_threads > 0 ? num_threads : 4);
+        const size_t test_sizes[] = {4096ULL, 65536ULL, 524288ULL, 3743744ULL};
+        for (size_t sz : test_sizes) {
+            uint8_t* src = static_cast<uint8_t*>(aligned_alloc_4k(sz));
+            uint8_t* dst = static_cast<uint8_t*>(aligned_alloc_4k(sz));
+            CHECK_TRUE(src != nullptr && dst != nullptr, "avx2 copy alloc");
+            for (size_t i = 0; i < sz; ++i) {
+                src[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (sz & 0xFFu));
+                dst[i] = 0xA5u;
+            }
+            parallel_copy_to_pinned_avx2(pool, dst, src, sz);
+            CHECK_TRUE(std::memcmp(src, dst, sz) == 0, "parallel_copy_to_pinned_avx2 must be byte-exact!");
+            aligned_free_4k(src);
+            aligned_free_4k(dst);
+        }
+    }
+
+    // 2) Prefill-tracked Zipf bulk promotion (CPU-only metadata mode) + OPTC_M5_PREFILL_ZIPF=0 rollback
+    {
+        Tier0VramExpertPool t0;
+        Tier1HostExpertStore t1;
+        CHECK_TRUE(t0.allocate(sh, lay, kVram, /*cold_scratch=*/8, /*allocate_gpu=*/false), "cpu prefill t0 alloc");
+        CHECK_TRUE(t1.allocate(sh, lay, kRam, /*use_cuda_pinned=*/false, chunk_b, 0), "cpu prefill t1 alloc");
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < kVram; ++e) {
+                CHECK_TRUE(t0.preload_expert_sync(l, e, e, nullptr), "cpu prefill preload hot");
+            }
+            for (int e = kVram; e < sh.num_experts; ++e) {
+                CHECK_TRUE(t1.bind_or_alloc_slot(l, e) != nullptr, "cpu prefill bind cold");
+            }
+        }
+        // Simulate prefill hits strongly favoring cold experts {10, 11, 12, 13} in every layer
+        int32_t hot_prefill_ids[4] = {10, 11, 12, 13};
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int step = 0; step < 8; ++step) {
+                t0.tracker().record_access(l, hot_prefill_ids, 4, nullptr);
+            }
+        }
+        // Rollback =0 must do 0 promotions
+        {
+            ScopedEnvGuard g_off("OPTC_M5_PREFILL_ZIPF", "0");
+            const int n0 = promote_prefill_hot_experts(sh.num_layers, t0, t1, nullptr, 32);
+            CHECK_TRUE(n0 == 0, "OPTC_M5_PREFILL_ZIPF=0 rollback must promote 0 experts");
+        }
+        // Default =1 must bulk-promote all 4 cold experts in every layer (16 total)
+        {
+            ScopedEnvGuard g_on("OPTC_M5_PREFILL_ZIPF", "1");
+            const int n1 = promote_prefill_hot_experts(sh.num_layers, t0, t1, nullptr, 32);
+            CHECK_TRUE(n1 == 16, "OPTC_M5_PREFILL_ZIPF=1 must promote all 16 prefill-hot experts");
+            CHECK_TRUE(t1.pinned_slot_total() == 0, "prefill bulk promotion leaked Tier-1 pins");
+            for (int l = 0; l < sh.num_layers; ++l) {
+                for (int e : hot_prefill_ids) {
+                    CHECK_TRUE(t0.lookup_hot_slot(l, e) >= 0, "promoted prefill expert must be hot in VRAM");
+                }
+                for (int e = 0; e < sh.num_experts; ++e) {
+                    const bool in_v = (t0.lookup_hot_slot(l, e) >= 0);
+                    const bool in_r = (t1.find_slot(l, e) >= 0);
+                    CHECK_TRUE(in_v != in_r, "prefill bulk promotion violated VRAM XOR RAM partition");
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] CPU-5b: Lever #1b AVX2 NT parallel copy (4 KiB..3.57 MiB exact) & Lever #2 prefill bulk Zipf (+ =0 rollback)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1541,6 +1760,7 @@ int main(int argc, char** argv) {
     test_cpu_micro_skip_policy();
     test_cpu_tier2_nvme_iocp();
     test_cpu_avx2_parity_and_bw(num_threads);
+    test_cpu_m5_levers12_roundrobin_avx2_prefill_zipf(num_threads);
 
     if (cpu_only) {
         std::printf("ALL CPU-ONLY TIERED MOE STREAMING TESTS PASSED!\n");
