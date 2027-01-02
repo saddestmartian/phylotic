@@ -9,14 +9,14 @@
 //     preemption-safe yield backoff (zero per-layer std::thread creation, clean destructor shutdown).
 //   - Exact `EXL3_MCG` (`0xCBAC1FED`) `bits_x2 = 4` (2.0 bpw) `had_128` + `suh`/`svh` SwiGLU (and
 //     optional Clamped-ReLU^2) T=1 expert GEMV for any `H % 128 == 0`, `I % 128 == 0`.
-//   - Key Microarchitectural Insight (`AVX2_BITF32_NOSPILL` — 2.17x faster than F16C, 4.5x faster than LUT!):
+//   - Key Microarchitectural Insight (zero-spill AVX2+FMA+F16C `AVX2_F16C_NOSPILL` default &
+//     `AVX2_BITF32_NOSPILL` F16C-free fallback):
 //       Every `mcg` (`(state * 0xCBAC1FED & 0x8fff8fff) ^ 0x3b603b60`) half-precision summand is a
 //       STRICTLY NORMALIZED FP16 value with biased exponent in `{12, 13, 14, 15}` (zero denormals,
-//       zero zeros, zero NaNs/Infs!). Adding FP32 bias delta `112` yields FP32 exponent in
-//       `{124, 125, 126, 127}` = constant top 6 bits `011111` + 2 varying exponent bits + 10 mantissa
-//       bits! Thus BOTH `hlo` and `hhi` convert bit-exactly to FP32 via pure AVX2 shifts/masks +
-//       single `vpxor(0x3F6C0000)` — eliminating ALL `vcvtph2ps` and `vextracti128` Port-5 bottlenecks,
-//       halving FMA count (`(flo + fhi) * x`), and holding live YMM count at 12 <= 16 (zero stack spills!).
+//       zero zeros, zero NaNs/Infs!). Both `AVX2_F16C_NOSPILL` (default when F16C is present, 15
+//       live YMMs, zero spills) and `AVX2_BITF32_NOSPILL` (pure integer bit-shift/mask +
+//       `vpxor(0x3F6C0000)` FP32 decode, 12 live YMMs, zero spills) decode 8 states at a time with
+//       fused Phase 3+4 output Hadamard + BF16 writeback eliminating a full worker-pool barrier.
 //   - 100% portable scalar fallback when AVX2+FMA is unavailable.
 
 #include "optc/tiered_moe_cache.hpp"
@@ -285,8 +285,8 @@ private:
                 std::unique_lock<std::mutex> lk(mu_);
                 sleeping_count_.fetch_add(1, std::memory_order_seq_cst);
                 cv_.wait(lk, [&]() {
-                    return stop_.load(std::memory_order_acquire) ||
-                           gen_.load(std::memory_order_acquire) != seen_gen;
+                    return stop_.load(std::memory_order_seq_cst) ||
+                           gen_.load(std::memory_order_seq_cst) != seen_gen;
                 });
                 sleeping_count_.fetch_sub(1, std::memory_order_relaxed);
                 g = gen_.load(std::memory_order_acquire);
@@ -1005,7 +1005,9 @@ public:
         const int h_blocks128 = H >> 7;
         const int total_out_b = num_cold * h_blocks128;
 #if OPTC_EXL3_CPU_X86_64
-        if (eff_mode == Exl3CpuKernelMode::AVX2_BITF32_NOSPILL && total_out_b >= pool_.num_threads()) {
+        if ((eff_mode == Exl3CpuKernelMode::AVX2_BITF32_NOSPILL ||
+             eff_mode == Exl3CpuKernelMode::AVX2_F16C_NOSPILL) &&
+            total_out_b >= pool_.num_threads()) {
             pool_.parallel_for_dynamic(total_out_b, 1, [&](int beg, int end) noexcept {
                 alignas(32) float z_tmp[128];
                 alignas(32) float y_tmp[128];
@@ -1016,9 +1018,16 @@ public:
                     const int nt_base = blk << 3;
                     const uint8_t* slab = slab_ptrs[c];
                     const uint16_t* tr = reinterpret_cast<const uint16_t*>(slab + layout.down_trellis_off);
-                    const double* mp = scratch_mid_pairs_.data() + static_cast<size_t>(c) * x_pair_i_stride;
-                    for (int t = 0; t < 8; ++t) {
-                        gemv_ntile_bitf32_nospill_avx2(tr, mp, z_tmp + t * 16, i_tiles, h_tiles, nt_base + t);
+                    if (eff_mode == Exl3CpuKernelMode::AVX2_BITF32_NOSPILL) {
+                        const double* mp = scratch_mid_pairs_.data() + static_cast<size_t>(c) * x_pair_i_stride;
+                        for (int t = 0; t < 8; ++t) {
+                            gemv_ntile_bitf32_nospill_avx2(tr, mp, z_tmp + t * 16, i_tiles, h_tiles, nt_base + t);
+                        }
+                    } else {
+                        const float* mq = scratch_mid_packed_.data() + static_cast<size_t>(c) * static_cast<size_t>(i_tiles) * 32u;
+                        for (int t = 0; t < 8; ++t) {
+                            gemv_ntile_f16c_nospill_avx2(tr, mq, z_tmp + t * 16, i_tiles, h_tiles, nt_base + t);
+                        }
                     }
                     const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(slab + layout.down_svh_off) + off;
                     apply_had128(z_tmp, y_tmp, nullptr, dn_svh, 128);
@@ -1154,17 +1163,17 @@ private:
 // 4. Runtime Policy Gate (`OPTC_EXL3_CPU_COLD` & `OPTC_EXL3_CPU_COLD_MAX`)
 // ============================================================================
 enum class Exl3CpuColdPolicy : uint8_t {
-    OFF      = 0, // =0: strict 0-ULP GPU PCIe rollback
-    AUTO     = 1, // auto: measured-win policy (pageable cold experts + overlap on >= 1 MiB slabs)
+    OFF      = 0, // =0 (default): strict 0-ULP GPU PCIe path (zero regression on PCIe 5.0 hosts with AVX2 bounce)
+    AUTO     = 1, // auto: measured-win policy (pageable cold experts >= 1 MiB on CPU, pinned slabs on PCIe)
     FORCE_ON = 2, // =1: force CPU cold execution for up to max_experts on any valid EXL3_MCG shape
 };
 
 inline Exl3CpuColdPolicy parse_exl3_cpu_cold_policy() noexcept {
     const char* v = std::getenv("OPTC_EXL3_CPU_COLD");
-    if (!v || !*v) return Exl3CpuColdPolicy::AUTO;
+    if (!v || !*v) return Exl3CpuColdPolicy::OFF;
     std::string s(v);
     const size_t first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return Exl3CpuColdPolicy::AUTO;
+    if (first == std::string::npos) return Exl3CpuColdPolicy::OFF;
     const size_t last = s.find_last_not_of(" \t\r\n");
     s = s.substr(first, last - first + 1);
     for (char& c : s) {
@@ -1173,7 +1182,7 @@ inline Exl3CpuColdPolicy parse_exl3_cpu_cold_policy() noexcept {
     if (s == "0" || s == "false" || s == "off" || s == "no") return Exl3CpuColdPolicy::OFF;
     if (s == "1" || s == "true"  || s == "on"  || s == "yes" || s == "force" || s == "all") return Exl3CpuColdPolicy::FORCE_ON;
     if (s == "auto") return Exl3CpuColdPolicy::AUTO;
-    return Exl3CpuColdPolicy::AUTO;
+    return Exl3CpuColdPolicy::OFF;
 }
 
 inline int parse_exl3_cpu_cold_max(int default_max = 2) noexcept {

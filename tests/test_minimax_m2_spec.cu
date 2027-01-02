@@ -453,7 +453,8 @@ static void test_forward_verify_batch_parity(const MiniModelArtifacts& art, cons
     const std::vector<int32_t> verify_seq = {73, 74, 75, 76, 77, 78, 79, 80};
 
     for (RequestedKvMode kvm : {RequestedKvMode::K8v8, RequestedKvMode::Bf16,
-                                RequestedKvMode::K4v4, RequestedKvMode::Defect}) {
+                                RequestedKvMode::K4v4, RequestedKvMode::K4v2,
+                                RequestedKvMode::Defect}) {
         auto runner = load_mini_runner(art, kvm, /*disable_sam=*/false);
         const int V = runner->info().vocab_size;
 
@@ -500,7 +501,7 @@ static void test_forward_verify_batch_parity(const MiniModelArtifacts& art, cons
             CHECK(argmax_matches == K, "forward_verify_batch must match 100% greedy argmax");
         }
     }
-    std::printf("[PASS] test_forward_verify_batch_parity (%s, K=1/2/4/8, K8V8/BF16/K4V4/DEFECT)\n", fmt_label);
+    std::printf("[PASS] test_forward_verify_batch_parity (%s, K=1/2/4/8, K8V8/BF16/K4V4/K4V2/DEFECT)\n", fmt_label);
 }
 
 // ============================================================================

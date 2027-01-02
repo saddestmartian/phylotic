@@ -699,9 +699,18 @@ static void test_hybrid_dispatcher_e2e_and_overlap() {
         disp_ref.run_layer(0, 1, d_X, nullptr, ids_mix, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
         CHECK_CUDA(cudaStreamSynchronize(st));
 
-        // 2) Exact 0-ULP Rollback (`OPTC_EXL3_CPU_COLD=0`):
-        //    Verify bit-exact 0-ULP determinism across repeated rollback runs (and near-exact vs 8-wide
-        //    All-VRAM where dynamic Split-K `SK(u=8)` vs `SK(u=4)` may differ by at most 1 BF16 ULP).
+        // 2) Default Policy & Exact 0-ULP Rollback (`OPTC_EXL3_CPU_COLD` unset -> OFF; `=0` -> OFF):
+        //    Verify default is OFF (zero regression on PCIe 5.0 hosts with AVX2 bounce), while `auto`
+        //    and `1` remain selectable for live A/B and PCIe 3/4 hosts.
+        set_env_var("OPTC_EXL3_CPU_COLD", "");
+        CHECK(parse_exl3_cpu_cold_policy() == Exl3CpuColdPolicy::OFF,
+              "Unset OPTC_EXL3_CPU_COLD must default to OFF");
+        set_env_var("OPTC_EXL3_CPU_COLD", "auto");
+        CHECK(parse_exl3_cpu_cold_policy() == Exl3CpuColdPolicy::AUTO,
+              "OPTC_EXL3_CPU_COLD=auto must parse to AUTO");
+        set_env_var("OPTC_EXL3_CPU_COLD", "1");
+        CHECK(parse_exl3_cpu_cold_policy() == Exl3CpuColdPolicy::FORCE_ON,
+              "OPTC_EXL3_CPU_COLD=1 must parse to FORCE_ON");
         set_env_var("OPTC_EXL3_CPU_COLD", "0");
         TieredMoeStepStats st_rb{};
         disp_h.run_layer(0, 1, d_X, nullptr, ids_mix, d_Y_rb, pool_h, t1_h, nullptr, st, false, &st_rb);
