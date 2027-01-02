@@ -16,14 +16,19 @@ struct FnTieredMoeStats {
     int      hot_slots_per_layer = 0;
     int      num_experts         = 0;
     int      ram_slots           = 0;
+    int      ram_pinned_slots    = 0;
+    int      ram_chunks          = 0;
     double   vram_gib            = 0.0;
     double   ram_gib             = 0.0;
+    double   ram_pinned_gib      = 0.0;
     bool     ram_pinned          = false;
     bool     nvme_open           = false;
+    bool     zipf_enabled        = false;
     uint64_t hot_hits            = 0;
     uint64_t cold_streams        = 0;
     uint64_t nvme_faults         = 0;
     uint64_t zipf_swaps          = 0;
+    uint64_t bidir_swaps         = 0;
 };
 
 class FnTieredExl3Moe {

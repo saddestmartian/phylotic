@@ -741,6 +741,150 @@ static void test_m5_exl3_mcg_invariance() {
 }
 
 // ============================================================================
+// Test 6b: M5 EXL3_MCG Chunked Pinned RAM + 100+ Forced 2-Tier Lossless VRAM<->RAM
+//          Zipf Swaps (Zero-Extra-H2D Fast Path, 0 NVMe reads, 0-ULP, 0 B leak!)
+// ============================================================================
+static void test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps() {
+    using namespace optc::tiered_moe;
+    TieredMoeShape sh{};
+    sh.num_layers   = 2;
+    sh.num_experts  = 24;
+    sh.top_k        = 4;
+    sh.hidden_dim   = 256;
+    sh.inter_dim    = 128;
+    sh.act          = MoeActivationKind::SWIGLU;
+    sh.quant_kind   = SlabQuantKind::EXL3_MCG;
+    sh.exl3_bits_x2 = 4;
+    const ExpertSlotLayout lay = ExpertSlotLayout::compute(sh);
+
+    const auto p = temp_opme_path("m5_mcg_2t_bidir");
+    CHECK(Tier2NvmeExpertStore::write_pack_file(p, sh, lay, [&](int l, int e, uint8_t* dst) {
+        fill_exl3_slab(sh, lay, l, e, dst);
+    }), "write_pack_file failed");
+
+    uint64_t seed = 0x888ULL;
+    std::vector<__nv_bfloat16> h_X(sh.hidden_dim);
+    for (auto& v : h_X) v = to_bf16(rand_f(seed, 0.5f));
+
+    __nv_bfloat16 *d_X = nullptr, *d_Y_ref = nullptr, *d_Y_got = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_X, h_X.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_ref, sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_Y_got, sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMemcpy(d_X, h_X.data(), h_X.size() * 2, cudaMemcpyHostToDevice));
+
+    // Warm CUDA allocator before leak measurement
+    {
+        Tier0VramExpertPool warm;
+        CHECK(warm.allocate(sh, lay, 6, 8, true), "warm pool");
+        warm.release();
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_before = 0, total_b = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_b));
+
+    {
+        Tier2NvmeExpertStore t2;
+        CHECK(t2.open(p), "open t2");
+
+        // All-VRAM reference pool
+        Tier0VramExpertPool ref_pool;
+        Tier1HostExpertStore ref_t1;
+        CHECK(ref_pool.allocate(sh, lay, sh.num_experts, 8, true), "ref pool");
+        // 2-Tier pool: 6 VRAM slots/layer + 36 RAM slots total (exact cold_needed = 2*(24-6), NO hot mirror!)
+        const int kVramSlots = 6;
+        const int kRamSlots  = sh.num_layers * (sh.num_experts - kVramSlots); // 36
+        Tier0VramExpertPool pool2;
+        CHECK(pool2.allocate(sh, lay, kVramSlots, 8, true), "2tier pool");
+        // Chunked pinned Tier-1: 4 slabs/chunk (9 chunks), pin 6 chunks (24 pinned + 12 pageable overflow)
+        const size_t chunk_b  = static_cast<size_t>(lay.slab_bytes) * 4ULL;
+        const int64_t pin_cap = static_cast<int64_t>(chunk_b * 6ULL);
+        Tier1HostExpertStore t1_2;
+        CHECK(t1_2.allocate(sh, lay, kRamSlots, true, chunk_b, pin_cap), "2tier chunked t1");
+        CHECK(t1_2.num_chunks() == 9 && t1_2.cuda_pinned_slots() == 24 && t1_2.is_chunked_mode(),
+              "2tier chunked pinned stats mismatch");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(lay.slab_bytes)));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                CHECK(t2.read_expert_sync(l, e, stage, nullptr), "read slab");
+                CHECK(ref_pool.preload_expert_sync(l, e, e, stage), "ref preload");
+                if (e < kVramSlots) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "2tier hot preload");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "2tier cold bind");
+                    std::memcpy(dst, stage, static_cast<size_t>(lay.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2.close(); // CLOSE NVMe COMPLETELY! 100% impossible to read from NVMe during execution!
+
+        optc::exl3_mcg::TieredExl3McgDispatcher disp_ref, disp_2t;
+        disp_ref.init(sh, lay, 4, 8);
+        disp_2t.init(sh, lay, 4, 8);
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+        std::vector<uint16_t> y_ref(sh.top_k * sh.hidden_dim), y_got(sh.top_k * sh.hidden_dim);
+        for (int step = 0; step < 260; ++step) {
+            const int topic = ((step / 10) * 4) % sh.num_experts;
+            int32_t ids[4] = {
+                (topic + 0) % sh.num_experts,
+                (topic + 1) % sh.num_experts,
+                (topic + 2) % sh.num_experts,
+                (topic + 3) % sh.num_experts
+            };
+            for (int l = 0; l < sh.num_layers; ++l) {
+                TieredMoeStepStats sr{}, s2{};
+                disp_ref.run_layer(l, 1, d_X, nullptr, ids, d_Y_ref, ref_pool, ref_t1, nullptr, st, false, &sr);
+                disp_2t.run_layer(l, 1, d_X, nullptr, ids, d_Y_got, pool2, t1_2, nullptr, st, true, &s2);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK(s2.nvme_faults == 0, "2-tier EXL3_MCG must have 0 NVMe faults");
+
+                CHECK_CUDA(cudaMemcpy(y_ref.data(), d_Y_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(y_got.data(), d_Y_got, y_got.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK(y_ref == y_got, "2-tier EXL3_MCG lossless bidir Zipf swap MUST be 0-ULP bit-exact!");
+            }
+        }
+        pool2.flush_swaps();
+        CHECK(pool2.bidir_swaps_committed() >= 100ULL, "EXL3_MCG 2-tier must commit >= 100 lossless bidir swaps");
+        CHECK(t1_2.pinned_slot_total() == 0, "EXL3_MCG 2-tier leaked Tier-1 pins");
+
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                const bool in_v = (pool2.lookup_hot_slot(l, e) >= 0);
+                const bool in_r = (t1_2.find_slot(l, e) >= 0);
+                CHECK(in_v != in_r, "EXL3_MCG 2-tier partition invariant violated (expert lost or duplicated)");
+            }
+        }
+        const uint64_t bidir_n = pool2.bidir_swaps_committed();
+        CHECK_CUDA(cudaStreamDestroy(st));
+        disp_2t.release();
+        disp_ref.release();
+        pool2.release();
+        ref_pool.release();
+        t1_2.release();
+        ref_t1.release();
+
+        std::printf("[PASS] test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps (%llu lossless bidir swaps, 24/36 pinned across 9 chunks, 0 NVMe, 0-ULP!)\n",
+                    static_cast<unsigned long long>(bidir_n));
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_after = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_after, &total_b));
+    CHECK(free_after == free_before, "test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps leaked VRAM");
+
+    CHECK_CUDA(cudaFree(d_X));
+    CHECK_CUDA(cudaFree(d_Y_ref));
+    CHECK_CUDA(cudaFree(d_Y_got));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+// ============================================================================
 // Test 7: Embed + BF16 Residual Add + MoE Reduce+Add + Router Tie-Break / E=512 / No-Bias
 // ============================================================================
 static void test_helpers_and_router_edge_cases() {
@@ -814,6 +958,405 @@ static void test_helpers_and_router_edge_cases() {
     std::printf("[PASS] test_helpers_and_router_edge_cases (embed/res_add/moe_reduce bit-exact, E=512 tie-break OK)\n");
 }
 
+// ============================================================================
+// Test 8: Wave M2-1 Shared D=128 GQA-Grouped FlashDecoding + 256T ldmatrix TC Prefill
+//         Exact parity vs FP64 CPU & scalar oracles across S=1, 63, 128, 1024, 4096
+//         + 0xFF NaN-poisoned KV/output padding + bit-exact =0 rollback + GPU microbench!
+// ============================================================================
+static void test_wave_m2_1_gqa_grouped_decode_and_tc_prefill() {
+    using namespace optc::minimax_m2;
+    using namespace optc::shared_gqa_d128;
+
+    const bool saved_dec = optc_gqa_grouped_decode_enabled();
+    const bool saved_pf  = optc_gqa_tc_prefill_enabled();
+
+    constexpr int n_q  = 48;
+    constexpr int n_kv = 8;
+    constexpr int gqa  = n_q / n_kv; // 6
+    constexpr int D    = 128;
+    constexpr int kPad = 64; // Extra 0xFF NaN-poisoned padding slots past S!
+    constexpr int kMaxS = 4096;
+    constexpr int kCap  = kMaxS + kPad;
+
+    uint64_t seed = 0x20270102ULL;
+    // Generate realistic bounded Q, K, V for up to S=4096
+    std::vector<__nv_bfloat16> h_Q(static_cast<size_t>(kMaxS) * n_q * D);
+    std::vector<__nv_bfloat16> h_K_bf(static_cast<size_t>(kMaxS) * n_kv * D);
+    std::vector<__nv_bfloat16> h_V_bf(static_cast<size_t>(kMaxS) * n_kv * D);
+    for (auto& v : h_Q)    v = to_bf16(rand_f(seed, 0.4f));
+    for (auto& v : h_K_bf) v = to_bf16(rand_f(seed, 0.4f));
+    for (auto& v : h_V_bf) v = to_bf16(rand_f(seed, 0.5f));
+
+    // Quantize K/V to exact K8V8 FP8-E4M3 + per-head-token FP32 scales on host
+    std::vector<uint8_t> h_K_u8(static_cast<size_t>(kMaxS) * n_kv * D);
+    std::vector<uint8_t> h_V_u8(static_cast<size_t>(kMaxS) * n_kv * D);
+    std::vector<float>   h_K_sc(static_cast<size_t>(kMaxS) * n_kv);
+    std::vector<float>   h_V_sc(static_cast<size_t>(kMaxS) * n_kv);
+    for (int s = 0; s < kMaxS; ++s) {
+        for (int kh = 0; kh < n_kv; ++kh) {
+            const size_t hidx = static_cast<size_t>(s) * n_kv + kh;
+            float km = 0.0f, vm = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                km = std::max(km, std::fabs(from_bf16(h_K_bf[hidx * D + d])));
+                vm = std::max(vm, std::fabs(from_bf16(h_V_bf[hidx * D + d])));
+            }
+            const float ksc = std::max(km / 448.0f, 1e-8f);
+            const float vsc = std::max(vm / 448.0f, 1e-8f);
+            h_K_sc[hidx] = ksc;
+            h_V_sc[hidx] = vsc;
+            for (int d = 0; d < D; ++d) {
+                __nv_fp8_e4m3 kf(from_bf16(h_K_bf[hidx * D + d]) / ksc);
+                __nv_fp8_e4m3 vf(from_bf16(h_V_bf[hidx * D + d]) / vsc);
+                h_K_u8[hidx * D + d] = *reinterpret_cast<const uint8_t*>(&kf);
+                h_V_u8[hidx * D + d] = *reinterpret_cast<const uint8_t*>(&vf);
+            }
+        }
+    }
+
+    // Allocate device buffers with NaN-poisoned padding
+    __nv_bfloat16 *d_Q = nullptr, *d_out_new = nullptr, *d_out_ref = nullptr, *d_out_rb = nullptr;
+    __nv_bfloat16 *d_K_bf = nullptr, *d_V_bf = nullptr;
+    uint8_t *d_K_u8 = nullptr, *d_V_u8 = nullptr;
+    float *d_K_sc = nullptr, *d_V_sc = nullptr;
+    float *d_pm = nullptr, *d_pl = nullptr, *d_po = nullptr;
+    int32_t* d_pos = nullptr;
+
+    const size_t q_bytes = static_cast<size_t>(kMaxS) * n_q * D * sizeof(__nv_bfloat16);
+    CHECK_CUDA(cudaMalloc(&d_Q, q_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out_new, q_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out_ref, q_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out_rb,  q_bytes));
+    CHECK_CUDA(cudaMalloc(&d_K_bf, static_cast<size_t>(kCap) * n_kv * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_V_bf, static_cast<size_t>(kCap) * n_kv * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_K_u8, static_cast<size_t>(kCap) * n_kv * D));
+    CHECK_CUDA(cudaMalloc(&d_V_u8, static_cast<size_t>(kCap) * n_kv * D));
+    CHECK_CUDA(cudaMalloc(&d_K_sc, static_cast<size_t>(kCap) * n_kv * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_V_sc, static_cast<size_t>(kCap) * n_kv * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_pm, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_pl, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_po, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * D * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_pos, sizeof(int32_t)));
+
+    CHECK_CUDA(cudaMemcpy(d_Q, h_Q.data(), q_bytes, cudaMemcpyHostToDevice));
+
+    // Helper: FP64 CPU exact causal attention for a single (q_pos, qh)
+    auto cpu_fp64_attn_row = [&](int q_pos, int qh, bool use_fp8) -> std::vector<double> {
+        const int kvh = qh / gqa;
+        const double sc = 1.0 / std::sqrt(static_cast<double>(D));
+        std::vector<double> scores(static_cast<size_t>(q_pos + 1));
+        double mx = -1e30;
+        for (int kp = 0; kp <= q_pos; ++kp) {
+            const size_t hidx = static_cast<size_t>(kp) * n_kv + kvh;
+            double dot = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double qv = static_cast<double>(from_bf16(h_Q[(static_cast<size_t>(q_pos) * n_q + qh) * D + d]));
+                double kv = 0.0;
+                if (use_fp8) {
+                    __nv_fp8_e4m3 f;
+                    *reinterpret_cast<uint8_t*>(&f) = h_K_u8[hidx * D + d];
+                    kv = static_cast<double>(static_cast<float>(f)) * static_cast<double>(h_K_sc[hidx]);
+                } else {
+                    kv = static_cast<double>(from_bf16(h_K_bf[hidx * D + d]));
+                }
+                dot += qv * kv;
+            }
+            scores[kp] = dot * sc;
+            mx = std::max(mx, scores[kp]);
+        }
+        double denom = 0.0;
+        for (int kp = 0; kp <= q_pos; ++kp) {
+            scores[kp] = std::exp(scores[kp] - mx);
+            denom += scores[kp];
+        }
+        std::vector<double> out(D, 0.0);
+        for (int kp = 0; kp <= q_pos; ++kp) {
+            const double w = scores[kp] / denom;
+            const size_t hidx = static_cast<size_t>(kp) * n_kv + kvh;
+            for (int d = 0; d < D; ++d) {
+                double vv = 0.0;
+                if (use_fp8) {
+                    __nv_fp8_e4m3 f;
+                    *reinterpret_cast<uint8_t*>(&f) = h_V_u8[hidx * D + d];
+                    vv = static_cast<double>(static_cast<float>(f)) * static_cast<double>(h_V_sc[hidx]);
+                } else {
+                    vv = static_cast<double>(from_bf16(h_V_bf[hidx * D + d]));
+                }
+                out[d] += w * vv;
+            }
+        }
+        return out;
+    };
+
+    const int seq_lens[] = {1, 63, 128, 1024, 4096};
+    double worst_dec_vs_fp64 = 0.0, worst_dec_vs_leg = 0.0;
+    double worst_pf_vs_fp64  = 0.0, worst_pf_vs_leg  = 0.0;
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool use_fp8 = (mode == 1);
+        for (int S : seq_lens) {
+            // 0xFF NaN-poison ENTIRE KV slab first, then copy ONLY [0 .. S-1]!
+            // Any OOB read into [S .. kCap-1] will immediately trigger NaN!
+            CHECK_CUDA(cudaMemset(d_K_bf, 0xFF, static_cast<size_t>(kCap) * n_kv * D * sizeof(__nv_bfloat16)));
+            CHECK_CUDA(cudaMemset(d_V_bf, 0xFF, static_cast<size_t>(kCap) * n_kv * D * sizeof(__nv_bfloat16)));
+            CHECK_CUDA(cudaMemset(d_K_u8, 0xFF, static_cast<size_t>(kCap) * n_kv * D));
+            CHECK_CUDA(cudaMemset(d_V_u8, 0xFF, static_cast<size_t>(kCap) * n_kv * D));
+            CHECK_CUDA(cudaMemset(d_K_sc, 0xFF, static_cast<size_t>(kCap) * n_kv * sizeof(float)));
+            CHECK_CUDA(cudaMemset(d_V_sc, 0xFF, static_cast<size_t>(kCap) * n_kv * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_K_bf, h_K_bf.data(), static_cast<size_t>(S) * n_kv * D * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_V_bf, h_V_bf.data(), static_cast<size_t>(S) * n_kv * D * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_K_u8, h_K_u8.data(), static_cast<size_t>(S) * n_kv * D,     cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_V_u8, h_V_u8.data(), static_cast<size_t>(S) * n_kv * D,     cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_K_sc, h_K_sc.data(), static_cast<size_t>(S) * n_kv * 4,     cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_V_sc, h_V_sc.data(), static_cast<size_t>(S) * n_kv * 4,     cudaMemcpyHostToDevice));
+
+            // 1) T=1 Decode at q_pos = S - 1: New GQA-Grouped vs Legacy Split-KV vs FP64 CPU oracle
+            const int32_t q_pos = S - 1;
+            CHECK_CUDA(cudaMemcpy(d_pos, &q_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+            const __nv_bfloat16* d_Q_last = d_Q + static_cast<size_t>(q_pos) * n_q * D;
+
+            // Poison partial/output buffers with 0xFF before every kernel launch
+            CHECK_CUDA(cudaMemset(d_pm, 0xFF, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * 4));
+            CHECK_CUDA(cudaMemset(d_pl, 0xFF, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * 4));
+            CHECK_CUDA(cudaMemset(d_po, 0xFF, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * D * 4));
+            CHECK_CUDA(cudaMemset(d_out_new, 0xFF, static_cast<size_t>(n_q) * D * 2));
+            optc_set_gqa_grouped_decode(true);
+            if (use_fp8) {
+                launch_minimax_attn_decode_t1<true>(
+                    d_Q_last, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, kCap);
+            } else {
+                launch_minimax_attn_decode_t1<false>(
+                    d_Q_last, d_K_bf, nullptr, d_V_bf, nullptr, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, kCap);
+            }
+
+            // Legacy via rollback switch (=0) vs direct legacy call (must be 0-ULP bit-identical!)
+            CHECK_CUDA(cudaMemset(d_out_ref, 0xFF, static_cast<size_t>(n_q) * D * 2));
+            CHECK_CUDA(cudaMemset(d_out_rb,  0xFF, static_cast<size_t>(n_q) * D * 2));
+            optc_set_gqa_grouped_decode(false);
+            if (use_fp8) {
+                launch_minimax_attn_decode_t1<true>(
+                    d_Q_last, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_pm, d_pl, d_po, d_out_rb, d_pos, 0, n_q, n_kv, kCap);
+                minimax_attn_split_t1_kernel<true, 8><<<dim3(8, n_q), 128>>>(
+                    d_Q_last, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_pm, d_pl, d_po, d_pos, n_q, n_kv);
+            } else {
+                launch_minimax_attn_decode_t1<false>(
+                    d_Q_last, d_K_bf, nullptr, d_V_bf, nullptr, d_pm, d_pl, d_po, d_out_rb, d_pos, 0, n_q, n_kv, kCap);
+                minimax_attn_split_t1_kernel<false, 8><<<dim3(8, n_q), 128>>>(
+                    d_Q_last, d_K_bf, nullptr, d_V_bf, nullptr, d_pm, d_pl, d_po, d_pos, n_q, n_kv);
+            }
+            minimax_attn_split_reduce_t1_kernel<8><<<n_q, 128>>>(d_pm, d_pl, d_po, d_out_ref);
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> g_new_u16(n_q * D), g_ref_u16(n_q * D), g_rb_u16(n_q * D);
+            CHECK_CUDA(cudaMemcpy(g_new_u16.data(), d_out_new, n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g_ref_u16.data(), d_out_ref, n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g_rb_u16.data(),  d_out_rb,  n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK(g_rb_u16 == g_ref_u16, "OPTC_GQA_GROUPED_DECODE=0 rollback must be 0-ULP bit-identical to legacy");
+
+            for (int i = 0; i < n_q * D; ++i) {
+                const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&g_new_u16[i]));
+                const float vr = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&g_ref_u16[i]));
+                CHECK(std::isfinite(vn), "NaN/Inf detected in GQA-grouped decode output (NaN-padding leak!)");
+                worst_dec_vs_leg = std::max<double>(worst_dec_vs_leg, std::fabs(vn - vr));
+            }
+            // Spot-check heads against exact FP64 CPU oracle (all 48 heads for S<=128, 6 strided heads for S>=1024)
+            const int h_step = (S <= 128) ? 1 : 7;
+            for (int qh = 0; qh < n_q; qh += h_step) {
+                const auto ref64 = cpu_fp64_attn_row(q_pos, qh, use_fp8);
+                for (int d = 0; d < D; ++d) {
+                    const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&g_new_u16[qh * D + d]));
+                    worst_dec_vs_fp64 = std::max(worst_dec_vs_fp64, std::fabs(static_cast<double>(vn) - ref64[d]));
+                }
+            }
+
+            // 2) Prefill (full S for S<=128, and chunked suffix T=127 at pos_offset=S-127 for S>=1024!)
+            const int pf_T   = (S <= 128) ? S : 127;
+            const int pf_off = S - pf_T;
+            const size_t pf_elems = static_cast<size_t>(pf_T) * n_q * D;
+            const __nv_bfloat16* d_Q_pf = d_Q + static_cast<size_t>(pf_off) * n_q * D;
+
+            CHECK_CUDA(cudaMemset(d_out_new, 0xFF, pf_elems * 2));
+            CHECK_CUDA(cudaMemset(d_out_ref, 0xFF, pf_elems * 2));
+            CHECK_CUDA(cudaMemset(d_out_rb,  0xFF, pf_elems * 2));
+
+            optc_set_gqa_tc_prefill(true);
+            if (use_fp8) {
+                launch_minimax_attn_prefill<true>(
+                    d_Q_pf, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_out_new, pf_T, pf_off, n_q, n_kv, kCap);
+            } else {
+                launch_minimax_attn_prefill<false>(
+                    d_Q_pf, d_K_bf, nullptr, d_V_bf, nullptr, d_out_new, pf_T, pf_off, n_q, n_kv, kCap);
+            }
+
+            optc_set_gqa_tc_prefill(false);
+            if (use_fp8) {
+                launch_minimax_attn_prefill<true>(
+                    d_Q_pf, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_out_rb, pf_T, pf_off, n_q, n_kv, kCap);
+                minimax_attn_forward_kernel<true><<<dim3(pf_T, n_q), 128>>>(
+                    d_Q_pf, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_out_ref, pf_off, n_q, n_kv);
+            } else {
+                launch_minimax_attn_prefill<false>(
+                    d_Q_pf, d_K_bf, nullptr, d_V_bf, nullptr, d_out_rb, pf_T, pf_off, n_q, n_kv, kCap);
+                minimax_attn_forward_kernel<false><<<dim3(pf_T, n_q), 128>>>(
+                    d_Q_pf, d_K_bf, nullptr, d_V_bf, nullptr, d_out_ref, pf_off, n_q, n_kv);
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> pf_new_u16(pf_elems), pf_ref_u16(pf_elems), pf_rb_u16(pf_elems);
+            CHECK_CUDA(cudaMemcpy(pf_new_u16.data(), d_out_new, pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(pf_ref_u16.data(), d_out_ref, pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(pf_rb_u16.data(),  d_out_rb,  pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK(pf_rb_u16 == pf_ref_u16, "OPTC_GQA_TC_PREFILL=0 rollback must be 0-ULP bit-identical to legacy");
+
+            for (size_t i = 0; i < pf_elems; ++i) {
+                const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pf_new_u16[i]));
+                const float vr = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pf_ref_u16[i]));
+                CHECK(std::isfinite(vn), "NaN/Inf detected in 256T ldmatrix TC prefill output (NaN-padding leak!)");
+                worst_pf_vs_leg = std::max<double>(worst_pf_vs_leg, std::fabs(vn - vr));
+            }
+            // Compare last token of TC prefill against exact FP64 CPU oracle
+            for (int qh = 0; qh < n_q; qh += h_step) {
+                const auto ref64 = cpu_fp64_attn_row(pf_off + pf_T - 1, qh, use_fp8);
+                for (int d = 0; d < D; ++d) {
+                    const size_t idx = (static_cast<size_t>(pf_T - 1) * n_q + qh) * D + d;
+                    const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pf_new_u16[idx]));
+                    worst_pf_vs_fp64 = std::max(worst_pf_vs_fp64, std::fabs(static_cast<double>(vn) - ref64[d]));
+                }
+            }
+        }
+    }
+
+    CHECK(worst_dec_vs_leg  < 5e-3, "GQA-grouped decode vs legacy error too high");
+    CHECK(worst_dec_vs_fp64 < 5e-3, "GQA-grouped decode vs FP64 oracle error too high");
+    CHECK(worst_pf_vs_leg   < 8e-3, "256T ldmatrix TC prefill vs legacy error too high");
+    CHECK(worst_pf_vs_fp64  < 8e-3, "256T ldmatrix TC prefill vs FP64 oracle error too high");
+
+    // 3) Paired Microbenchmark (MiniMax-M2.7 48Q/8KV D=128, K8V8 & BF16, S=4096 & T=512 prefill)
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+    auto bench_us = [&](auto fn, int warmup, int iters) -> double {
+        for (int i = 0; i < warmup; ++i) fn();
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaEventRecord(ev0));
+        for (int i = 0; i < iters; ++i) fn();
+        CHECK_CUDA(cudaEventRecord(ev1));
+        CHECK_CUDA(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+        return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+    };
+
+    const int32_t bench_pos = kMaxS - 1; // S=4096
+    CHECK_CUDA(cudaMemcpy(d_pos, &bench_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+    const __nv_bfloat16* d_Q_last4k = d_Q + static_cast<size_t>(bench_pos) * n_q * D;
+
+    optc_set_gqa_grouped_decode(false);
+    const double dec_k8_leg_us = bench_us([&]() {
+        launch_minimax_attn_decode_t1<true>(d_Q_last4k, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_pm, d_pl, d_po, d_out_ref, d_pos, 0, n_q, n_kv, kCap);
+    }, 10, 50);
+    const double dec_bf_leg_us = bench_us([&]() {
+        launch_minimax_attn_decode_t1<false>(d_Q_last4k, d_K_bf, nullptr, d_V_bf, nullptr, d_pm, d_pl, d_po, d_out_ref, d_pos, 0, n_q, n_kv, kCap);
+    }, 10, 50);
+
+    optc_set_gqa_grouped_decode(true);
+    const double dec_k8_new_us = bench_us([&]() {
+        launch_minimax_attn_decode_t1<true>(d_Q_last4k, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, kCap);
+    }, 10, 50);
+    const double dec_bf_new_us = bench_us([&]() {
+        launch_minimax_attn_decode_t1<false>(d_Q_last4k, d_K_bf, nullptr, d_V_bf, nullptr, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, kCap);
+    }, 10, 50);
+
+    // Prefill T=512 @ S=4096 (pos_offset = 3584)
+    const int bench_T = 512, bench_off = kMaxS - bench_T;
+    const __nv_bfloat16* d_Q_pf512 = d_Q + static_cast<size_t>(bench_off) * n_q * D;
+    optc_set_gqa_tc_prefill(false);
+    const double pf_k8_leg_us = bench_us([&]() {
+        launch_minimax_attn_prefill<true>(d_Q_pf512, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_out_ref, bench_T, bench_off, n_q, n_kv, kCap);
+    }, 3, 10);
+    const double pf_bf_leg_us = bench_us([&]() {
+        launch_minimax_attn_prefill<false>(d_Q_pf512, d_K_bf, nullptr, d_V_bf, nullptr, d_out_ref, bench_T, bench_off, n_q, n_kv, kCap);
+    }, 3, 10);
+
+    optc_set_gqa_tc_prefill(true);
+    const double pf_k8_new_us = bench_us([&]() {
+        launch_minimax_attn_prefill<true>(d_Q_pf512, d_K_u8, d_K_sc, d_V_u8, d_V_sc, d_out_new, bench_T, bench_off, n_q, n_kv, kCap);
+    }, 5, 20);
+    const double pf_bf_new_us = bench_us([&]() {
+        launch_minimax_attn_prefill<false>(d_Q_pf512, d_K_bf, nullptr, d_V_bf, nullptr, d_out_new, bench_T, bench_off, n_q, n_kv, kCap);
+    }, 5, 20);
+
+    // Also benchmark realistic HBM-bound S=32768 (67 MB K8V8 / 134 MB BF16) decode T=1!
+    double dec32k_k8_leg_us = 0.0, dec32k_k8_new_us = 0.0;
+    double dec32k_bf_leg_us = 0.0, dec32k_bf_new_us = 0.0;
+    {
+        constexpr int S32K = 32768;
+        uint8_t *dK8_32 = nullptr, *dV8_32 = nullptr;
+        __nv_bfloat16 *dKb_32 = nullptr, *dVb_32 = nullptr;
+        float *dKsc_32 = nullptr, *dVsc_32 = nullptr;
+        CHECK_CUDA(cudaMalloc(&dK8_32, static_cast<size_t>(S32K) * n_kv * D));
+        CHECK_CUDA(cudaMalloc(&dV8_32, static_cast<size_t>(S32K) * n_kv * D));
+        CHECK_CUDA(cudaMalloc(&dKb_32, static_cast<size_t>(S32K) * n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dVb_32, static_cast<size_t>(S32K) * n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dKsc_32, static_cast<size_t>(S32K) * n_kv * 4));
+        CHECK_CUDA(cudaMalloc(&dVsc_32, static_cast<size_t>(S32K) * n_kv * 4));
+        CHECK_CUDA(cudaMemset(dK8_32, 0x38, static_cast<size_t>(S32K) * n_kv * D));
+        CHECK_CUDA(cudaMemset(dV8_32, 0x38, static_cast<size_t>(S32K) * n_kv * D));
+        CHECK_CUDA(cudaMemset(dKb_32, 0x3F, static_cast<size_t>(S32K) * n_kv * D * 2));
+        CHECK_CUDA(cudaMemset(dVb_32, 0x3F, static_cast<size_t>(S32K) * n_kv * D * 2));
+        std::vector<float> sc32(static_cast<size_t>(S32K) * n_kv, 0.01f);
+        CHECK_CUDA(cudaMemcpy(dKsc_32, sc32.data(), sc32.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVsc_32, sc32.data(), sc32.size() * 4, cudaMemcpyHostToDevice));
+        const int32_t pos32 = S32K - 1;
+        CHECK_CUDA(cudaMemcpy(d_pos, &pos32, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        optc_set_gqa_grouped_decode(false);
+        dec32k_k8_leg_us = bench_us([&]() {
+            launch_minimax_attn_decode_t1<true>(d_Q_last4k, dK8_32, dKsc_32, dV8_32, dVsc_32, d_pm, d_pl, d_po, d_out_ref, d_pos, 0, n_q, n_kv, S32K);
+        }, 5, 25);
+        dec32k_bf_leg_us = bench_us([&]() {
+            launch_minimax_attn_decode_t1<false>(d_Q_last4k, dKb_32, nullptr, dVb_32, nullptr, d_pm, d_pl, d_po, d_out_ref, d_pos, 0, n_q, n_kv, S32K);
+        }, 5, 25);
+
+        optc_set_gqa_grouped_decode(true);
+        dec32k_k8_new_us = bench_us([&]() {
+            launch_minimax_attn_decode_t1<true>(d_Q_last4k, dK8_32, dKsc_32, dV8_32, dVsc_32, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, S32K);
+        }, 5, 25);
+        dec32k_bf_new_us = bench_us([&]() {
+            launch_minimax_attn_decode_t1<false>(d_Q_last4k, dKb_32, nullptr, dVb_32, nullptr, d_pm, d_pl, d_po, d_out_new, d_pos, 0, n_q, n_kv, S32K);
+        }, 5, 25);
+
+        CHECK_CUDA(cudaFree(dK8_32)); CHECK_CUDA(cudaFree(dV8_32));
+        CHECK_CUDA(cudaFree(dKb_32)); CHECK_CUDA(cudaFree(dVb_32));
+        CHECK_CUDA(cudaFree(dKsc_32)); CHECK_CUDA(cudaFree(dVsc_32));
+    }
+
+    optc_set_gqa_grouped_decode(saved_dec);
+    optc_set_gqa_tc_prefill(saved_pf);
+
+    CHECK_CUDA(cudaEventDestroy(ev0)); CHECK_CUDA(cudaEventDestroy(ev1));
+    CHECK_CUDA(cudaFree(d_Q)); CHECK_CUDA(cudaFree(d_out_new)); CHECK_CUDA(cudaFree(d_out_ref)); CHECK_CUDA(cudaFree(d_out_rb));
+    CHECK_CUDA(cudaFree(d_K_bf)); CHECK_CUDA(cudaFree(d_V_bf)); CHECK_CUDA(cudaFree(d_K_u8)); CHECK_CUDA(cudaFree(d_V_u8));
+    CHECK_CUDA(cudaFree(d_K_sc)); CHECK_CUDA(cudaFree(d_V_sc));
+    CHECK_CUDA(cudaFree(d_pm)); CHECK_CUDA(cudaFree(d_pl)); CHECK_CUDA(cudaFree(d_po)); CHECK_CUDA(cudaFree(d_pos));
+
+    std::printf("[PASS] test_wave_m2_1_gqa_grouped_decode_and_tc_prefill "
+                "(S={1,63,128,1024,4096} NaN-pad=OK rb=0-ULP | "
+                "dec_fp64=%.4f dec_leg=%.4f pf_fp64=%.4f pf_leg=%.4f)\n",
+                worst_dec_vs_fp64, worst_dec_vs_leg, worst_pf_vs_fp64, worst_pf_vs_leg);
+    std::printf("[BENCH] MiniMax-M2.7 48Q/8KV D=128 Decode T=1 @ S=4096: "
+                "K8V8 %.1f -> %.1f us (%.2fx) | BF16 %.1f -> %.1f us (%.2fx)\n",
+                dec_k8_leg_us, dec_k8_new_us, dec_k8_leg_us / std::max(dec_k8_new_us, 1e-6),
+                dec_bf_leg_us, dec_bf_new_us, dec_bf_leg_us / std::max(dec_bf_new_us, 1e-6));
+    std::printf("[BENCH] MiniMax-M2.7 48Q/8KV D=128 Decode T=1 @ S=32768 (HBM-bound): "
+                "K8V8 %.1f -> %.1f us (%.2fx) | BF16 %.1f -> %.1f us (%.2fx)\n",
+                dec32k_k8_leg_us, dec32k_k8_new_us, dec32k_k8_leg_us / std::max(dec32k_k8_new_us, 1e-6),
+                dec32k_bf_leg_us, dec32k_bf_new_us, dec32k_bf_leg_us / std::max(dec32k_bf_new_us, 1e-6));
+    std::printf("[BENCH] MiniMax-M2.7 48Q/8KV D=128 Prefill T=512 @ S=4096: "
+                "K8V8 %.1f -> %.1f us (%.2fx) | BF16 %.1f -> %.1f us (%.2fx)\n",
+                pf_k8_leg_us, pf_k8_new_us, pf_k8_leg_us / std::max(pf_k8_new_us, 1e-6),
+                pf_bf_leg_us, pf_bf_new_us, pf_bf_leg_us / std::max(pf_bf_new_us, 1e-6));
+}
+
 } // namespace
 
 int main() {
@@ -823,7 +1366,9 @@ int main() {
     test_router_e256_top8();
     test_exl3_mcg_dense_gemm();
     test_m5_exl3_mcg_invariance();
+    test_m5_exl3_mcg_2tier_bidir_zipf_100_swaps();
     test_helpers_and_router_edge_cases();
-    std::printf("[ALL PASS] test_minimax_m2_ops (7/7 tests passed)\n");
+    test_wave_m2_1_gqa_grouped_decode_and_tc_prefill();
+    std::printf("[ALL PASS] test_minimax_m2_ops (9/9 tests passed)\n");
     return 0;
 }

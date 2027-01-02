@@ -651,6 +651,66 @@ static void test_tiered_exl3_0ulp_parity_and_zipf_swaps() {
     CHECK(y_all12 == y_2t12, "Path A 2-Tier T=12 must be 0-ULP bit-exact vs All-VRAM!");
     CHECK(y_all12 == y_3t12, "3-Tier NVMe T=12 (ram=2 tight stress) must be 0-ULP bit-exact vs All-VRAM!");
 
+    // 2b) Lossless 2-Tier Unmirrored (`ram = cold_needed`, `tier2 = nullptr`) Zipf Bidirectional Swaps + Chunked Pin!
+    {
+        const int kVram2 = 6;
+        const int kRam2  = shape.num_layers * (shape.num_experts - kVram2); // 20 exact cold slots, NO mirror!
+        Tier2NvmeExpertStore t2_load;
+        CHECK(t2_load.open(pack_path), "open t2 for 2tier bidir");
+        Tier0VramExpertPool pool2;
+        CHECK(pool2.allocate(shape, layout, kVram2, /*cold_scratch=*/8, true), "alloc pool2");
+        const size_t chunk_b = static_cast<size_t>(layout.slab_bytes) * 4ULL;
+        Tier1HostExpertStore t1_2;
+        CHECK(t1_2.allocate(shape, layout, kRam2, /*use_cuda_pinned=*/true, chunk_b, static_cast<int64_t>(chunk_b * 3ULL)),
+              "alloc chunked t1_2");
+        CHECK(t1_2.num_chunks() == 5 && t1_2.cuda_pinned_slots() == 12 && t1_2.is_chunked_mode(),
+              "AFMoE chunked pinned stats mismatch");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(layout.slab_bytes)));
+        for (int l = 0; l < shape.num_layers; ++l) {
+            for (int e = 0; e < shape.num_experts; ++e) {
+                CHECK(t2_load.read_expert_sync(l, e, stage, nullptr), "read 2t slab");
+                if (e < kVram2) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "preload 2t hot");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "bind 2t cold");
+                    std::memcpy(dst, stage, static_cast<size_t>(layout.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2_load.close(); // 0 NVMe backing!
+
+        TieredExl3MoeDispatcher disp2;
+        disp2.init(shape, layout, T_pf, /*cold_scratch=*/8);
+        for (int step = 0; step < 64; ++step) {
+            const int topic = (kVram2 + (step / 12) * 4) % shape.num_experts;
+            int32_t zidx[4] = {
+                (topic + 0) % shape.num_experts, (topic + 1) % shape.num_experts,
+                (topic + 2) % shape.num_experts, (topic + 3) % shape.num_experts
+            };
+            TieredMoeStepStats zst{};
+            disp2.run_layer(1, 1, dX, nullptr, zidx, dSlots, pool2, t1_2, nullptr, st, true, &zst);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK(zst.nvme_faults == 0, "AFMoE 2-tier bidir swap must have 0 NVMe faults");
+        }
+        pool2.flush_swaps();
+        CHECK(pool2.bidir_swaps_committed() >= 8ULL && t1_2.pinned_slot_total() == 0,
+              "AFMoE 2-tier bidir swaps must commit & release pins");
+
+        CHECK_CUDA(cudaMemsetAsync(dSlots, 0xFF, T_pf * shape.top_k * shape.hidden_dim * 2, st));
+        CHECK_CUDA(cudaMemsetAsync(dOut,   0xFF, T_pf * shape.hidden_dim * 2, st));
+        TieredMoeStepStats st_after{};
+        disp2.run_layer(1, T_pf, dX, nullptr, hIdx.data(), dSlots, pool2, t1_2, nullptr, st, false, &st_after);
+        afmoe_moe_slot_reduce_bf16_kernel<<<T_pf, 256, 0, st>>>(dSlots, dW, dShared, dOut, shape.hidden_dim, shape.top_k);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        std::vector<uint16_t> y_2t_bidir(static_cast<size_t>(T_pf * shape.hidden_dim));
+        CHECK_CUDA(cudaMemcpy(y_2t_bidir.data(), dOut, y_2t_bidir.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(st_after.nvme_faults == 0 && y_2t_bidir == y_all12,
+              "AFMoE 2-tier after lossless bidir Zipf swaps MUST remain 0-ULP bit-exact vs All-VRAM!");
+    }
+
     // 3) Verify `afmoe_moe_slot_reduce_f32_kernel` with `top_w == nullptr` (unit weight Path C fast path)
     {
         std::vector<float> h_f32(shape.hidden_dim, 1.5f);
@@ -733,6 +793,347 @@ static void test_lm_head_fp8_no_softcap() {
     std::printf("[PASS] test_lm_head_fp8_no_softcap (logit0=%.1f max_err=%.6f)\n", gLog[0], max_err);
 }
 
+// ============================================================================
+// Test 7: Wave M2-1 Shared D=128 GQA-Grouped FlashDecoding + 256T ldmatrix TC Prefill
+//         AFMoE Neo-Lite (32Q/8KV, SWA-128 ring + Global) & Trinity-Large (48Q/8KV, SWA-4096 ring)
+//         Exact parity vs FP64 CPU & legacy across S=1, 63, 128, 1024, 4096 + NaN-poisoned padding + microbench!
+// ============================================================================
+static void test_wave_m2_1_afmoe_swa_and_global() {
+    using namespace optc::afmoe;
+    using namespace optc::shared_gqa_d128;
+
+    const bool saved_dec = optc_gqa_grouped_decode_enabled();
+    const bool saved_pf  = optc_gqa_tc_prefill_enabled();
+
+    struct CaseCfg {
+        const char* name;
+        int n_q;
+        int n_kv;
+        int swa_win;
+        bool is_ring;
+        int cap;
+        int seq_len;
+        int pf_T;
+    };
+    const CaseCfg cases[] = {
+        {"NeoLite-Global-S1",       32, 8, 0,    false, 1 + 32,       1,    1},
+        {"NeoLite-Global-S63",      32, 8, 0,    false, 63 + 32,      63,   63},
+        {"NeoLite-SWA128-S128",     32, 8, 128,  true,  128 + 512,    128,  128},
+        {"NeoLite-SWA128-Wrap1024", 32, 8, 128,  true,  128 + 512,    1024, 127},
+        {"NeoLite-Global-S4096",    32, 8, 0,    false, 4096 + 64,    4096, 127},
+        {"Trinity-SWA4096-Wrap5K",  48, 8, 4096, true,  4096 + 512,   5000, 127},
+    };
+
+    constexpr int D = 128;
+    uint64_t seed = 0xAF0E2027ULL;
+    double worst_dec_fp64 = 0.0, worst_dec_leg = 0.0;
+    double worst_pf_fp64  = 0.0, worst_pf_leg  = 0.0;
+
+    for (const auto& tc : cases) {
+        const int gqa = tc.n_q / tc.n_kv;
+        const int pf_off = tc.seq_len - tc.pf_T;
+        // Generate full logical K/V history [0 .. seq_len-1] and Q for [pf_off .. seq_len-1]
+        std::vector<__nv_bfloat16> hQ(static_cast<size_t>(tc.pf_T) * tc.n_q * D);
+        std::vector<__nv_bfloat16> hK_log(static_cast<size_t>(tc.seq_len) * tc.n_kv * D);
+        std::vector<__nv_bfloat16> hV_log(static_cast<size_t>(tc.seq_len) * tc.n_kv * D);
+        for (auto& v : hQ)     v = to_bf16(rand_f(seed, 0.4f));
+        for (auto& v : hK_log) v = to_bf16(rand_f(seed, 0.4f));
+        for (auto& v : hV_log) v = to_bf16(rand_f(seed, 0.5f));
+
+        // Active logical range that ANY query in [pf_off .. seq_len-1] can legally access:
+        const int active_kv_beg = (tc.swa_win > 0 && pf_off >= tc.swa_win) ? (pf_off - tc.swa_win + 1) : 0;
+        const int active_kv_end = tc.seq_len;
+
+        // Build ring/linear KV cache on host, 0xFF NaN-poisoned everywhere outside active window!
+        std::vector<uint16_t> hK_bf_c(static_cast<size_t>(tc.cap) * tc.n_kv * D, 0xFFFFu);
+        std::vector<uint16_t> hV_bf_c(static_cast<size_t>(tc.cap) * tc.n_kv * D, 0xFFFFu);
+        std::vector<uint8_t>  hK_u8_c(static_cast<size_t>(tc.cap) * tc.n_kv * D, 0xFFu);
+        std::vector<uint8_t>  hV_u8_c(static_cast<size_t>(tc.cap) * tc.n_kv * D, 0xFFu);
+        std::vector<float>    hK_sc_c(static_cast<size_t>(tc.cap) * tc.n_kv, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float>    hV_sc_c(static_cast<size_t>(tc.cap) * tc.n_kv, std::numeric_limits<float>::quiet_NaN());
+
+        for (int kp = active_kv_beg; kp < active_kv_end; ++kp) {
+            const int slot = tc.is_ring ? (kp % tc.cap) : kp;
+            for (int kh = 0; kh < tc.n_kv; ++kh) {
+                const size_t src_h = static_cast<size_t>(kp) * tc.n_kv + kh;
+                const size_t dst_h = static_cast<size_t>(slot) * tc.n_kv + kh;
+                float km = 0.0f, vm = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    const __nv_bfloat16 kb = hK_log[src_h * D + d];
+                    const __nv_bfloat16 vb = hV_log[src_h * D + d];
+                    hK_bf_c[dst_h * D + d] = *reinterpret_cast<const uint16_t*>(&kb);
+                    hV_bf_c[dst_h * D + d] = *reinterpret_cast<const uint16_t*>(&vb);
+                    km = std::max(km, std::fabs(from_bf16(kb)));
+                    vm = std::max(vm, std::fabs(from_bf16(vb)));
+                }
+                const float ksc = std::max(km / 448.0f, 1e-8f);
+                const float vsc = std::max(vm / 448.0f, 1e-8f);
+                hK_sc_c[dst_h] = ksc;
+                hV_sc_c[dst_h] = vsc;
+                for (int d = 0; d < D; ++d) {
+                    __nv_fp8_e4m3 kf(from_bf16(hK_log[src_h * D + d]) / ksc);
+                    __nv_fp8_e4m3 vf(from_bf16(hV_log[src_h * D + d]) / vsc);
+                    hK_u8_c[dst_h * D + d] = *reinterpret_cast<const uint8_t*>(&kf);
+                    hV_u8_c[dst_h * D + d] = *reinterpret_cast<const uint8_t*>(&vf);
+                }
+            }
+        }
+
+        __nv_bfloat16 *dQ = nullptr, *dOutNew = nullptr, *dOutRef = nullptr, *dOutRb = nullptr;
+        void *dKc_bf = nullptr, *dVc_bf = nullptr, *dKc_u8 = nullptr, *dVc_u8 = nullptr;
+        float *dKsc = nullptr, *dVsc = nullptr, *dPm = nullptr, *dPl = nullptr, *dPo = nullptr;
+        int32_t* dPos = nullptr;
+        const size_t pf_elems = static_cast<size_t>(tc.pf_T) * tc.n_q * D;
+        CHECK_CUDA(cudaMalloc(&dQ, pf_elems * 2));
+        CHECK_CUDA(cudaMalloc(&dOutNew, pf_elems * 2));
+        CHECK_CUDA(cudaMalloc(&dOutRef, pf_elems * 2));
+        CHECK_CUDA(cudaMalloc(&dOutRb,  pf_elems * 2));
+        CHECK_CUDA(cudaMalloc(&dKc_bf, hK_bf_c.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dVc_bf, hV_bf_c.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dKc_u8, hK_u8_c.size()));
+        CHECK_CUDA(cudaMalloc(&dVc_u8, hV_u8_c.size()));
+        CHECK_CUDA(cudaMalloc(&dKsc,   hK_sc_c.size() * 4));
+        CHECK_CUDA(cudaMalloc(&dVsc,   hV_sc_c.size() * 4));
+        CHECK_CUDA(cudaMalloc(&dPm, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * 4));
+        CHECK_CUDA(cudaMalloc(&dPl, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * 4));
+        CHECK_CUDA(cudaMalloc(&dPo, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * D * 4));
+        CHECK_CUDA(cudaMalloc(&dPos, sizeof(int32_t)));
+
+        CHECK_CUDA(cudaMemcpy(dQ, hQ.data(), pf_elems * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dKc_bf, hK_bf_c.data(), hK_bf_c.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVc_bf, hV_bf_c.data(), hV_bf_c.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dKc_u8, hK_u8_c.data(), hK_u8_c.size(),     cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVc_u8, hV_u8_c.data(), hV_u8_c.size(),     cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dKsc,   hK_sc_c.data(), hK_sc_c.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVsc,   hV_sc_c.data(), hV_sc_c.size() * 4, cudaMemcpyHostToDevice));
+
+        const int32_t last_pos = tc.seq_len - 1;
+        CHECK_CUDA(cudaMemcpy(dPos, &last_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+        const __nv_bfloat16* dQ_last = dQ + static_cast<size_t>(tc.pf_T - 1) * tc.n_q * D;
+
+        auto cpu_fp64_last = [&](int qh, bool use_fp8) -> std::vector<double> {
+            const int kvh = qh / gqa;
+            const int kv_beg = (tc.swa_win > 0 && last_pos >= tc.swa_win) ? (last_pos - tc.swa_win + 1) : 0;
+            const double sc = 1.0 / std::sqrt(static_cast<double>(D));
+            std::vector<double> scores(static_cast<size_t>(last_pos - kv_beg + 1));
+            double mx = -1e30;
+            for (int kp = kv_beg; kp <= last_pos; ++kp) {
+                const int slot = tc.is_ring ? (kp % tc.cap) : kp;
+                const size_t hidx = static_cast<size_t>(slot) * tc.n_kv + kvh;
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    const double qv = static_cast<double>(from_bf16(hQ[(static_cast<size_t>(tc.pf_T - 1) * tc.n_q + qh) * D + d]));
+                    double kv = 0.0;
+                    if (use_fp8) {
+                        __nv_fp8_e4m3 f;
+                        *reinterpret_cast<uint8_t*>(&f) = hK_u8_c[hidx * D + d];
+                        kv = static_cast<double>(static_cast<float>(f)) * static_cast<double>(hK_sc_c[hidx]);
+                    } else {
+                        kv = static_cast<double>(from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&hK_bf_c[hidx * D + d])));
+                    }
+                    dot += qv * kv;
+                }
+                scores[kp - kv_beg] = dot * sc;
+                mx = std::max(mx, scores[kp - kv_beg]);
+            }
+            double denom = 0.0;
+            for (auto& s : scores) { s = std::exp(s - mx); denom += s; }
+            std::vector<double> out(D, 0.0);
+            for (int kp = kv_beg; kp <= last_pos; ++kp) {
+                const double w = scores[kp - kv_beg] / denom;
+                const int slot = tc.is_ring ? (kp % tc.cap) : kp;
+                const size_t hidx = static_cast<size_t>(slot) * tc.n_kv + kvh;
+                for (int d = 0; d < D; ++d) {
+                    double vv = 0.0;
+                    if (use_fp8) {
+                        __nv_fp8_e4m3 f;
+                        *reinterpret_cast<uint8_t*>(&f) = hV_u8_c[hidx * D + d];
+                        vv = static_cast<double>(static_cast<float>(f)) * static_cast<double>(hV_sc_c[hidx]);
+                    } else {
+                        vv = static_cast<double>(from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&hV_bf_c[hidx * D + d])));
+                    }
+                    out[d] += w * vv;
+                }
+            }
+            return out;
+        };
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool use_fp8 = (mode == 1);
+
+            // Decode T=1: New vs Rollback(=0) vs Direct Legacy
+            CHECK_CUDA(cudaMemset(dPm, 0xFF, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * 4));
+            CHECK_CUDA(cudaMemset(dPl, 0xFF, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * 4));
+            CHECK_CUDA(cudaMemset(dPo, 0xFF, static_cast<size_t>(tc.n_q) * kGqaDecodeMaxSplits * D * 4));
+            CHECK_CUDA(cudaMemset(dOutNew, 0xFF, static_cast<size_t>(tc.n_q) * D * 2));
+            optc_set_gqa_grouped_decode(true);
+            if (use_fp8) {
+                launch_afmoe_attn_decode_t1<true>(dQ_last, dKc_u8, dKsc, dVc_u8, dVsc, dPm, dPl, dPo, dOutNew, dPos, 0, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            } else {
+                launch_afmoe_attn_decode_t1<false>(dQ_last, dKc_bf, nullptr, dVc_bf, nullptr, dPm, dPl, dPo, dOutNew, dPos, 0, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            }
+
+            CHECK_CUDA(cudaMemset(dOutRef, 0xFF, static_cast<size_t>(tc.n_q) * D * 2));
+            CHECK_CUDA(cudaMemset(dOutRb,  0xFF, static_cast<size_t>(tc.n_q) * D * 2));
+            optc_set_gqa_grouped_decode(false);
+            if (use_fp8) {
+                launch_afmoe_attn_decode_t1<true>(dQ_last, dKc_u8, dKsc, dVc_u8, dVsc, dPm, dPl, dPo, dOutRb, dPos, 0, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+                afmoe_attn_split_t1_kernel<true, 8><<<dim3(8, tc.n_q), 128>>>(dQ_last, dKc_u8, dKsc, dVc_u8, dVsc, dPm, dPl, dPo, dPos, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            } else {
+                launch_afmoe_attn_decode_t1<false>(dQ_last, dKc_bf, nullptr, dVc_bf, nullptr, dPm, dPl, dPo, dOutRb, dPos, 0, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+                afmoe_attn_split_t1_kernel<false, 8><<<dim3(8, tc.n_q), 128>>>(dQ_last, dKc_bf, nullptr, dVc_bf, nullptr, dPm, dPl, dPo, dPos, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            }
+            afmoe_attn_split_reduce_t1_kernel<8><<<tc.n_q, 128>>>(dPm, dPl, dPo, dOutRef);
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> gNew(tc.n_q * D), gRef(tc.n_q * D), gRb(tc.n_q * D);
+            CHECK_CUDA(cudaMemcpy(gNew.data(), dOutNew, tc.n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gRef.data(), dOutRef, tc.n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gRb.data(),  dOutRb,  tc.n_q * D * 2, cudaMemcpyDeviceToHost));
+            CHECK(gRb == gRef, "AFMoE OPTC_GQA_GROUPED_DECODE=0 rollback must be 0-ULP bit-exact");
+            for (int i = 0; i < tc.n_q * D; ++i) {
+                const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&gNew[i]));
+                const float vr = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&gRef[i]));
+                CHECK(std::isfinite(vn), "NaN/Inf in AFMoE GQA-grouped decode");
+                worst_dec_leg = std::max<double>(worst_dec_leg, std::fabs(vn - vr));
+            }
+            const int h_step = (tc.seq_len <= 128) ? 1 : 7;
+            for (int qh = 0; qh < tc.n_q; qh += h_step) {
+                const auto ref64 = cpu_fp64_last(qh, use_fp8);
+                for (int d = 0; d < D; ++d) {
+                    const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&gNew[qh * D + d]));
+                    worst_dec_fp64 = std::max(worst_dec_fp64, std::fabs(static_cast<double>(vn) - ref64[d]));
+                }
+            }
+
+            // Prefill: 256T ldmatrix TC vs Rollback(=0) vs Direct Legacy
+            CHECK_CUDA(cudaMemset(dOutNew, 0xFF, pf_elems * 2));
+            CHECK_CUDA(cudaMemset(dOutRef, 0xFF, pf_elems * 2));
+            CHECK_CUDA(cudaMemset(dOutRb,  0xFF, pf_elems * 2));
+            optc_set_gqa_tc_prefill(true);
+            if (use_fp8) {
+                launch_afmoe_attn_prefill<true>(dQ, dKc_u8, dKsc, dVc_u8, dVsc, dOutNew, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            } else {
+                launch_afmoe_attn_prefill<false>(dQ, dKc_bf, nullptr, dVc_bf, nullptr, dOutNew, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            }
+            optc_set_gqa_tc_prefill(false);
+            if (use_fp8) {
+                launch_afmoe_attn_prefill<true>(dQ, dKc_u8, dKsc, dVc_u8, dVsc, dOutRb, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+                afmoe_attn_forward_kernel<true><<<dim3(tc.pf_T, tc.n_q), 128>>>(dQ, dKc_u8, dKsc, dVc_u8, dVsc, dOutRef, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            } else {
+                launch_afmoe_attn_prefill<false>(dQ, dKc_bf, nullptr, dVc_bf, nullptr, dOutRb, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+                afmoe_attn_forward_kernel<false><<<dim3(tc.pf_T, tc.n_q), 128>>>(dQ, dKc_bf, nullptr, dVc_bf, nullptr, dOutRef, tc.pf_T, pf_off, tc.n_q, tc.n_kv, tc.cap, tc.swa_win, tc.is_ring);
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> pNew(pf_elems), pRef(pf_elems), pRb(pf_elems);
+            CHECK_CUDA(cudaMemcpy(pNew.data(), dOutNew, pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(pRef.data(), dOutRef, pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(pRb.data(),  dOutRb,  pf_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK(pRb == pRef, "AFMoE OPTC_GQA_TC_PREFILL=0 rollback must be 0-ULP bit-exact");
+            for (size_t i = 0; i < pf_elems; ++i) {
+                const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pNew[i]));
+                const float vr = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pRef[i]));
+                CHECK(std::isfinite(vn), "NaN/Inf in AFMoE 256T ldmatrix TC prefill");
+                worst_pf_leg = std::max<double>(worst_pf_leg, std::fabs(vn - vr));
+            }
+            for (int qh = 0; qh < tc.n_q; qh += h_step) {
+                const auto ref64 = cpu_fp64_last(qh, use_fp8);
+                for (int d = 0; d < D; ++d) {
+                    const size_t idx = (static_cast<size_t>(tc.pf_T - 1) * tc.n_q + qh) * D + d;
+                    const float vn = from_bf16(*reinterpret_cast<const __nv_bfloat16*>(&pNew[idx]));
+                    worst_pf_fp64 = std::max(worst_pf_fp64, std::fabs(static_cast<double>(vn) - ref64[d]));
+                }
+            }
+        }
+
+        cudaFree(dQ); cudaFree(dOutNew); cudaFree(dOutRef); cudaFree(dOutRb);
+        cudaFree(dKc_bf); cudaFree(dVc_bf); cudaFree(dKc_u8); cudaFree(dVc_u8);
+        cudaFree(dKsc); cudaFree(dVsc); cudaFree(dPm); cudaFree(dPl); cudaFree(dPo); cudaFree(dPos);
+    }
+
+    CHECK(worst_dec_leg  < 5e-3, "AFMoE GQA-grouped decode vs legacy error too high");
+    CHECK(worst_dec_fp64 < 5e-3, "AFMoE GQA-grouped decode vs FP64 oracle error too high");
+    CHECK(worst_pf_leg   < 8e-3, "AFMoE 256T ldmatrix TC prefill vs legacy error too high");
+    CHECK(worst_pf_fp64  < 8e-3, "AFMoE 256T ldmatrix TC prefill vs FP64 oracle error too high");
+
+    // Microbenchmark Neo-Lite 32Q/8KV Global @ S=4096 (Decode T=1 & Prefill T=512, K8V8)
+    {
+        constexpr int n_q = 32, n_kv = 8, S = 4096, T = 512, cap = 4096;
+        __nv_bfloat16 *dQ = nullptr, *dOut = nullptr;
+        uint8_t *dK = nullptr, *dV = nullptr;
+        float *dKsc = nullptr, *dVsc = nullptr, *dPm = nullptr, *dPl = nullptr, *dPo = nullptr;
+        int32_t* dPos = nullptr;
+        CHECK_CUDA(cudaMalloc(&dQ, static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMalloc(&dOut, static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMalloc(&dK, static_cast<size_t>(cap) * n_kv * D));
+        CHECK_CUDA(cudaMalloc(&dV, static_cast<size_t>(cap) * n_kv * D));
+        CHECK_CUDA(cudaMalloc(&dKsc, static_cast<size_t>(cap) * n_kv * 4));
+        CHECK_CUDA(cudaMalloc(&dVsc, static_cast<size_t>(cap) * n_kv * 4));
+        CHECK_CUDA(cudaMalloc(&dPm, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * 4));
+        CHECK_CUDA(cudaMalloc(&dPl, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * 4));
+        CHECK_CUDA(cudaMalloc(&dPo, static_cast<size_t>(n_q) * kGqaDecodeMaxSplits * D * 4));
+        CHECK_CUDA(cudaMalloc(&dPos, sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(dQ, 0, static_cast<size_t>(T) * n_q * D * 2));
+        CHECK_CUDA(cudaMemset(dK, 0, static_cast<size_t>(cap) * n_kv * D));
+        CHECK_CUDA(cudaMemset(dV, 0, static_cast<size_t>(cap) * n_kv * D));
+        std::vector<float> ones(static_cast<size_t>(cap) * n_kv, 0.01f);
+        CHECK_CUDA(cudaMemcpy(dKsc, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dVsc, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice));
+        const int32_t pos_val = S - 1;
+        CHECK_CUDA(cudaMemcpy(dPos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        CHECK_CUDA(cudaEventCreate(&ev0));
+        CHECK_CUDA(cudaEventCreate(&ev1));
+        auto bench_us = [&](auto fn, int warmup, int iters) -> double {
+            for (int i = 0; i < warmup; ++i) fn();
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_CUDA(cudaEventRecord(ev0));
+            for (int i = 0; i < iters; ++i) fn();
+            CHECK_CUDA(cudaEventRecord(ev1));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+        };
+
+        optc_set_gqa_grouped_decode(false);
+        const double dec_leg_us = bench_us([&]() {
+            launch_afmoe_attn_decode_t1<true>(dQ, dK, dKsc, dV, dVsc, dPm, dPl, dPo, dOut, dPos, 0, n_q, n_kv, cap, 0, false);
+        }, 10, 50);
+        optc_set_gqa_grouped_decode(true);
+        const double dec_new_us = bench_us([&]() {
+            launch_afmoe_attn_decode_t1<true>(dQ, dK, dKsc, dV, dVsc, dPm, dPl, dPo, dOut, dPos, 0, n_q, n_kv, cap, 0, false);
+        }, 10, 50);
+
+        optc_set_gqa_tc_prefill(false);
+        const double pf_leg_us = bench_us([&]() {
+            launch_afmoe_attn_prefill<true>(dQ, dK, dKsc, dV, dVsc, dOut, T, S - T, n_q, n_kv, cap, 0, false);
+        }, 3, 10);
+        optc_set_gqa_tc_prefill(true);
+        const double pf_new_us = bench_us([&]() {
+            launch_afmoe_attn_prefill<true>(dQ, dK, dKsc, dV, dVsc, dOut, T, S - T, n_q, n_kv, cap, 0, false);
+        }, 5, 20);
+
+        CHECK_CUDA(cudaEventDestroy(ev0)); CHECK_CUDA(cudaEventDestroy(ev1));
+        cudaFree(dQ); cudaFree(dOut); cudaFree(dK); cudaFree(dV);
+        cudaFree(dKsc); cudaFree(dVsc); cudaFree(dPm); cudaFree(dPl); cudaFree(dPo); cudaFree(dPos);
+
+        std::printf("[BENCH] AFMoE Neo-Lite 32Q/8KV D=128 K8V8 @ S=4096: "
+                    "Decode T=1 %.1f -> %.1f us (%.2fx) | Prefill T=512 %.1f -> %.1f us (%.2fx)\n",
+                    dec_leg_us, dec_new_us, dec_leg_us / std::max(dec_new_us, 1e-6),
+                    pf_leg_us, pf_new_us, pf_leg_us / std::max(pf_new_us, 1e-6));
+    }
+
+    optc_set_gqa_grouped_decode(saved_dec);
+    optc_set_gqa_tc_prefill(saved_pf);
+    std::printf("[PASS] test_wave_m2_1_afmoe_swa_and_global "
+                "(SWA-128/4096 + Global S={1,63,128,1024,4096,5000} NaN-pad=OK rb=0-ULP | "
+                "dec_fp64=%.4f dec_leg=%.4f pf_fp64=%.4f pf_leg=%.4f)\n",
+                worst_dec_fp64, worst_dec_leg, worst_pf_fp64, worst_pf_leg);
+}
+
 } // namespace
 
 int main() {
@@ -742,6 +1143,7 @@ int main() {
     test_router_topk_512e();
     test_tiered_exl3_0ulp_parity_and_zipf_swaps();
     test_lm_head_fp8_no_softcap();
+    test_wave_m2_1_afmoe_swa_and_global();
     std::printf("[ALL PASS] test_afmoe_ops\n");
     return 0;
 }

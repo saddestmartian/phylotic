@@ -77,6 +77,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -113,6 +114,80 @@ inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
     if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) return false;
     out = a * b;
     return true;
+}
+
+// ============================================================================
+// 0b. M5 Feature Gates & Host Memory Introspection
+// ============================================================================
+inline bool parse_m5_env_flag(const char* env_name, bool default_val) noexcept {
+    const char* v = std::getenv(env_name);
+    if (!v || !*v) return default_val;
+    std::string s(v);
+    const size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return default_val;
+    const size_t last = s.find_last_not_of(" \t\r\n");
+    s = s.substr(first, last - first + 1);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true"  || s == "on"  || s == "yes") return true;
+    return default_val;
+}
+
+// Gate Fix 1 (Chunked Pinned Tier-1 RAM Pool): default ON (=1), =0 exact legacy monolithic fallback.
+inline bool m5_chunked_pin_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_CHUNKED_PIN", true);
+}
+
+// Gate Fix 2 (Lossless 2-Tier VRAM<->RAM Bidirectional Zipf Swap): default ON (=1), =0 exact legacy fallback.
+inline bool m5_2tier_zipf_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_2TIER_ZIPF", true);
+}
+
+// Optional pinned budget override in MiB (`OPTC_M5_PINNED_BUDGET_MB`). Returns -1 if unset/invalid.
+inline int64_t m5_pinned_budget_mb_override() noexcept {
+    const char* v = std::getenv("OPTC_M5_PINNED_BUDGET_MB");
+    if (!v || !*v) return -1;
+    char* endp = nullptr;
+    const long long val = std::strtoll(v, &endp, 10);
+    if (endp == v || (endp && *endp != '\0') || val < 0) return -1;
+    return static_cast<int64_t>(val);
+}
+
+// Target chunk size in bytes for chunked Tier-1 allocation (`OPTC_M5_CHUNK_MB`, default 256 MiB).
+inline size_t m5_chunk_bytes_config() noexcept {
+    constexpr size_t kDefaultChunkBytes = 256ULL << 20;
+    const char* v = std::getenv("OPTC_M5_CHUNK_MB");
+    if (!v || !*v) return kDefaultChunkBytes;
+    char* endp = nullptr;
+    const long long mb = std::strtoll(v, &endp, 10);
+    if (endp == v || (endp && *endp != '\0') || mb <= 0) return kDefaultChunkBytes;
+    const long long clamped = (std::max)(1LL, (std::min)(mb, 2048LL));
+    return static_cast<size_t>(clamped) << 20;
+}
+
+inline bool query_host_memory_bytes(uint64_t& total_phys, uint64_t& avail_phys) noexcept {
+    total_phys = 0ULL;
+    avail_phys = 0ULL;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    total_phys = static_cast<uint64_t>(ms.ullTotalPhys);
+    avail_phys = static_cast<uint64_t>(ms.ullAvailPhys);
+    return total_phys > 0ULL;
+#else
+    const long pages   = ::sysconf(_SC_PHYS_PAGES);
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_sz <= 0) return false;
+    total_phys = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+    const long av_pages = ::sysconf(_SC_AVPHYS_PAGES);
+    avail_phys = (av_pages > 0)
+        ? (static_cast<uint64_t>(av_pages) * static_cast<uint64_t>(page_sz))
+        : (total_phys / 2ULL);
+    return true;
+#endif
 }
 
 // ============================================================================
@@ -488,6 +563,7 @@ public:
         ema_scores_.assign(total, 0.0f);
         hit_counts_.assign(total, 0ULL);
         last_step_.assign(total, 0ULL);
+        promoted_step_.assign(total, 0ULL);
         layer_step_.assign(static_cast<size_t>(num_layers_), 0ULL);
     }
 
@@ -496,7 +572,15 @@ public:
         std::fill(ema_scores_.begin(), ema_scores_.end(), prior_weight);
         std::fill(hit_counts_.begin(), hit_counts_.end(), 0ULL);
         std::fill(last_step_.begin(), last_step_.end(), 0ULL);
+        std::fill(promoted_step_.begin(), promoted_step_.end(), 0ULL);
         std::fill(layer_step_.begin(), layer_step_.end(), 0ULL);
+    }
+
+    void record_promoted(int layer, int expert_id) noexcept {
+        if (layer < 0 || layer >= num_layers_ || expert_id < 0 || expert_id >= num_experts_) return;
+        const size_t idx = static_cast<size_t>(layer) * static_cast<size_t>(num_experts_) +
+                           static_cast<size_t>(expert_id);
+        promoted_step_[idx] = layer_step_[static_cast<size_t>(layer)];
     }
 
     void record_access(int layer, const int32_t* expert_ids, int count, const float* weights = nullptr) noexcept {
@@ -543,11 +627,13 @@ public:
         const uint8_t* tier1_available,
         int max_swaps,
         float hysteresis_ratio = 1.25f,
-        float min_promote_score = 1.5f
+        float min_promote_score = 1.5f,
+        uint64_t min_residency_steps = 4ULL
     ) const {
         std::vector<SwapProposal> out;
         if (layer < 0 || layer >= num_layers_ || active_slots <= 0 || max_swaps <= 0) return out;
         const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(num_experts_);
+        const uint64_t cur_step = layer_step_[static_cast<size_t>(layer)];
 
         struct Cand { int id; float sc; uint64_t last; int slot; };
         std::vector<Cand> cold_cands;
@@ -568,6 +654,12 @@ public:
         for (int s = 0; s < active_slots; ++s) {
             if (slot_locked != nullptr && slot_locked[s] != 0u) continue;
             const int ev = slot_to_expert[s];
+            if (ev >= 0 && ev < num_experts_ && min_residency_steps > 0ULL) {
+                const uint64_t pstep = promoted_step_[base + static_cast<size_t>(ev)];
+                if (pstep > 0ULL && cur_step >= pstep && (cur_step - pstep) < min_residency_steps) {
+                    continue; // Residency cooldown: protect recently promoted expert from immediate thrash
+                }
+            }
             const float sc = (ev >= 0 && ev < num_experts_) ? ema_scores_[base + static_cast<size_t>(ev)] : -1.0f;
             const uint64_t ls = (ev >= 0 && ev < num_experts_) ? last_step_[base + static_cast<size_t>(ev)] : 0ULL;
             hot_victims.push_back(Cand{ev, sc, ls, s});
@@ -614,6 +706,7 @@ private:
     std::vector<float>    ema_scores_;
     std::vector<uint64_t> hit_counts_;
     std::vector<uint64_t> last_step_;
+    std::vector<uint64_t> promoted_step_;
     std::vector<uint64_t> layer_step_;
 };
 
@@ -1455,7 +1548,7 @@ private:
 };
 
 // ============================================================================
-// 6. Tier 1 — Pinned Host RAM Cold Expert Store (4 KiB-Aligned, Refcount-Pinned)
+// 6. Tier 1 — Chunked Pinned Host RAM Cold Expert Store (4 KiB-Aligned, Refcount-Pinned)
 // ============================================================================
 class Tier1HostExpertStore {
 public:
@@ -1466,9 +1559,25 @@ public:
     Tier1HostExpertStore& operator=(const Tier1HostExpertStore&) = delete;
 
     // Allocate `capacity_slots` 4 KiB-aligned host slabs.
-    bool allocate(const TieredMoeShape& shape, const ExpertSlotLayout& layout, int capacity_slots, bool use_cuda_pinned) {
+    // When `OPTC_M5_CHUNKED_PIN=1` (default ON) or `chunk_bytes_override > 0`:
+    //   - Allocates fixed-size chunks (default 256 MiB, integer number of slabs so NO slab ever
+    //     crosses a chunk boundary) and greedily pins chunks via `cudaHostAlloc` up to a safe OS
+    //     headroom cap (`OPTC_M5_PINNED_BUDGET_MB`, auto-sized to keep >= ~10-11 GiB OS headroom),
+    //     falling back to pageable 4 KiB-aligned chunks ONLY for any remaining overflow slabs.
+    // When `OPTC_M5_CHUNKED_PIN=0` (and `chunk_bytes_override == 0`):
+    //   - Exact legacy monolithic single-buffer allocation (all-or-nothing).
+    bool allocate(
+        const TieredMoeShape& shape,
+        const ExpertSlotLayout& layout,
+        int capacity_slots,
+        bool use_cuda_pinned,
+        size_t chunk_bytes_override = 0,
+        int64_t pinned_budget_bytes_override = -1
+    ) {
         release();
-        if (!shape.valid() || layout.slab_bytes == 0 || capacity_slots <= 0) return false;
+        if (!shape.valid() || layout.slab_bytes == 0 || (layout.slab_bytes & 4095ULL) != 0ULL || capacity_slots <= 0) {
+            return false;
+        }
         size_t total_bytes = 0;
         if (!checked_mul_size(static_cast<size_t>(capacity_slots), static_cast<size_t>(layout.slab_bytes), total_bytes)) {
             return false;
@@ -1478,38 +1587,137 @@ public:
             return false;
         }
 
-        uint8_t* raw_ptr = nullptr;
-        uint8_t* alloc_ptr = nullptr;
-        if (use_cuda_pinned) {
-            if (total_bytes > (std::numeric_limits<size_t>::max)() - 4096ULL) {
-                return false;
+        const bool use_chunked = (chunk_bytes_override > 0) || m5_chunked_pin_enabled();
+        const size_t slab_b = static_cast<size_t>(layout.slab_bytes);
+
+        if (!use_chunked) {
+            // Exact legacy monolithic single-buffer fallback (`OPTC_M5_CHUNKED_PIN=0`)
+            Chunk c{};
+            c.num_slots = capacity_slots;
+            c.bytes     = total_bytes;
+            if (use_cuda_pinned) {
+                if (total_bytes > (std::numeric_limits<size_t>::max)() - 4096ULL) {
+                    return false;
+                }
+                void* p = nullptr;
+                const cudaError_t ce = cudaHostAlloc(&p, total_bytes + 4096ULL, cudaHostAllocDefault);
+                if (ce != cudaSuccess || p == nullptr) {
+                    (void)cudaGetLastError();
+                    release();
+                    return false;
+                }
+                c.raw_ptr = static_cast<uint8_t*>(p);
+                const uintptr_t aligned = (reinterpret_cast<uintptr_t>(c.raw_ptr) + 4095ULL) & ~static_cast<uintptr_t>(4095ULL);
+                c.aligned_ptr = reinterpret_cast<uint8_t*>(aligned);
+                c.pinned      = true;
+            } else {
+                void* p = aligned_alloc_4k(total_bytes);
+                if (p == nullptr) {
+                    release();
+                    return false;
+                }
+                c.raw_ptr     = static_cast<uint8_t*>(p);
+                c.aligned_ptr = c.raw_ptr;
+                c.pinned      = false;
             }
-            void* p = nullptr;
-            const cudaError_t ce = cudaHostAlloc(&p, total_bytes + 4096ULL, cudaHostAllocDefault);
-            if (ce != cudaSuccess || p == nullptr) {
-                release();
-                return false;
-            }
-            raw_ptr      = static_cast<uint8_t*>(p);
-            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw_ptr) + 4095ULL) & ~static_cast<uintptr_t>(4095ULL);
-            alloc_ptr    = reinterpret_cast<uint8_t*>(aligned);
-            cuda_pinned_ = true;
+            chunks_.push_back(c);
+            slabs_per_chunk_   = capacity_slots;
+            cuda_pinned_slots_ = c.pinned ? capacity_slots : 0;
+            cuda_pinned_bytes_ = c.pinned ? total_bytes : 0;
+            chunked_mode_      = false;
         } else {
-            void* p = aligned_alloc_4k(total_bytes);
-            if (p == nullptr) {
-                release();
-                return false;
+            const size_t target_chunk_bytes = (chunk_bytes_override > 0) ? chunk_bytes_override : m5_chunk_bytes_config();
+            const int spc_raw = (std::max)(1, static_cast<int>(target_chunk_bytes / slab_b));
+            slabs_per_chunk_ = (std::min)(capacity_slots, spc_raw);
+            chunked_mode_    = true;
+
+            // Compute safe pinned host-RAM budget (keeping >= ~10-11 GiB OS headroom on >=32 GiB hosts)
+            size_t pinned_budget_bytes = 0;
+            if (use_cuda_pinned) {
+                if (pinned_budget_bytes_override >= 0) {
+                    pinned_budget_bytes = static_cast<size_t>(pinned_budget_bytes_override);
+                } else {
+                    const int64_t env_mb = m5_pinned_budget_mb_override();
+                    if (env_mb >= 0) {
+                        const uint64_t mb_u64 = static_cast<uint64_t>(env_mb);
+                        pinned_budget_bytes = (mb_u64 >= (static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) >> 20))
+                            ? (std::numeric_limits<size_t>::max)()
+                            : static_cast<size_t>(mb_u64 << 20);
+                    } else {
+                        uint64_t total_phys = 0, avail_phys = 0;
+                        if (query_host_memory_bytes(total_phys, avail_phys)) {
+                            const uint64_t total_headroom = (total_phys >= (32ULL << 30))
+                                ? (11ULL << 30)
+                                : (std::max)(1ULL << 30, total_phys / 4ULL);
+                            const uint64_t avail_headroom = (total_phys >= (32ULL << 30))
+                                ? (10ULL << 30)
+                                : (std::max)(1ULL << 30, total_phys / 4ULL);
+                            const uint64_t by_total = (total_phys > total_headroom) ? (total_phys - total_headroom) : 0ULL;
+                            const uint64_t by_avail = (avail_phys > avail_headroom) ? (avail_phys - avail_headroom) : 0ULL;
+                            uint64_t auto_budget = (std::min)(by_total, by_avail);
+                            // Allow small pools (<= 256 MiB, e.g. unit tests) to pin cleanly as long as >= 1 GiB is free
+                            if (total_bytes <= (256ULL << 20) && avail_phys > static_cast<uint64_t>(total_bytes) + (1ULL << 30)) {
+                                auto_budget = (std::max)(auto_budget, static_cast<uint64_t>(total_bytes));
+                            }
+                            pinned_budget_bytes = (auto_budget > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+                                ? (std::numeric_limits<size_t>::max)()
+                                : static_cast<size_t>(auto_budget);
+                        } else {
+                            pinned_budget_bytes = total_bytes;
+                        }
+                    }
+                }
             }
-            raw_ptr      = static_cast<uint8_t*>(p);
-            alloc_ptr    = raw_ptr;
-            cuda_pinned_ = false;
+
+            const int num_chunks = (capacity_slots + slabs_per_chunk_ - 1) / slabs_per_chunk_;
+            chunks_.reserve(static_cast<size_t>(num_chunks));
+            bool pin_exhausted = !use_cuda_pinned;
+            int remaining = capacity_slots;
+            while (remaining > 0) {
+                const int n_slots = (std::min)(slabs_per_chunk_, remaining);
+                const size_t c_bytes = static_cast<size_t>(n_slots) * slab_b;
+                Chunk c{};
+                c.num_slots = n_slots;
+                c.bytes     = c_bytes;
+
+                bool try_pin = (!pin_exhausted) && (c_bytes <= pinned_budget_bytes) &&
+                               (cuda_pinned_bytes_ <= pinned_budget_bytes - c_bytes);
+                if (try_pin && c_bytes <= (std::numeric_limits<size_t>::max)() - 4096ULL) {
+                    void* p = nullptr;
+                    const cudaError_t ce = cudaHostAlloc(&p, c_bytes + 4096ULL, cudaHostAllocDefault);
+                    if (ce == cudaSuccess && p != nullptr) {
+                        c.raw_ptr = static_cast<uint8_t*>(p);
+                        const uintptr_t aligned =
+                            (reinterpret_cast<uintptr_t>(c.raw_ptr) + 4095ULL) & ~static_cast<uintptr_t>(4095ULL);
+                        c.aligned_ptr = reinterpret_cast<uint8_t*>(aligned);
+                        c.pinned      = true;
+                        cuda_pinned_slots_ += n_slots;
+                        cuda_pinned_bytes_ += c_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                        pin_exhausted = true;
+                    }
+                }
+
+                if (c.raw_ptr == nullptr) {
+                    void* p = aligned_alloc_4k(c_bytes);
+                    if (p == nullptr) {
+                        release();
+                        return false;
+                    }
+                    c.raw_ptr     = static_cast<uint8_t*>(p);
+                    c.aligned_ptr = c.raw_ptr;
+                    c.pinned      = false;
+                }
+
+                chunks_.push_back(c);
+                remaining -= n_slots;
+            }
         }
 
         shape_          = shape;
         layout_         = layout;
         capacity_slots_ = capacity_slots;
-        raw_alloc_ptr_  = raw_ptr;
-        base_ptr_       = alloc_ptr;
         total_bytes_    = total_bytes;
         expert_to_slot_.assign(total_exp, -1);
         slot_to_layer_.assign(static_cast<size_t>(capacity_slots_), -1);
@@ -1520,30 +1728,47 @@ public:
     }
 
     void release() noexcept {
-        if (raw_alloc_ptr_ != nullptr) {
-            if (cuda_pinned_) {
-                (void)cudaFreeHost(raw_alloc_ptr_);
-            } else {
-                aligned_free_4k(raw_alloc_ptr_);
+        for (auto& c : chunks_) {
+            if (c.raw_ptr != nullptr) {
+                if (c.pinned) {
+                    (void)cudaFreeHost(c.raw_ptr);
+                } else {
+                    aligned_free_4k(c.raw_ptr);
+                }
+                c.raw_ptr     = nullptr;
+                c.aligned_ptr = nullptr;
             }
-            raw_alloc_ptr_ = nullptr;
         }
-        base_ptr_       = nullptr;
-        cuda_pinned_    = false;
-        total_bytes_    = 0;
-        capacity_slots_ = 0;
-        shape_          = TieredMoeShape{};
-        layout_         = ExpertSlotLayout{};
+        chunks_.clear();
+        slabs_per_chunk_   = 0;
+        cuda_pinned_slots_ = 0;
+        cuda_pinned_bytes_ = 0;
+        chunked_mode_      = false;
+        total_bytes_       = 0;
+        capacity_slots_    = 0;
+        shape_             = TieredMoeShape{};
+        layout_            = ExpertSlotLayout{};
         expert_to_slot_.clear();
         slot_to_layer_.clear();
         slot_to_expert_.clear();
         slot_pin_count_.clear();
     }
 
-    bool is_allocated() const noexcept { return base_ptr_ != nullptr; }
-    bool is_cuda_pinned() const noexcept { return cuda_pinned_; }
+    bool is_allocated() const noexcept { return !chunks_.empty() && capacity_slots_ > 0; }
+    bool is_cuda_pinned() const noexcept { return cuda_pinned_slots_ > 0; }
+    bool is_fully_pinned() const noexcept { return capacity_slots_ > 0 && cuda_pinned_slots_ == capacity_slots_; }
+    bool is_chunked_mode() const noexcept { return chunked_mode_; }
     int  capacity_slots() const noexcept { return capacity_slots_; }
+    int  cuda_pinned_slots() const noexcept { return cuda_pinned_slots_; }
+    size_t cuda_pinned_bytes() const noexcept { return cuda_pinned_bytes_; }
+    int  num_chunks() const noexcept { return static_cast<int>(chunks_.size()); }
+    int  slabs_per_chunk() const noexcept { return slabs_per_chunk_; }
     size_t allocated_bytes() const noexcept { return total_bytes_; }
+
+    bool is_slot_cuda_pinned(int slot) const noexcept {
+        if (slot < 0 || slot >= capacity_slots_ || chunks_.empty() || slabs_per_chunk_ <= 0) return false;
+        return chunks_[static_cast<size_t>(slot / slabs_per_chunk_)].pinned;
+    }
 
     int find_slot(int layer, int expert_id) const noexcept {
         if (!is_allocated() || layer < 0 || layer >= shape_.num_layers ||
@@ -1555,14 +1780,22 @@ public:
     }
 
     uint8_t* slot_ptr(int slot) noexcept {
-        if (slot < 0 || slot >= capacity_slots_ || base_ptr_ == nullptr) return nullptr;
-        return base_ptr_ + static_cast<size_t>(slot) * static_cast<size_t>(layout_.slab_bytes);
+        if (slot < 0 || slot >= capacity_slots_ || chunks_.empty() || slabs_per_chunk_ <= 0) return nullptr;
+        const size_t ci = static_cast<size_t>(slot / slabs_per_chunk_);
+        const size_t si = static_cast<size_t>(slot % slabs_per_chunk_);
+        return chunks_[ci].aligned_ptr + si * static_cast<size_t>(layout_.slab_bytes);
     }
 
     const uint8_t* slot_ptr(int slot) const noexcept {
-        if (slot < 0 || slot >= capacity_slots_ || base_ptr_ == nullptr) return nullptr;
-        return base_ptr_ + static_cast<size_t>(slot) * static_cast<size_t>(layout_.slab_bytes);
+        if (slot < 0 || slot >= capacity_slots_ || chunks_.empty() || slabs_per_chunk_ <= 0) return nullptr;
+        const size_t ci = static_cast<size_t>(slot / slabs_per_chunk_);
+        const size_t si = static_cast<size_t>(slot % slabs_per_chunk_);
+        return chunks_[ci].aligned_ptr + si * static_cast<size_t>(layout_.slab_bytes);
     }
+
+    // Alias for clarity (`slab_ptr` == `slot_ptr`, O(1) via chunk table)
+    uint8_t* slab_ptr(int slot) noexcept { return slot_ptr(slot); }
+    const uint8_t* slab_ptr(int slot) const noexcept { return slot_ptr(slot); }
 
     const uint8_t* expert_ptr(int layer, int expert_id) const noexcept {
         const int s = find_slot(layer, expert_id);
@@ -1632,6 +1865,38 @@ public:
         return true;
     }
 
+    // Exclusively detach an unpinned slot for an in-place lossless bidirectional VRAM<->RAM swap.
+    // Fails safely if any DMA/CPU-GEMV/swap holds a pin (`pin_count != 0`).
+    bool detach_slot_for_swap(int slot) noexcept {
+        if (!is_allocated() || slot < 0 || slot >= capacity_slots_) return false;
+        if (slot_pin_count_[static_cast<size_t>(slot)] != 0u) return false;
+        const int old_l = slot_to_layer_[static_cast<size_t>(slot)];
+        const int old_e = slot_to_expert_[static_cast<size_t>(slot)];
+        if (old_l >= 0 && old_e >= 0) {
+            expert_to_slot_[static_cast<size_t>(old_l) * static_cast<size_t>(shape_.num_experts) +
+                            static_cast<size_t>(old_e)] = -1;
+        }
+        slot_to_layer_[static_cast<size_t>(slot)]  = -1;
+        slot_to_expert_[static_cast<size_t>(slot)] = -1;
+        slot_pin_count_[static_cast<size_t>(slot)] = 1u;
+        return true;
+    }
+
+    // Roll back a detached swap slot (before DMA overwrite!) by restoring its original mapping and unpinning.
+    void restore_detached_slot(int slot, int layer, int expert_id) noexcept {
+        if (slot < 0 || slot >= capacity_slots_) return;
+        if (layer >= 0 && layer < shape_.num_layers && expert_id >= 0 && expert_id < shape_.num_experts) {
+            slot_to_layer_[static_cast<size_t>(slot)]  = layer;
+            slot_to_expert_[static_cast<size_t>(slot)] = expert_id;
+            expert_to_slot_[static_cast<size_t>(layer) * static_cast<size_t>(shape_.num_experts) +
+                            static_cast<size_t>(expert_id)] = slot;
+        } else {
+            slot_to_layer_[static_cast<size_t>(slot)]  = -1;
+            slot_to_expert_[static_cast<size_t>(slot)] = -1;
+        }
+        unpin_slot(slot);
+    }
+
     // Roll back a reserved slot on NVMe read failure (unpins and leaves slot cleanly unmapped).
     void abort_reserved_slot(int slot) noexcept {
         if (slot < 0 || slot >= capacity_slots_) return;
@@ -1669,14 +1934,24 @@ public:
     }
 
 private:
+    struct Chunk {
+        uint8_t* raw_ptr     = nullptr;
+        uint8_t* aligned_ptr = nullptr;
+        size_t   bytes       = 0;
+        int      num_slots   = 0;
+        bool     pinned      = false;
+    };
+
     TieredMoeShape        shape_{};
     ExpertSlotLayout      layout_{};
-    uint8_t*              raw_alloc_ptr_   = nullptr;
-    uint8_t*              base_ptr_        = nullptr;
-    size_t                total_bytes_     = 0;
-    int                   capacity_slots_  = 0;
-    bool                  cuda_pinned_     = false;
-    int                   next_evict_hand_ = 0;
+    std::vector<Chunk>    chunks_;
+    int                   slabs_per_chunk_   = 0;
+    int                   cuda_pinned_slots_ = 0;
+    size_t                cuda_pinned_bytes_ = 0;
+    bool                  chunked_mode_      = false;
+    size_t                total_bytes_       = 0;
+    int                   capacity_slots_    = 0;
+    int                   next_evict_hand_   = 0;
     std::vector<int32_t>  expert_to_slot_;
     std::vector<int32_t>  slot_to_layer_;
     std::vector<int32_t>  slot_to_expert_;
@@ -1693,6 +1968,11 @@ enum class SlotState : uint8_t {
     LENT_PREFILL = 3, // Temporarily lent as prompt-buffer VRAM scratch during prefill!
 };
 
+struct ColdScratchHint {
+    int            expert_id  = -1;
+    const uint8_t* d_slab_ptr = nullptr;
+};
+
 struct PendingSwapRecord {
     int                   layer          = -1;
     int                   vram_slot      = -1;
@@ -1700,6 +1980,8 @@ struct PendingSwapRecord {
     int                   evict_id       = -1;
     Tier1HostExpertStore* src_tier1      = nullptr;
     int                   src_tier1_slot = -1;
+    int                   bidir_stage    = -1;    // >= 0 when lossless bidirectional swap owns a GPU staging slab
+    bool                  bidirectional  = false; // true => on commit, publish `evict_id` into `src_tier1_slot`!
     cudaEvent_t           ev_comp_done   = nullptr;
     cudaEvent_t           ev_swap_done   = nullptr;
     bool                  active         = false;
@@ -1717,6 +1999,7 @@ struct LentPrefillBuffer {
 class Tier0VramExpertPool {
 public:
     static constexpr int kMaxInflightSwaps = 16;
+    static constexpr int kMaxBidirStages   = 2; // 2 slabs (~6.8 MiB for MiniMax-M2.7) for lossless 2-Tier VRAM<->RAM swap!
 
     Tier0VramExpertPool() = default;
     ~Tier0VramExpertPool() { release(); }
@@ -1736,10 +2019,14 @@ public:
         if (!shape.valid() || layout.slab_bytes == 0 || slots_per_layer < 0 || cold_scratch_slots < 0) {
             return false;
         }
+        const int need_stage_slots = (allocate_gpu && slots_per_layer > 0 && slots_per_layer < shape.num_experts)
+            ? kMaxBidirStages
+            : 0;
         size_t total_hot_slots = 0, total_exp = 0;
         if (!checked_mul_size(static_cast<size_t>(shape.num_layers), static_cast<size_t>(slots_per_layer), total_hot_slots) ||
             !checked_mul_size(total_hot_slots, static_cast<size_t>(layout.slab_bytes), hot_pool_bytes_) ||
             !checked_mul_size(static_cast<size_t>(cold_scratch_slots), static_cast<size_t>(layout.slab_bytes), cold_scratch_bytes_) ||
+            !checked_mul_size(static_cast<size_t>(need_stage_slots), static_cast<size_t>(layout.slab_bytes), swap_stage_bytes_) ||
             !checked_mul_size(static_cast<size_t>(shape.num_layers), static_cast<size_t>(shape.num_experts), total_exp)) {
             release();
             return false;
@@ -1763,6 +2050,12 @@ public:
                     return false;
                 }
             }
+            if (swap_stage_bytes_ > 0) {
+                if (cudaMalloc(&d_swap_stage_, swap_stage_bytes_) != cudaSuccess) {
+                    release();
+                    return false;
+                }
+            }
             if (cudaStreamCreateWithFlags(&st_swap_, cudaStreamNonBlocking) != cudaSuccess) {
                 release();
                 return false;
@@ -1777,6 +2070,7 @@ public:
             gpu_allocated_ = true;
         }
 
+        for (int s = 0; s < kMaxBidirStages; ++s) bidir_stage_busy_[static_cast<size_t>(s)] = false;
         expert_to_slot_.assign(total_exp, -1);
         slot_to_expert_.assign(total_hot_slots, -1);
         slot_state_.assign(total_hot_slots, SlotState::EMPTY);
@@ -1810,11 +2104,18 @@ public:
                 (void)cudaEventDestroy(swaps_[i].ev_swap_done);
                 swaps_[i].ev_swap_done = nullptr;
             }
-            swaps_[i].active = false;
+            swaps_[i].bidir_stage   = -1;
+            swaps_[i].bidirectional = false;
+            swaps_[i].active        = false;
         }
+        for (int s = 0; s < kMaxBidirStages; ++s) bidir_stage_busy_[static_cast<size_t>(s)] = false;
         if (st_swap_ != nullptr) {
             (void)cudaStreamDestroy(st_swap_);
             st_swap_ = nullptr;
+        }
+        if (d_swap_stage_ != nullptr) {
+            (void)cudaFree(d_swap_stage_);
+            d_swap_stage_ = nullptr;
         }
         if (d_hot_pool_ != nullptr) {
             (void)cudaFree(d_hot_pool_);
@@ -1824,12 +2125,16 @@ public:
             (void)cudaFree(d_cold_scratch_);
             d_cold_scratch_ = nullptr;
         }
-        gpu_allocated_      = false;
-        initialized_        = false;
-        hot_pool_bytes_     = 0;
-        cold_scratch_bytes_ = 0;
-        slots_per_layer_    = 0;
-        cold_scratch_slots_ = 0;
+        gpu_allocated_         = false;
+        initialized_           = false;
+        hot_pool_bytes_        = 0;
+        cold_scratch_bytes_    = 0;
+        swap_stage_bytes_      = 0;
+        slots_per_layer_       = 0;
+        cold_scratch_slots_    = 0;
+        swaps_scheduled_       = 0;
+        swaps_committed_       = 0;
+        bidir_swaps_committed_ = 0;
         expert_to_slot_.clear();
         slot_to_expert_.clear();
         slot_state_.clear();
@@ -1862,7 +2167,7 @@ public:
         return (layer >= 0 && layer < shape_.num_layers) ? active_slots_per_layer_[static_cast<size_t>(layer)] : 0;
     }
     int  cold_scratch_slots() const noexcept { return cold_scratch_slots_; }
-    size_t vram_bytes() const noexcept { return hot_pool_bytes_ + cold_scratch_bytes_; }
+    size_t vram_bytes() const noexcept { return hot_pool_bytes_ + cold_scratch_bytes_ + swap_stage_bytes_; }
 
     uint8_t* layer_pool_ptr(int layer) noexcept {
         if (!gpu_allocated_ || d_hot_pool_ == nullptr || layer < 0 || layer >= shape_.num_layers) return nullptr;
@@ -2007,20 +2312,30 @@ public:
         return true;
     }
 
-    // Verify-Time Race-Free Async Bit-Exact Slot Swap (3-Phase Protocol + Tier-1 Source Pinning!)
+    // Verify-Time Race-Free Async Bit-Exact Slot Swap (3-Phase Protocol + Lossless 2-Tier Bidirectional Swap!)
+    // - When `cur_victim` is NOT mirrored in `pin_owner` and `allow_bidirectional && m5_2tier_zipf_enabled()`:
+    //     Performs a lossless bidirectional VRAM<->RAM swap (writing `cur_victim` into `pin_t1_slot` via D2H
+    //     and promoting `prop.promote_id` into `prop.vram_slot`) -> ZERO data loss, ZERO NVMe faults!
+    // - When `d_promoted_in_vram != nullptr` (e.g. `promote_id` was already streamed into `d_cold_scratch_`
+    //   during this layer's forward pass):
+    //     Copies `cur_victim -> d_swap_stage_` (D2D ~2 us) and `d_promoted_in_vram -> VRAM[v_slot]` (D2D ~2 us)
+    //     on `st_compute`, then D2H `d_swap_stage_ -> RAM[pin_t1_slot]` (~125 us on idle D2H duplex lane!) ->
+    //     ZERO extra H2D traffic!
     bool schedule_async_swap(
         const SwapProposal& prop,
         const uint8_t* pinned_host_slab,
         cudaStream_t st_compute,
         Tier1HostExpertStore* pin_owner = nullptr,
-        int pin_t1_slot = -1
+        int pin_t1_slot = -1,
+        bool allow_bidirectional = true,
+        const uint8_t* d_promoted_in_vram = nullptr
     ) noexcept {
         if (!initialized_ || prop.layer < 0 || prop.layer >= shape_.num_layers ||
             prop.promote_id < 0 || prop.promote_id >= shape_.num_experts ||
             prop.vram_slot < 0 || prop.vram_slot >= active_slots_per_layer_[static_cast<size_t>(prop.layer)]) {
             return false;
         }
-        if (gpu_allocated_ && pinned_host_slab == nullptr) return false;
+        if (gpu_allocated_ && pinned_host_slab == nullptr && d_promoted_in_vram == nullptr) return false;
 
         const size_t lbase_exp  = static_cast<size_t>(prop.layer) * static_cast<size_t>(shape_.num_experts);
         const size_t lbase_slot = static_cast<size_t>(prop.layer) * static_cast<size_t>(slots_per_layer_);
@@ -2031,7 +2346,8 @@ public:
             return false;
         }
         for (int i = 0; i < kMaxInflightSwaps; ++i) {
-            if (swaps_[i].active && swaps_[i].layer == prop.layer && swaps_[i].promote_id == prop.promote_id) {
+            if (swaps_[i].active && swaps_[i].layer == prop.layer &&
+                (swaps_[i].promote_id == prop.promote_id || swaps_[i].evict_id == prop.promote_id)) {
                 return false;
             }
         }
@@ -2042,12 +2358,32 @@ public:
         }
         if (rec_idx < 0) return false;
 
-        // Pin Tier-1 source slab BEFORE launching DMA so Tier-2 eviction cannot overwrite it!
-        if (pin_owner != nullptr && pin_t1_slot >= 0) {
+        const int cur_victim = slot_to_expert_[gslot];
+        const bool need_bidir = allow_bidirectional &&
+                                m5_2tier_zipf_enabled() &&
+                                (cur_victim >= 0) &&
+                                (pin_owner != nullptr) &&
+                                (pin_t1_slot >= 0) &&
+                                (pin_owner->find_slot(prop.layer, cur_victim) < 0);
+
+        int stage_idx = -1;
+        if (need_bidir) {
+            if (gpu_allocated_) {
+                if (d_swap_stage_ == nullptr) return false;
+                for (int s = 0; s < kMaxBidirStages; ++s) {
+                    if (!bidir_stage_busy_[static_cast<size_t>(s)]) { stage_idx = s; break; }
+                }
+                if (stage_idx < 0) return false;
+            }
+            // Exclusively detach `pin_t1_slot` (requires pin_count == 0 so no active DMA/CPU read races with D2H!)
+            if (!pin_owner->detach_slot_for_swap(pin_t1_slot)) return false;
+            if (gpu_allocated_) bidir_stage_busy_[static_cast<size_t>(stage_idx)] = true;
+        } else if (pin_owner != nullptr && pin_t1_slot >= 0 && d_promoted_in_vram == nullptr) {
+            // Pin Tier-1 source slab BEFORE launching H2D so Tier-2 eviction cannot overwrite it!
             if (!pin_owner->pin_slot(pin_t1_slot)) return false;
         }
 
-        const int cur_victim = slot_to_expert_[gslot];
+        const SlotState prev_state = slot_state_[gslot];
         if (cur_victim >= 0) {
             expert_to_slot_[lbase_exp + static_cast<size_t>(cur_victim)] = -1;
         }
@@ -2059,30 +2395,109 @@ public:
         rec.vram_slot      = prop.vram_slot;
         rec.promote_id     = prop.promote_id;
         rec.evict_id       = cur_victim;
-        rec.src_tier1      = pin_owner;
-        rec.src_tier1_slot = pin_t1_slot;
+        rec.src_tier1      = (need_bidir || d_promoted_in_vram == nullptr) ? pin_owner : nullptr;
+        rec.src_tier1_slot = (need_bidir || d_promoted_in_vram == nullptr) ? pin_t1_slot : -1;
+        rec.bidir_stage    = stage_idx;
+        rec.bidirectional  = need_bidir;
+
+        auto rollback_before_dma = [&]() noexcept {
+            slot_state_[gslot]     = prev_state;
+            slot_to_expert_[gslot] = cur_victim;
+            if (cur_victim >= 0) {
+                expert_to_slot_[lbase_exp + static_cast<size_t>(cur_victim)] = prop.vram_slot;
+            }
+            if (need_bidir && pin_owner != nullptr && pin_t1_slot >= 0) {
+                pin_owner->restore_detached_slot(pin_t1_slot, prop.layer, prop.promote_id);
+                rec.src_tier1      = nullptr;
+                rec.src_tier1_slot = -1;
+            } else {
+                release_swap_pin(rec);
+            }
+            release_bidir_stage(rec);
+            rec.bidirectional = false;
+        };
+
+        auto rollback_after_dma = [&]() noexcept {
+            (void)cudaStreamSynchronize(st_compute);
+            (void)cudaStreamSynchronize(st_swap_);
+            slot_state_[gslot]     = SlotState::EMPTY;
+            slot_to_expert_[gslot] = -1;
+            release_swap_pin(rec);
+            release_bidir_stage(rec);
+            rec.bidirectional = false;
+        };
 
         if (gpu_allocated_) {
-            if (cudaEventRecord(rec.ev_comp_done, st_compute) != cudaSuccess ||
-                cudaStreamWaitEvent(st_swap_, rec.ev_comp_done, 0) != cudaSuccess) {
-                slot_state_[gslot] = SlotState::EMPTY;
-                release_swap_pin(rec);
-                return false;
-            }
-            uint8_t* dst = layer_pool_ptr(prop.layer) +
-                           static_cast<size_t>(prop.vram_slot) * static_cast<size_t>(layout_.slab_bytes);
-            if (cudaMemcpyAsync(dst, pinned_host_slab, static_cast<size_t>(layout_.slab_bytes),
-                                cudaMemcpyHostToDevice, st_swap_) != cudaSuccess) {
-                slot_state_[gslot] = SlotState::EMPTY;
-                release_swap_pin(rec);
-                return false;
-            }
-            if (cudaEventRecord(rec.ev_swap_done, st_swap_) != cudaSuccess) {
-                // Copy was enqueued; MUST sync `st_swap_` before resetting slot or releasing Tier-1 pin!
-                (void)cudaStreamSynchronize(st_swap_);
-                slot_state_[gslot] = SlotState::EMPTY;
-                release_swap_pin(rec);
-                return false;
+            uint8_t* d_vram_dst = layer_pool_ptr(prop.layer) +
+                                  static_cast<size_t>(prop.vram_slot) * static_cast<size_t>(layout_.slab_bytes);
+            const size_t slab_b = static_cast<size_t>(layout_.slab_bytes);
+
+            if (need_bidir && d_promoted_in_vram != nullptr) {
+                // Fast-Path Zero-Extra-H2D Lossless 2-Tier Swap:
+                //   st_compute: d_stage <- VRAM[v_slot] (D2D ~2 us), VRAM[v_slot] <- d_cold_scratch (D2D ~2 us)
+                //   st_swap_:   wait(ev_comp_done), RAM[r_slot] <- d_stage (D2H ~125 us on idle duplex lane!)
+                uint8_t* d_stage = swap_stage_slot_ptr(stage_idx);
+                uint8_t* h_ram_dst = pin_owner->slot_ptr(pin_t1_slot);
+                if (d_stage == nullptr || h_ram_dst == nullptr) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaMemcpyAsync(d_stage, d_vram_dst, slab_b, cudaMemcpyDeviceToDevice, st_compute) != cudaSuccess) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaMemcpyAsync(d_vram_dst, d_promoted_in_vram, slab_b, cudaMemcpyDeviceToDevice, st_compute) != cudaSuccess ||
+                    cudaEventRecord(rec.ev_comp_done, st_compute) != cudaSuccess ||
+                    cudaStreamWaitEvent(st_swap_, rec.ev_comp_done, 0) != cudaSuccess ||
+                    cudaMemcpyAsync(h_ram_dst, d_stage, slab_b, cudaMemcpyDeviceToHost, st_swap_) != cudaSuccess ||
+                    cudaEventRecord(rec.ev_swap_done, st_swap_) != cudaSuccess) {
+                    rollback_after_dma();
+                    return false;
+                }
+            } else if (need_bidir) {
+                // General Lossless 2-Tier Bidirectional Swap on `st_swap_`:
+                //   wait(ev_comp_done) -> D2D(d_stage <- VRAM[v_slot]) -> H2D(VRAM[v_slot] <- RAM[r_slot]) ->
+                //   D2H(RAM[r_slot] <- d_stage) -> record(ev_swap_done)
+                uint8_t* d_stage = swap_stage_slot_ptr(stage_idx);
+                uint8_t* h_ram_rw = pin_owner->slot_ptr(pin_t1_slot);
+                if (d_stage == nullptr || h_ram_rw == nullptr) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaEventRecord(rec.ev_comp_done, st_compute) != cudaSuccess ||
+                    cudaStreamWaitEvent(st_swap_, rec.ev_comp_done, 0) != cudaSuccess) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaMemcpyAsync(d_stage, d_vram_dst, slab_b, cudaMemcpyDeviceToDevice, st_swap_) != cudaSuccess ||
+                    cudaMemcpyAsync(d_vram_dst, h_ram_rw, slab_b, cudaMemcpyHostToDevice, st_swap_) != cudaSuccess ||
+                    cudaMemcpyAsync(h_ram_rw, d_stage, slab_b, cudaMemcpyDeviceToHost, st_swap_) != cudaSuccess ||
+                    cudaEventRecord(rec.ev_swap_done, st_swap_) != cudaSuccess) {
+                    rollback_after_dma();
+                    return false;
+                }
+            } else if (d_promoted_in_vram != nullptr) {
+                // 1-way Fast-Path D2D (victim already mirrored in RAM or slot was empty)
+                if (cudaMemcpyAsync(d_vram_dst, d_promoted_in_vram, slab_b, cudaMemcpyDeviceToDevice, st_compute) != cudaSuccess) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaEventRecord(rec.ev_swap_done, st_compute) != cudaSuccess) {
+                    rollback_after_dma();
+                    return false;
+                }
+            } else {
+                // Legacy 1-way H2D (victim already mirrored in RAM, slot empty, or OPTC_M5_2TIER_ZIPF=0)
+                if (cudaEventRecord(rec.ev_comp_done, st_compute) != cudaSuccess ||
+                    cudaStreamWaitEvent(st_swap_, rec.ev_comp_done, 0) != cudaSuccess) {
+                    rollback_before_dma();
+                    return false;
+                }
+                if (cudaMemcpyAsync(d_vram_dst, pinned_host_slab, slab_b, cudaMemcpyHostToDevice, st_swap_) != cudaSuccess ||
+                    cudaEventRecord(rec.ev_swap_done, st_swap_) != cudaSuccess) {
+                    rollback_after_dma();
+                    return false;
+                }
             }
         }
 
@@ -2101,6 +2516,32 @@ public:
                 const cudaError_t q = cudaEventQuery(rec.ev_swap_done);
                 if (q == cudaErrorNotReady) continue;
                 if (q != cudaSuccess) {
+                    (void)cudaStreamSynchronize(st_swap_);
+                    abort_record_unlocked(rec);
+                    continue;
+                }
+            }
+            commit_record_unlocked(rec);
+            ++committed;
+        }
+        return committed;
+    }
+
+    bool has_inflight_bidir_swap(int layer) const noexcept {
+        for (int i = 0; i < kMaxInflightSwaps; ++i) {
+            if (swaps_[i].active && swaps_[i].bidirectional && swaps_[i].layer == layer) return true;
+        }
+        return false;
+    }
+
+    // Blocking drain of in-flight swaps for a single `layer` only (0 us if already committed by poll!).
+    int flush_layer_swaps(int layer) noexcept {
+        int committed = 0;
+        for (int i = 0; i < kMaxInflightSwaps; ++i) {
+            PendingSwapRecord& rec = swaps_[i];
+            if (!rec.active || rec.layer != layer) continue;
+            if (gpu_allocated_) {
+                if (cudaEventSynchronize(rec.ev_swap_done) != cudaSuccess) {
                     (void)cudaStreamSynchronize(st_swap_);
                     abort_record_unlocked(rec);
                     continue;
@@ -2132,7 +2573,8 @@ public:
     }
 
     // Propose & schedule up to `max_swaps` Zipf-driven verify-time swaps for `layer`.
-    // Automatically pins the Tier-1 source slot for each scheduled swap until `ev_swap_done` commits!
+    // Automatically pins/detaches Tier-1 slots and uses lossless bidirectional swaps when victims
+    // are not mirrored in RAM (plus Zero-Extra-H2D D2D fast path when `scratch_hints` matches!).
     int schedule_zipf_verify_swaps(
         int layer,
         Tier1HostExpertStore& tier1,
@@ -2141,7 +2583,9 @@ public:
         cudaStream_t st_compute,
         int max_swaps = 2,
         float hysteresis_ratio = 1.25f,
-        float min_promote_score = 1.5f
+        float min_promote_score = 1.5f,
+        const ColdScratchHint* scratch_hints = nullptr,
+        int num_scratch_hints = 0
     ) {
         if (!initialized_ || layer < 0 || layer >= shape_.num_layers) return 0;
         const int act_slots = active_slots_per_layer_[static_cast<size_t>(layer)];
@@ -2184,7 +2628,16 @@ public:
             const int t1_slot = tier1.find_slot(layer, p.promote_id);
             if (t1_slot < 0) continue;
             const uint8_t* hptr = tier1.slot_ptr(t1_slot);
-            if (schedule_async_swap(p, hptr, st_compute, &tier1, t1_slot)) {
+            const uint8_t* d_hint = nullptr;
+            if (scratch_hints != nullptr && num_scratch_hints > 0) {
+                for (int h = 0; h < num_scratch_hints; ++h) {
+                    if (scratch_hints[h].expert_id == p.promote_id) {
+                        d_hint = scratch_hints[h].d_slab_ptr;
+                        break;
+                    }
+                }
+            }
+            if (schedule_async_swap(p, hptr, st_compute, &tier1, t1_slot, /*allow_bidirectional=*/true, d_hint)) {
                 ++launched;
             }
         }
@@ -2193,6 +2646,7 @@ public:
 
     uint64_t swaps_scheduled() const noexcept { return swaps_scheduled_; }
     uint64_t swaps_committed() const noexcept { return swaps_committed_; }
+    uint64_t bidir_swaps_committed() const noexcept { return bidir_swaps_committed_; }
 
     int inflight_swap_count() const noexcept {
         int c = 0;
@@ -2203,12 +2657,27 @@ public:
     }
 
 private:
+    uint8_t* swap_stage_slot_ptr(int stage_idx) noexcept {
+        if (!gpu_allocated_ || d_swap_stage_ == nullptr || stage_idx < 0 || stage_idx >= kMaxBidirStages) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(d_swap_stage_) +
+               static_cast<size_t>(stage_idx) * static_cast<size_t>(layout_.slab_bytes);
+    }
+
     static void release_swap_pin(PendingSwapRecord& rec) noexcept {
         if (rec.src_tier1 != nullptr && rec.src_tier1_slot >= 0) {
             rec.src_tier1->unpin_slot(rec.src_tier1_slot);
         }
         rec.src_tier1      = nullptr;
         rec.src_tier1_slot = -1;
+    }
+
+    void release_bidir_stage(PendingSwapRecord& rec) noexcept {
+        if (rec.bidir_stage >= 0 && rec.bidir_stage < kMaxBidirStages) {
+            bidir_stage_busy_[static_cast<size_t>(rec.bidir_stage)] = false;
+        }
+        rec.bidir_stage = -1;
     }
 
     void commit_record_unlocked(PendingSwapRecord& rec) noexcept {
@@ -2219,8 +2688,15 @@ private:
         slot_to_expert_[gslot] = rec.promote_id;
         slot_state_[gslot]     = SlotState::RESIDENT;
         expert_to_slot_[lbase_exp + static_cast<size_t>(rec.promote_id)] = rec.vram_slot;
+        if (rec.bidirectional && rec.src_tier1 != nullptr && rec.src_tier1_slot >= 0 && rec.evict_id >= 0) {
+            (void)rec.src_tier1->commit_reserved_slot(rec.src_tier1_slot, rec.layer, rec.evict_id);
+            ++bidir_swaps_committed_;
+        }
+        tracker_.record_promoted(rec.layer, rec.promote_id);
         release_swap_pin(rec);
-        rec.active = false;
+        release_bidir_stage(rec);
+        rec.bidirectional = false;
+        rec.active        = false;
         ++swaps_committed_;
     }
 
@@ -2232,7 +2708,9 @@ private:
             slot_to_expert_[gslot] = -1;
         }
         release_swap_pin(rec);
-        rec.active = false;
+        release_bidir_stage(rec);
+        rec.bidirectional = false;
+        rec.active        = false;
     }
 
     TieredMoeShape        shape_{};
@@ -2243,8 +2721,10 @@ private:
     int                   cold_scratch_slots_ = 0;
     void*                 d_hot_pool_         = nullptr;
     void*                 d_cold_scratch_     = nullptr;
+    void*                 d_swap_stage_       = nullptr;
     size_t                hot_pool_bytes_     = 0;
     size_t                cold_scratch_bytes_ = 0;
+    size_t                swap_stage_bytes_   = 0;
     cudaStream_t          st_swap_            = nullptr;
 
     std::vector<int32_t>   expert_to_slot_;
@@ -2254,8 +2734,10 @@ private:
     ZipfExpertTracker      tracker_;
 
     std::array<PendingSwapRecord, kMaxInflightSwaps> swaps_{};
-    uint64_t swaps_scheduled_ = 0;
-    uint64_t swaps_committed_ = 0;
+    std::array<bool, kMaxBidirStages>                bidir_stage_busy_{false, false};
+    uint64_t swaps_scheduled_       = 0;
+    uint64_t swaps_committed_       = 0;
+    uint64_t bidir_swaps_committed_ = 0;
 };
 
 // ============================================================================
