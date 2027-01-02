@@ -14,6 +14,9 @@
 
 #include "exl3_mul1_gemm.cuh"
 #include "optc/tiered_moe_cache.hpp"
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+#include "optc/exl3_mcg_cpu_exec.hpp"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,8 +24,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -201,6 +206,16 @@ public:
         if (d_mid_)     { (void)cudaFree(d_mid_);         d_mid_     = nullptr; }
         if (d_ws_)      { (void)cudaFree(d_ws_);          d_ws_      = nullptr; }
         if (st_copy_)   { (void)cudaStreamDestroy(st_copy_); st_copy_ = nullptr; }
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        if (st_cpu_xfer_)     { (void)cudaStreamSynchronize(st_cpu_xfer_); }
+        if (ev_x_ready_)      { (void)cudaEventDestroy(ev_x_ready_);      ev_x_ready_      = nullptr; }
+        if (ev_cpu_h2d_done_) { (void)cudaEventDestroy(ev_cpu_h2d_done_); ev_cpu_h2d_done_ = nullptr; }
+        if (st_cpu_xfer_)     { (void)cudaStreamDestroy(st_cpu_xfer_);    st_cpu_xfer_     = nullptr; }
+        if (h_x_cpu_)         { (void)cudaFreeHost(h_x_cpu_);             h_x_cpu_         = nullptr; }
+        if (h_y_cpu_)         { (void)cudaFreeHost(h_y_cpu_);             h_y_cpu_         = nullptr; }
+        cpu_h2d_used_ = false;
+        cpu_exec_.reset();
+#endif
         ws_bytes_    = 0;
         initialized_ = false;
     }
@@ -287,6 +302,27 @@ public:
             out_stats->cold_pcie = static_cast<int>(cold_exps_.size());
         }
 
+        const bool had_any_cold = !cold_exps_.empty();
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        cpu_cold_exps_.clear();
+        cpu_t1_slots_.clear();
+        cpu_slab_ptrs_.clear();
+        if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+            if (T == 1 && !cold_exps_.empty()) {
+                optc::exl3_cpu::partition_cold_for_cpu_t1(
+                    layer, shape_, layout_, tier1, cold_exps_,
+                    cpu_cold_exps_, cpu_t1_slots_, cpu_slab_ptrs_);
+                if (!cpu_cold_exps_.empty()) {
+                    ensure_cpu_cold_resources();
+                    if (out_stats) {
+                        out_stats->cold_cpu  = static_cast<int>(cpu_cold_exps_.size());
+                        out_stats->cold_pcie = static_cast<int>(cold_exps_.size());
+                    }
+                }
+            }
+        }
+#endif
+
         // --------------------------------------------------------------------
         // Helper: resolve & pin a cold batch in Tier-1 RAM (faulting from Tier-2 NVMe if needed),
         // then launch async H2D into ping-pong buffer `ping` (`0` or `1`) on `st_copy_`!
@@ -300,7 +336,7 @@ public:
         };
         std::array<PinnedBatch, 2> batches{};
 
-        // Exception-safe RAII cleanup: always clear buckets and release any Tier-1 DMA pins on unwind
+        // Exception-safe RAII cleanup: always clear buckets and release any Tier-1 DMA/CPU pins on unwind
         struct RunCleanupGuard {
             TieredExl3MoeDispatcherT* self;
             optc::tiered_moe::Tier1HostExpertStore& t1;
@@ -311,6 +347,13 @@ public:
                 if (!committed) {
                     if (self->st_copy_) (void)cudaStreamSynchronize(self->st_copy_);
                     if (st_comp)        (void)cudaStreamSynchronize(st_comp);
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+                    if (self->st_cpu_xfer_) (void)cudaStreamSynchronize(self->st_cpu_xfer_);
+                    for (int s : self->cpu_t1_slots_) t1.unpin_slot(s);
+                    self->cpu_t1_slots_.clear();
+                    self->cpu_cold_exps_.clear();
+                    self->cpu_slab_ptrs_.clear();
+#endif
                     for (int i = 0; i < 2; ++i) {
                         for (int s : b[i].t1_slots) t1.unpin_slot(s);
                         b[i].t1_slots.clear();
@@ -441,6 +484,62 @@ public:
         // `run_layer()` calls so `st_copy_` always waits on prior `ev_comp_done_[ping]` before
         // overwriting `d_cold_scratch_`! Alternating `start_ping` avoids false cross-layer stalls.
 
+        // Kick off tiny 6 KiB D2H of `d_X` for simultaneous CPU-AVX2 cold execution BEFORE Hot Wave!
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        bool cpu_cold_pending = false;
+        if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+            if (!cpu_cold_exps_.empty()) {
+                if (cpu_h2d_used_) {
+                    ck(cudaEventSynchronize(ev_cpu_h2d_done_), "sync prior cpu H2D");
+                }
+                ck(cudaEventRecord(ev_x_ready_, st_compute), "record ev_x_ready");
+                ck(cudaStreamWaitEvent(st_cpu_xfer_, ev_x_ready_, 0), "st_cpu_xfer wait ev_x_ready");
+                ck(cudaMemcpyAsync(h_x_cpu_, d_X, static_cast<size_t>(shape_.hidden_dim) * sizeof(ActT),
+                                   cudaMemcpyDeviceToHost, st_cpu_xfer_), "D2H x_cpu");
+                (void)cudaStreamQuery(st_cpu_xfer_); // Flush 6 KiB D2H immediately while host prepares meta!
+                cpu_cold_pending = true;
+            }
+        }
+        auto run_cpu_cold_now = [&]() {
+            if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                if (!cpu_cold_pending) return;
+                cpu_cold_pending = false;
+                // Critical WDDM flush: kick BOTH `st_copy_` (PCIe cold H2D) and `st_compute` (Hot +
+                // PCIe cold waves) to the GPU hardware queue BEFORE entering CPU execution so GPU
+                // and CPU execute 100% simultaneously instead of serializing behind WDDM batching!
+                if (st_copy_) (void)cudaStreamQuery(st_copy_);
+                (void)cudaStreamQuery(st_compute);
+                ck(cudaStreamSynchronize(st_cpu_xfer_), "sync D2H x_cpu");
+                const int n_cpu = static_cast<int>(cpu_cold_exps_.size());
+                const auto ct0 = std::chrono::steady_clock::now();
+                cpu_exec_->run_experts_t1_bf16(
+                    shape_, layout_, cpu_slab_ptrs_.data(), n_cpu,
+                    reinterpret_cast<const uint16_t*>(h_x_cpu_),
+                    reinterpret_cast<uint16_t*>(h_y_cpu_));
+                const auto ct1 = std::chrono::steady_clock::now();
+                if (out_stats) {
+                    out_stats->cpu_cold_ms = std::chrono::duration<double, std::milli>(ct1 - ct0).count();
+                }
+                for (int s : cpu_t1_slots_) tier1.unpin_slot(s);
+                cpu_t1_slots_.clear();
+                const size_t row_bytes = static_cast<size_t>(shape_.hidden_dim) * sizeof(ActT);
+                for (int c = 0; c < n_cpu; ++c) {
+                    const int e = cpu_cold_exps_[static_cast<size_t>(c)];
+                    const ActT* src_row = h_y_cpu_ + static_cast<size_t>(c) * static_cast<size_t>(shape_.hidden_dim);
+                    for (int slot_id : exp_buckets_[static_cast<size_t>(e)]) {
+                        ck(cudaMemcpyAsync(
+                            d_Y_slots + static_cast<size_t>(slot_id) * static_cast<size_t>(shape_.hidden_dim),
+                            src_row, row_bytes, cudaMemcpyHostToDevice, st_cpu_xfer_), "H2D cpu cold row");
+                    }
+                }
+                ck(cudaEventRecord(ev_cpu_h2d_done_, st_cpu_xfer_), "record ev_cpu_h2d_done");
+                (void)cudaStreamQuery(st_cpu_xfer_);
+                cpu_h2d_used_ = true;
+                ck(cudaStreamWaitEvent(st_compute, ev_cpu_h2d_done_, 0), "st_compute wait ev_cpu_h2d_done");
+            }
+        };
+#endif
+
         // Kick off first cold batch H2D IMMEDIATELY on `st_copy_` so it overlaps with Hot VRAM wave!
         const int start_ping = next_start_ping_;
         int next_cold = 0;
@@ -483,7 +582,8 @@ public:
         }
 
         // --------------------------------------------------------------------
-        // Cold Waves: Double-buffered ping-pong compute + async H2D overlap!
+        // Cold Waves: Double-buffered ping-pong compute + async H2D overlap
+        //             (+ Simultaneous CPU-AVX2 cold wave overlapped with GPU!)
         // --------------------------------------------------------------------
         int cur_ping = start_ping;
         bool zipf_scheduled = false;
@@ -498,6 +598,11 @@ public:
             ck(cudaStreamWaitEvent(st_compute, ev_h2d_done_[cur_ping], 0), "st_compute wait ev_h2d_done");
             auto& m = meta_[1 + cur_ping];
             exec_exl3_wave(m, batches[cur_ping].u_cnt, batches[cur_ping].s_cnt, d_X, d_Y_slots, st_compute);
+
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+            // Run CPU cold experts NOW while GPU executes Hot Wave + PCIe Cold H2D + PCIe Cold Compute!
+            run_cpu_cold_now();
+#endif
 
             // Synchronize H2D event (NOT compute!) so Tier-1 host source pins can be released cleanly
             ck(cudaEventSynchronize(ev_h2d_done_[cur_ping]), "sync ev_h2d_done for unpin");
@@ -534,6 +639,11 @@ public:
             cur_ping = next_ping;
         }
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        // If ALL cold experts were dispatched to CPU (zero PCIe cold waves), execute CPU now while GPU runs Hot!
+        run_cpu_cold_now();
+#endif
+
         // Clear per-expert buckets
         for (int e : touched_exps_) {
             exp_buckets_[static_cast<size_t>(e)].clear();
@@ -541,7 +651,7 @@ public:
         cleanup_guard.committed = true;
 
         // Fallback async verify/token-boundary Zipf promotion if not already scheduled in cold loop
-        if (!zipf_scheduled && allow_zipf_swaps && !cold_exps_.empty() && pool.active_slots(layer) > 0 &&
+        if (!zipf_scheduled && allow_zipf_swaps && had_any_cold && pool.active_slots(layer) > 0 &&
             pool.active_slots(layer) < shape_.num_experts) {
             const int launched = pool.schedule_zipf_verify_swaps(
                 layer, tier1, touched_exps_.data(), static_cast<int>(touched_exps_.size()),
@@ -695,6 +805,28 @@ private:
     std::vector<int>                              cold_exps_;
     std::vector<optc::tiered_moe::Tier2NvmeReadReq> nvme_reqs_;
     std::vector<ReservedSlot>                     nvme_reserved_;
+
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    void ensure_cpu_cold_resources() {
+        if (!st_cpu_xfer_)     ck(cudaStreamCreateWithFlags(&st_cpu_xfer_, cudaStreamNonBlocking), "create st_cpu_xfer");
+        if (!ev_x_ready_)      ck(cudaEventCreateWithFlags(&ev_x_ready_, cudaEventDisableTiming), "create ev_x_ready");
+        if (!ev_cpu_h2d_done_) ck(cudaEventCreateWithFlags(&ev_cpu_h2d_done_, cudaEventDisableTiming), "create ev_cpu_h2d_done");
+        if (!h_x_cpu_)         ck(cudaHostAlloc(&h_x_cpu_, static_cast<size_t>(shape_.hidden_dim) * sizeof(ActT), cudaHostAllocDefault), "hostAlloc h_x_cpu");
+        if (!h_y_cpu_)         ck(cudaHostAlloc(&h_y_cpu_, static_cast<size_t>(shape_.top_k) * static_cast<size_t>(shape_.hidden_dim) * sizeof(ActT), cudaHostAllocDefault), "hostAlloc h_y_cpu");
+        if (!cpu_exec_)        cpu_exec_ = std::make_unique<optc::exl3_cpu::CpuAvx2Exl3McgExecutor>();
+    }
+
+    cudaStream_t st_cpu_xfer_     = nullptr;
+    cudaEvent_t  ev_x_ready_      = nullptr;
+    cudaEvent_t  ev_cpu_h2d_done_ = nullptr;
+    bool         cpu_h2d_used_    = false;
+    ActT*        h_x_cpu_         = nullptr;
+    ActT*        h_y_cpu_         = nullptr;
+    std::unique_ptr<optc::exl3_cpu::CpuAvx2Exl3McgExecutor> cpu_exec_;
+    std::vector<int>            cpu_cold_exps_;
+    std::vector<int>            cpu_t1_slots_;
+    std::vector<const uint8_t*> cpu_slab_ptrs_;
+#endif
 };
 
 using TieredExl3MoeDispatcher = TieredExl3MoeDispatcherT<__nv_bfloat16>;
