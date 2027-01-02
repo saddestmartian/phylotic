@@ -324,7 +324,7 @@ std::string normalize_preset_name(const std::string& raw) {
     if (s == "qwen4" || s == "qwen4-35b" || s == "qwen4-35b-a3b" || s == "qwen4-35b-a3b-mdd") return "qwen4";
     if (s == "muse-glimmer" || s == "muse" || s == "muse-glimmer-30b" || s == "muse-glimmer-1.5-30b") return "muse-glimmer";
     if (s == "mistral5-nano" || s == "mistral5" || s == "nemochonk" || s == "nemochonk-nano" || s == "nano") return "mistral5-nano";
-    if (s == "flash-next" || s == "flash_next" || s == "flash-next-125b" || s == "qwen3.8-flash-next") return "flash-next";
+    if (s == "flash-next" || s == "flash_next" || s == "flash-next-125b" || s == "qwen3.8-flash-next" || s == "agnes-pro" || s == "agnes-3.1-pro" || s == "agnes_pro") return "flash-next";
     if (s == "inkling2" || s == "inkling-2" || s == "inkling-2-mini" || s == "inkling2_loop") return "inkling2";
     if (s == "afmoe" || s == "neo-lite" || s == "neo_lite" || s == "trinity-large" || s == "trinity_large") return "afmoe";
     return s;
@@ -346,7 +346,7 @@ std::string family_from_arch_str(const std::string& arch) {
     const std::string a = ascii_lower_str(arch);
     if (a.find("dense_hybrid") != std::string::npos || a.find("muse") != std::string::npos) return "muse-glimmer";
     if (a.find("nemochonk") != std::string::npos || a.find("mistral") != std::string::npos) return "mistral5-nano";
-    if (a.find("flash_next") != std::string::npos || a.find("flash-next") != std::string::npos) return "flash-next";
+    if (a.find("flash_next") != std::string::npos || a.find("flash-next") != std::string::npos || a.find("agnes_pro") != std::string::npos || a.find("agnes-3.1-pro") != std::string::npos) return "flash-next";
     if (a.find("inkling2") != std::string::npos) return "inkling2";
     if (a.find("afmoe") != std::string::npos || a.find("neo-lite") != std::string::npos || a.find("neo_lite") != std::string::npos || a.find("trinity") != std::string::npos) return "afmoe";
     return "qwen4";

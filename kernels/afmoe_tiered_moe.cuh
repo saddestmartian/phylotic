@@ -29,15 +29,28 @@
 
 namespace optc::afmoe {
 
-class TieredExl3MoeDispatcher {
+template <typename ActT = __nv_bfloat16>
+class TieredExl3MoeDispatcherT {
 public:
     static constexpr int kNumMetaBufs = 3; // 0 = hot wave, 1..2 = ping-pong cold waves
 
-    TieredExl3MoeDispatcher() = default;
-    ~TieredExl3MoeDispatcher() { release(); }
+    TieredExl3MoeDispatcherT() = default;
+    ~TieredExl3MoeDispatcherT() { release(); }
 
-    TieredExl3MoeDispatcher(const TieredExl3MoeDispatcher&) = delete;
-    TieredExl3MoeDispatcher& operator=(const TieredExl3MoeDispatcher&) = delete;
+    TieredExl3MoeDispatcherT(const TieredExl3MoeDispatcherT&) = delete;
+    TieredExl3MoeDispatcherT& operator=(const TieredExl3MoeDispatcherT&) = delete;
+
+    static size_t workspace_bytes(const optc::tiered_moe::TieredMoeShape& shape, int max_tokens) noexcept {
+        const int max_slots = max_tokens * shape.top_k;
+        // Split-K partials are only needed for decode/verify (`T <= 64`, `slots <= 640`); large-T prefill uses
+        // INT8-TC BM=64 (`max_slots * max(H, I) + 8 MiB`) or X_had (`max_slots * max(H, I) * 2 + 8 MiB`).
+        const int sk_slots  = (std::min)(max_slots, 640);
+        const size_t ws_gu  = optc::kernels::exl3::moe_workspace_bytes(sk_slots, shape.hidden_dim, shape.inter_dim, 8);
+        const size_t ws_dn  = optc::kernels::exl3::moe_workspace_bytes(sk_slots, shape.inter_dim, shape.hidden_dim, 8);
+        const size_t max_d  = static_cast<size_t>((std::max)(shape.hidden_dim, shape.inter_dim));
+        const size_t ws_pf  = static_cast<size_t>(max_slots) * max_d * sizeof(half) + (8ULL << 20);
+        return (std::max)((std::max)(ws_gu, ws_dn), ws_pf);
+    }
 
     void init(
         const optc::tiered_moe::TieredMoeShape& shape,
@@ -68,16 +81,11 @@ public:
                 ck(cudaEventCreateWithFlags(&ev_comp_done_[b], cudaEventDisableTiming), "ev_comp_done");
             }
 
-            // Compute EXL3 GEMM workspace (sufficient for both gate_up and down across max_slots_)
-            const size_t ws_gu = optc::kernels::exl3::moe_workspace_bytes(max_slots_, shape_.hidden_dim, shape_.inter_dim, 8);
-            const size_t ws_dn = optc::kernels::exl3::moe_workspace_bytes(max_slots_, shape_.inter_dim, shape_.hidden_dim, 8);
-            // Extra headroom for prefill INT8-TC worklist + X_q when max_slots_ >= 2048
-            const size_t ws_tc = static_cast<size_t>(max_slots_) * static_cast<size_t>((std::max)(shape_.hidden_dim, shape_.inter_dim)) +
-                                 (8ULL << 20);
-            ws_bytes_ = (std::max)((std::max)(ws_gu, ws_dn), ws_tc);
+            // Compute EXL3 GEMM workspace via shared helper (matches FnTieredExl3Moe::init VRAM reserve byte-for-byte)
+            ws_bytes_ = workspace_bytes(shape_, max_T_);
             ck(cudaMalloc(&d_ws_, ws_bytes_), "malloc d_ws");
 
-            ck(cudaMalloc(&d_mid_, static_cast<size_t>(max_slots_) * static_cast<size_t>(shape_.inter_dim) * sizeof(__nv_bfloat16)),
+            ck(cudaMalloc(&d_mid_, static_cast<size_t>(max_slots_) * static_cast<size_t>(shape_.inter_dim) * sizeof(ActT)),
                "malloc d_mid");
 
             // Host pinned top_idx staging (for small D2H routing inspection on host)
@@ -179,15 +187,15 @@ public:
         initialized_ = false;
     }
 
-    // Dispatches `layer`'s routed EXL3 experts for `T` tokens into `d_Y_slots[T * top_k, H]` (BF16).
+    // Dispatches `layer`'s routed EXL3 experts for `T` tokens into `d_Y_slots[T * top_k, H]` (ActT).
     // Strict 0-ULP invariance across All-VRAM, 2-Tier VRAM+RAM, and 3-Tier VRAM+RAM+NVMe!
     void run_layer(
         int layer,
         int T,
-        const __nv_bfloat16* d_X,        // [T, H]
+        const ActT*          d_X,        // [T, H]
         const int32_t*       d_top_idx,  // [T, top_k] on device (or pass h_top_idx_opt != nullptr to skip D2H)
         const int32_t*       h_top_idx_opt,
-        __nv_bfloat16*       d_Y_slots,  // [T * top_k, H] output (canonical slot order!)
+        ActT*                d_Y_slots,  // [T * top_k, H] output (canonical slot order!)
         optc::tiered_moe::Tier0VramExpertPool&  pool,
         optc::tiered_moe::Tier1HostExpertStore& tier1,
         optc::tiered_moe::Tier2NvmeExpertStore* tier2_opt,
@@ -213,10 +221,11 @@ public:
             h_idx = h_top_idx_;
         }
 
-        // Validate every expert id BEFORE touching `exp_buckets_` so throw never leaves dirty state
+        // Validate every expert id BEFORE touching `exp_buckets_` so throw never leaves dirty state.
+        // Negative sentinels (`e == -1`) are allowed as masked/pruned slots (e.g. N10 sparse prefill, weight == 0).
         for (int s = 0; s < total_slots; ++s) {
             const int e = h_idx[s];
-            if (e < 0 || e >= shape_.num_experts) {
+            if (e < -1 || e >= shape_.num_experts) {
                 throw std::runtime_error("TieredExl3MoeDispatcher: expert id out of range");
             }
         }
@@ -232,6 +241,7 @@ public:
         touched_exps_.clear();
         for (int s = 0; s < total_slots; ++s) {
             const int e = h_idx[s];
+            if (e < 0) continue;
             auto& b = exp_buckets_[static_cast<size_t>(e)];
             if (b.empty()) touched_exps_.push_back(e);
             b.push_back(s);
@@ -267,13 +277,15 @@ public:
 
         // Exception-safe RAII cleanup: always clear buckets and release any Tier-1 DMA pins on unwind
         struct RunCleanupGuard {
-            TieredExl3MoeDispatcher* self;
+            TieredExl3MoeDispatcherT* self;
             optc::tiered_moe::Tier1HostExpertStore& t1;
             std::array<PinnedBatch, 2>& b;
+            cudaStream_t st_comp;
             bool committed = false;
             ~RunCleanupGuard() {
                 if (!committed) {
                     if (self->st_copy_) (void)cudaStreamSynchronize(self->st_copy_);
+                    if (st_comp)        (void)cudaStreamSynchronize(st_comp);
                     for (int i = 0; i < 2; ++i) {
                         for (int s : b[i].t1_slots) t1.unpin_slot(s);
                         b[i].t1_slots.clear();
@@ -284,7 +296,7 @@ public:
                     }
                 }
             }
-        } cleanup_guard{this, tier1, batches, false};
+        } cleanup_guard{this, tier1, batches, st_compute, false};
 
         const int max_batch_u = (tier1.capacity_slots() > 0)
             ? (std::min)(half_scratch_, (std::max)(1, tier1.capacity_slots() / 2))
@@ -566,7 +578,7 @@ private:
 
     void exec_exl3_wave(
         WaveMeta& m, int u_cnt, int s_cnt,
-        const __nv_bfloat16* d_X, __nv_bfloat16* d_Y_slots, cudaStream_t st
+        const ActT* d_X, ActT* d_Y_slots, cudaStream_t st
     ) {
         using namespace optc::kernels::exl3;
         Exl3ExpertWeights w_gate{}, w_up{}, w_down{};
@@ -582,7 +594,7 @@ private:
         csr_gu.out_row_ids = nullptr; // packed 0..s_cnt-1 in d_mid_
         csr_gu.max_active  = u_cnt;
 
-        ck(exl3_mul1_moe_csr_gate_up_swiglu<__nv_bfloat16, __nv_bfloat16>(
+        ck(exl3_mul1_moe_csr_gate_up_swiglu<ActT, ActT>(
             d_X, w_gate, w_up, csr_gu, d_mid_, s_cnt,
             shape_.hidden_dim, shape_.inter_dim, shape_.exl3_bits_x2,
             d_ws_, ws_bytes_, st), "exl3_moe_gate_up_swiglu");
@@ -595,7 +607,7 @@ private:
         csr_dn.out_row_ids = m.d_out_rows; // canonical tok * top_k + k!
         csr_dn.max_active  = u_cnt;
 
-        ck(exl3_mul1_moe_csr_gemm<__nv_bfloat16, __nv_bfloat16>(
+        ck(exl3_mul1_moe_csr_gemm<ActT, ActT>(
             d_mid_, w_down, csr_dn, d_Y_slots, s_cnt,
             shape_.inter_dim, shape_.hidden_dim, shape_.exl3_bits_x2,
             d_ws_, ws_bytes_, st), "exl3_moe_down");
@@ -616,10 +628,10 @@ private:
     std::array<cudaEvent_t, 2> ev_comp_done_{nullptr, nullptr};
     std::array<bool, 2>        ping_used_{false, false};
 
-    void*          d_ws_      = nullptr;
-    size_t         ws_bytes_  = 0;
-    __nv_bfloat16* d_mid_     = nullptr;
-    int32_t*       h_top_idx_ = nullptr;
+    void*    d_ws_      = nullptr;
+    size_t   ws_bytes_  = 0;
+    ActT*    d_mid_     = nullptr;
+    int32_t* h_top_idx_ = nullptr;
 
     std::array<WaveMeta, kNumMetaBufs> meta_{};
 
@@ -631,5 +643,7 @@ private:
     std::vector<optc::tiered_moe::Tier2NvmeReadReq> nvme_reqs_;
     std::vector<ReservedSlot>                     nvme_reserved_;
 };
+
+using TieredExl3MoeDispatcher = TieredExl3MoeDispatcherT<__nv_bfloat16>;
 
 } // namespace optc::afmoe

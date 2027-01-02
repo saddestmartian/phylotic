@@ -998,11 +998,18 @@ void fn_idx_pool_dev_pos_kernel(
         const float neg_log2_theta = -log2f(rope_theta);
         const float inv_nrot = 2.0f / 64.0f;
         const float pos_f = static_cast<float>(start_pos);
+        const double pos_d = static_cast<double>(start_pos);
+        const bool yarn_on = (optc::kernels::yarn_rope::c_yarn_rope.active != 0);
         auto rot1 = [&](float val, int k) -> float {
             const float partner = __shfl_xor_sync(0x0000FFFFu, val, 8);
-            const float freq = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
             float s, c;
-            __sincosf(pos_f * freq, &s, &c);
+            if (yarn_on) {
+                const double inv_f = optc::kernels::yarn_rope::c_yarn_rope.inv_freq[pair_base + k];
+                optc::kernels::flash_next::detail::rope_sincos_f32(pos_d, inv_f, s, c);
+            } else {
+                const float freq = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
+                __sincosf(pos_f * freq, &s, &c);
+            }
             const float x0 = is_lo ? val : partner;
             const float x1 = is_lo ? partner : val;
             return is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);
@@ -1235,8 +1242,8 @@ void fn_moe_csr_reduce_kernel(
         const float*   rw = raw_w        + static_cast<size_t>(t) * K;
         for (int k = 0; k < K; ++k) {
             const int slot = sm[k];
-            if (slot < 0) continue;
             const float w  = rw[k];
+            if (slot < 0 || w == 0.0f) continue;
             const float2 v = __half22float2(*reinterpret_cast<const __half2*>(Y_down + static_cast<size_t>(slot) * H + d2));
             a0 = fmaf(w, v.x, a0);
             a1 = fmaf(w, v.y, a1);
@@ -1285,8 +1292,8 @@ void fn_moe_csr_reduce_vec8_kernel(
             #pragma unroll 1
             for (int k = 0; k < K; ++k) {
                 const int slot = sh_slot[k];
-                if (slot < 0) continue;
                 const float w  = sh_w[k];
+                if (slot < 0 || w == 0.0f) continue;
                 const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
                     Y_down + static_cast<size_t>(slot) * H + d8));
                 const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
@@ -5759,6 +5766,10 @@ void stride_patch_tail_blk(
     if (T <= 0 || stride_s <= 1 || d_step_idx == nullptr || d_sparse_blks == nullptr) return;
     fn_stride_patch_tail_blk_kernel<<<1, 64, 0, stream>>>(
         d_pos_ids, d_prefix_len, d_sparse_blks, d_hot_slots, T, sblk_stride, topk_blk, stride_s, d_step_idx);
+}
+
+cudaError_t set_yarn_rope_params(float rope_theta, float factor, int orig_max_pos) {
+    return optc::kernels::yarn_rope::upload_yarn_rope_params_this_tu(rope_theta, factor, orig_max_pos);
 }
 
 } // namespace optc::fn_launch

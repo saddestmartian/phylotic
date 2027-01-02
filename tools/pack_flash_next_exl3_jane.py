@@ -78,6 +78,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+import pack_afmoe_jane as paf
 import pack_muse_jane as pm
 import pack_optc as po
 
@@ -324,6 +325,8 @@ def build_flash_next_v2_model_shape_meta(
     idx_budget: int = 2048,
     rope_rot_dim: int = 64,
     rope_theta: float = 10000000.0,
+    rope_factor: float = 1.0,
+    rope_orig_max_pos: int = 0,
     rms_norm_eps: float = 1e-6,
     ple_layer_idx: int = 1,
     ple_embed_dim: int = 2560,
@@ -333,6 +336,7 @@ def build_flash_next_v2_model_shape_meta(
     ple_ng3_heads: int = 16,
     ple_ng3_head_dim: int = 160,
     ple_ng3_row_bytes: int = 62,
+    expert_tier: str = "vram_resident",
     layer_types: list[str] | None = None,
     tap_layers: list[int] | None = None,
     drafter_layers: int = 5,
@@ -347,7 +351,12 @@ def build_flash_next_v2_model_shape_meta(
     if layer_types is None:
         layer_types = ["QSA" if ((i + 1) % 4 == 0) else "GDN" for i in range(n_layers)]
     if tap_layers is None:
-        tap_layers = [5, 15, 25, 35, 45] if n_layers == 48 else list(range(n_layers))
+        if n_layers == 56:
+            tap_layers = [5, 15, 33, 43, 53]
+        elif n_layers == 48:
+            tap_layers = [5, 15, 25, 35, 45]
+        else:
+            tap_layers = list(range(n_layers))
     if drafter_hidden is None:
         drafter_hidden = hidden_size
     if eos_token_ids is None:
@@ -385,6 +394,8 @@ def build_flash_next_v2_model_shape_meta(
         "idx_budget": int(idx_budget),
         "rope_rot_dim": int(rope_rot_dim),
         "rope_theta": float(rope_theta),
+        "rope_factor": float(rope_factor),
+        "rope_orig_max_pos": int(rope_orig_max_pos),
         "output_gate": "sigmoid",
         "hnorm_scope": "per_stream",
         "rms_norm_eps": float(rms_norm_eps),
@@ -397,7 +408,7 @@ def build_flash_next_v2_model_shape_meta(
         "ple_ng3_heads": int(ple_ng3_heads),
         "ple_ng3_head_dim": int(ple_ng3_head_dim),
         "ple_ng3_row_bytes": int(ple_ng3_row_bytes),
-        "expert_tier": "vram_resident",
+        "expert_tier": str(expert_tier),
         "ple_store": "direct_nvme_cache",
         "expert_quant": "exl3_mul1",
         "dense_quant": "exl3_mul1",
@@ -427,7 +438,20 @@ def _parse_flash_next_config(ckpt_dir: Path) -> dict[str, Any]:
     n_layers = int(tc["num_hidden_layers"])
     raw_lt = tc.get("layer_types")
     if isinstance(raw_lt, list) and len(raw_lt) == n_layers:
-        layer_types = ["QSA" if ("full" in str(x).lower()) else "GDN" for x in raw_lt]
+        _qsa_types = {"full_attention", "agnes_global_attention", "indexed_attention", "qsa"}
+        _gdn_types = {"linear_attention", "agnes_delta_attention", "gdn"}
+        layer_types = []
+        for idx, x in enumerate(raw_lt):
+            lx = str(x).strip().lower()
+            if lx in _qsa_types:
+                layer_types.append("QSA")
+            elif lx in _gdn_types:
+                layer_types.append("GDN")
+            else:
+                raise ValueError(
+                    f"Unsupported Flash-Next/Agnes layer_types[{idx}]={x!r} "
+                    f"(expected one of {sorted(_gdn_types | _qsa_types)})"
+                )
     else:
         interval = int(tc.get("full_attention_interval", 4))
         layer_types = ["QSA" if ((i + 1) % interval == 0) else "GDN" for i in range(n_layers)]
@@ -439,11 +463,39 @@ def _parse_flash_next_config(ckpt_dir: Path) -> dict[str, Any]:
     else:
         ple_layer_idx = -1
 
-    rp = tc.get("rope_parameters", {})
+    rp = tc.get("rope_parameters") or tc.get("rope_scaling") or {}
     rope_theta = float(rp.get("rope_theta", tc.get("rope_theta", 10000000.0)))
     partial_rot = float(rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25)))
     qsa_head_dim = int(tc.get("head_dim", 256))
     rope_rot_dim = int(round(qsa_head_dim * partial_rot))
+    rope_type = str(rp.get("rope_type", rp.get("type", "default"))).strip().lower()
+    rope_factor = 1.0
+    rope_orig_max_pos = 0
+    if rope_type == "yarn":
+        rope_factor = float(rp.get("factor", 1.0))
+        rope_orig_max_pos = int(rp.get("original_max_position_embeddings", 262144))
+        if rope_factor > 1.0:
+            bf = float(rp.get("beta_fast", 32.0))
+            bs = float(rp.get("beta_slow", 1.0))
+            ms = float(rp.get("mscale", 1.0))
+            ms_all = rp.get("mscale_all_dim")
+            attn_fac = rp.get("attention_factor")
+            trunc = rp.get("truncate", True)
+            if (
+                abs(bf - 32.0) > 1e-6
+                or abs(bs - 1.0) > 1e-6
+                or abs(ms - 1.0) > 1e-6
+                or (ms_all is not None and abs(float(ms_all)) > 1e-6)
+                or (attn_fac is not None)
+                or (trunc is False)
+            ):
+                raise ValueError(
+                    f"Unsupported custom YaRN params (beta_fast={bf}, beta_slow={bs}, mscale={ms}, "
+                    f"mscale_all_dim={ms_all}, attention_factor={attn_fac}, truncate={trunc}); "
+                    f"engine expects standard HF defaults (32, 1, 1.0, truncate=True)."
+                )
+    elif rope_type not in ("default", ""):
+        raise ValueError(f"Unsupported Flash-Next/Agnes rope_type={rope_type!r} (expected 'default' or 'yarn')")
 
     eos_cfg = int(tc.get("eos_token_id", cfg.get("eos_token_id", 248044)))
     eos_token_ids = [248046, eos_cfg] if eos_cfg == 248044 else [eos_cfg]
@@ -471,6 +523,8 @@ def _parse_flash_next_config(ckpt_dir: Path) -> dict[str, Any]:
         "idx_budget": int(tc.get("indexer_budget", 2048)),
         "rope_rot_dim": rope_rot_dim,
         "rope_theta": rope_theta,
+        "rope_factor": rope_factor,
+        "rope_orig_max_pos": rope_orig_max_pos,
         "rms_norm_eps": float(tc.get("rms_norm_eps", 1e-6)),
         "ple_layer_idx": ple_layer_idx,
         "ple_embed_dim": int(tc.get("ple_embed_dim", 2560)),
@@ -803,6 +857,7 @@ def pack_flash_next_exl3_checkpoint(
     out_path: Path | None,
     *,
     ple_out_path: Path | None = None,
+    tiered_opme_path: Path | None = None,
     ngram_path: Path | None = None,
     model_name: str = "Qwen3.8-Flash-Next-125B-EXL3",
     hc_dtype: str = "int8",
@@ -810,7 +865,7 @@ def pack_flash_next_exl3_checkpoint(
     dry_run: bool = False,
     verify_all_mul1: bool = True,
 ) -> dict[str, Any]:
-    """Zero-re-quant EXL3 passthrough packer for Qwen 3.8 Flash-Next -> `.jane` v2 (+ optional `OPNG3v01` `.ple`)."""
+    """Zero-re-quant EXL3 passthrough packer for Flash-Next / Agnes-3.1-Pro -> `.jane` v2 (+ optional `.opme` & `.ple`)."""
     if hc_dtype not in ("int8", "bf16", "fp16"):
         raise ValueError(f"Unsupported --hc-dtype={hc_dtype!r} (expected 'int8', 'bf16', or 'fp16')")
     assert magic in po.VALID_MAGICS
@@ -858,6 +913,13 @@ def pack_flash_next_exl3_checkpoint(
         }
         bitrate_hist: dict[str, int] = {}
         layer_expert_bits_x2: dict[str, int] = {}
+        tiered_layer_ops: list[tuple[int, str, int]] = []
+        tiered_bits_x2: int | None = None
+        if tiered_opme_path is not None:
+            if (H % 128) != 0 or (cfg["moe_intermediate"] % 128) != 0:
+                raise ValueError(
+                    f"--tiered-opme requires H ({H}) and moe_intermediate ({cfg['moe_intermediate']}) % 128 == 0"
+                )
 
         # Phase 1: Header-only planning & validation pass (computes exact directory & metadata before bulk I/O!)
         plan_ops: list[tuple[str, Any]] = []
@@ -971,10 +1033,11 @@ def pack_flash_next_exl3_checkpoint(
 
             k_tiles, n_tiles, last_dim = t_sh0
             k_dim, n_dim = u_sh0[0], v_sh0[0]
-            plan_tensor(f"{dst_base}.trellis", FMT_EXL3_MUL1, [E, k_tiles, n_tiles, last_dim], E * t_nb0)
-            plan_tensor(f"{dst_base}.suh", FMT_FP16, [E, k_dim], E * u_nb0)
-            plan_tensor(f"{dst_base}.svh", FMT_FP16, [E, n_dim], E * v_nb0)
-            plan_ops.append(("exl3_bank", (dst_base, layer_mlp_src, proj_name, t_nb0, u_nb0, v_nb0)))
+            if tiered_opme_path is None:
+                plan_tensor(f"{dst_base}.trellis", FMT_EXL3_MUL1, [E, k_tiles, n_tiles, last_dim], E * t_nb0)
+                plan_tensor(f"{dst_base}.suh", FMT_FP16, [E, k_dim], E * u_nb0)
+                plan_tensor(f"{dst_base}.svh", FMT_FP16, [E, n_dim], E * v_nb0)
+                plan_ops.append(("exl3_bank", (dst_base, layer_mlp_src, proj_name, t_nb0, u_nb0, v_nb0)))
             counts["exl3_moe_banks"] += 1
             return bits_x2
 
@@ -1093,6 +1156,15 @@ def pack_flash_next_exl3_checkpoint(
             if not (bx_g == bx_u == bx_d):
                 raise ValueError(f"L{li}: mismatched MoE bits_x2 across gate/up/down: {bx_g}/{bx_u}/{bx_d}")
             layer_expert_bits_x2[str(li)] = bx_g
+            if tiered_opme_path is not None:
+                if tiered_bits_x2 is None:
+                    tiered_bits_x2 = bx_g
+                elif tiered_bits_x2 != bx_g:
+                    raise ValueError(
+                        f"--tiered-opme (OPMEv001 v2) requires uniform expert bitrate across all layers, "
+                        f"but L{li} has bits_x2={bx_g} vs earlier bits_x2={tiered_bits_x2}"
+                    )
+                tiered_layer_ops.append((li, f"{lp}.mlp", bx_g))
 
         # 4) Strict unconsumed key audit (ZERO silent skips except vision, MTP, & sidecar ng3 PLE table!)
         unexpected: list[str] = []
@@ -1106,7 +1178,14 @@ def pack_flash_next_exl3_checkpoint(
         if unexpected:
             raise ValueError(f"Unexpected unconsumed checkpoint keys ({len(unexpected)}): {unexpected[:10]}")
 
-        is_mini = n_layers <= 4 and H <= 512
+        is_mini = n_layers <= 8 and H <= 512
+        opme_layout: dict[str, int] | None = None
+        if tiered_opme_path is not None:
+            assert tiered_bits_x2 is not None
+            opme_layout = paf.compute_opme_layout(
+                H, cfg["moe_intermediate"], paf.SLAB_QUANT_EXL3, exl3_bits_x2=tiered_bits_x2, act_kind=0
+            )
+
         model_shape_v2 = build_flash_next_v2_model_shape_meta(
             name=model_name,
             n_layers=n_layers,
@@ -1130,6 +1209,8 @@ def pack_flash_next_exl3_checkpoint(
             idx_budget=cfg["idx_budget"],
             rope_rot_dim=cfg["rope_rot_dim"],
             rope_theta=cfg["rope_theta"],
+            rope_factor=cfg["rope_factor"],
+            rope_orig_max_pos=cfg["rope_orig_max_pos"],
             rms_norm_eps=cfg["rms_norm_eps"],
             ple_layer_idx=ple_layer_idx,
             ple_embed_dim=cfg["ple_embed_dim"],
@@ -1139,6 +1220,7 @@ def pack_flash_next_exl3_checkpoint(
             ple_ng3_heads=ng3_info["num_heads"] if ng3_info is not None else 16,
             ple_ng3_head_dim=ng3_info["head_dim"] if ng3_info is not None else 160,
             ple_ng3_row_bytes=ng3_info["row_bytes"] if ng3_info is not None else 62,
+            expert_tier="pinned_ram_rotation" if tiered_opme_path is not None else "vram_resident",
             layer_types=layer_types,
             eos_token_ids=cfg["eos_token_ids"],
             max_context_tokens=cfg["max_context_tokens"],
@@ -1168,12 +1250,20 @@ def pack_flash_next_exl3_checkpoint(
             "hc_fmt": hc_fmt_label,
             "hc_quant": hc_quant_id,
             "default_arena_bytes": (128 * 1024 * 1024) if is_mini else (29 * 1024 * 1024 * 1024),
-            "default_max_ctx": 512 if is_mini else 262144,
+            "default_max_ctx": 512 if is_mini else cfg["max_context_tokens"],
+            "rope_factor": cfg["rope_factor"],
+            "rope_orig_max_pos": cfg["rope_orig_max_pos"],
             "bitrate_hist": bitrate_hist,
             "layer_expert_bits_x2": layer_expert_bits_x2,
             "counts": counts,
             "model_shape": model_shape_v2,
         }
+        if tiered_opme_path is not None:
+            assert opme_layout is not None and tiered_bits_x2 is not None
+            meta["expert_tier"] = "pinned_ram_rotation"
+            meta["tiered_opme_file"] = tiered_opme_path.name
+            meta["tiered_opme_bits_x2"] = int(tiered_bits_x2)
+            meta["tiered_opme_slab_bytes"] = int(opme_layout["slab_bytes"])
         if ple_params_meta is not None:
             meta["ple_params"] = ple_params_meta
         if ple_out_path is not None:
@@ -1187,10 +1277,18 @@ def pack_flash_next_exl3_checkpoint(
             m_dt, m_sh, m_raw = rd.read_raw(lm_mk)
             _validate_mul1_value(lm_mk, m_dt, m_sh, m_raw, len(m_raw), must_read=True)
             elapsed = time.perf_counter() - t0
+            opme_note = ""
+            if opme_layout is not None:
+                opme_bytes = 4096 + n_layers * E * opme_layout["slab_bytes"]
+                opme_note = (
+                    f", tiered_opme={opme_bytes / (1024.0 ** 3):.4f} GiB "
+                    f"(slab={opme_layout['slab_bytes']} B, bits_x2={tiered_bits_x2})"
+                )
             print(
                 f"[DRY_RUN_FLASH_NEXT] Verified {model_name} ({n_layers}L, hc={hc_fmt_label}, "
                 f"{counts['total_jane_tensors']} .jane tensors, "
-                f"{counts['total_payload_bytes'] / (1024.0 ** 3):.4f} GiB payload, "
+                f"{counts['total_payload_bytes'] / (1024.0 ** 3):.4f} GiB payload"
+                f"{opme_note}, "
                 f"skipped={counts['skipped_vision_or_mtp']}, bitrates={bitrate_hist}) in {elapsed:.2f}s",
                 flush=True,
             )
@@ -1305,6 +1403,80 @@ def pack_flash_next_exl3_checkpoint(
             flush=True,
         )
 
+        opme_result: dict[str, Any] | None = None
+        if tiered_opme_path is not None:
+            assert opme_layout is not None and tiered_bits_x2 is not None
+            slab_b = int(opme_layout["slab_bytes"])
+            tiered_opme_path.parent.mkdir(parents=True, exist_ok=True)
+            opme_hdr = paf.build_opme_header_page(
+                num_layers=n_layers,
+                num_experts=E,
+                hidden_dim=H,
+                inter_dim=cfg["moe_intermediate"],
+                slab_bytes=slab_b,
+                quant_kind=paf.SLAB_QUANT_EXL3,
+                exl3_bits_x2=tiered_bits_x2,
+                act_kind=0,
+            )
+            t_opme0 = time.perf_counter()
+            slab_buf = bytearray(slab_b)
+            slab_mv = memoryview(slab_buf)
+            try:
+                with tiered_opme_path.open("wb") as ofh:
+                    ofh.write(opme_hdr)
+                    for li, layer_mlp_src, _ in tiered_layer_ops:
+                        for e in range(E):
+                            slab_buf[:] = b"\x00" * slab_b
+                            for proj_name, t_key, u_key, v_key in (
+                                ("gate_proj", "gate_trellis_off", "gate_suh_off", "gate_svh_off"),
+                                ("up_proj", "up_trellis_off", "up_suh_off", "up_svh_off"),
+                                ("down_proj", "down_trellis_off", "down_suh_off", "down_svh_off"),
+                            ):
+                                eb = f"{layer_mlp_src}.experts.{e}.{proj_name}"
+                                _check_mul1_disk(eb)
+                                _, _, t_raw = rd.read_raw(f"{eb}.trellis")
+                                _, _, u_raw = rd.read_raw(f"{eb}.suh")
+                                _, _, v_raw = rd.read_raw(f"{eb}.svh")
+                                toff = opme_layout[t_key]
+                                uoff = opme_layout[u_key]
+                                voff = opme_layout[v_key]
+                                slab_mv[toff : toff + len(t_raw)] = t_raw
+                                slab_mv[uoff : uoff + len(u_raw)] = u_raw
+                                slab_mv[voff : voff + len(v_raw)] = v_raw
+                            ofh.write(slab_buf)
+                        if n_layers >= 16 and ((li + 1) % 8 == 0 or (li + 1) == n_layers):
+                            print(
+                                f"[PACK_FLASH_NEXT_OPME] Layer {li + 1}/{n_layers} written | "
+                                f"{time.perf_counter() - t_opme0:.1f}s",
+                                flush=True,
+                            )
+            except BaseException:
+                try:
+                    tiered_opme_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                try:
+                    if out_path is not None:
+                        out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            opme_sz = tiered_opme_path.stat().st_size
+            opme_result = {
+                "path": str(tiered_opme_path),
+                "size_bytes": opme_sz,
+                "slab_bytes": slab_b,
+                "bits_x2": tiered_bits_x2,
+                "num_layers": n_layers,
+                "num_experts": E,
+            }
+            print(
+                f"[PACK_FLASH_NEXT_OPME] Packed {n_layers}x{E} EXL3 slabs "
+                f"(bits_x2={tiered_bits_x2}, slab={slab_b} B, {opme_sz / (1024.0 ** 3):.4f} GiB) -> "
+                f"{tiered_opme_path} in {time.perf_counter() - t_opme0:.1f}s",
+                flush=True,
+            )
+
         ple_result: dict[str, Any] | None = None
         if ple_out_path is not None:
             ple_result = pack_ngram_ple_binary(
@@ -1319,6 +1491,7 @@ def pack_flash_next_exl3_checkpoint(
             "meta": meta,
             "counts": counts,
             "write_stats": w_stats,
+            "opme": opme_result,
             "ple": ple_result,
         }
     finally:
@@ -1569,6 +1742,56 @@ def run_self_test() -> None:
         meta_bf, tens_bf = _read_jane_container(out_bf)
         assert meta_bf["hc_fmt"] == "bf16" and tens_bf["final_hc.w_down"][0] == po.FMT_BF16
 
+        # 3b) Agnes-3.1-Pro style config (agnes_global_attention + YaRN 4x + uniform 2.0 bpw --tiered-opme!)
+        ck_ag = td_p / "mock_agnes_pro"
+        ck_ag.mkdir()
+        ag_cfg = json.loads(json.dumps(cfg_obj))
+        ag_cfg["architectures"] = ["AgnesProForConditionalGeneration"]
+        ag_cfg["model_type"] = "agnes_pro"
+        ag_cfg["text_config"]["model_type"] = "agnes_pro_text"
+        ag_cfg["text_config"]["layer_types"] = [
+            "agnes_delta_attention",
+            "agnes_delta_attention",
+            "agnes_delta_attention",
+            "agnes_global_attention",
+        ]
+        ag_cfg["text_config"]["rope_parameters"] = {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 262144,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+        }
+        ag_cfg["text_config"]["max_position_embeddings"] = 1048576
+        (ck_ag / "config.json").write_text(json.dumps(ag_cfg), encoding="utf-8")
+        st_ag = dict(st)
+        for li in range(L):
+            lp = f"{pfx}layers.{li}"
+            for e in range(E):
+                _exl3_entry(st_ag, f"{lp}.mlp.experts.{e}.gate_proj", H, I_moe, bx2=4)
+                _exl3_entry(st_ag, f"{lp}.mlp.experts.{e}.up_proj", H, I_moe, bx2=4)
+                _exl3_entry(st_ag, f"{lp}.mlp.experts.{e}.down_proj", I_moe, H, bx2=4)
+        pm.write_raw_safetensors(ck_ag / "model-00001-of-00001.safetensors", st_ag)
+        (ck_ag / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in st_ag}}),
+            encoding="utf-8",
+        )
+        out_ag_jane = td_p / "agnes_mini_tiered.jane"
+        out_ag_opme = td_p / "agnes_mini_tiered.opme"
+        ag_res = pack_flash_next_exl3_checkpoint(
+            ck_ag, out_ag_jane, tiered_opme_path=out_ag_opme, model_name="Agnes-3.1-Pro-Mini", hc_dtype="int8"
+        )
+        ag_meta, ag_tens = _read_jane_container(out_ag_jane)
+        assert ag_meta["model_shape"]["layer_types"] == ["GDN", "GDN", "GDN", "QSA"]
+        assert abs(float(ag_meta["model_shape"]["rope_factor"]) - 4.0) < 1e-6
+        assert int(ag_meta["model_shape"]["rope_orig_max_pos"]) == 262144
+        assert ag_meta["model_shape"]["expert_tier"] == "pinned_ram_rotation"
+        assert ag_meta["tiered_opme_file"] == out_ag_opme.name
+        assert "layers.0.mlp.experts_gate.trellis" not in ag_tens
+        assert out_ag_opme.exists() and ag_res["opme"]["bits_x2"] == 4
+        opme_raw = out_ag_opme.read_bytes()
+        assert opme_raw[:8] == b"OPMEv001" and len(opme_raw) % SECTOR_ALIGN == 0
+
         # 4) Bad mul1 fail-loud check
         st["lm_head.mul1"] = ("I32", [], struct.pack("<I", 0xDEADBEEF))
         pm.write_raw_safetensors(ck / "model-00001-of-00001.safetensors", st)
@@ -1587,9 +1810,10 @@ def run_self_test() -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pack Qwen 3.8 Flash-Next EXL3 mul1 + ng3 PLE into .jane v2 + .ple")
+    ap = argparse.ArgumentParser(description="Pack Flash-Next / Agnes-3.1-Pro EXL3 mul1 + ng3 PLE into .jane v2 (+ optional .opme & .ple)")
     ap.add_argument("--input", type=Path, default=None, help="Input ExLlamaV3 safetensors checkpoint directory")
     ap.add_argument("--output", type=Path, default=None, help="Output .jane container path")
+    ap.add_argument("--tiered-opme", type=Path, default=None, help="Optional output OPMEv001 v2 .opme path for M5 2-Tier VRAM+RAM EXL3 experts")
     ap.add_argument("--ple-out", type=Path, default=None, help="Optional output OPNG3v01 .ple binary path")
     ap.add_argument("--ngram-in", type=Path, default=None, help="Optional explicit ngram_embedding.safetensors path")
     ap.add_argument("--name", type=str, default="Qwen3.8-Flash-Next-125B-EXL3", help="Model display name in metadata")
@@ -1610,6 +1834,7 @@ def main() -> int:
         args.input,
         args.output,
         ple_out_path=args.ple_out,
+        tiered_opme_path=args.tiered_opme,
         ngram_path=args.ngram_in,
         model_name=args.name,
         hc_dtype=args.hc_dtype,

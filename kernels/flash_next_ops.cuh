@@ -55,6 +55,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include "qsa_defect_kv.cuh"
+#include "yarn_rope_table.cuh"
 
 namespace optc::kernels::flash_next {
 
@@ -284,6 +285,9 @@ __device__ __forceinline__ float neg_inf_f32() {
 // Precomputed exact FP64 `1e7^(-2*p/64)` table (`p = 0..31`) for Flash-Next partial IMRoPE (`n_rot=64, theta=1e7`).
 // Eliminates expensive per-element FP64 `exp()` on GeForce Blackwell while preserving <1e-6 phase accuracy up to 1M ctx!
 __device__ __forceinline__ double inv_freq_nrot64_f64(int p, float rope_theta) {
+    if (optc::kernels::yarn_rope::c_yarn_rope.active != 0) {
+        return optc::kernels::yarn_rope::c_yarn_rope.inv_freq[p];
+    }
     if (rope_theta == 10000000.0f) {
         static constexpr double kInvFreq1e7[32] = {
             1.00000000000000000e+00, 6.04296390238132830e-01, 3.65174127254837705e-01, 2.20673406908458980e-01,
@@ -308,6 +312,11 @@ __device__ __forceinline__ void rope_sincos_f32(double pos_d, double inv_freq, f
     const double turns = pos_d * inv_freq * kInvTwoPi;
     const float ang    = static_cast<float>((turns - rint(turns)) * kTwoPi);
     __sincosf(ang, &sv, &cv);
+    if (optc::kernels::yarn_rope::c_yarn_rope.active != 0) {
+        const float sc = optc::kernels::yarn_rope::c_yarn_rope.attn_scale;
+        sv *= sc;
+        cv *= sc;
+    }
 }
 
 __device__ __forceinline__ float sigmoid_f32(float x) {

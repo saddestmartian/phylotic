@@ -1275,4 +1275,7 @@ extern cudaError_t exl3_moe_input_had_tile_win_bm64_f16(
     void* ws, size_t ws_bytes,
     int max_slots, int K, bool use_fast, cudaStream_t stream);
 
+// YaRN RoPE constant-memory initializer (`factor <= 1.0f` disables YaRN -> exact legacy bit-for-bit!)
+extern cudaError_t set_yarn_rope_params(float rope_theta, float factor, int orig_max_pos);
+
 } // namespace optc::fn_launch

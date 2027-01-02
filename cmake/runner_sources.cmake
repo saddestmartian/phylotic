@@ -40,4 +40,5 @@ set(PHYLOTIC_FLASH_NEXT_SOURCES
     src/runners/flash_next_gemm_kernels.cu
     src/runners/flash_next_batch_kernels.cu
     src/runners/flash_next_gdn_a5_kernels.cu
+    src/runners/flash_next_tiered_moe.cu
 )

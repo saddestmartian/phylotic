@@ -1025,12 +1025,14 @@ def _detect_drafter_family(insp: InputInspection) -> DetectionResult | None:
         flash_signals.append("dflash_config.mask_token_id=248077")
     if taps == [5, 15, 25, 35, 45]:
         flash_signals.append("dflash_config.target_layer_ids=[5,15,25,35,45]")
+    if taps == [5, 15, 33, 43, 53]:
+        flash_signals.append("dflash_config.target_layer_ids=[5,15,33,43,53](Agnes-3.1-Pro)")
     if hidden_size == 2560 and vocab_size == 248320:
         flash_signals.append("geometry:H=2560,V=248320")
     if block_size == 8 and conv_k == 2 and vocab_size == 248320 and not dmtp_signals:
         flash_signals.append("dflash_config:B=8,K_conv=2,V=248320")
-    if "flash-next" in name_blob or "flash_next" in name_blob:
-        flash_signals.append("name_hint:flash_next")
+    if any(k in name_blob for k in ("flash-next", "flash_next", "agnes-3.1-pro", "agnes_3_1_pro", "agnes-pro", "agnes_pro")):
+        flash_signals.append("name_hint:flash_next/agnes_pro")
 
     # Cross-check conflicts between DMTP and DFlash-2 sub-families
     matched_dflash: dict[str, list[str]] = {}
@@ -1222,11 +1224,14 @@ def detect_family(insp: InputInspection) -> DetectionResult:
     if muse_sigs:
         matched_targets["dense_hybrid"] = muse_sigs
 
-    # 5c) Qwen4 family (`qwen4_mdd` vs `flash_next_exl3`, incl. 48L Agnes-3.1-Flash Qwen4-compatible MoE)
+    # 5c) Qwen4 family (`qwen4_mdd` vs `flash_next_exl3`, incl. 48L Agnes-3.1-Flash & 56L Agnes-3.1-Pro)
     q4_sigs: list[str] = []
-    if any("qwen4" in a or "agnesmoe" in a or "agnes_moe" in a for a in arch_low):
+    is_agnes_pro = any("agnespro" in a or "agnes_pro" in a for a in arch_low) or any(
+        m.startswith("agnes_pro") for m in mts
+    )
+    if any("qwen4" in a or "agnesmoe" in a or "agnes_moe" in a for a in arch_low) or is_agnes_pro:
         q4_sigs.append(f"architectures={insp.architectures}")
-    if any(m.startswith("qwen4") or m.startswith("agnes_moe") for m in mts):
+    if any(m.startswith("qwen4") or m.startswith("agnes_moe") or m.startswith("agnes_pro") for m in mts):
         q4_sigs.append(f"model_type={mts}")
     if "hc_count" in tc and "linear_num_key_heads" in tc and "num_experts" in tc:
         q4_sigs.append("text_config:hc_count+linear_num_key_heads+num_experts")
@@ -1246,18 +1251,22 @@ def detect_family(insp: InputInspection) -> DetectionResult:
         is_flash_geometry = (
             tc.get("num_experts") == 512
             and tc.get("hidden_size") == 2560
-            and tc.get("num_hidden_layers") == 48
+            and tc.get("num_hidden_layers") in (48, 56)
         )
         if is_exl3:
             matched_targets["flash_next_exl3"] = q4_sigs + insp.source_format_signals
+        elif is_agnes_pro:
+            matched_targets["flash_next_exl3"] = q4_sigs + ["architecture:agnes_pro(56L EXL3 M5)"]
         elif insp.has_ngram_safetensors and not insp.tensor_keys:
             matched_targets["flash_next_exl3"] = q4_sigs + ["ngram_embedding.safetensors"]
         elif insp.source_format in ("modelopt_nvfp4", "fp8_e4m3", "bf16", "fp16"):
             matched_targets["qwen4_mdd"] = q4_sigs + insp.source_format_signals
         elif is_flash_geometry:
-            matched_targets["flash_next_exl3"] = q4_sigs + ["geometry:48L,512E,H=2560(Flash-Next)"]
+            matched_targets["flash_next_exl3"] = q4_sigs + [
+                f"geometry:{tc.get('num_hidden_layers')}L,512E,H=2560(Flash-Next/Agnes-Pro)"
+            ]
             warnings.append(
-                "Detected Flash-Next 125B geometry without EXL3 quantization_config or .safetensors; "
+                "Detected Flash-Next / Agnes-3.1-Pro geometry without EXL3 quantization_config or .safetensors; "
                 "pack_flash_next_exl3_jane.py requires EXL3 mul1 weights at execution time."
             )
         else:
@@ -2115,12 +2124,14 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
             f"{path.name}: expected magic group {expected_magic_group!r}, got {details['magic_group']!r} ({details['magic']})"
         )
 
-    # For AFMoE `.jane` containers with routed MoE layers, also verify the companion `.opme` expert pack!
+    # For AFMoE or M5-tiered Flash-Next `.jane` containers, also verify the companion `.opme` expert pack!
     companion_opme_info: dict[str, Any] | None = None
     if magic in VALID_JANE_MAGICS:
         peek = _peek_jane_header_and_meta(path)
         meta = peek[1] if peek is not None else {}
-        if str(meta.get("arch", "")).lower() == "afmoe":
+        arch_low = str(meta.get("arch", "")).lower()
+        fam_low = str(meta.get("arch_family", "")).lower()
+        if arch_low == "afmoe":
             n_layers_m = int(meta.get("n_layers", 0))
             n_dense_m = int(meta.get("num_dense_layers", 0))
             if n_layers_m > n_dense_m:
@@ -2128,6 +2139,43 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
                 if not opme_path.exists():
                     raise VerificationError(f"{path.name}: missing companion AFMoE expert pack {opme_path.name}")
                 companion_opme_info = _verify_opme(opme_path, opme_path.stat().st_size)
+        elif arch_low == "flash_next_exl3" or fam_low == "flash_next_exl3":
+            ms = meta.get("model_shape") if isinstance(meta.get("model_shape"), dict) else {}
+            ms_tier = str(ms.get("expert_tier", "")).lower()
+            tier_name = str(meta.get("expert_tier", ms_tier)).lower()
+            opme_file = meta.get("tiered_opme_file")
+            if opme_file or tier_name == "pinned_ram_rotation":
+                if opme_file:
+                    opme_str = str(opme_file)
+                    if Path(opme_str).is_absolute() or "/" in opme_str or "\\" in opme_str or ".." in Path(opme_str).parts or opme_str != Path(opme_str).name:
+                        raise VerificationError(
+                            f"{path.name}: unsafe tiered_opme_file metadata {opme_str!r} (must be a bare sibling filename)"
+                        )
+                    opme_path = path.parent / opme_str
+                else:
+                    opme_path = path.with_suffix(".opme")
+                if not opme_path.exists():
+                    raise VerificationError(f"{path.name}: missing companion Flash-Next M5 expert pack {opme_path.name}")
+                companion_opme_info = _verify_opme(opme_path, opme_path.stat().st_size)
+                oh = companion_opme_info["header"]
+                if int(oh["quant_kind"]) != 1:
+                    raise VerificationError(f"{path.name}: companion {opme_path.name} quant_kind={oh['quant_kind']} != 1 (EXL3_MUL1)")
+                if "tiered_opme_bits_x2" in meta and int(oh["exl3_bits_x2"]) != int(meta["tiered_opme_bits_x2"]):
+                    raise VerificationError(
+                        f"{path.name}: companion {opme_path.name} exl3_bits_x2={oh['exl3_bits_x2']} != .jane {meta['tiered_opme_bits_x2']}"
+                    )
+                if "tiered_opme_slab_bytes" in meta and int(oh["slab_bytes"]) != int(meta["tiered_opme_slab_bytes"]):
+                    raise VerificationError(
+                        f"{path.name}: companion {opme_path.name} slab_bytes={oh['slab_bytes']} != .jane {meta['tiered_opme_slab_bytes']}"
+                    )
+                if "n_layers" in meta and int(oh["num_layers"]) != int(meta["n_layers"]):
+                    raise VerificationError(
+                        f"{path.name}: companion {opme_path.name} num_layers={oh['num_layers']} != .jane {meta['n_layers']}"
+                    )
+                if "hidden_size" in meta and int(oh["hidden_size"]) != int(meta["hidden_size"]):
+                    raise VerificationError(
+                        f"{path.name}: companion {opme_path.name} hidden_size={oh['hidden_size']} != .jane {meta['hidden_size']}"
+                    )
 
     sha256_hex = compute_sha256_streaming(path)
     res = {
