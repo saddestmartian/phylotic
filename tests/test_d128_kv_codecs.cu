@@ -370,8 +370,77 @@ static void test_yarn_hf_exact_parity() {
     check_gpu_yarn_rot( 64, 5000000.0f, 2.0f, 204800, 409600, /*per_head_norm=*/false);
     check_gpu_yarn_rot(128,   10000.0f, 4.0f, 131072, 524288, /*per_head_norm=*/true);
 
-    std::printf("[PASS] test_yarn_hf_exact_parity (inv_freq_diff=%.2e, attn_scale_diff=%.2e, gpu_pos=409600/524288 OK)\n",
-                worst_invf_diff, worst_sc_diff);
+    // Non-YaRN native 204.8K RoPE phase accuracy check (both precomputed table active==0 AND nullptr fallback)
+    // Verifies zero --use_fast_math powf/sinf phase drift at pos=204,799!
+    auto check_gpu_native_longctx_rot = [&](bool pass_table) {
+        constexpr int D = 128, rot_dim = 64, n_q = 2, n_kv = 1, test_pos = 204799;
+        constexpr float theta = 5000000.0f;
+        const YarnD128Params h_yp = compute_yarn_d128_params(theta, rot_dim, 1.0f, 204800);
+        CHECK(h_yp.active == 0 && h_yp.attn_scale == 1.0f, "native table must have active==0");
+
+        uint64_t seed = pass_table ? 0x204799AULL : 0x204799BULL;
+        std::vector<__nv_bfloat16> hQ(n_q * D), hK(n_kv * D), hV(n_kv * D);
+        for (auto& x : hQ) x = to_bf16(rand_gauss(seed, 0.5f));
+        for (auto& x : hK) x = to_bf16(rand_gauss(seed, 0.5f));
+        for (auto& x : hV) x = to_bf16(rand_gauss(seed, 0.5f));
+
+        __nv_bfloat16 *dQ = nullptr, *dK = nullptr, *dV = nullptr, *dKc = nullptr, *dVc = nullptr;
+        YarnD128Params* dYp = nullptr;
+        int32_t* dPos = nullptr;
+        CHECK_CUDA(cudaMalloc(&dQ, n_q * D * 2));
+        CHECK_CUDA(cudaMalloc(&dK, n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dV, n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dKc, n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dVc, n_kv * D * 2));
+        CHECK_CUDA(cudaMalloc(&dYp, sizeof(YarnD128Params)));
+        CHECK_CUDA(cudaMalloc(&dPos, 4));
+        CHECK_CUDA(cudaMemcpy(dQ, hQ.data(), n_q * D * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dK, hK.data(), n_kv * D * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dV, hV.data(), n_kv * D * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dYp, &h_yp, sizeof(YarnD128Params), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dPos, &test_pos, 4, cudaMemcpyHostToDevice));
+
+        d128_rope_kv_store_kernel<KvCodecKind::BF16, false><<<dim3(1, n_q + n_kv), 32>>>(
+            dQ, dK, dV, nullptr, nullptr, dKc, nullptr, dVc, nullptr,
+            dPos, 0, n_q, n_kv, /*cap=*/1, /*is_ring=*/true, rot_dim, theta, 1e-6f,
+            pass_table ? dYp : nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> gQ(n_q * D);
+        CHECK_CUDA(cudaMemcpy(gQ.data(), dQ, n_q * D * 2, cudaMemcpyDeviceToHost));
+
+        // Exact FP64 CPU reference (with PyTorch BF16 cast on cos/sin for non-YaRN!)
+        std::vector<double> qref(D);
+        for (int d = 0; d < D; ++d) qref[d] = static_cast<double>(from_bf16(hQ[d]));
+        const int half = rot_dim / 2;
+        for (int i = 0; i < half; ++i) {
+            const double inv_f = 1.0 / std::pow(static_cast<double>(theta), 2.0 * i / static_cast<double>(rot_dim));
+            const double ang   = static_cast<double>(test_pos) * inv_f;
+            const double cb    = static_cast<double>(from_bf16(to_bf16(static_cast<float>(std::cos(ang)))));
+            const double sb    = static_cast<double>(from_bf16(to_bf16(static_cast<float>(std::sin(ang)))));
+            const double x0 = qref[i], x1 = qref[i + half];
+            qref[i]        = static_cast<double>(from_bf16(to_bf16(static_cast<float>(x0 * cb - x1 * sb))));
+            qref[i + half] = static_cast<double>(from_bf16(to_bf16(static_cast<float>(x1 * cb + x0 * sb))));
+        }
+        double max_rot_err = 0.0, max_pass_err = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double err = std::fabs(static_cast<double>(from_bf16(gQ[d])) - qref[d]);
+            if (d < rot_dim) max_rot_err  = std::max(max_rot_err, err);
+            else             max_pass_err = std::max(max_pass_err, err);
+        }
+        CHECK(max_rot_err < 1e-2,  "Non-YaRN pos=204799 GPU RoPE phase drifted!");
+        CHECK(max_pass_err == 0.0, "Non-YaRN pos=204799 pass-through [64..127] must be bit-exact!");
+
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dKc); cudaFree(dVc);
+        cudaFree(dYp); cudaFree(dPos);
+        return max_rot_err;
+    };
+    const double err_tbl = check_gpu_native_longctx_rot(/*pass_table=*/true);
+    const double err_nul = check_gpu_native_longctx_rot(/*pass_table=*/false);
+
+    std::printf("[PASS] test_yarn_hf_exact_parity (inv_freq_diff=%.2e, attn_scale_diff=%.2e, "
+                "yarn_pos=409600/524288 OK, native_pos=204799 err_tbl=%.2e err_nul=%.2e)\n",
+                worst_invf_diff, worst_sc_diff, err_tbl, err_nul);
 }
 
 // ============================================================================

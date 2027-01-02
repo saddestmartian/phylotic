@@ -715,6 +715,15 @@ private:
             if (has_scales) { off = align256(off); recs[static_cast<size_t>(li)].vsc = off; off += sc_b; }
         }
         kv_slab_bytes_ = align256(off);
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && kv_slab_bytes_ + (512ULL << 20) > free_b) {
+            throw std::runtime_error(
+                "AfmoeRunner: requested KV cache (" +
+                std::to_string(kv_slab_bytes_ / (1024ULL * 1024ULL)) + " MiB for max_ctx=" +
+                std::to_string(max_ctx_) + ", kv_mode=" + kv_mode_name(active_kv_mode_) +
+                ") exceeds available VRAM (" + std::to_string(free_b / (1024ULL * 1024ULL)) +
+                " MiB free). Lower --max-ctx or use --kv-mode k4v4 / --kv-mode defect.");
+        }
         ck_cuda(cudaMalloc(&d_kv_slab_, kv_slab_bytes_), "cudaMalloc(kv_slab)");
         uint8_t* base = static_cast<uint8_t*>(d_kv_slab_);
         for (int li = 0; li < n_layers_; ++li) {
@@ -989,36 +998,37 @@ private:
         run_fp8_linear(d_norm_, L.wv,    d_V_,    T, n_kv_ * D_, H_, true);
 
         const int layer_rot_dim = kv.is_local ? D_ : 0;
-        const optc::d128_kv::YarnD128Params* d_yarn_opt = (kv.is_local && yarn_active_) ? d_yarn_params_ : nullptr;
+        // Pass d_yarn_params_ for SWA RoPE layers (even when active==0, uses precomputed FP64 inv_freq!)
+        const optc::d128_kv::YarnD128Params* d_rope_table = kv.is_local ? d_yarn_params_ : nullptr;
         if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K4V4, true>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                     d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::DEFECT, true>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                     d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
-        } else if (d_yarn_opt != nullptr) {
+                    kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
+        } else if (kv.is_local && yarn_active_) {
             if (use_fp8_kv_) {
                 optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K8V8, true>
                     <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                         d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
                         kv.K, kv.K_sc, kv.V, kv.V_sc,
                         d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
             } else {
                 optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::BF16, true>
                     <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                         d_Q_, d_K_, d_V_, L.q_norm, L.k_norm,
                         kv.K, nullptr, kv.V, nullptr,
                         d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_yarn_opt);
+                        kv.is_local, layer_rot_dim, rope_theta_, eps_, d_rope_table);
             }
         } else if (use_fp8_kv_) {
             afmoe_qk_norm_rope_store_kernel<true><<<dim3(T, n_q_ + n_kv_), 64, 0, stream_>>>(
@@ -1036,7 +1046,7 @@ private:
 
         const int layer_win = kv.is_local ? swa_win_ : 0;
         if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
-            if (use_dev_pos && T == 1) {
+            if (T == 1) {
                 optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V4>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
@@ -1047,7 +1057,7 @@ private:
                     T, pos_offset, n_q_, n_kv_, kv.cap, layer_win, kv.is_local, stream_);
             }
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
-            if (use_dev_pos && T == 1) {
+            if (T == 1) {
                 optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::DEFECT>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_part_m_, d_part_l_, d_part_o_, d_attn_out_,

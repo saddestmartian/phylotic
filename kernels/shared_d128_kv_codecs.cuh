@@ -115,18 +115,27 @@ inline YarnD128Params compute_yarn_d128_params(
     p.rotary_dim = rotary_dim;
     p.attn_scale = 1.0f;
     p.active     = 0;
-    if (factor <= 1.0f || orig_max_pos <= 0 || rope_theta <= 1.0f ||
-        rotary_dim <= 0 || rotary_dim > 128 || (rotary_dim & 1) != 0) {
+    if (rope_theta <= 1.0f || rotary_dim <= 0 || rotary_dim > 128 || (rotary_dim & 1) != 0) {
+        return p;
+    }
+
+    const int    half_dim = rotary_dim >> 1;
+    const double dim_d    = static_cast<double>(rotary_dim);
+    const double base     = static_cast<double>(rope_theta);
+
+    // Always populate exact FP64 base inv_freq so native non-YaRN 64K-204.8K RoPE avoids
+    // --use_fast_math powf/sinf phase drift even when factor <= 1.0f (active == 0)!
+    for (int i = 0; i < half_dim; ++i) {
+        p.inv_freq[i] = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / dim_d);
+    }
+    if (factor <= 1.0f || orig_max_pos <= 0) {
         return p;
     }
 
     constexpr double kTwoPi = 6.28318530717958647692;
-    const int    half_dim = rotary_dim >> 1;
-    const double dim_d    = static_cast<double>(rotary_dim);
-    const double base     = static_cast<double>(rope_theta);
-    const double fac      = static_cast<double>(factor);
-    const double orig     = static_cast<double>(orig_max_pos);
-    const double log_b    = std::log(base);
+    const double fac   = static_cast<double>(factor);
+    const double orig  = static_cast<double>(orig_max_pos);
+    const double log_b = std::log(base);
 
     auto find_correction_dim = [&](double num_rot) -> double {
         return (dim_d * std::log(orig / (num_rot * kTwoPi))) / (2.0 * log_b);
@@ -138,9 +147,8 @@ inline YarnD128Params compute_yarn_d128_params(
     const double span   = std::max(high_d - low_d, 0.001);
 
     for (int i = 0; i < half_dim; ++i) {
-        const double pf   = std::pow(base, (2.0 * static_cast<double>(i)) / dim_d);
-        const double ext  = 1.0 / pf;
-        const double itp  = 1.0 / (fac * pf);
+        const double ext  = p.inv_freq[i];
+        const double itp  = ext / fac;
         const double ramp = std::clamp((static_cast<double>(i) - low_d) / span, 0.0, 1.0);
         p.inv_freq[i]     = itp * ramp + ext * (1.0 - ramp);
     }
@@ -396,7 +404,9 @@ __device__ __forceinline__ void rope_sincos_f64(
 }
 
 // Applies Neox RoPE on 4 consecutive dims/lane (`d = lane*4 + 0..3`).
-// Fast register-only shuffle for `rotary_dim == 0, 32, 64, 128` (zero SMEM!).
+// Fast register-only shuffle for `rotary_dim in {0, 8, 16, 32, 64, 128}` (zero SMEM!).
+// Uses exact FP64 inv_freq + 2M-safe FP64 phase reduction for BOTH YaRN and native non-YaRN paths
+// so 128K-204.8K+ positions have zero --use_fast_math powf/sinf phase drift!
 __device__ __forceinline__ void apply_neox_rope_warp_4(
     float (&v)[4],
     int lane,
@@ -407,34 +417,33 @@ __device__ __forceinline__ void apply_neox_rope_warp_4(
 ) {
     if (rotary_dim <= 0) return;
 
-    const bool yarn_on = (yarn_params != nullptr && yarn_params->active != 0);
-    const float attn_sc = yarn_on ? yarn_params->attn_scale : 1.0f;
+    const bool  has_table = (yarn_params != nullptr && yarn_params->rotary_dim == rotary_dim);
+    const bool  yarn_on   = (has_table && yarn_params->active != 0);
+    const float attn_sc   = yarn_on ? yarn_params->attn_scale : 1.0f;
 
-    // Warp XOR mask for half-rotation:
-    //   rotary_dim == 128 -> half=64 -> 16 lanes -> xor_mask = 16
-    //   rotary_dim ==  64 -> half=32 ->  8 lanes -> xor_mask =  8
-    //   rotary_dim ==  32 -> half=16 ->  4 lanes -> xor_mask =  4
-    const int half_rot   = rotary_dim >> 1;
-    const int half_lanes = half_rot >> 2; // valid for rotary_dim in {32, 64, 128}
-    const int rot_lanes  = rotary_dim >> 2;
-    const bool in_rot    = (lane < rot_lanes);
-    const bool is_hi     = (lane >= half_lanes);
-    const int  pair_base = (lane & (half_lanes - 1)) * 4;
+    // Warp XOR mask for half-rotation: valid for rotary_dim in {8, 16, 32, 64, 128}
+    const int  half_rot   = rotary_dim >> 1;
+    const int  half_lanes = half_rot >> 2;
+    const int  rot_lanes  = rotary_dim >> 2;
+    const bool in_rot     = (lane < rot_lanes);
+    const bool is_hi      = (lane >= half_lanes);
+    const int  pair_base  = (lane & (half_lanes - 1)) * 4;
 
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const float partner = __shfl_xor_sync(0xFFFFFFFFu, v[k], half_lanes);
         if (in_rot) {
             const int pair_idx = pair_base + k;
+            const double inv_f = has_table
+                ? __ldg(&yarn_params->inv_freq[pair_idx])
+                : pow(static_cast<double>(rope_theta),
+                      -2.0 * static_cast<double>(pair_idx) / static_cast<double>(rotary_dim));
             float s, c;
+            rope_sincos_f64(pos, inv_f, s, c);
             if (yarn_on) {
-                const double inv_f = __ldg(&yarn_params->inv_freq[pair_idx]);
-                rope_sincos_f64(pos, inv_f, s, c);
                 s *= attn_sc;
                 c *= attn_sc;
             } else {
-                const float inv_f = powf(rope_theta, -static_cast<float>(2 * pair_idx) / static_cast<float>(rotary_dim));
-                sincosf(static_cast<float>(pos) * inv_f, &s, &c);
                 // Match PyTorch MiniMaxM2RotaryEmbedding / AfmoeRotaryEmbedding BF16 cos/sin cast
                 c = __bfloat162float(__float2bfloat16(c));
                 s = __bfloat162float(__float2bfloat16(s));

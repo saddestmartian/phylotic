@@ -1076,21 +1076,22 @@ private:
         minimax_rmsnorm_kernel<<<T, 256, 0, stream_>>>(d_Q_, L.q_norm, d_Q_, n_q_ * D_,  eps_);
         minimax_rmsnorm_kernel<<<T, 256, 0, stream_>>>(d_K_, L.k_norm, d_K_, n_kv_ * D_, eps_);
 
-        const optc::d128_kv::YarnD128Params* d_yarn_opt = yarn_active_ ? d_yarn_params_ : nullptr;
+        // Always pass d_yarn_params_ to d128_rope_kv_store_kernel so native non-YaRN 64K-204.8K
+        // RoPE uses exact precomputed FP64 inv_freq + FP64 phase reduction (active==0 => attn_scale=1.0).
         if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K4V4, false>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                     d_Q_, d_K_, d_V_, nullptr, nullptr,
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                    /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_opt);
+                    /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
             optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::DEFECT, false>
                 <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                     d_Q_, d_K_, d_V_, nullptr, nullptr,
                     kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                    /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_opt);
+                    /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
         } else if (yarn_active_) {
             if (use_fp8_kv_) {
                 optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::K8V8, false>
@@ -1098,14 +1099,14 @@ private:
                         d_Q_, d_K_, d_V_, nullptr, nullptr,
                         kv.K, kv.K_sc, kv.V, kv.V_sc,
                         d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                        /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_opt);
+                        /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
             } else {
                 optc::d128_kv::d128_rope_kv_store_kernel<optc::d128_kv::KvCodecKind::BF16, false>
                     <<<dim3(T, n_q_ + n_kv_), 32, 0, stream_>>>(
                         d_Q_, d_K_, d_V_, nullptr, nullptr,
                         kv.K, nullptr, kv.V, nullptr,
                         d_pos_ptr, pos_offset, n_q_, n_kv_, kv.cap,
-                        /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_opt);
+                        /*is_ring=*/false, rotary_dim_, rope_theta_, eps_, d_yarn_params_);
             }
         } else if (use_fp8_kv_) {
             minimax_partial_rope_kv_store_kernel<true><<<dim3(T, n_q_ + n_kv_), 64, 0, stream_>>>(
@@ -1119,7 +1120,7 @@ private:
         }
 
         if (kv_codec_ == optc::d128_kv::KvCodecKind::K4V4) {
-            if (use_dev_pos && T == 1) {
+            if (T == 1) {
                 optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::K4V4>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
@@ -1130,7 +1131,7 @@ private:
                     T, pos_offset, n_q_, n_kv_, kv.cap, /*window_size=*/0, /*is_ring=*/false, stream_);
             }
         } else if (kv_codec_ == optc::d128_kv::KvCodecKind::DEFECT) {
-            if (use_dev_pos && T == 1) {
+            if (T == 1) {
                 optc::d128_kv::launch_d128_kv_codec_decode_t1<optc::d128_kv::KvCodecKind::DEFECT>(
                     d_Q_, kv.K, kv.K_sc, kv.V, kv.V_sc,
                     d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
