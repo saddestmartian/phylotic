@@ -592,6 +592,11 @@ protected:
             pos += chunk;
         }
         ck_cuda(cudaStreamSynchronize(stream_), "prefill sync");
+        // Lever #2: Prefill-tracked Zipf bulk promotion so decode immediately starts ~75-85% hot!
+        if (zipf_swaps_enabled_ && (prompt_len - cached_n) > 1) {
+            (void)optc::tiered_moe::promote_prefill_hot_experts(
+                n_moe_layers_, tier0_pool_, tier1_ram_, stream_, /*max_swaps_per_layer=*/32);
+        }
         const auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
         resident_tokens_.assign(prompt_ids.begin(), prompt_ids.end());

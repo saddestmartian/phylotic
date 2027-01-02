@@ -134,4 +134,20 @@ void TieredExl3McgDispatcher::run_layer(
         pool, tier1, tier2_opt, st_compute, allow_zipf_swaps, out_stats);
 }
 
+uint64_t TieredExl3McgDispatcher::bounce_copies() const noexcept {
+    return impl_ ? impl_->disp.bounce_copies() : 0ULL;
+}
+
+uint64_t TieredExl3McgDispatcher::mapped_poll_hits() const noexcept {
+    return impl_ ? impl_->disp.mapped_poll_hits() : 0ULL;
+}
+
+uint64_t TieredExl3McgDispatcher::mapped_poll_fallbacks() const noexcept {
+    return impl_ ? impl_->disp.mapped_poll_fallbacks() : 0ULL;
+}
+
+uint64_t TieredExl3McgDispatcher::deferred_unpins() const noexcept {
+    return impl_ ? impl_->disp.deferred_unpins() : 0ULL;
+}
+
 } // namespace optc::exl3_mcg

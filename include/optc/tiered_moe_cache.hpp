@@ -145,6 +145,36 @@ inline bool m5_2tier_zipf_enabled() noexcept {
     return parse_m5_env_flag("OPTC_M5_2TIER_ZIPF", true);
 }
 
+// Gate Lever #1a (Round-Robin Per-Layer Pinned Tier-1 + Warm-Victim Pinned Placement): default ON (=1), =0 rollback.
+inline bool m5_round_robin_pin_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_ROUND_ROBIN_PIN", true);
+}
+
+// Gate Lever #1b (Parallel AVX2 Pinned Bounce Buffer for Pageable Tier-1 Slabs): default ON (=1), =0 rollback.
+inline bool m5_avx2_bounce_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_AVX2_BOUNCE", true);
+}
+
+// Gate Lever #2 (Prefill-Tracked Bulk Zipf Promotion): default ON (=1), =0 rollback.
+inline bool m5_prefill_zipf_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_PREFILL_ZIPF", true);
+}
+
+// Gate Lever #3 (Zero-Copy Mapped Generation Flag Poll + Deferred Unpin Ring): default ON (=1), =0 rollback.
+inline bool m5_mapped_poll_enabled() noexcept {
+    return parse_m5_env_flag("OPTC_M5_MAPPED_POLL", true);
+}
+
+// Optional override for prefill-end max Zipf promotions per layer (`OPTC_M5_PREFILL_ZIPF_MAX_SWAPS`).
+inline int m5_prefill_zipf_max_swaps_override(int default_max) noexcept {
+    const char* v = std::getenv("OPTC_M5_PREFILL_ZIPF_MAX_SWAPS");
+    if (!v || !*v) return default_max;
+    char* endp = nullptr;
+    const long long val = std::strtoll(v, &endp, 10);
+    if (endp == v || (endp && *endp != '\0') || val < 0) return default_max;
+    return static_cast<int>((std::min)(val, 1024LL));
+}
+
 // Optional pinned budget override in MiB (`OPTC_M5_PINNED_BUDGET_MB`). Returns -1 if unset/invalid.
 inline int64_t m5_pinned_budget_mb_override() noexcept {
     const char* v = std::getenv("OPTC_M5_PINNED_BUDGET_MB");
@@ -617,6 +647,11 @@ public:
         return hit_counts_[static_cast<size_t>(layer) * static_cast<size_t>(num_experts_) + static_cast<size_t>(expert_id)];
     }
 
+    uint64_t last_step(int layer, int expert_id) const noexcept {
+        if (layer < 0 || layer >= num_layers_ || expert_id < 0 || expert_id >= num_experts_) return 0ULL;
+        return last_step_[static_cast<size_t>(layer) * static_cast<size_t>(num_experts_) + static_cast<size_t>(expert_id)];
+    }
+
     // Select up to `max_swaps` non-thrashing verify-time swap candidates for `layer`.
     std::vector<SwapProposal> select_verify_swaps(
         int layer,
@@ -917,6 +952,80 @@ private:
     std::mutex                     exc_mu_;
     std::exception_ptr             first_exc_ = nullptr;
 };
+
+#if OPTC_TMOE_X86_64
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+inline void copy_slab_avx2_nt(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
+    // 4x-unrolled non-temporal AVX2 copy (128 B/iter) for 32-byte aligned pinned staging destinations.
+    // Avoids destination RFO (saves 33% DDR5 traffic) and avoids polluting CPU L3 with DMA bounce buffers.
+    size_t off = 0;
+    if (((reinterpret_cast<uintptr_t>(dst) & 31ULL) == 0ULL) &&
+        ((reinterpret_cast<uintptr_t>(src) & 31ULL) == 0ULL)) {
+        const size_t n128 = bytes & ~static_cast<size_t>(127ULL);
+        for (; off < n128; off += 128) {
+            const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + off + 0));
+            const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + off + 32));
+            const __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + off + 64));
+            const __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + off + 96));
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 0),  v0);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 32), v1);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 64), v2);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + off + 96), v3);
+        }
+        _mm_sfence();
+    }
+    if (off < bytes) {
+        std::memcpy(dst + off, src + off, bytes - off);
+    }
+}
+#endif
+
+// Multi-threaded AVX2 non-temporal copy from pageable host RAM into a pinned DMA staging buffer.
+// Saturates dual-channel DDR5 (~50+ GB/s) on 3.5+ MiB expert slabs while keeping small slabs single-threaded.
+inline void parallel_copy_to_pinned_avx2(
+    CpuWorkerPool& pool,
+    void*          dst_pinned,
+    const void*    src,
+    size_t         bytes
+) {
+    if (bytes == 0 || dst_pinned == nullptr || src == nullptr) return;
+    uint8_t* dst_b = static_cast<uint8_t*>(dst_pinned);
+    const uint8_t* src_b = static_cast<const uint8_t*>(src);
+    const bool use_avx2 = cpu_supports_avx2_fma();
+
+    constexpr size_t kMinChunkBytes = 256ULL << 10;
+    const int max_workers = (bytes >= 2ULL * kMinChunkBytes)
+        ? static_cast<int>((std::min)(static_cast<size_t>(pool.num_threads()), bytes / kMinChunkBytes))
+        : 1;
+
+    auto copy_range = [&](size_t beg, size_t len) noexcept {
+#if OPTC_TMOE_X86_64
+        if (use_avx2) {
+            copy_slab_avx2_nt(dst_b + beg, src_b + beg, len);
+            return;
+        }
+#endif
+        std::memcpy(dst_b + beg, src_b + beg, len);
+    };
+
+    if (max_workers <= 1) {
+        copy_range(0, bytes);
+        return;
+    }
+
+    const size_t total_pages = (bytes + 4095ULL) / 4096ULL;
+    pool.parallel_for_threads(max_workers, [&](int tid, int nt) {
+        const size_t p_beg = (total_pages * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+        const size_t p_end = (total_pages * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+        const size_t b_beg = (std::min)(bytes, p_beg * 4096ULL);
+        const size_t b_end = (std::min)(bytes, p_end * 4096ULL);
+        if (b_end > b_beg) {
+            copy_range(b_beg, b_end - b_beg);
+        }
+    });
+}
 
 // High-throughput CPU MXFP4 (`E2M1` g32 `UE8M0`) GEMV Executor:
 //   - Scalar exact reference path (100% portable C++20)
@@ -1723,11 +1832,24 @@ public:
         slot_to_layer_.assign(static_cast<size_t>(capacity_slots_), -1);
         slot_to_expert_.assign(static_cast<size_t>(capacity_slots_), -1);
         slot_pin_count_.assign(static_cast<size_t>(capacity_slots_), 0u);
-        next_evict_hand_ = 0;
+        layer_pinned_count_.assign(static_cast<size_t>(shape_.num_layers), 0);
+        next_evict_hand_    = 0;
+        next_pinned_hand_   = 0;
+        next_pageable_hand_ = cuda_pinned_slots_;
         return true;
     }
 
     void release() noexcept {
+        drain_all_deferred_unpins();
+        for (auto& d : deferred_unpins_) {
+            if (d.ev != nullptr) {
+                (void)cudaEventDestroy(d.ev);
+                d.ev = nullptr;
+            }
+            d.slots.clear();
+            d.active = false;
+        }
+        deferred_unpins_.clear();
         for (auto& c : chunks_) {
             if (c.raw_ptr != nullptr) {
                 if (c.pinned) {
@@ -1740,18 +1862,22 @@ public:
             }
         }
         chunks_.clear();
-        slabs_per_chunk_   = 0;
-        cuda_pinned_slots_ = 0;
-        cuda_pinned_bytes_ = 0;
-        chunked_mode_      = false;
-        total_bytes_       = 0;
-        capacity_slots_    = 0;
-        shape_             = TieredMoeShape{};
-        layout_            = ExpertSlotLayout{};
+        slabs_per_chunk_    = 0;
+        cuda_pinned_slots_  = 0;
+        cuda_pinned_bytes_  = 0;
+        chunked_mode_       = false;
+        total_bytes_        = 0;
+        capacity_slots_     = 0;
+        next_evict_hand_    = 0;
+        next_pinned_hand_   = 0;
+        next_pageable_hand_ = 0;
+        shape_              = TieredMoeShape{};
+        layout_             = ExpertSlotLayout{};
         expert_to_slot_.clear();
         slot_to_layer_.clear();
         slot_to_expert_.clear();
         slot_pin_count_.clear();
+        layer_pinned_count_.clear();
     }
 
     bool is_allocated() const noexcept { return !chunks_.empty() && capacity_slots_ > 0; }
@@ -1768,6 +1894,21 @@ public:
     bool is_slot_cuda_pinned(int slot) const noexcept {
         if (slot < 0 || slot >= capacity_slots_ || chunks_.empty() || slabs_per_chunk_ <= 0) return false;
         return chunks_[static_cast<size_t>(slot / slabs_per_chunk_)].pinned;
+    }
+
+    // Alias matching M5 Tier-1 pinned-vs-pageable check (`is_slot_pinned(slot) == is_slot_cuda_pinned(slot)`).
+    bool is_slot_pinned(int slot) const noexcept { return is_slot_cuda_pinned(slot); }
+
+    int layer_pin_quota(int layer) const noexcept {
+        if (!is_allocated() || shape_.num_layers <= 0 || layer < 0 || layer >= shape_.num_layers) return 0;
+        const int base = cuda_pinned_slots_ / shape_.num_layers;
+        const int rem  = cuda_pinned_slots_ % shape_.num_layers;
+        return base + ((layer < rem) ? 1 : 0);
+    }
+
+    int layer_cuda_pinned_slots(int layer) const noexcept {
+        if (!is_allocated() || layer < 0 || layer >= static_cast<int>(layer_pinned_count_.size())) return 0;
+        return layer_pinned_count_[static_cast<size_t>(layer)];
     }
 
     int find_slot(int layer, int expert_id) const noexcept {
@@ -1816,11 +1957,13 @@ public:
     }
 
     uint32_t pin_count(int slot) const noexcept {
+        poll_deferred_unpins();
         if (!is_allocated() || slot < 0 || slot >= capacity_slots_) return 0u;
         return slot_pin_count_[static_cast<size_t>(slot)];
     }
 
     int pinned_slot_total() const noexcept {
+        poll_deferred_unpins();
         int n = 0;
         for (uint32_t c : slot_pin_count_) {
             if (c > 0u) ++n;
@@ -1828,27 +1971,147 @@ public:
         return n;
     }
 
+    // Lever #3: Deferred unpin ring owned by Tier-1 (destruction-order independent of any dispatcher!).
+    // Records an internal `cudaEventDisableTiming` event on `st` right after slab H2D so callers never
+    // need per-layer `cudaEventSynchronize` just to release Tier-1 refcounts!
+    bool defer_unpin_on_stream(cudaStream_t st, const int* slots, size_t count) noexcept {
+        if (!is_allocated() || slots == nullptr || count == 0) return true;
+        poll_deferred_unpins();
+        constexpr size_t kMaxDeferredEntries = 8u;
+        DeferredEventUnpin* target = nullptr;
+        for (auto& d : deferred_unpins_) {
+            if (!d.active) {
+                target = &d;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            if (deferred_unpins_.size() < kMaxDeferredEntries) {
+                DeferredEventUnpin entry{};
+                if (cudaEventCreateWithFlags(&entry.ev, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                deferred_unpins_.push_back(std::move(entry));
+                target = &deferred_unpins_.back();
+            } else {
+                // Reclaim oldest active entry
+                target = &deferred_unpins_[0];
+                if (target->ev != nullptr) {
+                    (void)cudaEventSynchronize(target->ev);
+                }
+                for (int s : target->slots) unpin_slot_internal(s);
+                target->slots.clear();
+                target->active = false;
+            }
+        }
+        if (cudaEventRecord(target->ev, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        target->slots.assign(slots, slots + count);
+        target->active = true;
+        return true;
+    }
+
+    void poll_deferred_unpins() const noexcept {
+        if (deferred_unpins_.empty()) return;
+        for (auto& d : deferred_unpins_) {
+            if (!d.active) continue;
+            const cudaError_t q = cudaEventQuery(d.ev);
+            if (q == cudaErrorNotReady) continue;
+            if (q != cudaSuccess) (void)cudaGetLastError();
+            for (int s : d.slots) unpin_slot_internal(s);
+            d.slots.clear();
+            d.active = false;
+        }
+    }
+
+    void drain_deferred_unpins_for_slot(int slot) const noexcept {
+        if (deferred_unpins_.empty() || slot < 0 || slot >= capacity_slots_) return;
+        poll_deferred_unpins();
+        if (slot_pin_count_[static_cast<size_t>(slot)] == 0u) return;
+        for (auto& d : deferred_unpins_) {
+            if (!d.active) continue;
+            bool found = false;
+            for (int s : d.slots) {
+                if (s == slot) { found = true; break; }
+            }
+            if (!found) continue;
+            if (cudaEventQuery(d.ev) == cudaErrorNotReady) {
+                (void)cudaEventSynchronize(d.ev);
+            }
+            for (int s : d.slots) unpin_slot_internal(s);
+            d.slots.clear();
+            d.active = false;
+        }
+    }
+
+    void drain_all_deferred_unpins() const noexcept {
+        if (deferred_unpins_.empty()) return;
+        for (auto& d : deferred_unpins_) {
+            if (!d.active) continue;
+            if (d.ev != nullptr && cudaEventQuery(d.ev) == cudaErrorNotReady) {
+                (void)cudaEventSynchronize(d.ev);
+            }
+            for (int s : d.slots) unpin_slot_internal(s);
+            d.slots.clear();
+            d.active = false;
+        }
+    }
+
     // Reserve an unpinned victim slot (leaving `expert_to_slot_` unmapped until `commit_reserved_slot`!)
     // Returns slot index >= 0 (with `pin_count == 1`), or `-1` cleanly if ALL slots are currently pinned.
     int reserve_unmapped_slot() noexcept {
+        poll_deferred_unpins();
         if (!is_allocated() || capacity_slots_ <= 0) return -1;
         for (int probe = 0; probe < capacity_slots_; ++probe) {
             const int slot = (next_evict_hand_ + probe) % capacity_slots_;
             if (slot_pin_count_[static_cast<size_t>(slot)] != 0u) continue;
             next_evict_hand_ = (slot + 1) % capacity_slots_;
-
-            const int old_l = slot_to_layer_[static_cast<size_t>(slot)];
-            const int old_e = slot_to_expert_[static_cast<size_t>(slot)];
-            if (old_l >= 0 && old_e >= 0) {
-                expert_to_slot_[static_cast<size_t>(old_l) * static_cast<size_t>(shape_.num_experts) +
-                                static_cast<size_t>(old_e)] = -1;
-            }
-            slot_to_layer_[static_cast<size_t>(slot)]  = -1;
-            slot_to_expert_[static_cast<size_t>(slot)] = -1;
-            slot_pin_count_[static_cast<size_t>(slot)] = 1u;
-            return slot;
+            return detach_and_reserve_slot(slot);
         }
         return -1; // All Tier-1 slots pinned!
+    }
+
+    // Lever #1a: Reserve an unmapped slot respecting per-layer pinned quota so pinned vs pageable
+    // Tier-1 slots distribute evenly across all layers at boot (`OPTC_M5_ROUND_ROBIN_PIN=1`).
+    int reserve_unmapped_slot_for_layer(int layer) noexcept {
+        poll_deferred_unpins();
+        if (!is_allocated() || capacity_slots_ <= 0) return -1;
+        if (!m5_round_robin_pin_enabled() ||
+            cuda_pinned_slots_ <= 0 || cuda_pinned_slots_ >= capacity_slots_ ||
+            layer < 0 || layer >= shape_.num_layers) {
+            return reserve_unmapped_slot();
+        }
+        const int quota = layer_pin_quota(layer);
+        const bool want_pinned = (layer_pinned_count_[static_cast<size_t>(layer)] < quota);
+
+        auto find_free_in_range = [&](int beg, int end, int& hand) -> int {
+            const int len = end - beg;
+            if (len <= 0) return -1;
+            if (hand < beg || hand >= end) hand = beg;
+            for (int probe = 0; probe < len; ++probe) {
+                const int slot = beg + ((hand - beg + probe) % len);
+                if (slot_pin_count_[static_cast<size_t>(slot)] == 0u &&
+                    slot_to_layer_[static_cast<size_t>(slot)] < 0) {
+                    hand = beg + ((slot - beg + 1) % len);
+                    return detach_and_reserve_slot(slot);
+                }
+            }
+            return -1;
+        };
+
+        int slot = -1;
+        if (want_pinned) {
+            slot = find_free_in_range(0, cuda_pinned_slots_, next_pinned_hand_);
+            if (slot < 0) slot = find_free_in_range(cuda_pinned_slots_, capacity_slots_, next_pageable_hand_);
+        } else {
+            slot = find_free_in_range(cuda_pinned_slots_, capacity_slots_, next_pageable_hand_);
+            if (slot < 0) slot = find_free_in_range(0, cuda_pinned_slots_, next_pinned_hand_);
+        }
+        if (slot >= 0) return slot;
+        return reserve_unmapped_slot();
     }
 
     // Publish `(layer, expert_id)` into a previously reserved slot AFTER I/O succeeds (keeps pin!).
@@ -1858,38 +2121,47 @@ public:
             expert_id < 0 || expert_id >= shape_.num_experts) {
             return false;
         }
+        const int prev_l = slot_to_layer_[static_cast<size_t>(slot)];
+        if (prev_l >= 0 && is_slot_cuda_pinned(slot) && prev_l < static_cast<int>(layer_pinned_count_.size())) {
+            --layer_pinned_count_[static_cast<size_t>(prev_l)];
+        }
         slot_to_layer_[static_cast<size_t>(slot)]  = layer;
         slot_to_expert_[static_cast<size_t>(slot)] = expert_id;
         expert_to_slot_[static_cast<size_t>(layer) * static_cast<size_t>(shape_.num_experts) +
                         static_cast<size_t>(expert_id)] = slot;
+        if (is_slot_cuda_pinned(slot) && layer < static_cast<int>(layer_pinned_count_.size())) {
+            ++layer_pinned_count_[static_cast<size_t>(layer)];
+        }
         return true;
     }
 
     // Exclusively detach an unpinned slot for an in-place lossless bidirectional VRAM<->RAM swap.
-    // Fails safely if any DMA/CPU-GEMV/swap holds a pin (`pin_count != 0`).
+    // Drains any deferred unpin specifically holding `slot`, failing safely if another active DMA/swap pins it.
     bool detach_slot_for_swap(int slot) noexcept {
         if (!is_allocated() || slot < 0 || slot >= capacity_slots_) return false;
-        if (slot_pin_count_[static_cast<size_t>(slot)] != 0u) return false;
-        const int old_l = slot_to_layer_[static_cast<size_t>(slot)];
-        const int old_e = slot_to_expert_[static_cast<size_t>(slot)];
-        if (old_l >= 0 && old_e >= 0) {
-            expert_to_slot_[static_cast<size_t>(old_l) * static_cast<size_t>(shape_.num_experts) +
-                            static_cast<size_t>(old_e)] = -1;
+        if (slot_pin_count_[static_cast<size_t>(slot)] != 0u) {
+            drain_deferred_unpins_for_slot(slot);
         }
-        slot_to_layer_[static_cast<size_t>(slot)]  = -1;
-        slot_to_expert_[static_cast<size_t>(slot)] = -1;
-        slot_pin_count_[static_cast<size_t>(slot)] = 1u;
+        if (slot_pin_count_[static_cast<size_t>(slot)] != 0u) return false;
+        (void)detach_and_reserve_slot(slot);
         return true;
     }
 
     // Roll back a detached swap slot (before DMA overwrite!) by restoring its original mapping and unpinning.
     void restore_detached_slot(int slot, int layer, int expert_id) noexcept {
         if (slot < 0 || slot >= capacity_slots_) return;
+        const int prev_l = slot_to_layer_[static_cast<size_t>(slot)];
+        if (prev_l >= 0 && is_slot_cuda_pinned(slot) && prev_l < static_cast<int>(layer_pinned_count_.size())) {
+            --layer_pinned_count_[static_cast<size_t>(prev_l)];
+        }
         if (layer >= 0 && layer < shape_.num_layers && expert_id >= 0 && expert_id < shape_.num_experts) {
             slot_to_layer_[static_cast<size_t>(slot)]  = layer;
             slot_to_expert_[static_cast<size_t>(slot)] = expert_id;
             expert_to_slot_[static_cast<size_t>(layer) * static_cast<size_t>(shape_.num_experts) +
                             static_cast<size_t>(expert_id)] = slot;
+            if (is_slot_cuda_pinned(slot) && layer < static_cast<int>(layer_pinned_count_.size())) {
+                ++layer_pinned_count_[static_cast<size_t>(layer)];
+            }
         } else {
             slot_to_layer_[static_cast<size_t>(slot)]  = -1;
             slot_to_expert_[static_cast<size_t>(slot)] = -1;
@@ -1900,12 +2172,114 @@ public:
     // Roll back a reserved slot on NVMe read failure (unpins and leaves slot cleanly unmapped).
     void abort_reserved_slot(int slot) noexcept {
         if (slot < 0 || slot >= capacity_slots_) return;
+        const int prev_l = slot_to_layer_[static_cast<size_t>(slot)];
+        if (prev_l >= 0 && is_slot_cuda_pinned(slot) && prev_l < static_cast<int>(layer_pinned_count_.size())) {
+            --layer_pinned_count_[static_cast<size_t>(prev_l)];
+        }
         slot_to_layer_[static_cast<size_t>(slot)]  = -1;
         slot_to_expert_[static_cast<size_t>(slot)] = -1;
         unpin_slot(slot);
     }
 
-    // Convenience: bind `(layer, expert_id)` to an existing or newly evicted unpinned slot.
+    // Lever #1a: Find the coldest unpinned (`pin_count == 0`) CUDA-pinned Tier-1 slot in `layer`
+    // whose Zipf score is `<= max_score` (and not in `exclude_experts`), so warm VRAM victims prefer
+    // pinned Tier-1 slots while the coldest 25% tail lazily migrates to pageable RAM!
+    int find_coldest_pinned_slot(
+        int layer,
+        const ZipfExpertTracker& tracker,
+        float max_score,
+        const int32_t* exclude_experts = nullptr,
+        int num_exclude = 0
+    ) const noexcept {
+        poll_deferred_unpins();
+        if (!is_allocated() || cuda_pinned_slots_ <= 0 || layer < 0 || layer >= shape_.num_layers) return -1;
+        const size_t lbase = static_cast<size_t>(layer) * static_cast<size_t>(shape_.num_experts);
+        int best_slot = -1;
+        float best_sc = std::numeric_limits<float>::infinity();
+        uint64_t best_step = (std::numeric_limits<uint64_t>::max)();
+        int best_e = (std::numeric_limits<int>::max)();
+
+        for (int e = 0; e < shape_.num_experts; ++e) {
+            const int s = expert_to_slot_[lbase + static_cast<size_t>(e)];
+            if (s < 0 || !is_slot_cuda_pinned(s) || slot_pin_count_[static_cast<size_t>(s)] != 0u) continue;
+            bool excluded = false;
+            for (int x = 0; x < num_exclude; ++x) {
+                if (exclude_experts[x] == e) { excluded = true; break; }
+            }
+            if (excluded) continue;
+            const float sc = tracker.score(layer, e);
+            if (sc > max_score) continue;
+            const uint64_t ls = tracker.last_step(layer, e);
+            if (best_slot < 0 || sc < best_sc ||
+                (sc == best_sc && (ls < best_step || (ls == best_step && e < best_e)))) {
+                best_slot = s;
+                best_sc   = sc;
+                best_step = ls;
+                best_e    = e;
+            }
+        }
+        return best_slot;
+    }
+
+    // Lever #1a: Atomically swap slab payloads and metadata between two unpinned (`pin_count == 0`)
+    // Tier-1 slots (zero heap allocation via L1-resident 16 KiB swap tile).
+    bool swap_slots_host(int slot_a, int slot_b) noexcept {
+        poll_deferred_unpins();
+        if (!is_allocated() || slot_a < 0 || slot_a >= capacity_slots_ ||
+            slot_b < 0 || slot_b >= capacity_slots_ || slot_a == slot_b) {
+            return false;
+        }
+        if (slot_pin_count_[static_cast<size_t>(slot_a)] != 0u ||
+            slot_pin_count_[static_cast<size_t>(slot_b)] != 0u) {
+            return false;
+        }
+        uint8_t* pa = slot_ptr(slot_a);
+        uint8_t* pb = slot_ptr(slot_b);
+        if (pa == nullptr || pb == nullptr) return false;
+
+        constexpr size_t kTileBytes = 16384u;
+        uint8_t tile[kTileBytes];
+        size_t rem = static_cast<size_t>(layout_.slab_bytes);
+        size_t off = 0;
+        while (rem > 0) {
+            const size_t n = (std::min)(rem, kTileBytes);
+            std::memcpy(tile, pa + off, n);
+            std::memcpy(pa + off, pb + off, n);
+            std::memcpy(pb + off, tile, n);
+            off += n;
+            rem -= n;
+        }
+
+        const int la = slot_to_layer_[static_cast<size_t>(slot_a)];
+        const int ea = slot_to_expert_[static_cast<size_t>(slot_a)];
+        const int lb = slot_to_layer_[static_cast<size_t>(slot_b)];
+        const int eb = slot_to_expert_[static_cast<size_t>(slot_b)];
+        const bool pin_a = is_slot_cuda_pinned(slot_a);
+        const bool pin_b = is_slot_cuda_pinned(slot_b);
+
+        if (la >= 0 && pin_a) --layer_pinned_count_[static_cast<size_t>(la)];
+        if (lb >= 0 && pin_b) --layer_pinned_count_[static_cast<size_t>(lb)];
+
+        slot_to_layer_[static_cast<size_t>(slot_a)]  = lb;
+        slot_to_expert_[static_cast<size_t>(slot_a)] = eb;
+        slot_to_layer_[static_cast<size_t>(slot_b)]  = la;
+        slot_to_expert_[static_cast<size_t>(slot_b)] = ea;
+
+        if (la >= 0 && ea >= 0) {
+            expert_to_slot_[static_cast<size_t>(la) * static_cast<size_t>(shape_.num_experts) +
+                            static_cast<size_t>(ea)] = slot_b;
+            if (pin_b) ++layer_pinned_count_[static_cast<size_t>(la)];
+        }
+        if (lb >= 0 && eb >= 0) {
+            expert_to_slot_[static_cast<size_t>(lb) * static_cast<size_t>(shape_.num_experts) +
+                            static_cast<size_t>(eb)] = slot_a;
+            if (pin_a) ++layer_pinned_count_[static_cast<size_t>(lb)];
+        }
+        return true;
+    }
+
+    // Convenience: bind `(layer, expert_id)` to an existing or newly allocated unpinned slot.
+    // Distributes pinned vs pageable slots evenly per layer when `OPTC_M5_ROUND_ROBIN_PIN=1`.
     // Returns `nullptr` if all slots are pinned!
     uint8_t* bind_or_alloc_slot(int layer, int expert_id, int* out_slot = nullptr) noexcept {
         if (!is_allocated() || layer < 0 || layer >= shape_.num_layers ||
@@ -1917,7 +2291,7 @@ public:
             if (out_slot) *out_slot = existing;
             return slot_ptr(existing);
         }
-        const int slot = reserve_unmapped_slot();
+        const int slot = reserve_unmapped_slot_for_layer(layer);
         if (slot < 0) return nullptr;
         commit_reserved_slot(slot, layer, expert_id);
         unpin_slot(slot);
@@ -1942,20 +2316,52 @@ private:
         bool     pinned      = false;
     };
 
+    struct DeferredEventUnpin {
+        cudaEvent_t      ev     = nullptr;
+        std::vector<int> slots;
+        bool             active = false;
+    };
+
+    void unpin_slot_internal(int slot) const noexcept {
+        if (slot < 0 || slot >= capacity_slots_) return;
+        uint32_t& c = slot_pin_count_[static_cast<size_t>(slot)];
+        if (c > 0u) --c;
+    }
+
+    int detach_and_reserve_slot(int slot) noexcept {
+        const int old_l = slot_to_layer_[static_cast<size_t>(slot)];
+        const int old_e = slot_to_expert_[static_cast<size_t>(slot)];
+        if (old_l >= 0 && old_e >= 0) {
+            expert_to_slot_[static_cast<size_t>(old_l) * static_cast<size_t>(shape_.num_experts) +
+                            static_cast<size_t>(old_e)] = -1;
+            if (is_slot_cuda_pinned(slot) && old_l < static_cast<int>(layer_pinned_count_.size())) {
+                --layer_pinned_count_[static_cast<size_t>(old_l)];
+            }
+        }
+        slot_to_layer_[static_cast<size_t>(slot)]  = -1;
+        slot_to_expert_[static_cast<size_t>(slot)] = -1;
+        slot_pin_count_[static_cast<size_t>(slot)] = 1u;
+        return slot;
+    }
+
     TieredMoeShape        shape_{};
     ExpertSlotLayout      layout_{};
     std::vector<Chunk>    chunks_;
-    int                   slabs_per_chunk_   = 0;
-    int                   cuda_pinned_slots_ = 0;
-    size_t                cuda_pinned_bytes_ = 0;
-    bool                  chunked_mode_      = false;
-    size_t                total_bytes_       = 0;
-    int                   capacity_slots_    = 0;
-    int                   next_evict_hand_   = 0;
+    int                   slabs_per_chunk_    = 0;
+    int                   cuda_pinned_slots_  = 0;
+    size_t                cuda_pinned_bytes_  = 0;
+    bool                  chunked_mode_       = false;
+    size_t                total_bytes_        = 0;
+    int                   capacity_slots_     = 0;
+    int                   next_evict_hand_    = 0;
+    int                   next_pinned_hand_   = 0;
+    int                   next_pageable_hand_ = 0;
     std::vector<int32_t>  expert_to_slot_;
     std::vector<int32_t>  slot_to_layer_;
     std::vector<int32_t>  slot_to_expert_;
-    std::vector<uint32_t> slot_pin_count_;
+    std::vector<int>      layer_pinned_count_;
+    mutable std::vector<uint32_t>           slot_pin_count_;
+    mutable std::vector<DeferredEventUnpin> deferred_unpins_;
 };
 
 // ============================================================================
@@ -2135,6 +2541,7 @@ public:
         swaps_scheduled_       = 0;
         swaps_committed_       = 0;
         bidir_swaps_committed_ = 0;
+        tier1_pin_migrations_  = 0;
         expert_to_slot_.clear();
         slot_to_expert_.clear();
         slot_state_.clear();
@@ -2623,10 +3030,37 @@ public:
             hysteresis_ratio,
             min_promote_score);
 
+        const bool rr_pin_on = m5_round_robin_pin_enabled();
+        std::vector<int32_t> excl_exps;
+        if (rr_pin_on && !proposals.empty()) {
+            excl_exps.reserve(static_cast<size_t>(active_token_count) + proposals.size());
+            for (int i = 0; i < active_token_count; ++i) excl_exps.push_back(active_token_experts[i]);
+            for (const auto& pp : proposals) excl_exps.push_back(pp.promote_id);
+        }
+
         int launched = 0;
         for (const auto& p : proposals) {
-            const int t1_slot = tier1.find_slot(layer, p.promote_id);
+            int t1_slot = tier1.find_slot(layer, p.promote_id);
             if (t1_slot < 0) continue;
+
+            // Lever #1a: When a promoted cold expert lives in pageable Tier-1 RAM and we are doing a
+            // lossless 2-Tier bidirectional swap (evicting a warmer VRAM victim `p.evict_id`), lazily
+            // swap it with the coldest unpinned CUDA-pinned Tier-1 slot in this layer BEFORE DMA so:
+            //   (1) `p.evict_id` lands in CUDA-pinned Tier-1 RAM,
+            //   (2) the coldest 25% tail migrates to pageable RAM, and
+            //   (3) `st_swap_` D2H targets CUDA-pinned memory!
+            if (rr_pin_on && m5_2tier_zipf_enabled() &&
+                !tier1.is_slot_cuda_pinned(t1_slot) &&
+                p.evict_id >= 0 && tier1.find_slot(layer, p.evict_id) < 0) {
+                tier1.drain_deferred_unpins_for_slot(t1_slot);
+                const int cold_p = tier1.find_coldest_pinned_slot(
+                    layer, tracker_, p.evict_ema, excl_exps.data(), static_cast<int>(excl_exps.size()));
+                if (cold_p >= 0 && tier1.swap_slots_host(t1_slot, cold_p)) {
+                    t1_slot = cold_p;
+                    ++tier1_pin_migrations_;
+                }
+            }
+
             const uint8_t* hptr = tier1.slot_ptr(t1_slot);
             const uint8_t* d_hint = nullptr;
             if (scratch_hints != nullptr && num_scratch_hints > 0) {
@@ -2644,9 +3078,228 @@ public:
         return launched;
     }
 
+    // Lever #2: Prefill-Tracked Zipf Bulk Promotion (`OPTC_M5_PREFILL_ZIPF=1` default ON, `=0` rollback).
+    // Uses exact prefill `tracker()` routing frequencies to bulk-swap top domain-hot cold experts into
+    // VRAM at the end of prefill chunking, pipelining full-duplex PCIe H2D || D2H across `stream` and
+    // `st_swap_` using `d_cold_scratch_` (0 extra VRAM allocs, 0-ULP bit-exact, 0 NVMe reads!).
+    int promote_prefill_hot_experts(
+        int layer_count,
+        Tier1HostExpertStore& tier1,
+        cudaStream_t stream,
+        int max_swaps_per_layer = 32
+    ) {
+        if (!initialized_ || !m5_prefill_zipf_enabled() || layer_count <= 0) return 0;
+        const int eff_max = m5_prefill_zipf_max_swaps_override(max_swaps_per_layer);
+        if (eff_max <= 0) return 0;
+
+        // Drain any prior async swaps / deferred unpins and ensure `stream` finished prefill compute
+        // so `d_cold_scratch_` and `swaps_[0..kMaxInflightSwaps-1].ev_comp_done` are 100% idle.
+        (void)flush_swaps();
+        tier1.drain_all_deferred_unpins();
+        if (gpu_allocated_ && stream != nullptr) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+        }
+
+        const int L_end = (std::min)(layer_count, shape_.num_layers);
+        const bool rr_pin_on = m5_round_robin_pin_enabled();
+        const bool bidir_allowed = m5_2tier_zipf_enabled();
+        const size_t slab_b = static_cast<size_t>(layout_.slab_bytes);
+        const int stage_cap = (d_cold_scratch_ != nullptr && cold_scratch_slots_ > 0)
+            ? cold_scratch_slots_
+            : ((d_swap_stage_ != nullptr) ? kMaxBidirStages : 0);
+        const int chunk_cap = gpu_allocated_
+            ? (std::max)(1, (std::min)(kMaxInflightSwaps, (stage_cap > 0) ? stage_cap : kMaxInflightSwaps))
+            : kMaxInflightSwaps;
+
+        auto stage_ptr = [&](int idx) noexcept -> uint8_t* {
+            if (d_cold_scratch_ != nullptr && idx < cold_scratch_slots_) {
+                return cold_scratch_slot_ptr(idx);
+            }
+            return swap_stage_slot_ptr(idx);
+        };
+
+        std::vector<uint8_t> t1_avail(static_cast<size_t>(shape_.num_experts), 0u);
+        int total_promoted = 0;
+
+        for (int layer = 0; layer < L_end; ++layer) {
+            const int act_slots = active_slots_per_layer_[static_cast<size_t>(layer)];
+            if (act_slots <= 0 || act_slots >= shape_.num_experts) continue;
+
+            const size_t lbase_exp  = static_cast<size_t>(layer) * static_cast<size_t>(shape_.num_experts);
+            const size_t lbase_slot = static_cast<size_t>(layer) * static_cast<size_t>(slots_per_layer_);
+
+            std::vector<uint8_t> slot_locked(static_cast<size_t>(act_slots), 0u);
+            for (int s = 0; s < act_slots; ++s) {
+                if (slot_state_[lbase_slot + static_cast<size_t>(s)] == SlotState::SWAPPING_IN ||
+                    slot_state_[lbase_slot + static_cast<size_t>(s)] == SlotState::LENT_PREFILL) {
+                    slot_locked[static_cast<size_t>(s)] = 1u;
+                }
+            }
+
+            tier1.layer_availability_mask(layer, t1_avail.data());
+            const auto proposals = tracker_.select_verify_swaps(
+                layer,
+                expert_to_slot_.data() + lbase_exp,
+                slot_to_expert_.data() + lbase_slot,
+                slot_locked.data(),
+                act_slots,
+                t1_avail.data(),
+                eff_max,
+                /*hysteresis_ratio=*/1.10f,
+                /*min_promote_score=*/1.5f,
+                /*min_residency_steps=*/0ULL);
+            if (proposals.empty()) continue;
+
+            struct BulkItem {
+                SwapProposal prop;
+                int          t1_slot     = -1;
+                int          cur_victim  = -1;
+                bool         need_bidir  = false;
+                SlotState    prev_state  = SlotState::EMPTY;
+            };
+
+            std::vector<int32_t> excl_exps;
+            if (rr_pin_on) {
+                excl_exps.reserve(proposals.size());
+                for (const auto& pp : proposals) excl_exps.push_back(pp.promote_id);
+            }
+
+            std::vector<BulkItem> items;
+            items.reserve(proposals.size());
+            for (const auto& p : proposals) {
+                const size_t gslot = lbase_slot + static_cast<size_t>(p.vram_slot);
+                const int cur_victim = slot_to_expert_[gslot];
+                int t1_slot = tier1.find_slot(layer, p.promote_id);
+                if (t1_slot < 0) continue;
+
+                const bool victim_unmirrored = (cur_victim >= 0 && tier1.find_slot(layer, cur_victim) < 0);
+                if (victim_unmirrored && !bidir_allowed) {
+                    // Never drop an unmirrored VRAM expert when 2-tier lossless swap is disabled!
+                    continue;
+                }
+                if (victim_unmirrored && gpu_allocated_ && stage_cap <= 0) {
+                    continue;
+                }
+
+                // Lever #1a: Lazily migrate coldest pinned Tier-1 expert to pageable so evicted VRAM victim
+                // lands in CUDA-pinned RAM and both H2D & D2H use pinned host memory!
+                if (victim_unmirrored && rr_pin_on && !tier1.is_slot_cuda_pinned(t1_slot)) {
+                    const int cold_p = tier1.find_coldest_pinned_slot(
+                        layer, tracker_, p.evict_ema, excl_exps.data(), static_cast<int>(excl_exps.size()));
+                    if (cold_p >= 0 && tier1.swap_slots_host(t1_slot, cold_p)) {
+                        t1_slot = cold_p;
+                        ++tier1_pin_migrations_;
+                    }
+                }
+
+                items.push_back(BulkItem{p, t1_slot, cur_victim, victim_unmirrored, slot_state_[gslot]});
+            }
+            if (items.empty()) continue;
+
+            // Execute in full-duplex pipelined chunks of `chunk_cap` (H2D on `stream` || D2H on `st_swap_`!)
+            for (size_t beg = 0; beg < items.size(); beg += static_cast<size_t>(chunk_cap)) {
+                const size_t end = (std::min)(items.size(), beg + static_cast<size_t>(chunk_cap));
+                std::vector<BulkItem> active_chunk;
+                active_chunk.reserve(end - beg);
+
+                // Phase 1: Pin/detach Tier-1 slots & detach VRAM victims before any DMA
+                for (size_t i = beg; i < end; ++i) {
+                    BulkItem it = items[i];
+                    if (it.need_bidir) {
+                        if (!tier1.detach_slot_for_swap(it.t1_slot)) continue;
+                    } else {
+                        if (!tier1.pin_slot(it.t1_slot)) continue;
+                    }
+                    const size_t gslot = lbase_slot + static_cast<size_t>(it.prop.vram_slot);
+                    if (it.cur_victim >= 0) {
+                        expert_to_slot_[lbase_exp + static_cast<size_t>(it.cur_victim)] = -1;
+                    }
+                    slot_to_expert_[gslot] = -1;
+                    slot_state_[gslot]     = SlotState::SWAPPING_IN;
+                    active_chunk.push_back(it);
+                }
+                if (active_chunk.empty()) continue;
+
+                bool dma_ok = true;
+                if (gpu_allocated_) {
+                    cudaStream_t h2d_st = (stream != nullptr) ? stream : st_swap_;
+                    uint8_t* layer_vram = layer_pool_ptr(layer);
+
+                    // Stage 1: Fast HBM D2D backup of all bidirectional VRAM victims into staging buffer (~2 us each)
+                    for (size_t k = 0; k < active_chunk.size() && dma_ok; ++k) {
+                        const auto& it = active_chunk[k];
+                        if (!it.need_bidir) continue;
+                        uint8_t* d_st  = stage_ptr(static_cast<int>(k));
+                        uint8_t* d_src = layer_vram + static_cast<size_t>(it.prop.vram_slot) * slab_b;
+                        if (d_st == nullptr ||
+                            cudaMemcpyAsync(d_st, d_src, slab_b, cudaMemcpyDeviceToDevice, h2d_st) != cudaSuccess) {
+                            dma_ok = false;
+                        }
+                    }
+
+                    // Stage 2: Pipelined Full-Duplex H2D (h2d_st) || D2H (st_swap_)!
+                    // Item `k` D2H writes RAM[t1_slot_k] ONLY AFTER item `k` H2D finishes reading RAM[t1_slot_k],
+                    // overlapping cleanly with item `k+1`'s H2D on the opposite PCIe 5.0 duplex lane!
+                    for (size_t k = 0; k < active_chunk.size() && dma_ok; ++k) {
+                        const auto& it = active_chunk[k];
+                        uint8_t* d_dst  = layer_vram + static_cast<size_t>(it.prop.vram_slot) * slab_b;
+                        uint8_t* h_slab = tier1.slot_ptr(it.t1_slot);
+                        if (h_slab == nullptr ||
+                            cudaMemcpyAsync(d_dst, h_slab, slab_b, cudaMemcpyHostToDevice, h2d_st) != cudaSuccess) {
+                            dma_ok = false;
+                            break;
+                        }
+                        if (it.need_bidir) {
+                            uint8_t* d_st = stage_ptr(static_cast<int>(k));
+                            if (cudaEventRecord(swaps_[k].ev_comp_done, h2d_st) != cudaSuccess ||
+                                cudaStreamWaitEvent(st_swap_, swaps_[k].ev_comp_done, 0) != cudaSuccess ||
+                                cudaMemcpyAsync(h_slab, d_st, slab_b, cudaMemcpyDeviceToHost, st_swap_) != cudaSuccess) {
+                                dma_ok = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (cudaStreamSynchronize(h2d_st) != cudaSuccess) dma_ok = false;
+                    if (cudaStreamSynchronize(st_swap_) != cudaSuccess) dma_ok = false;
+                }
+
+                // Phase 3: Commit or cleanly abort every item in the chunk (0 leaked pins!)
+                for (const auto& it : active_chunk) {
+                    const size_t gslot = lbase_slot + static_cast<size_t>(it.prop.vram_slot);
+                    if (dma_ok) {
+                        slot_to_expert_[gslot] = it.prop.promote_id;
+                        slot_state_[gslot]     = SlotState::RESIDENT;
+                        expert_to_slot_[lbase_exp + static_cast<size_t>(it.prop.promote_id)] = it.prop.vram_slot;
+                        if (it.need_bidir && it.cur_victim >= 0) {
+                            (void)tier1.commit_reserved_slot(it.t1_slot, layer, it.cur_victim);
+                            ++bidir_swaps_committed_;
+                        }
+                        tier1.unpin_slot(it.t1_slot);
+                        tracker_.record_promoted(layer, it.prop.promote_id);
+                        ++swaps_scheduled_;
+                        ++swaps_committed_;
+                        ++total_promoted;
+                    } else {
+                        (void)cudaGetLastError();
+                        slot_state_[gslot]     = SlotState::EMPTY;
+                        slot_to_expert_[gslot] = -1;
+                        tier1.unpin_slot(it.t1_slot);
+                    }
+                }
+                if (!dma_ok) return total_promoted;
+            }
+        }
+        return total_promoted;
+    }
+
     uint64_t swaps_scheduled() const noexcept { return swaps_scheduled_; }
     uint64_t swaps_committed() const noexcept { return swaps_committed_; }
     uint64_t bidir_swaps_committed() const noexcept { return bidir_swaps_committed_; }
+    uint64_t tier1_pin_migrations() const noexcept { return tier1_pin_migrations_; }
 
     int inflight_swap_count() const noexcept {
         int c = 0;
@@ -2738,7 +3391,19 @@ private:
     uint64_t swaps_scheduled_       = 0;
     uint64_t swaps_committed_       = 0;
     uint64_t bidir_swaps_committed_ = 0;
+    uint64_t tier1_pin_migrations_  = 0;
 };
+
+// Free helper for Lever #2: Prefill-Tracked Zipf Bulk Promotion (`OPTC_M5_PREFILL_ZIPF=1`).
+inline int promote_prefill_hot_experts(
+    int layer_count,
+    Tier0VramExpertPool& tier0,
+    Tier1HostExpertStore& tier1,
+    cudaStream_t stream,
+    int max_swaps_per_layer = 32
+) {
+    return tier0.promote_prefill_hot_experts(layer_count, tier1, stream, max_swaps_per_layer);
+}
 
 // ============================================================================
 // 8. High-Level 3-Tier Heterogeneous Dispatch Telemetry
