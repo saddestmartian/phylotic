@@ -21,6 +21,7 @@ enum class LayerType : uint8_t {
     SWA = 2,         // Sliding Window Attention
     GLOBAL_NOPE = 3, // Global NoPE full attention (no RoPE)
     GDP = 4,         // Gated DeltaProduct (Householder) linear attention
+    GQA = 5,         // Standard Full GQA with RoPE (no sparse indexer; e.g. MiniMax-M2.7)
 };
 
 enum class LayerFfnType : uint8_t {
@@ -37,6 +38,7 @@ enum class ArchFamily : uint8_t {
     FLASH_NEXT_EXL3 = 3,
     INKLING2_LOOP = 4,
     AFMOE = 5,
+    MINIMAX_M2 = 6,
 };
 
 enum class NormType : uint8_t {
@@ -84,6 +86,7 @@ enum class QuantFormat : uint8_t {
     FP16 = 11,           // Phase 2: IEEE-754 FP16 (EXL3 suh/svh scales, NemoChonk router/beta/decay/indexer weights)
     MXFP4_UE8M0_G32 = 12, // Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0, 4.25 bpw)
     MXFP8_U8 = 13,        // Runner #5: Native Blackwell MXFP8 (E4M3 g32 UE8M0, 8.25 bpw; Inkling-2 L20..23)
+    EXL3_MCG = 14,        // Runner #7: ExLlamaV3 mcg (0xCBAC1FED) trellis [K/16, N/16, 8*bits_x2] + suh/svh (1.0..8.0 bpw)
 };
 
 enum class LastKvPrevChunkMode : uint8_t {
@@ -334,6 +337,12 @@ struct ModelShape {
                 if (hc_lowrank != 0)
                     throw std::invalid_argument("hc_lowrank must be 0 for AFMOE");
                 break;
+            case ArchFamily::MINIMAX_M2:
+                if (hc_count != 1)
+                    throw std::invalid_argument("hc_count must be 1 for MINIMAX_M2");
+                if (hc_lowrank != 0)
+                    throw std::invalid_argument("hc_lowrank must be 0 for MINIMAX_M2");
+                break;
             default:
                 throw std::invalid_argument("unknown arch_family");
         }
@@ -343,6 +352,7 @@ struct ModelShape {
         bool has_swa = false;
         bool has_global_nope = false;
         bool has_gdp = false;
+        bool has_gqa = false;
         for (int i = 0; i < n_layers; ++i) {
             switch (layer_types[i]) {
                 case LayerType::GDN:         has_gdn = true; break;
@@ -350,6 +360,7 @@ struct ModelShape {
                 case LayerType::SWA:         has_swa = true; break;
                 case LayerType::GLOBAL_NOPE: has_global_nope = true; break;
                 case LayerType::GDP:         has_gdp = true; break;
+                case LayerType::GQA:         has_gqa = true; break;
                 default:
                     throw std::invalid_argument("unknown layer_type at layer " + std::to_string(i));
             }
@@ -407,10 +418,11 @@ struct ModelShape {
 
         if (n_experts > 0) {
             check_m64(moe_intermediate, "moe_intermediate");
-            if (arch_family != ArchFamily::INKLING2_LOOP && arch_family != ArchFamily::AFMOE) {
+            if (arch_family != ArchFamily::INKLING2_LOOP && arch_family != ArchFamily::AFMOE &&
+                arch_family != ArchFamily::MINIMAX_M2) {
                 check_m64(shared_intermediate, "shared_intermediate");
             } else if (shared_intermediate < 0 || (shared_intermediate > 0 && (shared_intermediate % 64) != 0)) {
-                throw std::invalid_argument("shared_intermediate must be 0 or multiple of 64 for INKLING2_LOOP/AFMOE");
+                throw std::invalid_argument("shared_intermediate must be 0 or multiple of 64 for INKLING2_LOOP/AFMOE/MINIMAX_M2");
             }
             bool has_dense_ffn = false;
             for (int i = 0; i < n_layers; ++i) {
@@ -440,7 +452,7 @@ struct ModelShape {
             if (gdn_k_heads <= 0 || gdn_v_heads <= 0)
                 throw std::invalid_argument("gdn_k_heads and gdn_v_heads must be >0 when GDN layers exist");
         }
-        if (has_qsa || has_swa || has_global_nope || has_gdp) {
+        if (has_qsa || has_swa || has_global_nope || has_gdp || has_gqa) {
             check_m64(qsa_head_dim, "qsa_head_dim");
             if (qsa_q_heads <= 0 || qsa_kv_heads <= 0)
                 throw std::invalid_argument("qsa_q_heads and qsa_kv_heads must be >0 when attention layers exist");
@@ -667,6 +679,12 @@ struct ModelShape {
     int num_gdp_layers() const {
         int c = 0;
         for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GDP) ++c;
+        return c;
+    }
+
+    int num_gqa_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GQA) ++c;
         return c;
     }
 
@@ -956,6 +974,60 @@ struct ModelShape {
         s.apply_hybrid_layer_pattern(
             "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
             /*moe_top_k=*/10);
+        s.validate();
+        return s;
+    }
+
+    // Verified preset for MiniMaxAI/MiniMax-M2.7 (228.7B total / 10B active, 62L pure GQA + 256E top-8 MoE)
+    // Fits 100% in 2-Tier Zero-SSD (RTX 5090 32 GB VRAM + 48 GB DDR5 RAM) at EXL3 2.0 bpw (55.14 GiB)!
+    static ModelShape minimax_m2_7() {
+        ModelShape s;
+        s.name = "MiniMax-M2.7";
+        s.arch_family = ArchFamily::MINIMAX_M2;
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "minimax_m2";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::SWIGLU;
+        s.n_layers = 62;
+        s.hidden_size = 3072; // 24 * 128
+        s.vocab_size = 200064;
+        s.hc_count = 1;
+        s.hc_lowrank = 0;
+        s.n_experts = 256;
+        s.moe_intermediate = 1536; // 12 * 128
+        s.shared_intermediate = 0;
+        s.dense_intermediate = 0;
+        s.moe_routed_scale = 1.0f;
+        s.gdn_k_heads = 0;
+        s.gdn_v_heads = 0;
+        s.gdn_head_dim = 0;
+        s.qsa_q_heads = 48;
+        s.qsa_kv_heads = 8;
+        s.qsa_head_dim = 128;
+        s.swa_window = 0;
+        s.idx_n_heads = 0;
+        s.idx_head_dim = 0;
+        s.idx_compress_ratio = 0;
+        s.idx_budget = 0;
+        s.rope_rot_dim = 64; // 50% partial neox RoPE (rotary_dim=64 of head_dim=128)
+        s.rope_theta = 5000000.0f;
+        s.rms_norm_eps = 1e-6f;
+        s.final_logit_softcapping = 0.0f;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.bos_token_id = 200034; // ]~!b[
+        s.eos_token_ids = {200020}; // [e~[
+        s.expert_tier = ExpertTierMode::PINNED_RAM_ROTATION;
+        s.expert_quant = QuantFormat::EXL3_MCG;
+        s.dense_quant = QuantFormat::EXL3_MCG;
+        s.lm_head_quant = QuantFormat::EXL3_MCG;
+        s.max_context_tokens = 204800;
+        for (int i = 0; i < s.n_layers; ++i) {
+            s.layer_types[i] = LayerType::GQA;
+            s.layer_ffn_types[i] = LayerFfnType::MOE;
+            s.layer_ffn_is_moe[i] = 1;
+            s.layer_top_k[i] = 8;
+        }
         s.validate();
         return s;
     }

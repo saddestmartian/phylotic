@@ -302,6 +302,10 @@ std::unique_ptr<IModelRunner> create_model_runner(
             throw std::runtime_error(
                 "ArchFamily::AFMOE runner is disabled in this scoped build "
                 "(reconfigure with -DPHYLOTIC_BUILD_ONLY=all or afmoe)");
+        case ArchFamily::MINIMAX_M2:
+            throw std::runtime_error(
+                "ArchFamily::MINIMAX_M2 runner is disabled in this scoped build "
+                "(reconfigure with -DPHYLOTIC_BUILD_ONLY=all or minimax_m2)");
         default:
             throw std::runtime_error(
                 "Unsupported ArchFamily enum value: " +

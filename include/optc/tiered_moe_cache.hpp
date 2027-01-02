@@ -126,6 +126,7 @@ enum class MoeActivationKind : uint8_t {
 enum class SlabQuantKind : uint8_t {
     MXFP4_G32 = 0, // Native Blackwell MXFP4 (E2M1 group-32 UE8M0, 4.25 bpw)
     EXL3_MUL1 = 1, // ExLlamaV3 mul1 (0x83DCD12D, had_k=128, had_n=128) trellis + suh/svh (1.0..8.0 bpw)
+    EXL3_MCG  = 2, // ExLlamaV3 mcg  (0xCBAC1FED, had_k=128, had_n=128) trellis + suh/svh (1.0..8.0 bpw)
 };
 
 inline constexpr bool is_supported_exl3_bits_x2(int bits_x2) noexcept {
@@ -177,7 +178,7 @@ struct TieredMoeShape {
         if (quant_kind == SlabQuantKind::MXFP4_G32) {
             return (hidden_dim % 32) == 0 && (inter_dim % 32) == 0 && exl3_bits_x2 == 0;
         }
-        if (quant_kind == SlabQuantKind::EXL3_MUL1) {
+        if (quant_kind == SlabQuantKind::EXL3_MUL1 || quant_kind == SlabQuantKind::EXL3_MCG) {
             return (hidden_dim % 128) == 0 && (inter_dim % 128) == 0 &&
                    is_supported_exl3_bits_x2(exl3_bits_x2);
         }
@@ -1036,8 +1037,8 @@ struct alignas(8) OpMePackHeader {
     uint64_t total_slabs;
     uint64_t header_crc_fnv1a;
     // v2 extension fields (zeros in v1 MXFP4 packs for 100% backward compatibility)
-    uint32_t quant_kind;       // 0 = MXFP4_G32, 1 = EXL3_MUL1
-    uint32_t exl3_bits_x2;     // 0 for MXFP4_G32; {2,3,4,5,6,7,8,10,12,14,16} for EXL3_MUL1
+    uint32_t quant_kind;       // 0 = MXFP4_G32, 1 = EXL3_MUL1, 2 = EXL3_MCG
+    uint32_t exl3_bits_x2;     // 0 for MXFP4_G32; {2,3,4,5,6,7,8,10,12,14,16} for EXL3_MUL1/EXL3_MCG
     uint64_t ext_crc_fnv1a;    // FNV-1a-64 over [quant_kind, exl3_bits_x2] when version == 2
     uint8_t  reserved[432];
 };
@@ -1139,7 +1140,7 @@ public:
         } else {
             const uint64_t calc_ext = optc::fnv1a_64(&hdr.quant_kind, sizeof(uint32_t) * 2ULL);
             if (calc_ext != hdr.ext_crc_fnv1a) return false;
-            if (hdr.quant_kind > static_cast<uint32_t>(SlabQuantKind::EXL3_MUL1)) return false;
+            if (hdr.quant_kind > static_cast<uint32_t>(SlabQuantKind::EXL3_MCG)) return false;
         }
 
         // Strict geometry, alignment & checked-overflow validation

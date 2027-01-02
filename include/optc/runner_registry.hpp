@@ -68,6 +68,7 @@ public:
         if (key == "flash_next_exl3")      { out = ArchFamily::FLASH_NEXT_EXL3;      return true; }
         if (key == "inkling2_loop")        { out = ArchFamily::INKLING2_LOOP;        return true; }
         if (key == "afmoe")                { out = ArchFamily::AFMOE;                return true; }
+        if (key == "minimax_m2")           { out = ArchFamily::MINIMAX_M2;           return true; }
         return false;
     }
 

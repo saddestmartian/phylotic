@@ -87,6 +87,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (iv == 3) return ArchFamily::FLASH_NEXT_EXL3;
         if (iv == 4) return ArchFamily::INKLING2_LOOP;
         if (iv == 5) return ArchFamily::AFMOE;
+        if (iv == 6) return ArchFamily::MINIMAX_M2;
         throw std::invalid_argument("unknown arch_family enum value: " + std::to_string(iv));
     }
     if (v.kind == JsonVal::JStr) {
@@ -97,6 +98,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (s == "flash_next_exl3" || s == "agnes_pro" || s == "agnes_pro_text") return ArchFamily::FLASH_NEXT_EXL3;
         if (s == "inkling2_loop" || s == "inkling2") return ArchFamily::INKLING2_LOOP;
         if (s == "afmoe" || s == "neo_lite" || s == "neo-lite" || s == "trinity_large" || s == "trinity-large") return ArchFamily::AFMOE;
+        if (s == "minimax_m2" || s == "minimax-m2" || s == "minimax_m2_7" || s == "minimax-m2.7" || s == "minimax") return ArchFamily::MINIMAX_M2;
         throw std::invalid_argument("unknown arch_family: " + v.str);
     }
     throw std::invalid_argument("metadata field 'arch_family' must be string or int");
@@ -105,7 +107,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
 inline LayerType parse_layer_type(const JsonVal& v) {
     if (v.kind == JsonVal::JNum) {
         const int iv = parse_meta_int(v, "layer_types[]");
-        if (iv >= 0 && iv <= static_cast<int>(LayerType::GDP)) {
+        if (iv >= 0 && iv <= static_cast<int>(LayerType::GQA)) {
             return static_cast<LayerType>(iv);
         }
         throw std::invalid_argument("unknown layer_type enum value: " + std::to_string(iv));
@@ -117,6 +119,7 @@ inline LayerType parse_layer_type(const JsonVal& v) {
         if (s == "swa") return LayerType::SWA;
         if (s == "global_nope") return LayerType::GLOBAL_NOPE;
         if (s == "gdp") return LayerType::GDP;
+        if (s == "gqa") return LayerType::GQA;
         throw std::invalid_argument("unknown layer_type: " + v.str);
     }
     throw std::invalid_argument("layer_types elements must be string or int");
@@ -240,7 +243,7 @@ inline LayerFfnType parse_layer_ffn_type(const JsonVal& v) {
 inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
     if (v.kind == JsonVal::JNum) {
         const int iv = parse_meta_int(v, field);
-        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::MXFP8_U8)) {
+        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::EXL3_MCG)) {
             return static_cast<QuantFormat>(iv);
         }
         throw std::invalid_argument(std::string("unknown ") + field + " enum value: " + std::to_string(iv));
@@ -261,6 +264,7 @@ inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
         if (s == "fp16") return QuantFormat::FP16;
         if (s == "mxfp4" || s == "mxfp4_ue8m0_g32") return QuantFormat::MXFP4_UE8M0_G32;
         if (s == "mxfp8" || s == "mxfp8_u8") return QuantFormat::MXFP8_U8;
+        if (s == "exl3_mcg") return QuantFormat::EXL3_MCG;
         throw std::invalid_argument(std::string("unknown ") + field + ": " + v.str);
     }
     throw std::invalid_argument(std::string("metadata field '") + field + "' must be string or int");
@@ -324,6 +328,7 @@ inline const char* arch_family_name(ArchFamily af) {
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
         case ArchFamily::INKLING2_LOOP:        return "inkling2_loop";
         case ArchFamily::AFMOE:                return "afmoe";
+        case ArchFamily::MINIMAX_M2:           return "minimax_m2";
     }
     return "qwen4_exp";
 }
@@ -335,6 +340,7 @@ inline const char* layer_type_name(LayerType lt) {
         case LayerType::SWA:         return "SWA";
         case LayerType::GLOBAL_NOPE: return "GLOBAL_NOPE";
         case LayerType::GDP:         return "GDP";
+        case LayerType::GQA:         return "GQA";
     }
     return "GDN";
 }
@@ -381,6 +387,7 @@ inline const char* quant_format_name(QuantFormat qf) {
         case QuantFormat::FP16:            return "fp16";
         case QuantFormat::MXFP4_UE8M0_G32: return "mxfp4_ue8m0_g32";
         case QuantFormat::MXFP8_U8:        return "mxfp8_u8";
+        case QuantFormat::EXL3_MCG:        return "exl3_mcg";
     }
     return "bf16";
 }
@@ -630,6 +637,51 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
             s.layer_types[i] = ((i + 1) % 8 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA;
             s.layer_ffn_types[i] = (i < 4) ? LayerFfnType::DENSE : LayerFfnType::MOE;
             s.layer_top_k[i] = (i < 4) ? 0 : 4;
+        }
+    } else if (s.arch_family == ArchFamily::MINIMAX_M2) {
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "minimax_m2";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::SWIGLU;
+        s.n_layers = 62;
+        s.hidden_size = 3072;
+        s.vocab_size = 200064;
+        s.hc_count = 1;
+        s.hc_lowrank = 0;
+        s.n_experts = 256;
+        s.moe_intermediate = 1536;
+        s.shared_intermediate = 0;
+        s.dense_intermediate = 0;
+        s.moe_routed_scale = 1.0f;
+        s.gdn_k_heads = 0;
+        s.gdn_v_heads = 0;
+        s.gdn_head_dim = 0;
+        s.qsa_q_heads = 48;
+        s.qsa_kv_heads = 8;
+        s.qsa_head_dim = 128;
+        s.swa_window = 0;
+        s.idx_n_heads = 0;
+        s.idx_head_dim = 0;
+        s.idx_compress_ratio = 0;
+        s.idx_budget = 0;
+        s.rope_rot_dim = 64;
+        s.rope_theta = 5000000.0f;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.rms_norm_eps = 1e-6f;
+        s.final_logit_softcapping = 0.0f;
+        s.bos_token_id = 200034;
+        s.eos_token_ids = {200020};
+        s.expert_tier = ExpertTierMode::PINNED_RAM_ROTATION;
+        s.expert_quant = QuantFormat::EXL3_MCG;
+        s.dense_quant = QuantFormat::EXL3_MCG;
+        s.lm_head_quant = QuantFormat::EXL3_MCG;
+        s.max_context_tokens = 204800;
+        for (int i = 0; i < 62; ++i) {
+            s.layer_types[i] = LayerType::GQA;
+            s.layer_ffn_types[i] = LayerFfnType::MOE;
+            s.layer_ffn_is_moe[i] = 1;
+            s.layer_top_k[i] = 8;
         }
     }
 
@@ -1004,6 +1056,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     } else if (s.arch_family == ArchFamily::AFMOE) {
         out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 131072;
+    } else if (s.arch_family == ArchFamily::MINIMAX_M2) {
+        out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
+        out.default_max_ctx = 32768;
     } else {
         out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 16384;

@@ -2720,6 +2720,428 @@ private:
     ChatTemplateTags tags_;
 };
 
+class MiniMaxM2ChatTemplate final : public IChatTemplate {
+public:
+    MiniMaxM2ChatTemplate() {
+        tags_.think_open  = "<think>";
+        tags_.think_close = "</think>";
+        tags_.tool_open   = "<minimax:tool_call>";
+        tags_.tool_close  = "</minimax:tool_call>";
+        tags_.supports_thinking = true;
+    }
+
+    const char* name() const noexcept override { return "minimax_m2"; }
+    const ChatTemplateTags& tags() const noexcept override { return tags_; }
+
+    static void append_escaped_minimax(std::string& dst, std::string_view src) {
+        size_t pos = 0;
+        const size_t n = src.size();
+        while (pos < n) {
+            const size_t h1 = src.find("]~b]", pos);
+            const size_t h2 = src.find("[e~[", pos);
+            const size_t h3 = src.find("]~!b[", pos);
+            size_t hit = std::string_view::npos;
+            if (h1 != std::string_view::npos) hit = h1;
+            if (h2 != std::string_view::npos && (hit == std::string_view::npos || h2 < hit)) hit = h2;
+            if (h3 != std::string_view::npos && (hit == std::string_view::npos || h3 < hit)) hit = h3;
+            if (hit == std::string_view::npos) {
+                dst.append(src.data() + pos, n - pos);
+                break;
+            }
+            if (hit > pos) dst.append(src.data() + pos, hit - pos);
+            if (hit == h1) {
+                dst.append("] ~b]", 5);
+                pos = hit + 4;
+            } else if (hit == h2) {
+                dst.append("[ e~[", 5);
+                pos = hit + 4;
+            } else {
+                dst.append("] ~!b[", 6);
+                pos = hit + 5;
+            }
+        }
+    }
+
+    static std::string xml_escape_attr(std::string_view s) {
+        std::string esc;
+        esc.reserve(s.size());
+        for (char c : s) {
+            if (c == '&') esc += "&amp;";
+            else if (c == '"') esc += "&quot;";
+            else if (c == '<') esc += "&lt;";
+            else if (c == '>') esc += "&gt;";
+            else esc.push_back(c);
+        }
+        std::string out;
+        append_escaped_minimax(out, esc);
+        return out;
+    }
+
+    std::string format_prompt(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {}) const override
+    {
+        return format_prompt_impl(msgs, enable_thinking, tools_json, /*preserve_thinking=*/true);
+    }
+
+    std::string format_prompt_with_options(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {},
+        std::string_view /*reasoning_effort*/ = {},
+        bool preserve_thinking = true) const override
+    {
+        return format_prompt_impl(msgs, enable_thinking, tools_json, preserve_thinking);
+    }
+
+    std::string format_prompt_impl(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking,
+        const std::vector<std::string>& tools_json,
+        bool preserve_thinking) const
+    {
+        std::string out;
+        out.reserve(512 + msgs.size() * 128);
+        out += "]~!b["; // MiniMax-M2 BOS marker (token 200034)
+        bool tools_injected = tools_json.empty();
+        auto emit_tools_block = [&]() {
+            if (tools_injected) return;
+            out += "\n\n# Tools\nYou may call one or more tools to assist with the user query.\n"
+                   "Here are the tools available in JSONSchema format:\n\n<tools>\n";
+            for (const auto& tj : tools_json) {
+                out += "<tool>";
+                append_escaped_minimax(out, tj);
+                out += "</tool>\n";
+            }
+            out += "</tools>\n\nWhen making tool calls, use XML format to invoke tools and pass parameters:\n\n"
+                   "<minimax:tool_call>\n<invoke name=\"tool-name-1\">\n"
+                   "<parameter name=\"param-key-1\">param-value-1</parameter>\n"
+                   "</invoke>\n</minimax:tool_call>";
+            tools_injected = true;
+        };
+        for (size_t idx = 0; idx < msgs.size(); ++idx) {
+            const auto& m = msgs[idx];
+            if (m.role == "system") {
+                out += "]~b]system\n";
+                append_escaped_minimax(out, m.content);
+                emit_tools_block();
+                out += "[e~[\n";
+            } else if (m.role == "user") {
+                if (!tools_injected) {
+                    out += "]~b]system\n";
+                    emit_tools_block();
+                    out += "[e~[\n";
+                }
+                out += "]~b]user\n";
+                append_escaped_minimax(out, m.content);
+                out += "[e~[\n";
+            } else if (m.role == "tool") {
+                if (idx == 0 || msgs[idx - 1].role != "tool") {
+                    out += "]~b]tool";
+                }
+                out += "\n<response>";
+                append_escaped_minimax(out, m.content);
+                out += "</response>";
+                if (idx + 1 >= msgs.size() || msgs[idx + 1].role != "tool") {
+                    out += "[e~[\n";
+                }
+            } else if (m.role == "assistant") {
+                out += "]~b]ai\n";
+                const bool emit_r = preserve_thinking && !m.reasoning_content.empty();
+                if (emit_r) {
+                    out += "<think>\n";
+                    append_escaped_minimax(out, m.reasoning_content);
+                    out += "\n</think>\n\n";
+                }
+                // Strip inline <think> blocks if reasoning_content was already emitted or !preserve_thinking
+                const std::string body = (emit_r || !preserve_thinking)
+                    ? strip_thinking_blocks(m.content, /*empty_only=*/false)
+                    : strip_thinking_blocks(m.content, /*empty_only=*/true);
+                append_escaped_minimax(out, body);
+                if (!m.tool_calls.empty()) {
+                    if (!body.empty() && body.back() != '\n') out += "\n";
+                    for (const auto& tc : m.tool_calls) {
+                        out += format_tool_call(tc);
+                        out += "\n";
+                    }
+                }
+                out += "[e~[\n";
+            } else {
+                out += "]~b]user\n";
+                append_escaped_minimax(out, m.content);
+                out += "[e~[\n";
+            }
+        }
+        if (!tools_injected) {
+            out += "]~b]system\n";
+            emit_tools_block();
+            out += "[e~[\n";
+        }
+        out += "]~b]ai\n";
+        if (enable_thinking) {
+            out += "<think>\n";
+        } else {
+            out += "<think>\n\n</think>\n";
+        }
+        return out;
+    }
+
+    std::string format_tool_call(const ToolCallSpec& tc) const override {
+        std::string out = "<minimax:tool_call>\n<invoke name=\"" + xml_escape_attr(tc.name) + "\">\n";
+        JsonVal args_v;
+        if (!tc.arguments_json.empty() && parse_json_root_public(tc.arguments_json, args_v) &&
+            args_v.kind == JsonVal::JObj) {
+            for (const auto& kv : args_v.obj) {
+                out += "<parameter name=\"" + xml_escape_attr(kv.first) + "\">";
+                const std::string val_s = (kv.second.kind == JsonVal::JStr) ? kv.second.str : json_val_to_string(kv.second);
+                append_escaped_minimax(out, val_s);
+                out += "</parameter>\n";
+            }
+        }
+        out += "</invoke>\n</minimax:tool_call>";
+        return out;
+    }
+
+    bool parse_tool_calls(
+        const std::string& text,
+        std::string& clean_text,
+        std::vector<ToolCallSpec>& out_calls) const override
+    {
+        out_calls.clear();
+        const std::string_view open_tag  = "<minimax:tool_call>";
+        const std::string_view close_tag = "</minimax:tool_call>";
+        if (text.find(open_tag) == std::string::npos) {
+            clean_text = text;
+            return false;
+        }
+        clean_text.clear();
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const size_t op = text.find(open_tag, pos);
+            if (op == std::string::npos) {
+                clean_text.append(text, pos, std::string::npos);
+                break;
+            }
+            if (op > pos) clean_text.append(text, pos, op - pos);
+            const size_t body_start = op + open_tag.size();
+            const size_t cl = text.find(close_tag, body_start);
+            const size_t body_end = (cl == std::string::npos) ? text.size() : cl;
+            const std::string block = text.substr(body_start, body_end - body_start);
+
+            size_t ip = 0;
+            while (true) {
+                const size_t inv_s = block.find("<invoke name=\"", ip);
+                if (inv_s == std::string::npos) break;
+                const size_t n_s = inv_s + 14;
+                const size_t n_e = block.find("\">", n_s);
+                if (n_e == std::string::npos) break;
+                const size_t inv_e = block.find("</invoke>", n_e + 2);
+                const size_t seg_e = (inv_e == std::string::npos) ? block.size() : inv_e;
+                ToolCallSpec tc;
+                tc.name = block.substr(n_s, n_e - n_s);
+                const std::string seg = block.substr(n_e + 2, seg_e - (n_e + 2));
+
+                std::string args = "{";
+                bool first_p = true;
+                size_t pp = 0;
+                while (true) {
+                    const size_t ps = seg.find("<parameter name=\"", pp);
+                    if (ps == std::string::npos) break;
+                    const size_t pn_s = ps + 17;
+                    const size_t pn_e = seg.find("\">", pn_s);
+                    if (pn_e == std::string::npos) break;
+                    const size_t pv_s = pn_e + 2;
+                    const size_t pv_e = seg.find("</parameter>", pv_s);
+                    if (pv_e == std::string::npos) break;
+                    const std::string pname = seg.substr(pn_s, pn_e - pn_s);
+                    const std::string pval  = seg.substr(pv_s, pv_e - pv_s);
+                    if (!first_p) args += ",";
+                    first_p = false;
+                    args += "\"" + json_escape(pname) + "\":";
+                    const std::string pval_t = trim_ascii(pval);
+                    JsonVal parsed_v;
+                    if (!pval_t.empty() && parse_json_root_public(pval_t, parsed_v)) {
+                        args += json_val_to_string(parsed_v);
+                    } else {
+                        args += "\"" + json_escape(pval) + "\"";
+                    }
+                    pp = pv_e + 12;
+                }
+                args += "}";
+                tc.arguments_json = std::move(args);
+                if (!tc.name.empty()) out_calls.push_back(std::move(tc));
+                ip = (inv_e == std::string::npos) ? block.size() : (inv_e + 9);
+            }
+            pos = (cl == std::string::npos) ? text.size() : (cl + close_tag.size());
+        }
+        clean_text = trim_ascii(clean_text);
+        return !out_calls.empty();
+    }
+
+    bool split_response(
+        bool req_enable_thinking,
+        const std::string& full,
+        const std::string& /*finish_reason*/,
+        SplitResponseResult& out) const override
+    {
+        out = SplitResponseResult{};
+        auto strip_eos = [](std::string s) {
+            size_t p = 0;
+            while ((p = s.find("[e~[", p)) != std::string::npos) s.erase(p, 4);
+            return s;
+        };
+        const std::string cleaned = strip_eos(full);
+        out.content = trim_ascii(cleaned);
+        if (req_enable_thinking) {
+            out.content.clear();
+            const size_t close_p = cleaned.find("</think>");
+            if (close_p != std::string::npos) {
+                std::string r = cleaned.substr(0, close_p);
+                if (r.rfind("<think>", 0) == 0) r.erase(0, 7);
+                out.reasoning = trim_ascii(r);
+                out.content   = trim_ascii(cleaned.substr(close_p + 8));
+            } else {
+                std::string r = cleaned;
+                if (r.rfind("<think>", 0) == 0) r.erase(0, 7);
+                out.reasoning = trim_ascii(r);
+            }
+        }
+        if (!out.content.empty()) {
+            std::string clean_body;
+            std::vector<ToolCallSpec> parsed_calls;
+            if (parse_tool_calls(out.content, clean_body, parsed_calls)) {
+                out.content    = std::move(clean_body);
+                out.tool_calls = std::move(parsed_calls);
+            }
+        }
+        return true;
+    }
+
+    std::unique_ptr<IResponseStreamSplitter> create_stream_splitter(bool req_enable_thinking) const override {
+        class MiniMaxStreamSplitter final : public IResponseStreamSplitter {
+        public:
+            explicit MiniMaxStreamSplitter(const MiniMaxM2ChatTemplate* tmpl, bool thinking)
+                : tmpl_(tmpl), in_think_(thinking) {}
+
+            bool push(
+                const std::string& piece,
+                const std::function<bool(const std::string&)>& on_think,
+                const std::function<bool()>& on_think_end,
+                const std::function<bool(const std::string&)>& on_content) override
+            {
+                if (in_tool_) {
+                    tool_buf_ += piece;
+                    return true;
+                }
+                buf_ += piece;
+                strip_ctrl(buf_);
+                while (!buf_.empty()) {
+                    if (in_think_) {
+                        if (!saw_think_body_) {
+                            if (buf_.rfind("<think>", 0) == 0) {
+                                buf_.erase(0, 7);
+                                saw_think_body_ = true;
+                                continue;
+                            }
+                            if (buf_.size() < 7 && std::string_view("<think>").starts_with(buf_)) {
+                                break;
+                            }
+                            saw_think_body_ = true;
+                        }
+                        const size_t p = buf_.find("</think>");
+                        if (p != std::string::npos) {
+                            std::string chunk = buf_.substr(0, p);
+                            if (!chunk.empty() && !on_think(chunk)) return false;
+                            buf_.erase(0, p + 8);
+                            while (!buf_.empty() && (buf_.front() == '\n' || buf_.front() == '\r')) buf_.erase(0, 1);
+                            in_think_ = false;
+                            if (!on_think_end()) return false;
+                            continue;
+                        }
+                        const size_t hold = std::max(tail_prefix_len(buf_, "</think>"), tail_prefix_len(buf_, "[e~["));
+                        if (buf_.size() > hold) {
+                            std::string emit = buf_.substr(0, buf_.size() - hold);
+                            buf_.erase(0, buf_.size() - hold);
+                            if (!emit.empty() && !on_think(emit)) return false;
+                        }
+                        break;
+                    } else {
+                        const size_t tp = buf_.find("<minimax:tool_call>");
+                        if (tp != std::string::npos) {
+                            std::string before = buf_.substr(0, tp);
+                            if (!before.empty() && !on_content(before)) return false;
+                            tool_buf_ = buf_.substr(tp);
+                            buf_.clear();
+                            in_tool_ = true;
+                            break;
+                        }
+                        const size_t hold = std::max(tail_prefix_len(buf_, "<minimax:tool_call>"), tail_prefix_len(buf_, "[e~["));
+                        if (buf_.size() > hold) {
+                            std::string emit = buf_.substr(0, buf_.size() - hold);
+                            buf_.erase(0, buf_.size() - hold);
+                            if (!emit.empty() && !on_content(emit)) return false;
+                        }
+                        break;
+                    }
+                }
+                return true;
+            }
+
+            bool finish(
+                const std::function<bool(const std::string&)>& on_think,
+                const std::function<bool(const std::string&)>& on_content,
+                std::vector<ToolCallSpec>& out_calls) override
+            {
+                out_calls.clear();
+                strip_ctrl(buf_);
+                if (!buf_.empty()) {
+                    if (in_think_) {
+                        if (!on_think(buf_)) return false;
+                    } else {
+                        if (!on_content(buf_)) return false;
+                    }
+                }
+                buf_.clear();
+                if (in_tool_ && !tool_buf_.empty()) {
+                    strip_ctrl(tool_buf_);
+                    std::string clean_tail;
+                    if (tmpl_->parse_tool_calls(tool_buf_, clean_tail, out_calls)) {
+                        if (!clean_tail.empty() && !on_content(clean_tail)) return false;
+                    } else if (!tool_buf_.empty()) {
+                        if (!on_content(tool_buf_)) return false;
+                    }
+                    tool_buf_.clear();
+                }
+                return true;
+            }
+
+        private:
+            static size_t tail_prefix_len(std::string_view s, std::string_view tag) noexcept {
+                const size_t max_k = std::min(s.size(), tag.size() - 1);
+                for (size_t k = max_k; k > 0; --k) {
+                    if (s.compare(s.size() - k, k, tag.data(), k) == 0) return k;
+                }
+                return 0;
+            }
+            static void strip_ctrl(std::string& s) {
+                size_t p = 0;
+                while ((p = s.find("[e~[", p)) != std::string::npos) s.erase(p, 4);
+            }
+            const MiniMaxM2ChatTemplate* tmpl_ = nullptr;
+            bool in_think_ = false;
+            bool saw_think_body_ = false;
+            bool in_tool_ = false;
+            std::string buf_;
+            std::string tool_buf_;
+        };
+        return std::make_unique<MiniMaxStreamSplitter>(this, req_enable_thinking);
+    }
+
+private:
+    ChatTemplateTags tags_;
+};
+
 inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::string& name) {
     if (name.empty() || name == "qwen4") {
         return std::make_shared<Qwen4ChatTemplate>();
@@ -2735,6 +3157,9 @@ inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::stri
     }
     if (name == "inkling2" || name == "inkling2_loop") {
         return std::make_shared<Inkling2ChatTemplate>();
+    }
+    if (name == "minimax_m2" || name == "minimax-m2" || name == "minimax" || name == "minimax_m2_7" || name == "minimax-m2.7") {
+        return std::make_shared<MiniMaxM2ChatTemplate>();
     }
     if (name == "plain") {
         return std::make_shared<PlainChatTemplate>();
