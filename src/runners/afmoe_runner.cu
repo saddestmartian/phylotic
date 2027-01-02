@@ -394,7 +394,8 @@ public:
         cudaMemGetInfo(&free_b, &total_b);
         std::fprintf(stderr,
             "[AFMOE] Loaded %s (%zu backbone tensors %.2f GiB, KV %.2f GiB [%s max_ctx=%d], "
-            "%dL [%d dense + %d MoE %dE top-%d], M5 %s [hot=%d/%d/L VRAM %.2f GiB, ram=%d slots %.2f GiB, nvme=%d]) "
+            "%dL [%d dense + %d MoE %dE top-%d], M5 %s [hot=%d/%d/L VRAM %.2f GiB, "
+            "ram=%d slots %.2f GiB (pinned=%d/%d %.2f GiB, chunks=%d), nvme=%d, zipf=%d]) "
             "in %.2fs | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(),
             up_stats.tensor_count,
@@ -408,7 +409,11 @@ public:
             static_cast<double>(tier0_pool_.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
             tier1_ram_.capacity_slots(),
             static_cast<double>(tier1_ram_.allocated_bytes()) / (1024.0 * 1024.0 * 1024.0),
+            tier1_ram_.cuda_pinned_slots(), tier1_ram_.capacity_slots(),
+            static_cast<double>(tier1_ram_.cuda_pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
+            tier1_ram_.num_chunks(),
             tier2_nvme_.is_open() ? 1 : 0,
+            zipf_swaps_enabled_ ? 1 : 0,
             boot_s,
             static_cast<double>(total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
             static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0));
@@ -447,13 +452,14 @@ public:
             used_mib  = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
             total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
         }
-        char buf[768];
+        char buf[896];
         std::snprintf(buf, sizeof(buf),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
             "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"supports_vision\":false,"
             "\"moe_quant\":\"%s\",\"moe_bits_x2\":%d,\"m5_hot_slots_per_layer\":%d,\"m5_num_experts\":%d,"
-            "\"m5_ram_slots\":%d,\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
-            "\"m5_zipf_swaps\":%llu",
+            "\"m5_ram_slots\":%d,\"m5_ram_pinned_slots\":%d,\"m5_ram_pinned_gib\":%.2f,"
+            "\"m5_hot_hits\":%llu,\"m5_cold_streams\":%llu,\"m5_nvme_faults\":%llu,"
+            "\"m5_zipf_swaps\":%llu,\"m5_bidir_swaps\":%llu",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
             json_escape(info_.drafter_label).c_str(),
@@ -463,10 +469,13 @@ public:
             moe_shape_.exl3_bits_x2,
             tier0_pool_.slots_per_layer(), n_exp_,
             tier1_ram_.capacity_slots(),
+            tier1_ram_.cuda_pinned_slots(),
+            static_cast<double>(tier1_ram_.cuda_pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
             static_cast<unsigned long long>(total_hot_hits_),
             static_cast<unsigned long long>(total_cold_streams_),
             static_cast<unsigned long long>(total_nvme_faults_),
-            static_cast<unsigned long long>(tier0_pool_.swaps_committed()));
+            static_cast<unsigned long long>(tier0_pool_.swaps_committed()),
+            static_cast<unsigned long long>(tier0_pool_.bidir_swaps_committed()));
         return std::string(buf);
     }
 
@@ -817,7 +826,17 @@ private:
             use_cuda_pinned = false;
         }
         if (ram_slots > 0) {
-            if (!tier1_ram_.allocate(moe_shape_, moe_layout_, ram_slots, use_cuda_pinned)) {
+            if (tier1_ram_.allocate(moe_shape_, moe_layout_, ram_slots, use_cuda_pinned)) {
+                if (use_cuda_pinned && !tier1_ram_.is_fully_pinned()) {
+                    std::fprintf(stderr,
+                        "[AFMOE] INFO: Tier-1 chunked pinned RAM pinned %d/%d slots (%.2f / %.2f GiB across %d chunks); "
+                        "remaining overflow slots use 4 KiB-aligned pageable RAM.\n",
+                        tier1_ram_.cuda_pinned_slots(), tier1_ram_.capacity_slots(),
+                        static_cast<double>(tier1_ram_.cuda_pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                        static_cast<double>(tier1_ram_.allocated_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                        tier1_ram_.num_chunks());
+                }
+            } else {
                 // Fallback cleanly to pageable 4 KiB-aligned RAM if pinned allocation exceeds OS limit
                 if (!tier1_ram_.allocate(moe_shape_, moe_layout_, ram_slots, false)) {
                     throw std::runtime_error("AfmoeRunner: Tier1HostExpertStore allocation failed");
@@ -826,9 +845,16 @@ private:
         }
 
         // Preload initial hot experts `[0 .. vram_slots_per_layer-1]` into Tier-0 VRAM.
-        // If Tier-1 RAM can hold ALL experts (`capacity >= total_experts`), mirror hot experts in Tier-1 too
-        // so Zipf eviction of an initial hot expert NEVER incurs a Tier-2 NVMe fault!
+        // Enable lossless 2-Tier VRAM<->RAM Zipf swap when OPTC_M5_2TIER_ZIPF=1 (default ON, =0 exact rollback).
         const bool mirror_hot_in_ram = (tier1_ram_.capacity_slots() >= total_experts);
+        const bool two_tier_zipf     = m5_2tier_zipf_enabled() &&
+                                       (vram_slots_per_layer > 0) &&
+                                       (vram_slots_per_layer < n_exp_) &&
+                                       (tier1_ram_.capacity_slots() > 0);
+        zipf_swaps_enabled_ = mirror_hot_in_ram || two_tier_zipf || (tier1_ram_.capacity_slots() < cold_needed);
+        if (const char* v = std::getenv("OPTC_AFMOE_ZIPF_SWAPS"); v && *v) {
+            zipf_swaps_enabled_ = (std::string(v) != "0");
+        }
         uint8_t* stage_4k = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(moe_layout_.slab_bytes)));
         if (!stage_4k) throw std::bad_alloc();
         struct StageGuard { uint8_t* p; ~StageGuard() { aligned_free_4k(p); } } stage_guard{stage_4k};
@@ -1000,11 +1026,12 @@ private:
             run_router(d_norm_, L, T);
 
             optc::tiered_moe::TieredMoeStepStats step_st{};
+            const bool do_zipf = (T == 1) && zipf_swaps_enabled_;
             if (moe_shape_.quant_kind == optc::tiered_moe::SlabQuantKind::EXL3_MUL1) {
                 exl3_disp_.run_layer(
                     L.moe_idx, T, d_norm_, d_top_idx_, nullptr, d_moe_slots_bf16_,
                     tier0_pool_, tier1_ram_, tier2_nvme_.is_open() ? &tier2_nvme_ : nullptr,
-                    stream_, /*allow_zipf_swaps=*/(T == 1), &step_st);
+                    stream_, /*allow_zipf_swaps=*/do_zipf, &step_st);
                 afmoe_moe_slot_reduce_bf16_kernel<<<T, 256, 0, stream_>>>(
                     d_moe_slots_bf16_, d_top_w_, shared_ptr, d_sub_out_, H_, top_k_);
             } else {
@@ -1029,7 +1056,7 @@ private:
                     dp.d_Y_out_f32        = d_moe_slots_f32_ + static_cast<size_t>(t) * H_;
                     dp.st_compute         = stream_;
                     dp.tier2_opt          = tier2_nvme_.is_open() ? &tier2_nvme_ : nullptr;
-                    dp.enable_async_swap  = (T == 1);
+                    dp.enable_async_swap  = do_zipf;
                     dp.max_swaps_per_step = 2;
                     dp.sync_end           = false;
                     dp.out_stats          = &tok_st;
@@ -1127,6 +1154,7 @@ private:
     float eps_            = 1e-5f;
     float embed_scale_    = 1.0f;
     bool  use_fp8_kv_     = true;
+    bool  zipf_swaps_enabled_ = false;
 
     // CUDA & GPU slabs
     cudaStream_t   stream_         = nullptr;

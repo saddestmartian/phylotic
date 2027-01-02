@@ -651,6 +651,66 @@ static void test_tiered_exl3_0ulp_parity_and_zipf_swaps() {
     CHECK(y_all12 == y_2t12, "Path A 2-Tier T=12 must be 0-ULP bit-exact vs All-VRAM!");
     CHECK(y_all12 == y_3t12, "3-Tier NVMe T=12 (ram=2 tight stress) must be 0-ULP bit-exact vs All-VRAM!");
 
+    // 2b) Lossless 2-Tier Unmirrored (`ram = cold_needed`, `tier2 = nullptr`) Zipf Bidirectional Swaps + Chunked Pin!
+    {
+        const int kVram2 = 6;
+        const int kRam2  = shape.num_layers * (shape.num_experts - kVram2); // 20 exact cold slots, NO mirror!
+        Tier2NvmeExpertStore t2_load;
+        CHECK(t2_load.open(pack_path), "open t2 for 2tier bidir");
+        Tier0VramExpertPool pool2;
+        CHECK(pool2.allocate(shape, layout, kVram2, /*cold_scratch=*/8, true), "alloc pool2");
+        const size_t chunk_b = static_cast<size_t>(layout.slab_bytes) * 4ULL;
+        Tier1HostExpertStore t1_2;
+        CHECK(t1_2.allocate(shape, layout, kRam2, /*use_cuda_pinned=*/true, chunk_b, static_cast<int64_t>(chunk_b * 3ULL)),
+              "alloc chunked t1_2");
+        CHECK(t1_2.num_chunks() == 5 && t1_2.cuda_pinned_slots() == 12 && t1_2.is_chunked_mode(),
+              "AFMoE chunked pinned stats mismatch");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(layout.slab_bytes)));
+        for (int l = 0; l < shape.num_layers; ++l) {
+            for (int e = 0; e < shape.num_experts; ++e) {
+                CHECK(t2_load.read_expert_sync(l, e, stage, nullptr), "read 2t slab");
+                if (e < kVram2) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "preload 2t hot");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "bind 2t cold");
+                    std::memcpy(dst, stage, static_cast<size_t>(layout.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2_load.close(); // 0 NVMe backing!
+
+        TieredExl3MoeDispatcher disp2;
+        disp2.init(shape, layout, T_pf, /*cold_scratch=*/8);
+        for (int step = 0; step < 64; ++step) {
+            const int topic = (kVram2 + (step / 12) * 4) % shape.num_experts;
+            int32_t zidx[4] = {
+                (topic + 0) % shape.num_experts, (topic + 1) % shape.num_experts,
+                (topic + 2) % shape.num_experts, (topic + 3) % shape.num_experts
+            };
+            TieredMoeStepStats zst{};
+            disp2.run_layer(1, 1, dX, nullptr, zidx, dSlots, pool2, t1_2, nullptr, st, true, &zst);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK(zst.nvme_faults == 0, "AFMoE 2-tier bidir swap must have 0 NVMe faults");
+        }
+        pool2.flush_swaps();
+        CHECK(pool2.bidir_swaps_committed() >= 8ULL && t1_2.pinned_slot_total() == 0,
+              "AFMoE 2-tier bidir swaps must commit & release pins");
+
+        CHECK_CUDA(cudaMemsetAsync(dSlots, 0xFF, T_pf * shape.top_k * shape.hidden_dim * 2, st));
+        CHECK_CUDA(cudaMemsetAsync(dOut,   0xFF, T_pf * shape.hidden_dim * 2, st));
+        TieredMoeStepStats st_after{};
+        disp2.run_layer(1, T_pf, dX, nullptr, hIdx.data(), dSlots, pool2, t1_2, nullptr, st, false, &st_after);
+        afmoe_moe_slot_reduce_bf16_kernel<<<T_pf, 256, 0, st>>>(dSlots, dW, dShared, dOut, shape.hidden_dim, shape.top_k);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        std::vector<uint16_t> y_2t_bidir(static_cast<size_t>(T_pf * shape.hidden_dim));
+        CHECK_CUDA(cudaMemcpy(y_2t_bidir.data(), dOut, y_2t_bidir.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(st_after.nvme_faults == 0 && y_2t_bidir == y_all12,
+              "AFMoE 2-tier after lossless bidir Zipf swaps MUST remain 0-ULP bit-exact vs All-VRAM!");
+    }
+
     // 3) Verify `afmoe_moe_slot_reduce_f32_kernel` with `top_w == nullptr` (unit weight Path C fast path)
     {
         std::vector<float> h_f32(shape.hidden_dim, 1.5f);

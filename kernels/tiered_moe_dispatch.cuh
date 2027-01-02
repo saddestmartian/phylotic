@@ -629,8 +629,12 @@ public:
         const int H = shape_.hidden_dim;
         const int I = shape_.inter_dim;
 
-        // 1. Safe boundary commit of completed verify-time async swaps
+        // 1. Safe boundary commit of completed verify-time async swaps (and drain any in-flight
+        //    lossless bidirectional swap on THIS exact layer so neither E_in nor E_out misses RAM)
         int swaps_done = tier0.poll_and_commit_swaps();
+        if (tier0.has_inflight_bidir_swap(p.layer)) {
+            swaps_done += tier0.flush_layer_swaps(p.layer);
+        }
 
         // 2. Record Zipf accesses & classify each routed expert as Tier-0 Hot vs Cold
         tier0.tracker().record_access(p.layer, p.topk_ids, K, p.topk_wts);
@@ -751,6 +755,27 @@ public:
             }
         }
 
+        // 4b. Pre-launch PCIe cold slab H2Ds on `st_cold_h2d_` BEFORE GPU-Hot compute when not competing
+        //     with CPU-Cold `d_X` D2H, maximizing PCIe H2D / GPU-Hot overlap!
+        const int n_scratch = (std::min)(tier0.cold_scratch_slots(), kMaxScratch);
+        int pre_h2d = 0;
+        if (n_pcie_cold > 0 && n_cpu_cold == 0) {
+            if (n_scratch <= 0) return false;
+            pre_h2d = (std::min)(n_pcie_cold, n_scratch);
+            for (int c = 0; c < pre_h2d; ++c) {
+                if (scratch_used_[c]) {
+                    if (cudaStreamWaitEvent(st_cold_h2d_, ev_scratch_done_[c], 0) != cudaSuccess) return false;
+                }
+                uint8_t* d_sc = tier0.cold_scratch_slot_ptr(c);
+                if (cudaMemcpyAsync(d_sc, pcie_cold[c].hptr, static_cast<size_t>(layout_.slab_bytes),
+                                    cudaMemcpyHostToDevice, st_cold_h2d_) != cudaSuccess) {
+                    return false;
+                }
+                err_sync.cold_enqueued = true;
+                if (cudaEventRecord(ev_cold_h2d_done_[c], st_cold_h2d_) != cudaSuccess) return false;
+            }
+        }
+
         // Order `st_cold_h2d_` AFTER producer work on `p.st_compute` before reading `p.d_X`!
         if (n_cpu_cold > 0 && p.h_x_f32_opt == nullptr) {
             if (cudaEventRecord(ev_x_ready_, p.st_compute) != cudaSuccess ||
@@ -810,22 +835,23 @@ public:
         }
 
         // 6. Launch PCIe-Streamed Cold experts (pipelined per-expert H2D -> event -> GPU GEMV!)
-        const int n_scratch = (std::min)(tier0.cold_scratch_slots(), kMaxScratch);
         if (n_pcie_cold > 0) {
             if (n_scratch <= 0) return false;
             for (int c = 0; c < n_pcie_cold; ++c) {
                 const int sc_idx = c % n_scratch;
-                if (scratch_used_[sc_idx]) {
-                    if (cudaStreamWaitEvent(st_cold_h2d_, ev_scratch_done_[sc_idx], 0) != cudaSuccess) return false;
-                }
                 uint8_t* d_sc = tier0.cold_scratch_slot_ptr(sc_idx);
-                if (cudaMemcpyAsync(d_sc, pcie_cold[c].hptr, static_cast<size_t>(layout_.slab_bytes),
-                                    cudaMemcpyHostToDevice, st_cold_h2d_) != cudaSuccess) {
-                    return false;
+                if (c >= pre_h2d) {
+                    if (scratch_used_[sc_idx]) {
+                        if (cudaStreamWaitEvent(st_cold_h2d_, ev_scratch_done_[sc_idx], 0) != cudaSuccess) return false;
+                    }
+                    if (cudaMemcpyAsync(d_sc, pcie_cold[c].hptr, static_cast<size_t>(layout_.slab_bytes),
+                                        cudaMemcpyHostToDevice, st_cold_h2d_) != cudaSuccess) {
+                        return false;
+                    }
+                    err_sync.cold_enqueued = true;
+                    if (cudaEventRecord(ev_cold_h2d_done_[c], st_cold_h2d_) != cudaSuccess) return false;
                 }
-                err_sync.cold_enqueued = true;
-                if (cudaEventRecord(ev_cold_h2d_done_[c], st_cold_h2d_) != cudaSuccess ||
-                    cudaStreamWaitEvent(p.st_compute, ev_cold_h2d_done_[c], 0) != cudaSuccess) {
+                if (cudaStreamWaitEvent(p.st_compute, ev_cold_h2d_done_[c], 0) != cudaSuccess) {
                     return false;
                 }
                 if (shape_.act == optc::tiered_moe::MoeActivationKind::SWIGLU) {
@@ -878,17 +904,26 @@ public:
             d_y_slots_, d_topk_wts_, d_active_mask_, p.d_Y_out_f32, p.d_Y_out_bf16,
             p.T, K, H, false, p.st_compute);
 
-        // 9. Optional Verify-Time Async Hot-Expert Swap (pins Tier-1 source slots until `ev_swap_done`!)
+        // 9. Optional Verify-Time Async Hot-Expert Swap (lossless 2-Tier bidirectional + Zero-Extra-H2D!)
         int swaps_started = 0;
-        if (p.enable_async_swap && p.max_swaps_per_step > 0) {
-            swaps_started = tier0.schedule_zipf_verify_swaps(
-                p.layer, tier1, p.topk_ids, K, p.st_compute, p.max_swaps_per_step);
-        }
-
         if (p.sync_end) {
             if (cudaStreamSynchronize(p.st_compute) != cudaSuccess) return false;
             err_sync.committed = true;
             step_pins.release_all_now();
+            if (p.enable_async_swap && p.max_swaps_per_step > 0) {
+                optc::tiered_moe::ColdScratchHint hints[kMaxTopK]{};
+                int n_hints = 0;
+                if (n_pcie_cold > 0 && n_pcie_cold <= n_scratch) {
+                    for (int c = 0; c < n_pcie_cold; ++c) {
+                        hints[n_hints].expert_id  = pcie_cold[c].expert_id;
+                        hints[n_hints].d_slab_ptr = tier0.cold_scratch_slot_ptr(c);
+                        ++n_hints;
+                    }
+                }
+                swaps_started = tier0.schedule_zipf_verify_swaps(
+                    p.layer, tier1, p.topk_ids, K, p.st_compute, p.max_swaps_per_step,
+                    1.25f, 1.5f, (n_hints > 0) ? hints : nullptr, n_hints);
+            }
         } else {
             // Keep pinned staging & PCIe Tier-1 source slots safe until GPU DMA completes!
             if (cudaEventRecord(ev_host_staging_done_, p.st_compute) != cudaSuccess) return false;
@@ -904,6 +939,10 @@ public:
             }
             err_sync.committed = true;
             step_pins.release_all_now();
+            if (p.enable_async_swap && p.max_swaps_per_step > 0) {
+                swaps_started = tier0.schedule_zipf_verify_swaps(
+                    p.layer, tier1, p.topk_ids, K, p.st_compute, p.max_swaps_per_step);
+            }
         }
 
         const auto t_end = std::chrono::steady_clock::now();

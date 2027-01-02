@@ -89,9 +89,10 @@ public:
         try {
             ck(cudaStreamCreateWithFlags(&st_copy_, cudaStreamNonBlocking), "create st_copy");
             ck(cudaEventCreateWithFlags(&ev_hot_meta_done_, cudaEventDisableTiming), "ev_hot_meta_done");
-            hot_meta_used_ = false;
-            ping_used_[0]  = false;
-            ping_used_[1]  = false;
+            hot_meta_used_   = false;
+            ping_used_[0]    = false;
+            ping_used_[1]    = false;
+            next_start_ping_ = 0;
             for (int b = 0; b < 2; ++b) {
                 ck(cudaEventCreateWithFlags(&ev_h2d_done_[b], cudaEventDisableTiming), "ev_h2d_done");
                 ck(cudaEventCreateWithFlags(&ev_comp_done_[b], cudaEventDisableTiming), "ev_comp_done");
@@ -172,9 +173,10 @@ public:
             (void)cudaEventDestroy(ev_hot_meta_done_);
             ev_hot_meta_done_ = nullptr;
         }
-        hot_meta_used_ = false;
-        ping_used_[0]  = false;
-        ping_used_[1]  = false;
+        hot_meta_used_   = false;
+        ping_used_[0]    = false;
+        ping_used_[1]    = false;
+        next_start_ping_ = 0;
         for (int b = 0; b < 2; ++b) {
             if (ev_h2d_done_[b])  { (void)cudaEventDestroy(ev_h2d_done_[b]);  ev_h2d_done_[b]  = nullptr; }
             if (ev_comp_done_[b]) { (void)cudaEventDestroy(ev_comp_done_[b]); ev_comp_done_[b] = nullptr; }
@@ -246,8 +248,14 @@ public:
             }
         }
 
-        // Poll any completed verify-time Zipf swaps BEFORE classifying hot vs cold
-        const int swaps_done = pool.poll_and_commit_swaps();
+        // Poll any completed verify-time Zipf swaps BEFORE classifying hot vs cold.
+        // If a lossless bidirectional swap for THIS exact layer is still in-flight (e.g. tight 1-layer
+        // loop; 0 us wait on multi-layer decode), drain only this layer's swap so neither E_in nor E_out
+        // can ever miss RAM!
+        int swaps_done = pool.poll_and_commit_swaps();
+        if (pool.has_inflight_bidir_swap(layer)) {
+            swaps_done += pool.flush_layer_swaps(layer);
+        }
         if (out_stats) out_stats->swaps_done = swaps_done;
 
         // Record routing frequency for Zipf promotion
@@ -285,9 +293,10 @@ public:
         // --------------------------------------------------------------------
         struct PinnedBatch {
             std::vector<int> t1_slots;
-            int              u_cnt   = 0;
-            int              s_cnt   = 0;
-            bool             active  = false;
+            int              batch_begin = 0;
+            int              u_cnt       = 0;
+            int              s_cnt       = 0;
+            bool             active      = false;
         };
         std::array<PinnedBatch, 2> batches{};
 
@@ -422,20 +431,22 @@ public:
             upload_meta_async(m, u_cnt, s_cursor, st_copy_);
             ck(cudaEventRecord(ev_h2d_done_[ping], st_copy_), "record ev_h2d_done");
 
-            pb.u_cnt  = u_cnt;
-            pb.s_cnt  = s_cursor;
-            pb.active = true;
+            pb.batch_begin = batch_begin;
+            pb.u_cnt       = u_cnt;
+            pb.s_cnt       = s_cursor;
+            pb.active      = true;
         };
 
         // NOTE: Do NOT reset `ping_used_[0..1]` here! They persist across back-to-back async
         // `run_layer()` calls so `st_copy_` always waits on prior `ev_comp_done_[ping]` before
-        // overwriting `d_cold_scratch_`!
+        // overwriting `d_cold_scratch_`! Alternating `start_ping` avoids false cross-layer stalls.
 
         // Kick off first cold batch H2D IMMEDIATELY on `st_copy_` so it overlaps with Hot VRAM wave!
+        const int start_ping = next_start_ping_;
         int next_cold = 0;
         if (!cold_exps_.empty()) {
-            launch_cold_h2d(0, 0);
-            next_cold = batches[0].u_cnt;
+            launch_cold_h2d(0, start_ping);
+            next_cold = batches[start_ping].u_cnt;
         }
 
         // --------------------------------------------------------------------
@@ -474,7 +485,8 @@ public:
         // --------------------------------------------------------------------
         // Cold Waves: Double-buffered ping-pong compute + async H2D overlap!
         // --------------------------------------------------------------------
-        int cur_ping = 0;
+        int cur_ping = start_ping;
+        bool zipf_scheduled = false;
         while (batches[cur_ping].active) {
             const int next_ping = 1 - cur_ping;
             if (next_cold < static_cast<int>(cold_exps_.size())) {
@@ -482,18 +494,42 @@ public:
                 next_cold += batches[next_ping].u_cnt;
             }
 
-            // Compute waits for THIS ping-pong buffer's H2D, executes EXL3 MoE, records ev_comp_done
+            // Compute waits for THIS ping-pong buffer's H2D, executes EXL3 MoE
             ck(cudaStreamWaitEvent(st_compute, ev_h2d_done_[cur_ping], 0), "st_compute wait ev_h2d_done");
             auto& m = meta_[1 + cur_ping];
             exec_exl3_wave(m, batches[cur_ping].u_cnt, batches[cur_ping].s_cnt, d_X, d_Y_slots, st_compute);
-            ck(cudaEventRecord(ev_comp_done_[cur_ping], st_compute), "record ev_comp_done");
-            ping_used_[cur_ping] = true;
 
             // Synchronize H2D event (NOT compute!) so Tier-1 host source pins can be released cleanly
             ck(cudaEventSynchronize(ev_h2d_done_[cur_ping]), "sync ev_h2d_done for unpin");
             for (int s : batches[cur_ping].t1_slots) tier1.unpin_slot(s);
             batches[cur_ping].t1_slots.clear();
+
+            // On the final cold wave, schedule async Zipf promotion BEFORE recording `ev_comp_done_[cur_ping]`!
+            // Any promoted cold expert ALREADY resident in `d_cold_scratch_` uses the Zero-Extra-H2D Fast Path
+            // (2x ~2 us D2D on `st_compute` + 1x ~125 us D2H on idle duplex lane `st_swap_`)!
+            if (!batches[next_ping].active && allow_zipf_swaps &&
+                pool.active_slots(layer) > 0 && pool.active_slots(layer) < shape_.num_experts) {
+                std::array<optc::tiered_moe::ColdScratchHint, 32> hints{};
+                const int n_hints = (std::min)(batches[cur_ping].u_cnt, 32);
+                const int scratch_base = cur_ping * half_scratch_;
+                for (int u = 0; u < n_hints; ++u) {
+                    hints[static_cast<size_t>(u)].expert_id =
+                        cold_exps_[static_cast<size_t>(batches[cur_ping].batch_begin + u)];
+                    hints[static_cast<size_t>(u)].d_slab_ptr =
+                        pool.cold_scratch_slot_ptr(scratch_base + u);
+                }
+                const int launched = pool.schedule_zipf_verify_swaps(
+                    layer, tier1, touched_exps_.data(), static_cast<int>(touched_exps_.size()),
+                    st_compute, /*max_swaps=*/2, /*hysteresis=*/1.25f, /*min_promote=*/1.5f,
+                    hints.data(), n_hints);
+                if (out_stats) out_stats->swaps_started = launched;
+                zipf_scheduled = true;
+            }
+
+            ck(cudaEventRecord(ev_comp_done_[cur_ping], st_compute), "record ev_comp_done");
+            ping_used_[cur_ping] = true;
             batches[cur_ping].active = false;
+            next_start_ping_ = next_ping;
 
             cur_ping = next_ping;
         }
@@ -504,12 +540,12 @@ public:
         }
         cleanup_guard.committed = true;
 
-        // Optional async verify/token-boundary Zipf promotion (zero decode stall!)
-        if (allow_zipf_swaps && !cold_exps_.empty() && pool.active_slots(layer) > 0 &&
+        // Fallback async verify/token-boundary Zipf promotion if not already scheduled in cold loop
+        if (!zipf_scheduled && allow_zipf_swaps && !cold_exps_.empty() && pool.active_slots(layer) > 0 &&
             pool.active_slots(layer) < shape_.num_experts) {
             const int launched = pool.schedule_zipf_verify_swaps(
                 layer, tier1, touched_exps_.data(), static_cast<int>(touched_exps_.size()),
-                st_compute, /*max_swaps=*/2, /*hysteresis=*/1.20f, /*min_promote=*/1.25f);
+                st_compute, /*max_swaps=*/2, /*hysteresis=*/1.25f, /*min_promote=*/1.5f);
             if (out_stats) out_stats->swaps_started = launched;
         }
     }
@@ -643,6 +679,7 @@ private:
     std::array<cudaEvent_t, 2> ev_h2d_done_{nullptr, nullptr};
     std::array<cudaEvent_t, 2> ev_comp_done_{nullptr, nullptr};
     std::array<bool, 2>        ping_used_{false, false};
+    int                        next_start_ping_ = 0;
 
     void*    d_ws_      = nullptr;
     size_t   ws_bytes_  = 0;
