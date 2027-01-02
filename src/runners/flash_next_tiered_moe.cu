@@ -222,6 +222,12 @@ void FnTieredExl3Moe::reset_conversation() noexcept {
     impl_->tier0_pool.reset_conversation(/*clear_resident_mappings=*/false);
 }
 
+int FnTieredExl3Moe::promote_prefill_hot_experts(cudaStream_t stream, int max_swaps_per_layer) {
+    if (!impl_ || !impl_->zipf_swaps_enabled) return 0;
+    return optc::tiered_moe::promote_prefill_hot_experts(
+        impl_->shape.num_layers, impl_->tier0_pool, impl_->tier1_ram, stream, max_swaps_per_layer);
+}
+
 FnTieredMoeStats FnTieredExl3Moe::stats() const noexcept {
     FnTieredMoeStats s{};
     if (!impl_) return s;

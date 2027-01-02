@@ -21,10 +21,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef OPTC_EXL3_CODEBOOK_MCG
@@ -34,6 +37,29 @@ namespace exl3_impl = optc::kernels::exl3_mcg;
 namespace optc::afmoe {
 namespace exl3_impl = optc::kernels::exl3;
 #endif
+
+// Lever #3: 1-block zero-spill zero-copy mapped top_idx + generation signal kernel.
+// Copies `count` router indices into pinned mapped host memory, issues `__threadfence_system()`,
+// and publishes monotonic `gen` to host-polled volatile flag (`0 B` spills/stack/SMEM, `0 [R+UR]`).
+static __global__ __launch_bounds__(64, 1)
+void m5_copy_top_idx_and_signal_kernel(
+    const int32_t* __restrict__ d_top_idx,
+    int32_t*       __restrict__ d_mapped_top_idx,
+    volatile uint64_t*          d_mapped_gen,
+    int                         count,
+    uint64_t                    gen
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < count; i += 64) {
+        d_mapped_top_idx[i] = d_top_idx[i];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        *d_mapped_gen = gen;
+        __threadfence_system();
+    }
+}
 
 template <typename ActT = __nv_bfloat16>
 class TieredExl3MoeDispatcherT {
@@ -85,6 +111,7 @@ public:
         max_slots_ = max_T_ * shape_.top_k;
         max_active_ = (std::min)(shape_.num_experts, max_slots_);
         half_scratch_ = (std::max)(1, cold_scratch_slots / 2);
+        bounce_per_ping_ = (std::min)(half_scratch_, 8);
 
         try {
             ck(cudaStreamCreateWithFlags(&st_copy_, cudaStreamNonBlocking), "create st_copy");
@@ -105,9 +132,30 @@ public:
             ck(cudaMalloc(&d_mid_, static_cast<size_t>(max_slots_) * static_cast<size_t>(shape_.inter_dim) * sizeof(ActT)),
                "malloc d_mid");
 
-            // Host pinned top_idx staging (for small D2H routing inspection on host)
-            ck(cudaHostAlloc(&h_top_idx_, static_cast<size_t>(max_slots_) * sizeof(int32_t), cudaHostAllocDefault),
-               "hostAlloc h_top_idx");
+            // Host pinned (and zero-copy mapped when supported) top_idx + generation flag for Lever #3
+            int dev_id = 0, can_map = 0;
+            if (cudaGetDevice(&dev_id) == cudaSuccess &&
+                cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev_id) == cudaSuccess &&
+                can_map != 0) {
+                ck(cudaHostAlloc(&h_top_idx_, static_cast<size_t>(max_slots_) * sizeof(int32_t), cudaHostAllocMapped),
+                   "hostAlloc mapped h_top_idx");
+                void* flag_raw = nullptr;
+                ck(cudaHostAlloc(&flag_raw, sizeof(uint64_t), cudaHostAllocMapped), "hostAlloc mapped h_flag");
+                h_flag_mapped_ = static_cast<volatile uint64_t*>(flag_raw);
+                *h_flag_mapped_ = 0ULL;
+                void* d_idx_p = nullptr;
+                void* d_flg_p = nullptr;
+                ck(cudaHostGetDevicePointer(&d_idx_p, h_top_idx_, 0), "getDevPtr h_top_idx");
+                ck(cudaHostGetDevicePointer(&d_flg_p, flag_raw, 0), "getDevPtr h_flag");
+                d_top_idx_mapped_ = static_cast<int32_t*>(d_idx_p);
+                d_flag_mapped_    = static_cast<volatile uint64_t*>(d_flg_p);
+                mapped_gen_       = 0ULL;
+                mapped_poll_ready_ = true;
+            } else {
+                ck(cudaHostAlloc(&h_top_idx_, static_cast<size_t>(max_slots_) * sizeof(int32_t), cudaHostAllocDefault),
+                   "hostAlloc h_top_idx");
+                mapped_poll_ready_ = false;
+            }
 
             // Allocate 3 sets of device+pinned-host CSR + pointer tables (hot + 2x cold ping-pong)
             for (int b = 0; b < kNumMetaBufs; ++b) {
@@ -197,13 +245,32 @@ public:
             fhst(m.h_down_t);   fhst(m.h_down_suh);   fhst(m.h_down_svh);
             m.max_u = 0;
         }
+        if (h_bounce_raw_)  { (void)cudaFreeHost(h_bounce_raw_); h_bounce_raw_ = nullptr; }
+        h_bounce_aligned_    = nullptr;
+        bounce_alloc_failed_ = false;
+        bounce_per_ping_     = 0;
+        bounce_pool_.reset();
+        if (h_flag_mapped_) { (void)cudaFreeHost(const_cast<uint64_t*>(h_flag_mapped_)); h_flag_mapped_ = nullptr; }
+        d_flag_mapped_     = nullptr;
+        d_top_idx_mapped_  = nullptr;
+        mapped_gen_        = 0ULL;
+        mapped_poll_ready_ = false;
         if (h_top_idx_) { (void)cudaFreeHost(h_top_idx_); h_top_idx_ = nullptr; }
         if (d_mid_)     { (void)cudaFree(d_mid_);         d_mid_     = nullptr; }
         if (d_ws_)      { (void)cudaFree(d_ws_);          d_ws_      = nullptr; }
         if (st_copy_)   { (void)cudaStreamDestroy(st_copy_); st_copy_ = nullptr; }
-        ws_bytes_    = 0;
-        initialized_ = false;
+        ws_bytes_              = 0;
+        bounce_copies_         = 0;
+        mapped_poll_hits_      = 0;
+        mapped_poll_fallbacks_ = 0;
+        deferred_unpins_       = 0;
+        initialized_           = false;
     }
+
+    uint64_t bounce_copies() const noexcept { return bounce_copies_; }
+    uint64_t mapped_poll_hits() const noexcept { return mapped_poll_hits_; }
+    uint64_t mapped_poll_fallbacks() const noexcept { return mapped_poll_fallbacks_; }
+    uint64_t deferred_unpins() const noexcept { return deferred_unpins_; }
 
     // Dispatches `layer`'s routed EXL3 experts for `T` tokens into `d_Y_slots[T * top_k, H]` (ActT).
     // Strict 0-ULP invariance across All-VRAM, 2-Tier VRAM+RAM, and 3-Tier VRAM+RAM+NVMe!
@@ -231,13 +298,61 @@ public:
 
         const int K = shape_.top_k;
         const int total_slots = T * K;
+        const bool use_mapped_poll = optc::tiered_moe::m5_mapped_poll_enabled();
+        const bool use_avx2_bounce = optc::tiered_moe::m5_avx2_bounce_enabled();
+
         const int32_t* h_idx = h_top_idx_opt;
         if (h_idx == nullptr) {
-            ck(cudaMemcpyAsync(h_top_idx_, d_top_idx, static_cast<size_t>(total_slots) * sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, st_compute), "D2H top_idx");
-            ck(cudaStreamSynchronize(st_compute), "sync top_idx");
+            if (use_mapped_poll && mapped_poll_ready_ && T <= 8) {
+                const uint64_t target_gen = ++mapped_gen_;
+                m5_copy_top_idx_and_signal_kernel<<<1, 64, 0, st_compute>>>(
+                    d_top_idx, d_top_idx_mapped_, d_flag_mapped_, total_slots, target_gen);
+                ck(cudaGetLastError(), "launch m5_copy_top_idx_and_signal_kernel");
+                // Kick WDDM user-mode command buffer immediately without blocking!
+                const cudaError_t q0 = cudaStreamQuery(st_compute);
+                if (q0 != cudaSuccess && q0 != cudaErrorNotReady) {
+                    ck(q0, "cudaStreamQuery kick top_idx");
+                }
+                bool done = (q0 == cudaSuccess);
+                if (!done) {
+                    constexpr int kMaxSpins = 20000000;
+                    for (int sp = 0; sp < kMaxSpins; ++sp) {
+                        if (*h_flag_mapped_ >= target_gen) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            done = true;
+                            break;
+                        }
+                        if ((sp & 4095) == 4095) {
+                            const cudaError_t pq = cudaStreamQuery(st_compute);
+                            if (pq == cudaSuccess) {
+                                done = true;
+                                break;
+                            }
+                            if (pq != cudaErrorNotReady) {
+                                ck(pq, "cudaStreamQuery poll top_idx");
+                            }
+                        }
+#if OPTC_TMOE_X86_64
+                        _mm_pause();
+#endif
+                    }
+                }
+                if (!done) {
+                    ck(cudaStreamSynchronize(st_compute), "fallback sync top_idx");
+                    ++mapped_poll_fallbacks_;
+                } else {
+                    ++mapped_poll_hits_;
+                }
+            } else {
+                ck(cudaMemcpyAsync(h_top_idx_, d_top_idx, static_cast<size_t>(total_slots) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, st_compute), "D2H top_idx");
+                ck(cudaStreamSynchronize(st_compute), "sync top_idx");
+            }
             h_idx = h_top_idx_;
         }
+
+        // Reclaim any completed deferred Tier-1 unpins via non-blocking cudaEventQuery
+        tier1.poll_deferred_unpins();
 
         // Validate every expert id BEFORE touching `exp_buckets_` so throw never leaves dirty state.
         // Negative sentinels (`e == -1`) are allowed as masked/pruned slots (e.g. N10 sparse prefill, weight == 0).
@@ -312,10 +427,13 @@ public:
                     if (self->st_copy_) (void)cudaStreamSynchronize(self->st_copy_);
                     if (st_comp)        (void)cudaStreamSynchronize(st_comp);
                     for (int i = 0; i < 2; ++i) {
-                        for (int s : b[i].t1_slots) t1.unpin_slot(s);
+                        for (int s : b[i].t1_slots) {
+                            if (s >= 0) t1.unpin_slot(s);
+                        }
                         b[i].t1_slots.clear();
                         b[i].active = false;
                     }
+                    t1.poll_deferred_unpins();
                     for (int e : self->touched_exps_) {
                         self->exp_buckets_[static_cast<size_t>(e)].clear();
                     }
@@ -360,12 +478,15 @@ public:
                     }
                     int rslot = tier1.reserve_unmapped_slot();
                     if (rslot < 0) {
-                        // Drain opposite ping-pong H2D (NOT compute: GPU scratch still holds its slabs!)
-                        // so host Tier-1 pins can be released cleanly while keeping `batches[other].active` intact.
+                        // Drain deferred Tier-1 unpins and/or opposite ping-pong H2D (NOT compute: GPU scratch
+                        // still holds its slabs!) so host Tier-1 pins can be released cleanly.
+                        tier1.drain_all_deferred_unpins();
                         const int other = 1 - ping;
                         if (batches[other].active && !batches[other].t1_slots.empty()) {
                             ck(cudaEventSynchronize(ev_h2d_done_[other]), "drain other ping for Tier-1 pin");
-                            for (int s : batches[other].t1_slots) tier1.unpin_slot(s);
+                            for (int s : batches[other].t1_slots) {
+                                if (s >= 0) tier1.unpin_slot(s);
+                            }
                             batches[other].t1_slots.clear();
                         }
                         rslot = tier1.reserve_unmapped_slot();
@@ -399,24 +520,44 @@ public:
             }
 
             // 2) Wait until prior compute (in this or previous run_layer call!) finished using this
-            //    ping-pong scratch half AND host pinned meta_[1 + ping] before overwriting either!
+            //    ping-pong scratch half AND prior H2D finished reading `meta_[1 + ping]` / `bounce_[ping]`!
             if (ping_used_[ping]) {
                 ck(cudaStreamWaitEvent(st_copy_, ev_comp_done_[ping], 0), "st_copy wait ev_comp_done");
-                ck(cudaEventSynchronize(ev_h2d_done_[ping]), "host sync prior ping meta H2D");
+                if (!use_mapped_poll) {
+                    ck(cudaEventSynchronize(ev_h2d_done_[ping]), "host sync prior ping meta H2D");
+                } else {
+                    const cudaError_t q = cudaEventQuery(ev_h2d_done_[ping]);
+                    if (q == cudaErrorNotReady) {
+                        ck(cudaEventSynchronize(ev_h2d_done_[ping]), "host sync prior ping meta H2D");
+                    } else if (q != cudaSuccess) {
+                        ck(q, "query prior ping meta H2D");
+                    }
+                }
             }
 
-            // 3) Launch async H2D of all `u_cnt` cold slabs + populate pointer tables & CSR metadata
+            // 3) Launch async H2D of all `u_cnt` cold slabs + populate pointer tables & CSR metadata.
+            //    Lever #1b: Launch ALL pinned slabs FIRST (starts PCIe DMA immediately!), then copy any
+            //    pageable slabs in parallel via AVX2 non-temporal copy into pinned bounce staging while
+            //    PCIe DMA is busy, and launch pinned async H2D from the bounce slot!
             auto& m = meta_[1 + ping];
             int s_cursor = 0;
             m.h_tok_offsets[0] = 0;
             const int scratch_base_slot = ping * half_scratch_;
+            const size_t slab_b = static_cast<size_t>(layout_.slab_bytes);
+            pageable_jobs_.clear();
+
             for (int u = 0; u < u_cnt; ++u) {
                 const int e       = cold_exps_[static_cast<size_t>(batch_begin + u)];
                 const int t1_slot = batch_t1[static_cast<size_t>(u)];
-                const uint8_t* h_slab = tier1.slot_ptr(t1_slot);
-                uint8_t* d_slab       = pool.cold_scratch_slot_ptr(scratch_base_slot + u);
-                ck(cudaMemcpyAsync(d_slab, h_slab, static_cast<size_t>(layout_.slab_bytes),
-                                   cudaMemcpyHostToDevice, st_copy_), "H2D cold EXL3 slab");
+                uint8_t* d_slab   = pool.cold_scratch_slot_ptr(scratch_base_slot + u);
+
+                if (!use_avx2_bounce || tier1.is_slot_pinned(t1_slot)) {
+                    const uint8_t* h_slab = tier1.slot_ptr(t1_slot);
+                    ck(cudaMemcpyAsync(d_slab, h_slab, slab_b, cudaMemcpyHostToDevice, st_copy_),
+                       "H2D cold EXL3 slab");
+                } else {
+                    pageable_jobs_.push_back(PageableBounceJob{u, t1_slot, d_slab});
+                }
 
                 bind_slab_ptrs(m, u, d_slab);
                 const auto& slots = exp_buckets_[static_cast<size_t>(e)];
@@ -427,6 +568,54 @@ public:
                 }
                 m.h_tok_offsets[u + 1] = s_cursor;
             }
+
+            if (!pageable_jobs_.empty()) {
+                if (ensure_bounce_allocated()) {
+                    int b_idx = 0;
+                    for (const auto& job : pageable_jobs_) {
+                        if (b_idx >= bounce_per_ping_) {
+                            ck(cudaStreamSynchronize(st_copy_), "flush pinned bounce ring");
+                            b_idx = 0;
+                        }
+                        uint8_t* b_ptr = bounce_slot_ptr(ping * bounce_per_ping_ + b_idx++);
+                        optc::tiered_moe::parallel_copy_to_pinned_avx2(
+                            *bounce_pool_, b_ptr, tier1.slot_ptr(job.t1_slot), slab_b);
+                        ck(cudaMemcpyAsync(job.d_slab, b_ptr, slab_b, cudaMemcpyHostToDevice, st_copy_),
+                           "H2D bounced cold EXL3 slab");
+                        ++bounce_copies_;
+                        // CPU copy from Tier-1 pageable slot is complete; release its Tier-1 pin immediately!
+                        for (int& ps : pb.t1_slots) {
+                            if (ps == job.t1_slot) {
+                                tier1.unpin_slot(ps);
+                                ps = -1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& job : pageable_jobs_) {
+                        ck(cudaMemcpyAsync(job.d_slab, tier1.slot_ptr(job.t1_slot), slab_b,
+                                           cudaMemcpyHostToDevice, st_copy_), "H2D cold EXL3 slab (fallback)");
+                    }
+                }
+            }
+
+            // Lever #3: Transfer any remaining direct-DMA Tier-1 pins to Tier-1's deferred unpin ring
+            // BEFORE `ev_h2d_done_[ping]` so `st_compute` completion strictly guarantees unpin readiness!
+            if (use_mapped_poll) {
+                direct_dma_slots_.clear();
+                for (int s : pb.t1_slots) {
+                    if (s >= 0) direct_dma_slots_.push_back(s);
+                }
+                if (direct_dma_slots_.empty()) {
+                    pb.t1_slots.clear();
+                    ++deferred_unpins_;
+                } else if (tier1.defer_unpin_on_stream(st_copy_, direct_dma_slots_.data(), direct_dma_slots_.size())) {
+                    pb.t1_slots.clear();
+                    ++deferred_unpins_;
+                }
+            }
+
             *m.h_u_active = u_cnt;
             upload_meta_async(m, u_cnt, s_cursor, st_copy_);
             ck(cudaEventRecord(ev_h2d_done_[ping], st_copy_), "record ev_h2d_done");
@@ -455,7 +644,16 @@ public:
         if (!hot_exps_.empty()) {
             // Ensure prior call's hot-wave metadata H2D completed before overwriting pinned `meta_[0].h_*`
             if (hot_meta_used_) {
-                ck(cudaEventSynchronize(ev_hot_meta_done_), "sync prior hot meta H2D");
+                if (!use_mapped_poll) {
+                    ck(cudaEventSynchronize(ev_hot_meta_done_), "sync prior hot meta H2D");
+                } else {
+                    const cudaError_t q = cudaEventQuery(ev_hot_meta_done_);
+                    if (q == cudaErrorNotReady) {
+                        ck(cudaEventSynchronize(ev_hot_meta_done_), "sync prior hot meta H2D");
+                    } else if (q != cudaSuccess) {
+                        ck(q, "query prior hot meta H2D");
+                    }
+                }
             }
             auto& m = meta_[0];
             const int u_cnt = static_cast<int>(hot_exps_.size());
@@ -499,10 +697,14 @@ public:
             auto& m = meta_[1 + cur_ping];
             exec_exl3_wave(m, batches[cur_ping].u_cnt, batches[cur_ping].s_cnt, d_X, d_Y_slots, st_compute);
 
-            // Synchronize H2D event (NOT compute!) so Tier-1 host source pins can be released cleanly
-            ck(cudaEventSynchronize(ev_h2d_done_[cur_ping]), "sync ev_h2d_done for unpin");
-            for (int s : batches[cur_ping].t1_slots) tier1.unpin_slot(s);
-            batches[cur_ping].t1_slots.clear();
+            // Synchronize H2D event ONLY when deferred unpin did not transfer ownership (`OPTC_M5_MAPPED_POLL=0` rollback)
+            if (!batches[cur_ping].t1_slots.empty()) {
+                ck(cudaEventSynchronize(ev_h2d_done_[cur_ping]), "sync ev_h2d_done for unpin");
+                for (int s : batches[cur_ping].t1_slots) {
+                    if (s >= 0) tier1.unpin_slot(s);
+                }
+                batches[cur_ping].t1_slots.clear();
+            }
 
             // On the final cold wave, schedule async Zipf promotion BEFORE recording `ev_comp_done_[cur_ping]`!
             // Any promoted cold expert ALREADY resident in `d_cold_scratch_` uses the Zero-Extra-H2D Fast Path
@@ -590,6 +792,38 @@ private:
         int expert_id = 0;
         int t1_slot   = -1;
     };
+
+    struct PageableBounceJob {
+        int      u_idx   = 0;
+        int      t1_slot = -1;
+        uint8_t* d_slab  = nullptr;
+    };
+
+    bool ensure_bounce_allocated() noexcept {
+        if (h_bounce_aligned_ != nullptr) return true;
+        if (bounce_alloc_failed_ || bounce_per_ping_ <= 0 || layout_.slab_bytes == 0) return false;
+        const size_t total_slots = static_cast<size_t>(2 * bounce_per_ping_);
+        const size_t bytes = total_slots * static_cast<size_t>(layout_.slab_bytes);
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, bytes + 4096ULL, cudaHostAllocDefault) != cudaSuccess || p == nullptr) {
+            (void)cudaGetLastError();
+            bounce_alloc_failed_ = true;
+            return false;
+        }
+        h_bounce_raw_ = static_cast<uint8_t*>(p);
+        const uintptr_t al = (reinterpret_cast<uintptr_t>(h_bounce_raw_) + 4095ULL) & ~static_cast<uintptr_t>(4095ULL);
+        h_bounce_aligned_ = reinterpret_cast<uint8_t*>(al);
+        if (!bounce_pool_) {
+            const unsigned hc = std::thread::hardware_concurrency();
+            const int n_thr = (hc > 8u) ? 8 : (hc > 0u ? static_cast<int>(hc) : 4);
+            bounce_pool_ = std::make_unique<optc::tiered_moe::CpuWorkerPool>(n_thr);
+        }
+        return true;
+    }
+
+    uint8_t* bounce_slot_ptr(int idx) noexcept {
+        return h_bounce_aligned_ + static_cast<size_t>(idx) * static_cast<size_t>(layout_.slab_bytes);
+    }
 
     static void ck(cudaError_t err, const char* what) {
         if (err != cudaSuccess) {
@@ -681,10 +915,26 @@ private:
     std::array<bool, 2>        ping_used_{false, false};
     int                        next_start_ping_ = 0;
 
-    void*    d_ws_      = nullptr;
-    size_t   ws_bytes_  = 0;
-    ActT*    d_mid_     = nullptr;
-    int32_t* h_top_idx_ = nullptr;
+    void*    d_ws_             = nullptr;
+    size_t   ws_bytes_         = 0;
+    ActT*    d_mid_            = nullptr;
+    int32_t* h_top_idx_        = nullptr;
+    int32_t* d_top_idx_mapped_ = nullptr;
+    volatile uint64_t* h_flag_mapped_ = nullptr;
+    volatile uint64_t* d_flag_mapped_ = nullptr;
+    uint64_t mapped_gen_       = 0ULL;
+    bool     mapped_poll_ready_ = false;
+
+    uint8_t* h_bounce_raw_       = nullptr;
+    uint8_t* h_bounce_aligned_   = nullptr;
+    int      bounce_per_ping_    = 0;
+    bool     bounce_alloc_failed_ = false;
+    std::unique_ptr<optc::tiered_moe::CpuWorkerPool> bounce_pool_;
+
+    uint64_t bounce_copies_         = 0;
+    uint64_t mapped_poll_hits_      = 0;
+    uint64_t mapped_poll_fallbacks_ = 0;
+    uint64_t deferred_unpins_       = 0;
 
     std::array<WaveMeta, kNumMetaBufs> meta_{};
 
@@ -695,6 +945,8 @@ private:
     std::vector<int>                              cold_exps_;
     std::vector<optc::tiered_moe::Tier2NvmeReadReq> nvme_reqs_;
     std::vector<ReservedSlot>                     nvme_reserved_;
+    std::vector<PageableBounceJob>                pageable_jobs_;
+    std::vector<int>                              direct_dma_slots_;
 };
 
 using TieredExl3MoeDispatcher = TieredExl3MoeDispatcherT<__nv_bfloat16>;

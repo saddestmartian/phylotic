@@ -1134,6 +1134,228 @@ static void test_wave_m2_1_afmoe_swa_and_global() {
                 worst_dec_fp64, worst_dec_leg, worst_pf_fp64, worst_pf_leg);
 }
 
+struct ScopedEnvAfmoe {
+    std::string name;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnvAfmoe(const char* n, const char* val) : name(n) {
+        if (const char* p = std::getenv(n)) { had_prev = true; prev = p; }
+        set_v(val);
+    }
+    ~ScopedEnvAfmoe() { set_v(had_prev ? prev.c_str() : nullptr); }
+    void set_v(const char* v) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v) setenv(name.c_str(), v, 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+};
+
+// ============================================================================
+// Test 8: Levers #1a + #1b + #2 + #3 on AFMoE EXL3_MUL1 Dispatcher
+//   - Round-robin per-layer pinned Tier-1 (+ =0 rollback)
+//   - AVX2 pinned bounce staging for pageable slabs (0-ULP + =0 rollback)
+//   - Prefill-tracked bulk Zipf promotion (0-ULP + cold->100% hot + =0 rollback)
+//   - Mapped generation flag poll + deferred unpin ring (0-ULP + 0 fallbacks + =0 rollback)
+//   - Strict 0 B VRAM leak + 0 leaked Tier-1 pins
+// ============================================================================
+static void test_m5_levers123_afmoe_exl3_mul1() {
+    using namespace optc::tiered_moe;
+    using namespace optc::afmoe;
+
+    TieredMoeShape sh{};
+    sh.num_layers   = 4;
+    sh.num_experts  = 16;
+    sh.top_k        = 4;
+    sh.hidden_dim   = 256;
+    sh.inter_dim    = 128;
+    sh.act          = MoeActivationKind::SWIGLU;
+    sh.quant_kind   = SlabQuantKind::EXL3_MUL1;
+    sh.exl3_bits_x2 = 4;
+    const ExpertSlotLayout lay = ExpertSlotLayout::compute(sh);
+
+    const int kVram = 4;
+    const int kRam  = sh.num_layers * (sh.num_experts - kVram); // 48 cold slots
+    const size_t chunk_b = static_cast<size_t>(lay.slab_bytes) * 6ULL; // 8 chunks
+    const int64_t pin_cap = static_cast<int64_t>(chunk_b * 6ULL);      // 36 pinned (75%) + 12 pageable (25%)
+
+    const auto pack_path = temp_opme_path("afmoe_levers123");
+    CHECK(Tier2NvmeExpertStore::write_pack_file(pack_path, sh, lay, [&](int l, int e, uint8_t* dst) {
+        fill_exl3_slab(sh, lay, l, e, dst);
+    }), "write_pack_file afmoe levers123");
+
+    const int T_pf = 12;
+    uint64_t seed = 0xAF0E123ULL;
+    std::vector<__nv_bfloat16> hX(static_cast<size_t>(T_pf) * sh.hidden_dim);
+    for (auto& v : hX) v = to_bf16(rand_f(seed, 0.5f));
+
+    __nv_bfloat16 *dX = nullptr, *dY_ref = nullptr, *dY_got = nullptr;
+    int32_t* dTop = nullptr;
+    CHECK_CUDA(cudaMalloc(&dX, hX.size() * 2));
+    CHECK_CUDA(cudaMalloc(&dY_ref, static_cast<size_t>(T_pf) * sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&dY_got, static_cast<size_t>(T_pf) * sh.top_k * sh.hidden_dim * 2));
+    CHECK_CUDA(cudaMalloc(&dTop, static_cast<size_t>(T_pf) * sh.top_k * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice));
+
+    {
+        Tier0VramExpertPool warm;
+        CHECK(warm.allocate(sh, lay, kVram, 8, true), "warm afmoe levers123");
+        warm.release();
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_before = 0, total_b = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_b));
+
+    {
+        ScopedEnvAfmoe g_rr1("OPTC_M5_ROUND_ROBIN_PIN", "1");
+        ScopedEnvAfmoe g_bn1("OPTC_M5_AVX2_BOUNCE", "1");
+        ScopedEnvAfmoe g_pz1("OPTC_M5_PREFILL_ZIPF", "1");
+        ScopedEnvAfmoe g_mp1("OPTC_M5_MAPPED_POLL", "1");
+
+        Tier2NvmeExpertStore t2;
+        CHECK(t2.open(pack_path), "open afmoe levers123");
+        Tier0VramExpertPool ref_pool, pool2;
+        Tier1HostExpertStore ref_t1, t1_2;
+        CHECK(ref_pool.allocate(sh, lay, sh.num_experts, 8, true), "ref_pool alloc");
+        CHECK(pool2.allocate(sh, lay, kVram, 8, true), "pool2 alloc");
+        CHECK(t1_2.allocate(sh, lay, kRam, true, chunk_b, pin_cap), "t1_2 alloc");
+
+        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_4k(static_cast<size_t>(lay.slab_bytes)));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            for (int e = 0; e < sh.num_experts; ++e) {
+                CHECK(t2.read_expert_sync(l, e, stage, nullptr), "read slab");
+                CHECK(ref_pool.preload_expert_sync(l, e, e, stage), "ref preload");
+                if (e < kVram) {
+                    CHECK(pool2.preload_expert_sync(l, e, e, stage), "pool2 hot preload");
+                } else {
+                    uint8_t* dst = t1_2.bind_or_alloc_slot(l, e, nullptr);
+                    CHECK(dst != nullptr, "t1_2 cold bind");
+                    std::memcpy(dst, stage, static_cast<size_t>(lay.slab_bytes));
+                }
+            }
+        }
+        aligned_free_4k(stage);
+        t2.close();
+
+        for (int l = 0; l < sh.num_layers; ++l) {
+            CHECK(t1_2.layer_cuda_pinned_slots(l) == 9, "AFMoE Lever #1a must distribute 9/12 pinned per layer");
+        }
+
+        TieredExl3MoeDispatcher disp_ref, disp_2t;
+        disp_ref.init(sh, lay, T_pf, 8);
+        disp_2t.init(sh, lay, T_pf, 8);
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+        std::vector<uint16_t> y_ref(static_cast<size_t>(sh.top_k) * sh.hidden_dim);
+        std::vector<uint16_t> y_got(static_cast<size_t>(sh.top_k) * sh.hidden_dim);
+
+        // 1) Decode T=1 across all 4 layers using device dTop (mapped poll + AVX2 bounce + deferred unpin)
+        for (int l = 0; l < sh.num_layers; ++l) {
+            int pg0 = -1, pg1 = -1, pn0 = -1;
+            for (int e = kVram; e < sh.num_experts; ++e) {
+                const int s = t1_2.find_slot(l, e);
+                if (s >= 0 && !t1_2.is_slot_pinned(s)) {
+                    if (pg0 < 0) pg0 = e;
+                    else if (pg1 < 0) pg1 = e;
+                } else if (s >= 0 && pn0 < 0) {
+                    pn0 = e;
+                }
+            }
+            int32_t ids[4] = {0, pn0, pg0, pg1};
+            CHECK_CUDA(cudaMemcpyAsync(dTop, ids, sizeof(ids), cudaMemcpyHostToDevice, st));
+            disp_ref.run_layer(l, 1, dX, dTop, nullptr, dY_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+            disp_2t.run_layer(l, 1, dX, dTop, nullptr, dY_got, pool2, t1_2, nullptr, st, false, nullptr);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(y_ref.data(), dY_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(y_got.data(), dY_got, y_got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(y_ref == y_got, "AFMoE EXL3_MUL1 Lever #1b + #3 MUST be 0-ULP bit-exact vs All-VRAM!");
+        }
+        CHECK(disp_2t.bounce_copies() >= 8ULL, "AFMoE Lever #1b AVX2 bounce must fire");
+        CHECK(disp_2t.mapped_poll_hits() >= 4ULL && disp_2t.mapped_poll_fallbacks() == 0ULL,
+              "AFMoE Lever #3 mapped poll must hit with 0 fallbacks");
+        CHECK(disp_2t.deferred_unpins() >= 4ULL, "AFMoE Lever #3 deferred unpin must fire");
+        CHECK(t1_2.pinned_slot_total() == 0, "AFMoE Lever #3 leaked Tier-1 pins");
+
+        // 2) Prefill T=12 -> Lever #2 bulk promotion -> decode step 0 starts 100% hot & 0-ULP!
+        pool2.reset_conversation(false);
+        std::vector<int32_t> pf_ids(static_cast<size_t>(T_pf) * sh.top_k);
+        for (int t = 0; t < T_pf; ++t) {
+            pf_ids[static_cast<size_t>(t) * 4 + 0] = 12;
+            pf_ids[static_cast<size_t>(t) * 4 + 1] = 13;
+            pf_ids[static_cast<size_t>(t) * 4 + 2] = 14;
+            pf_ids[static_cast<size_t>(t) * 4 + 3] = 15;
+        }
+        CHECK_CUDA(cudaMemcpyAsync(dTop, pf_ids.data(), pf_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            disp_2t.run_layer(l, T_pf, dX, dTop, nullptr, dY_got, pool2, t1_2, nullptr, st, false, nullptr);
+        }
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        const int n_prom = promote_prefill_hot_experts(sh.num_layers, pool2, t1_2, st, 8);
+        CHECK(n_prom == 16, "AFMoE Lever #2 prefill bulk promotion must promote 16 experts across 4 layers");
+
+        int32_t dec_ids[4] = {12, 13, 14, 15};
+        CHECK_CUDA(cudaMemcpyAsync(dTop, dec_ids, sizeof(dec_ids), cudaMemcpyHostToDevice, st));
+        for (int l = 0; l < sh.num_layers; ++l) {
+            TieredMoeStepStats sd{};
+            disp_ref.run_layer(l, 1, dX, dTop, nullptr, dY_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+            disp_2t.run_layer(l, 1, dX, dTop, nullptr, dY_got, pool2, t1_2, nullptr, st, true, &sd);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK(sd.hot_count == 4 && sd.cold_pcie == 0 && sd.nvme_faults == 0,
+                  "AFMoE decode step 0 after Lever #2 must hit 100% hot in VRAM!");
+            CHECK_CUDA(cudaMemcpy(y_ref.data(), dY_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(y_got.data(), dY_got, y_got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(y_ref == y_got, "AFMoE decode step 0 after Lever #2 MUST be 0-ULP bit-exact!");
+        }
+
+        // 3) Rollback =0 verification
+        {
+            const uint64_t b0 = disp_2t.bounce_copies();
+            const uint64_t m0 = disp_2t.mapped_poll_hits();
+            const uint64_t u0 = disp_2t.deferred_unpins();
+            ScopedEnvAfmoe g_bn0("OPTC_M5_AVX2_BOUNCE", "0");
+            ScopedEnvAfmoe g_mp0("OPTC_M5_MAPPED_POLL", "0");
+            int32_t rb_ids[4] = {0, 1, 10, 11};
+            CHECK_CUDA(cudaMemcpyAsync(dTop, rb_ids, sizeof(rb_ids), cudaMemcpyHostToDevice, st));
+            disp_ref.run_layer(2, 1, dX, dTop, nullptr, dY_ref, ref_pool, ref_t1, nullptr, st, false, nullptr);
+            disp_2t.run_layer(2, 1, dX, dTop, nullptr, dY_got, pool2, t1_2, nullptr, st, false, nullptr);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(y_ref.data(), dY_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(y_got.data(), dY_got, y_got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(y_ref == y_got, "AFMoE rollback =0 must be 0-ULP bit-exact!");
+            CHECK(disp_2t.bounce_copies() == b0 && disp_2t.mapped_poll_hits() == m0 && disp_2t.deferred_unpins() == u0,
+                  "AFMoE rollback =0 must bypass bounce, mapped poll, and deferred unpin");
+        }
+
+        const uint64_t bc = disp_2t.bounce_copies();
+        const uint64_t mp = disp_2t.mapped_poll_hits();
+        const uint64_t du = disp_2t.deferred_unpins();
+        CHECK_CUDA(cudaStreamDestroy(st));
+        disp_2t.release();
+        disp_ref.release();
+        pool2.release();
+        ref_pool.release();
+        t1_2.release();
+        ref_t1.release();
+        std::printf("[PASS] test_m5_levers123_afmoe_exl3_mul1 "
+                    "(RR-pin 9/9/9/9, bounce=%llu, prefill_prom=%d, mapped_poll=%llu/0fb, defer_unpin=%llu, 0-ULP!)\n",
+                    static_cast<unsigned long long>(bc), n_prom,
+                    static_cast<unsigned long long>(mp), static_cast<unsigned long long>(du));
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t free_after = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_after, &total_b));
+    CHECK(free_after == free_before, "test_m5_levers123_afmoe_exl3_mul1 leaked VRAM");
+
+    cudaFree(dX); cudaFree(dY_ref); cudaFree(dY_got); cudaFree(dTop);
+    std::error_code ec;
+    std::filesystem::remove(pack_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1144,6 +1366,7 @@ int main() {
     test_tiered_exl3_0ulp_parity_and_zipf_swaps();
     test_lm_head_fp8_no_softcap();
     test_wave_m2_1_afmoe_swa_and_global();
+    test_m5_levers123_afmoe_exl3_mul1();
     std::printf("[ALL PASS] test_afmoe_ops\n");
     return 0;
 }
