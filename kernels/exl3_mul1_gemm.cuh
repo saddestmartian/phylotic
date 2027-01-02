@@ -32,13 +32,18 @@
 #include <cstdlib>
 #include <type_traits>
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+namespace optc::kernels::exl3_mcg {
+#else
 namespace optc::kernels::exl3 {
+#endif
 
 // ============================================================================
 // Constants & Format Helpers
 // ============================================================================
 
 static constexpr uint32_t kMul1Mult      = 0x83DCD12Du;
+static constexpr uint32_t kMcgMult       = 0xCBAC1FEDu;
 static constexpr float    kHad128Scale   = 0.08838834764831845f;          // 1 / sqrt(128)
 static constexpr float    kMul1Int8Scale = 4.0f * (1774.0f / 262144.0f);  // mul1 -> int8 global scale
 
@@ -435,6 +440,24 @@ __device__ __forceinline__ void store4_from_f32(T* ptr, int idx4, float v0, floa
     }
 }
 
+// Bit-exact `mcg` (`cb=1`, 0xCBAC1FED) codebook decode: pair of 16-bit states -> packed half2 (uint32_t).
+// Matches ExLlamaV3 `codebook.cuh:58-67` bit-for-bit (5 instructions on sm_80+/sm_120a).
+__device__ __forceinline__ uint32_t decode_mcg_pair_u32(uint32_t w0, uint32_t w1) {
+    uint32_t x0 = w0 * kMcgMult;
+    uint32_t x1 = w1 * kMcgMult;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+#else
+    x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
+    x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
+#endif
+    const half2 h0 = *reinterpret_cast<const half2*>(&x0);
+    const half2 h1 = *reinterpret_cast<const half2*>(&x1);
+    const half2 out = __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+    return *reinterpret_cast<const uint32_t*>(&out);
+}
+
 // Bit-exact `mul1` codebook decode: pair of 16-bit states -> packed half2 (uint32_t)
 __device__ __forceinline__ uint32_t decode_mul1_pair_u32(uint32_t w0, uint32_t w1) {
     const uint32_t p0 = w0 * kMul1Mult;
@@ -703,10 +726,17 @@ __device__ __forceinline__ void dq8_mul1(
 ) {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     dq_extract_w8<BITS_X2>(ptr, m, w0, w1, w2, w3, w4, w5, w6, w7);
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    b00 = decode_mcg_pair_u32(w0, w1);
+    b01 = decode_mcg_pair_u32(w2, w3);
+    b10 = decode_mcg_pair_u32(w4, w5);
+    b11 = decode_mcg_pair_u32(w6, w7);
+#else
     b00 = decode_mul1_pair_u32(w0, w1);
     b01 = decode_mul1_pair_u32(w2, w3);
     b10 = decode_mul1_pair_u32(w4, w5);
     b11 = decode_mul1_pair_u32(w6, w7);
+#endif
 }
 
 // Compile-time dispatcher over all supported BITS_X2 values.
@@ -3655,6 +3685,10 @@ inline cudaError_t exl3_mul1_gemm_decode(
         if (T <= 16) return launch_rows(std::integral_constant<int, 16>{});
         if (T <= 32) return launch_rows(std::integral_constant<int, 32>{});
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        // Under MCG codebook, T > 32 routes to zero-spill FP16-TC prefill (avoids decode_t64 reg pressure).
+        return cudaErrorNotSupported;
+#else
         // T in [33..64]: Tall-Tile MT=4 (512 threads, WN=4 x WK=4 x WNT=2) + Cluster-SK!
         if (plan.use_cluster && SK > 1 && SK <= 8) {
             return detail::launch_exl3_cluster_kernel(
@@ -3679,6 +3713,7 @@ inline cudaError_t exl3_mul1_gemm_decode(
                 detail::exl3_mul1_decode_reduce_had_kernel<OutT>,
                 partial_ptr, svh, bias, Y, T, N, SK, epilogue, epilogue_param, inv_ep_param);
         }
+#endif
     });
 }
 
@@ -6687,8 +6722,13 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
     //   - `PREQUANT_A=false` (`w2_mode == 0` or default fallback): skips `row_scale` completely when `in_row_amax != nullptr`!
     const int  tc_mode_top   = ctrl.moe_prefill_tc_mode;
     const bool use_rows8_top = (max_slots <= csr.max_active * 4);
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    (void)use_rows8_top;
+    const bool tc_elig_top   = false;
+#else
     const bool tc_elig_top   = (plan_probe.sk == 1 && tc_mode_top != 0) &&
                                ((tc_mode_top == 1) || (tc_mode_top < 0 && !use_rows8_top && max_slots >= 2048));
+#endif
     if (tc_elig_top && bits_x2 <= 10 && ws_base != nullptr) {
         const int max_tiles   = csr.max_active + (max_slots / 64);
         const size_t wl_bytes = align_up_256(16ULL + static_cast<size_t>(max_tiles) * sizeof(detail::MoeTileWork));
@@ -6852,8 +6892,12 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
     // Fires only when caller explicitly opts in (`allow_i8reg = true`, e.g. batched decode `c >= 24`) or
     // `ctrl.moe_i8reg_mode == 1`, keeping solo decode/verify and solo prompt prefill bit-exact on baseline.
     const int w2_mode_eff = (moe_w2_prefill_mode_ovr >= 0) ? moe_w2_prefill_mode_ovr : ctrl.moe_w2_prefill_mode;
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    const bool i8reg_on   = false;
+#else
     const bool i8reg_on   = (ctrl.moe_i8reg_mode > 0) ||
                             (ctrl.moe_i8reg_mode < 0 && allow_i8reg && detail::optc_exl3_i8reg_enabled());
+#endif
     if (i8reg_on &&
         ctrl.moe_prerot_mode < 0 &&
         tc_mode_top != 0 && tc_mode_top != 2 &&
@@ -8462,8 +8506,14 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
     //   Pass 2 (`up` + in-place SwiGLU + optional POST_HAD + out_row_amax -> `Y`): reuses X_q + worklist!
     const int  tc_mode_top   = ctrl.moe_prefill_tc_mode;
     const bool use_rows8_top = (max_slots <= csr.max_active * 4);
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    (void)tc_mode_top;
+    (void)use_rows8_top;
+    const bool tc_elig_top   = false;
+#else
     const bool tc_elig_top   = (tc_mode_top != 0) &&
                                ((tc_mode_top == 1) || (tc_mode_top < 0 && !use_rows8_top && max_slots >= 2048));
+#endif
     if (tc_elig_top && bits_x2 <= 10 && ws_base != nullptr) {
         const int max_tiles   = csr.max_active + (max_slots / 64);
         const size_t wl_bytes = align_up_256(16ULL + static_cast<size_t>(max_tiles) * sizeof(detail::MoeTileWork));
@@ -8627,6 +8677,13 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
     // Auto policy: `gu_prerot` (3 CTAs/SM ROWS=8!) for `max_slots >= 32` (B=8, B=16, SAM T=32/64),
     // `gu_coop` (1 single launch!) for `T=1..4` (`max_slots < 32`)!
     bool use_prerot = false;
+    // Path C / Path B selection
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    if (post_had.enabled) return cudaErrorNotSupported;
+    if (!can_alloc_dual_xh) return cudaErrorInvalidValue;
+    use_prerot = true;
+    (void)coop_fits;
+#else
     if ((gu_mode == 0 || gu_mode == -8) && coop_fits) {
         use_prerot = false;
     } else if (gu_mode != 0 && gu_mode != -8 && can_alloc_dual_xh && (!coop_fits || gu_mode > 0 || gu_mode <= -2 || max_slots >= 32)) {
@@ -8635,6 +8692,7 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
         if (!can_alloc_dual_xh) return cudaErrorInvalidValue;
         use_prerot = true;
     }
+#endif
 
     if (use_prerot) {
         half* x_had_g = reinterpret_cast<half*>(ws_base);
@@ -8805,6 +8863,11 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
                     }
                 }
             };
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+            if (use_rows8)  return launch_gu_pr(std::integral_constant<int, 8>{},  std::false_type{});
+            if (use_rows32) return launch_gu_pr(std::integral_constant<int, 32>{}, std::false_type{});
+            return                 launch_gu_pr(std::integral_constant<int, 16>{}, std::false_type{});
+#else
             if (post_had.enabled) {
                 if (use_rows8)  return launch_gu_pr(std::integral_constant<int, 8>{},  std::true_type{});
                 if (use_rows32) return launch_gu_pr(std::integral_constant<int, 32>{}, std::true_type{});
@@ -8814,9 +8877,14 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
                 if (use_rows32) return launch_gu_pr(std::integral_constant<int, 32>{}, std::false_type{});
                 return                 launch_gu_pr(std::integral_constant<int, 16>{}, std::false_type{});
             }
+#endif
         });
     }
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    (void)coop_smem;
+    return cudaErrorInvalidValue;
+#else
     // Path C: Single-launch cooperative CTA-shared dual-bank `gu_coop` (`T=1..4`, Cluster/FSK Split-K!).
     float* partial_ptr = (ws_base != nullptr && ws_rem >= 256ULL) ? reinterpret_cast<float*>(ws_base) : nullptr;
     const int SK = plan_probe.sk;
@@ -8866,6 +8934,7 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
         if (post_had.enabled) return launch_gu_coop(std::true_type{});
         return launch_gu_coop(std::false_type{});
     });
+#endif
 }
 
 // ============================================================================
@@ -9836,8 +9905,13 @@ inline cudaError_t exl3_mul1_gemm_prefill(
 
     const float inv_ep_param = (epilogue_param > 0.0f) ? (1.0f / epilogue_param) : 0.0f;
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    if (mode == PrefillMode::INT8_TC) return cudaErrorNotSupported;
+    const bool use_int8 = false;
+#else
     const bool use_int8 = (mode == PrefillMode::INT8_TC) ||
                           (mode == PrefillMode::AUTO && bits_x2 <= 10 && K <= 24576);
+#endif
 
     const uintptr_t raw = reinterpret_cast<uintptr_t>(workspace);
     const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
@@ -10008,11 +10082,15 @@ inline cudaError_t exl3_mul1_gemm(
     // Wave F1-C / F2-A4: RTX 5090 silicon-proven SAM T=17..64 decode_t32/t64 crossover under PrefillMode::AUTO:
     //   - T <= 32: decode<32> beats recon_int8+igemm across 100% of shapes (`1.23x-2.59x`, `-2.08 ms` on Flash-Next!).
     //   - T in [33..64]: decode_t64 wins when `(N <= 4096 && K >= 512) || N >= 65536 || bits_x2 > 10` (adds shared_down `-0.16 ms/48L`!).
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+    const bool use_dec = (T <= 32);
+#else
     const int req_max_t = dispatch_control().decode_t64_max_t;
     const bool t64_wins = (T <= 32) || (N <= 4096 && K >= 512) || (N >= 65536) || (bits_x2 > 10);
     const bool use_dec  = (T <= 16) ||
         (prefill_mode == PrefillMode::AUTO && workspace != nullptr && T <= 64 &&
          ((req_max_t > 0) ? (T <= req_max_t) : t64_wins));
+#endif
     if (use_dec) {
         return exl3_mul1_gemm_decode<InT, OutT>(
             X, trellis, suh, svh, Y, T, K, N, bits_x2, workspace, workspace_bytes,
@@ -10105,8 +10183,12 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
             sp.proj_a_idx[p] = found;
         }
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        const bool want_i8 = false;
+#else
         const bool want_i8 = (prefill_mode == PrefillMode::INT8_TC) ||
                              (prefill_mode == PrefillMode::AUTO && all_valid_i8 && K <= 24576);
+#endif
         if (want_i8 && all_valid_i8 && dp_mode != 0 && K <= 24576) {
             const uintptr_t raw = reinterpret_cast<uintptr_t>(workspace);
             const uintptr_t aligned = (raw + 255ULL) & ~255ULL;
@@ -10536,4 +10618,8 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
     });
 }
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+} // namespace optc::kernels::exl3_mcg
+#else
 } // namespace optc::kernels::exl3
+#endif

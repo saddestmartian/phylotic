@@ -23,12 +23,12 @@ set(PHYLOTIC_USE_SCCACHE "AUTO" CACHE STRING
 set_property(CACHE PHYLOTIC_USE_SCCACHE PROPERTY STRINGS AUTO ON OFF)
 
 set(PHYLOTIC_BUILD_ONLY "all" CACHE STRING
-    "Restrict runner(s) compiled into phylotic-server (all, qwen4, muse, nano, flash_next, inkling2, afmoe)")
-set_property(CACHE PHYLOTIC_BUILD_ONLY PROPERTY STRINGS all qwen4 muse nano flash_next inkling2 afmoe)
+    "Restrict runner(s) compiled into phylotic-server (all, qwen4, muse, nano, flash_next, inkling2, afmoe, minimax_m2)")
+set_property(CACHE PHYLOTIC_BUILD_ONLY PROPERTY STRINGS all qwen4 muse nano flash_next inkling2 afmoe minimax_m2)
 
 set(PHYLOTIC_TEST_SCOPE "all" CACHE STRING
-    "Restrict CTest targets built/registered (all, core, qwen4, muse, nano, flash_next, inkling2, afmoe, or semicolon list)")
-set_property(CACHE PHYLOTIC_TEST_SCOPE PROPERTY STRINGS all core qwen4 muse nano flash_next inkling2 afmoe)
+    "Restrict CTest targets built/registered (all, core, qwen4, muse, nano, flash_next, inkling2, afmoe, minimax_m2, or semicolon list)")
+set_property(CACHE PHYLOTIC_TEST_SCOPE PROPERTY STRINGS all core qwen4 muse nano flash_next inkling2 afmoe minimax_m2)
 
 option(PHYLOTIC_BUILD_TESTS "Enable CTest L0/L1/L2 CPU, CUDA kernel, and smoke test targets" OFF)
 option(PHYLOTIC_PTXAS_GATE "Capture single-pass nvcc -Xptxas=-v report and register PTXAS/SMEM/SASS CTests" OFF)
@@ -37,10 +37,10 @@ set(PHYLOTIC_PTXAS_LOG "${CMAKE_BINARY_DIR}/ptxas_report.log" CACHE FILEPATH
 
 # Validate PHYLOTIC_BUILD_ONLY
 string(TOLOWER "${PHYLOTIC_BUILD_ONLY}" _phylotic_build_only_norm)
-set(_valid_build_only "all" "qwen4" "muse" "nano" "flash_next" "inkling2" "afmoe")
+set(_valid_build_only "all" "qwen4" "muse" "nano" "flash_next" "inkling2" "afmoe" "minimax_m2")
 if(NOT _phylotic_build_only_norm IN_LIST _valid_build_only)
     message(FATAL_ERROR
-        "Invalid PHYLOTIC_BUILD_ONLY='${PHYLOTIC_BUILD_ONLY}'. Expected one of: all, qwen4, muse, nano, flash_next, inkling2, afmoe")
+        "Invalid PHYLOTIC_BUILD_ONLY='${PHYLOTIC_BUILD_ONLY}'. Expected one of: all, qwen4, muse, nano, flash_next, inkling2, afmoe, minimax_m2")
 endif()
 
 set(PHYLOTIC_ENABLE_QWEN4 0)
@@ -49,6 +49,7 @@ set(PHYLOTIC_ENABLE_NANO 0)
 set(PHYLOTIC_ENABLE_FLASH_NEXT 0)
 set(PHYLOTIC_ENABLE_INKLING2 0)
 set(PHYLOTIC_ENABLE_AFMOE 0)
+set(PHYLOTIC_ENABLE_MINIMAX_M2 0)
 if(_phylotic_build_only_norm STREQUAL "all" OR _phylotic_build_only_norm STREQUAL "qwen4")
     set(PHYLOTIC_ENABLE_QWEN4 1)
 endif()
@@ -67,15 +68,18 @@ endif()
 if(_phylotic_build_only_norm STREQUAL "all" OR _phylotic_build_only_norm STREQUAL "afmoe")
     set(PHYLOTIC_ENABLE_AFMOE 1)
 endif()
+if(_phylotic_build_only_norm STREQUAL "all" OR _phylotic_build_only_norm STREQUAL "minimax_m2")
+    set(PHYLOTIC_ENABLE_MINIMAX_M2 1)
+endif()
 
 # Validate PHYLOTIC_TEST_SCOPE (supports single value or semicolon-separated list)
 set(_phylotic_test_scopes "")
-set(_valid_test_scopes "all" "core" "qwen4" "muse" "nano" "flash_next" "inkling2" "afmoe")
+set(_valid_test_scopes "all" "core" "qwen4" "muse" "nano" "flash_next" "inkling2" "afmoe" "minimax_m2")
 foreach(_raw_scope IN LISTS PHYLOTIC_TEST_SCOPE)
     string(TOLOWER "${_raw_scope}" _sc)
     if(NOT _sc IN_LIST _valid_test_scopes)
         message(FATAL_ERROR
-            "Invalid PHYLOTIC_TEST_SCOPE entry '${_raw_scope}'. Expected one of: all, core, qwen4, muse, nano, flash_next, inkling2, afmoe")
+            "Invalid PHYLOTIC_TEST_SCOPE entry '${_raw_scope}'. Expected one of: all, core, qwen4, muse, nano, flash_next, inkling2, afmoe, minimax_m2")
     endif()
     list(APPEND _phylotic_test_scopes "${_sc}")
 endforeach()
@@ -142,6 +146,10 @@ set(PHYLOTIC_NANO_SOURCES src/runners/nemochonk_runner.cu)
 set(PHYLOTIC_FLASH_NEXT_SOURCES src/runners/flash_next_runner.cu)
 set(PHYLOTIC_INKLING2_SOURCES src/runners/inkling2_runner.cu)
 set(PHYLOTIC_AFMOE_SOURCES src/runners/afmoe_runner.cu)
+set(PHYLOTIC_MINIMAX_M2_SOURCES
+    src/runners/minimax_m2_runner.cu
+    src/runners/exl3_mcg_ops.cu
+)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/runner_sources.cmake OPTIONAL)
 
 set(_phylotic_server_runner_sources "")
@@ -162,6 +170,9 @@ if(PHYLOTIC_ENABLE_INKLING2)
 endif()
 if(PHYLOTIC_ENABLE_AFMOE)
     list(APPEND _phylotic_server_runner_sources ${PHYLOTIC_AFMOE_SOURCES})
+endif()
+if(PHYLOTIC_ENABLE_MINIMAX_M2)
+    list(APPEND _phylotic_server_runner_sources ${PHYLOTIC_MINIMAX_M2_SOURCES})
 endif()
 
 set(PHYLOTIC_VISION_SOURCES src/vision/vision_encoder.cu)
@@ -185,6 +196,7 @@ target_compile_definitions(phylotic-runners PRIVATE
     PHYLOTIC_ENABLE_FLASH_NEXT=${PHYLOTIC_ENABLE_FLASH_NEXT}
     PHYLOTIC_ENABLE_INKLING2=${PHYLOTIC_ENABLE_INKLING2}
     PHYLOTIC_ENABLE_AFMOE=${PHYLOTIC_ENABLE_AFMOE}
+    PHYLOTIC_ENABLE_MINIMAX_M2=${PHYLOTIC_ENABLE_MINIMAX_M2}
 )
 
 target_include_directories(phylotic-runners PRIVATE
@@ -216,6 +228,7 @@ target_compile_definitions(phylotic-server PRIVATE
     PHYLOTIC_ENABLE_FLASH_NEXT=${PHYLOTIC_ENABLE_FLASH_NEXT}
     PHYLOTIC_ENABLE_INKLING2=${PHYLOTIC_ENABLE_INKLING2}
     PHYLOTIC_ENABLE_AFMOE=${PHYLOTIC_ENABLE_AFMOE}
+    PHYLOTIC_ENABLE_MINIMAX_M2=${PHYLOTIC_ENABLE_MINIMAX_M2}
 )
 
 target_include_directories(phylotic-server PRIVATE
@@ -247,6 +260,7 @@ set(PHYLOTIC_PTXAS_NEMOCHONK_LOG "${CMAKE_BINARY_DIR}/ptxas_nemochonk.log")
 set(PHYLOTIC_PTXAS_FLASH_NEXT_LOG "${CMAKE_BINARY_DIR}/ptxas_flash_next.log")
 set(PHYLOTIC_PTXAS_INKLING2_LOG "${CMAKE_BINARY_DIR}/ptxas_inkling2.log")
 set(PHYLOTIC_PTXAS_AFMOE_LOG "${CMAKE_BINARY_DIR}/ptxas_afmoe.log")
+set(PHYLOTIC_PTXAS_MINIMAX_M2_LOG "${CMAKE_BINARY_DIR}/ptxas_minimax_m2.log")
 set(PHYLOTIC_PTXAS_VISION_LOG "${CMAKE_BINARY_DIR}/ptxas_vision.log")
 
 set(PHYLOTIC_PTXAS_QWEN4_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/qwen4.objs.txt")
@@ -255,6 +269,7 @@ set(PHYLOTIC_PTXAS_NANO_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/nano.objs.txt")
 set(PHYLOTIC_PTXAS_FLASH_NEXT_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/flash_next.objs.txt")
 set(PHYLOTIC_PTXAS_INKLING2_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/inkling2.objs.txt")
 set(PHYLOTIC_PTXAS_AFMOE_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/afmoe.objs.txt")
+set(PHYLOTIC_PTXAS_MINIMAX_M2_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/minimax_m2.objs.txt")
 set(PHYLOTIC_PTXAS_VISION_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/vision.objs.txt")
 
 function(_phylotic_json_escape raw_str out_var)
@@ -337,6 +352,10 @@ if(PHYLOTIC_PTXAS_GATE)
     if(PHYLOTIC_ENABLE_AFMOE)
         _phylotic_manifest_add_runner(_ptxas_manifest_json "afmoe"
             "${PHYLOTIC_PTXAS_AFMOE_LOG}" "${PHYLOTIC_PTXAS_AFMOE_OBJS}" ${PHYLOTIC_AFMOE_SOURCES})
+    endif()
+    if(PHYLOTIC_ENABLE_MINIMAX_M2)
+        _phylotic_manifest_add_runner(_ptxas_manifest_json "minimax_m2"
+            "${PHYLOTIC_PTXAS_MINIMAX_M2_LOG}" "${PHYLOTIC_PTXAS_MINIMAX_M2_OBJS}" ${PHYLOTIC_MINIMAX_M2_SOURCES})
     endif()
     _phylotic_manifest_add_runner(_ptxas_manifest_json "vision"
         "${PHYLOTIC_PTXAS_VISION_LOG}" "${PHYLOTIC_PTXAS_VISION_OBJS}" ${PHYLOTIC_VISION_SOURCES})
@@ -422,6 +441,7 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_scope_enabled(flash_next _scope_flash_next)
     phylotic_scope_enabled(inkling2 _scope_inkling2)
     phylotic_scope_enabled(afmoe _scope_afmoe)
+    phylotic_scope_enabled(minimax_m2 _scope_minimax_m2)
 
     # =========================================================================
     # L0 — Pure CPU Contract, Exactness, Converter & Gate Self-Tests (inner)
@@ -884,6 +904,21 @@ if(PHYLOTIC_BUILD_TESTS)
             )
         endif()
 
+        if(PHYLOTIC_ENABLE_MINIMAX_M2 AND _scope_minimax_m2)
+            add_test(NAME ptxas_minimax_m2_spill_smem_gate
+                COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
+                    --check "${PHYLOTIC_PTXAS_MINIMAX_M2_LOG}"
+                    --budgets "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/ptxas_budgets.json"
+                    --check-dynamic-smem-audit
+                    --check-sass-list "${PHYLOTIC_PTXAS_MINIMAX_M2_OBJS}"
+                    ${_cuobjdump_args}
+                    --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+            )
+            set_tests_properties(ptxas_minimax_m2_spill_smem_gate PROPERTIES
+                LABELS "inner;minimax_m2;cpu;gpu"
+            )
+        endif()
+
         if(_scope_core)
             add_test(NAME ptxas_vision_spill_smem_gate
                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
@@ -1061,6 +1096,11 @@ if(PHYLOTIC_BUILD_TESTS)
 
     if(_scope_afmoe)
         phylotic_add_cuda_test(test_afmoe_ops tests/test_afmoe_ops.cu inner afmoe)
+    endif()
+
+    if(_scope_minimax_m2)
+        phylotic_add_cuda_test(test_minimax_m2_ops tests/test_minimax_m2_ops.cu inner minimax_m2)
+        target_sources(test_minimax_m2_ops PRIVATE src/runners/exl3_mcg_ops.cu)
     endif()
 
     if(_scope_nano OR _scope_flash_next)

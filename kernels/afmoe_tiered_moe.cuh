@@ -27,7 +27,13 @@
 #include <string>
 #include <vector>
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+namespace optc::afmoe_mcg {
+namespace exl3_impl = optc::kernels::exl3_mcg;
+#else
 namespace optc::afmoe {
+namespace exl3_impl = optc::kernels::exl3;
+#endif
 
 template <typename ActT = __nv_bfloat16>
 class TieredExl3MoeDispatcherT {
@@ -45,10 +51,15 @@ public:
         // Split-K partials are only needed for decode/verify (`T <= 64`, `slots <= 640`); large-T prefill uses
         // INT8-TC BM=64 (`max_slots * max(H, I) + 8 MiB`) or X_had (`max_slots * max(H, I) * 2 + 8 MiB`).
         const int sk_slots  = (std::min)(max_slots, 640);
-        const size_t ws_gu  = optc::kernels::exl3::moe_workspace_bytes(sk_slots, shape.hidden_dim, shape.inter_dim, 8);
-        const size_t ws_dn  = optc::kernels::exl3::moe_workspace_bytes(sk_slots, shape.inter_dim, shape.hidden_dim, 8);
+        const size_t ws_gu  = exl3_impl::moe_workspace_bytes(sk_slots, shape.hidden_dim, shape.inter_dim, 8);
+        const size_t ws_dn  = exl3_impl::moe_workspace_bytes(sk_slots, shape.inter_dim, shape.hidden_dim, 8);
         const size_t max_d  = static_cast<size_t>((std::max)(shape.hidden_dim, shape.inter_dim));
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        // MCG routes gate+up through zero-spill dual-X_had prerot for all T (needs 2 * max_slots * H * sizeof(half) + scratch)
+        const size_t ws_pf  = 2ULL * static_cast<size_t>(max_slots) * max_d * sizeof(half) + (8ULL << 20);
+#else
         const size_t ws_pf  = static_cast<size_t>(max_slots) * max_d * sizeof(half) + (8ULL << 20);
+#endif
         return (std::max)((std::max)(ws_gu, ws_dn), ws_pf);
     }
 
@@ -59,7 +70,12 @@ public:
         int cold_scratch_slots
     ) {
         release();
-        if (!shape.valid() || shape.quant_kind != optc::tiered_moe::SlabQuantKind::EXL3_MUL1 ||
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+        constexpr auto kExpectedQuant = optc::tiered_moe::SlabQuantKind::EXL3_MCG;
+#else
+        constexpr auto kExpectedQuant = optc::tiered_moe::SlabQuantKind::EXL3_MUL1;
+#endif
+        if (!shape.valid() || shape.quant_kind != kExpectedQuant ||
             max_tokens <= 0 || cold_scratch_slots < 2) {
             throw std::invalid_argument("TieredExl3MoeDispatcher::init: invalid shape or scratch capacity");
         }
@@ -580,7 +596,7 @@ private:
         WaveMeta& m, int u_cnt, int s_cnt,
         const ActT* d_X, ActT* d_Y_slots, cudaStream_t st
     ) {
-        using namespace optc::kernels::exl3;
+        using namespace exl3_impl;
         Exl3ExpertWeights w_gate{}, w_up{}, w_down{};
         w_gate.trellis_ptrs = m.d_gate_t;   w_gate.suh_ptrs = m.d_gate_suh; w_gate.svh_ptrs = m.d_gate_svh;
         w_up.trellis_ptrs   = m.d_up_t;     w_up.suh_ptrs   = m.d_up_suh;   w_up.svh_ptrs   = m.d_up_svh;
@@ -646,4 +662,8 @@ private:
 
 using TieredExl3MoeDispatcher = TieredExl3MoeDispatcherT<__nv_bfloat16>;
 
+#ifdef OPTC_EXL3_CODEBOOK_MCG
+} // namespace optc::afmoe_mcg
+#else
 } // namespace optc::afmoe
+#endif

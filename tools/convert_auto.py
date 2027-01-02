@@ -11,6 +11,7 @@ deterministic, fail-closed auto-detecting CLI with zero packer logic duplication
     - `flash_next_exl3`      -> `tools/pack_flash_next_exl3_jane.py` (Qwen 3.8 Flash-Next 125B EXL3 mul1 + ng3 PLE)
     - `inkling2_loop`        -> `tools/pack_inkling2_jane.py` (Inkling-2-Mini Looped MoE native NVFP4/MXFP8/FP8)
     - `afmoe`                -> `tools/pack_afmoe_jane.py` (Arcee AFMoE Neo-Lite / Trinity-Large -> .jane + .opme)
+    - `minimax_m2`           -> `tools/pack_minimax_m2_jane.py` (MiniMax-M2.7 228.7B-A10B -> .jane + .opme)
 
   Speculative Drafters (5 families):
     - `dmtp`                 -> `tools/pack_drafter_dmtp.py` (Qwen4 MTP-T1 + 5L DMTP)
@@ -395,6 +396,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         aliases=("afmoe", "neo-lite", "neo_lite", "trinity-large", "trinity_large"),
         description="Arcee AFMoE target model (Neo-Lite 206B-A4B / Trinity-Large -> .jane backbone + .opme M5 tiered experts)",
     ),
+    "minimax_m2": FamilySpec(
+        family="minimax_m2",
+        role="target",
+        packer="pack_minimax_m2_jane.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto", "exl3_mcg", "exl3_mul1", "mxfp4"),
+        aliases=("minimax_m2", "minimax-m2", "minimax_m2_7", "minimax-m2.7", "minimax"),
+        description="MiniMax-M2 target model (MiniMax-M2.7 228.7B-A10B -> .jane backbone + .opme M5 2-Tier EXL3-MCG/MXFP4)",
+    ),
     "dmtp": FamilySpec(
         family="dmtp",
         role="drafter",
@@ -654,9 +665,19 @@ def _detect_source_format(
             signals.append(f"quantization_config.method={qm_raw}")
         if cb_raw:
             signals.append(f"quantization_config.codebook={cb_raw}")
-        if "exl3" in qm_raw or "exl3" in quant_cfg or cb_raw == "mul1":
-            fmt = "exl3_mul1" if (cb_raw in ("", "mul1")) else "exl3"
-            return fmt, signals
+        if "exl3" in qm_raw or "exl3" in quant_cfg or cb_raw in ("mul1", "mcg"):
+            if cb_raw == "mcg":
+                return "exl3_mcg", signals
+            if cb_raw == "mul1":
+                return "exl3_mul1", signals
+            # When codebook is omitted in quantization_config, inspect safetensors markers first
+            if any(k.endswith(".mcg") for k in tensor_keys):
+                signals.append("safetensors:*.mcg")
+                return "exl3_mcg", signals
+            if any(k.endswith(".mul1") for k in tensor_keys):
+                signals.append("safetensors:*.mul1")
+                return "exl3_mul1", signals
+            return "exl3_mul1" if cb_raw == "" else "exl3", signals
         if "nvfp4" in qm_raw or ("modelopt" in qm_raw and "nvfp4" in json.dumps(quant_cfg).lower()):
             return "modelopt_nvfp4", signals
         if "fp8" in qm_raw:
@@ -668,6 +689,7 @@ def _detect_source_format(
     has_trellis = any(k.endswith(".trellis") for k in tensor_keys)
     has_suh_svh = any(k.endswith(".suh") or k.endswith(".svh") for k in tensor_keys)
     has_mul1 = any(k.endswith(".mul1") for k in tensor_keys)
+    has_mcg = any(k.endswith(".mcg") for k in tensor_keys)
     has_w_scale = any(k.endswith(".weight_scale") for k in tensor_keys)
     has_w_scale2 = any(k.endswith(".weight_scale_2") for k in tensor_keys)
     has_w_scale_inv = any(k.endswith(".weight_scale_inv") for k in tensor_keys)
@@ -676,8 +698,11 @@ def _detect_source_format(
         for k in tensor_keys
     )
 
-    if has_trellis and (has_suh_svh or has_mul1 or any(k.endswith(".signs") for k in tensor_keys)):
+    if has_trellis and (has_suh_svh or has_mul1 or has_mcg or any(k.endswith(".signs") for k in tensor_keys)):
         signals.append("safetensors:*.trellis")
+        if has_mcg:
+            signals.append("safetensors:*.mcg")
+            return "exl3_mcg", signals
         if has_mul1:
             signals.append("safetensors:*.mul1")
             return "exl3_mul1", signals
@@ -1292,6 +1317,15 @@ def detect_family(insp: InputInspection) -> DetectionResult:
     if afmoe_sigs:
         matched_targets["afmoe"] = afmoe_sigs
 
+    # 5f) MiniMax-M2 (`minimax_m2` — MiniMax-M2.7 228.7B-A10B)
+    mm2_sigs: list[str] = []
+    if any("minimaxm2" in a for a in arch_low):
+        mm2_sigs.append(f"architectures={insp.architectures}")
+    if any(m == "minimax_m2" for m in mts):
+        mm2_sigs.append(f"model_type={mts}")
+    if mm2_sigs:
+        matched_targets["minimax_m2"] = mm2_sigs
+
     if len(matched_targets) == 0:
         raise AutoDetectError(
             _format_fail_closed_diagnostic(
@@ -1482,6 +1516,17 @@ def build_conversion_plan(
         if not (effective_input.is_dir() and (effective_input / "config.json").is_file()):
             missing_required.append("afmoe_ckpt_dir")
             warnings.append("pack_afmoe_jane.py requires an AFMoE HF checkpoint directory containing config.json.")
+        argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if fmt and fmt != "auto" and not _extra_has_flag(extra, "--expert-format"):
+            argv.extend(["--expert-format", fmt])
+        if name and not _extra_has_flag(extra, "--name"):
+            argv.extend(["--name", name])
+        if device and not _extra_has_flag(extra, "--device"):
+            argv.extend(["--device", device])
+    elif spec.family == "minimax_m2":
+        if not (effective_input.is_dir() and (effective_input / "config.json").is_file()):
+            missing_required.append("minimax_m2_ckpt_dir")
+            warnings.append("pack_minimax_m2_jane.py requires a MiniMax-M2 HF checkpoint directory containing config.json.")
         argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
         if fmt and fmt != "auto" and not _extra_has_flag(extra, "--expert-format"):
             argv.extend(["--expert-format", fmt])
@@ -2060,7 +2105,7 @@ def _verify_opme(path: Path, size: int) -> dict[str, Any]:
         calc_ext = fnv1a_64(hdr_raw[64:72])
         if calc_ext != ext_crc:
             raise VerificationError(f"{path.name}: OPMEv001 v2 ext CRC mismatch 0x{calc_ext:016X} != 0x{ext_crc:016X}")
-        if quant_kind not in (0, 1):
+        if quant_kind not in (0, 1, 2):
             raise VerificationError(f"{path.name}: OPMEv001 v2 unknown quant_kind={quant_kind}")
     if data_off < 4096 or (data_off % SECTOR_ALIGN) != 0 or slab_b == 0 or (slab_b % SECTOR_ALIGN) != 0:
         raise VerificationError(f"{path.name}: OPMEv001 invalid alignment data_off={data_off}, slab_bytes={slab_b}")
@@ -2139,6 +2184,60 @@ def verify_artifact(path: Path, *, expected_magic_group: str | None = None) -> d
                 if not opme_path.exists():
                     raise VerificationError(f"{path.name}: missing companion AFMoE expert pack {opme_path.name}")
                 companion_opme_info = _verify_opme(opme_path, opme_path.stat().st_size)
+        elif arch_low == "minimax_m2" or fam_low == "minimax_m2":
+            opme_file = meta.get("tiered_opme_file")
+            if opme_file:
+                opme_str = str(opme_file)
+                if (
+                    Path(opme_str).is_absolute()
+                    or "/" in opme_str
+                    or "\\" in opme_str
+                    or ":" in opme_str
+                    or ".." in Path(opme_str).parts
+                    or opme_str != Path(opme_str).name
+                ):
+                    raise VerificationError(
+                        f"{path.name}: unsafe tiered_opme_file metadata {opme_str!r} (must be a bare sibling filename)"
+                    )
+                opme_path = path.parent / opme_str
+            else:
+                opme_path = path.with_suffix(".opme")
+            if not opme_path.exists():
+                raise VerificationError(f"{path.name}: missing companion MiniMax-M2 expert pack {opme_path.name}")
+            if not opme_path.resolve().is_relative_to(path.parent.resolve()):
+                raise VerificationError(f"{path.name}: companion {opme_path.name} escapes container directory via symlink")
+            companion_opme_info = _verify_opme(opme_path, opme_path.stat().st_size)
+            oh = companion_opme_info["header"]
+            exp_fmt_to_qk = {"mxfp4": 0, "exl3_mul1": 1, "exl3_mcg": 2}
+            ef_m = str(meta.get("expert_format", "")).lower()
+            if ef_m in exp_fmt_to_qk and int(oh["quant_kind"]) != exp_fmt_to_qk[ef_m]:
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} quant_kind={oh['quant_kind']} != expected {exp_fmt_to_qk[ef_m]} for {ef_m}"
+                )
+            if "n_layers" in meta and int(oh["num_layers"]) != int(meta["n_layers"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} num_layers={oh['num_layers']} != .jane {meta['n_layers']}"
+                )
+            if "num_local_experts" in meta and int(oh["num_experts"]) != int(meta["num_local_experts"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} num_experts={oh['num_experts']} != .jane {meta['num_local_experts']}"
+                )
+            if "hidden_size" in meta and int(oh["hidden_size"]) != int(meta["hidden_size"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} hidden_size={oh['hidden_size']} != .jane {meta['hidden_size']}"
+                )
+            if "intermediate_size" in meta and int(oh["moe_intermediate_size"]) != int(meta["intermediate_size"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} moe_intermediate_size={oh['moe_intermediate_size']} != .jane {meta['intermediate_size']}"
+                )
+            if "tiered_opme_slab_bytes" in meta and int(oh["slab_bytes"]) != int(meta["tiered_opme_slab_bytes"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} slab_bytes={oh['slab_bytes']} != .jane {meta['tiered_opme_slab_bytes']}"
+                )
+            if "tiered_opme_bits_x2" in meta and int(oh["exl3_bits_x2"]) != int(meta["tiered_opme_bits_x2"]):
+                raise VerificationError(
+                    f"{path.name}: companion {opme_path.name} exl3_bits_x2={oh['exl3_bits_x2']} != .jane {meta['tiered_opme_bits_x2']}"
+                )
         elif arch_low == "flash_next_exl3" or fam_low == "flash_next_exl3":
             ms = meta.get("model_shape") if isinstance(meta.get("model_shape"), dict) else {}
             ms_tier = str(ms.get("expert_tier", "")).lower()

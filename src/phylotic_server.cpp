@@ -26,6 +26,7 @@
 #include "optc/runner_sdk.hpp"
 #include "optc/inkling2_runner.hpp"
 #include "optc/afmoe_runner.hpp"
+#include "optc/minimax_m2_runner.hpp"
 #include "optc/template_runner_ref.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vision_encoder.hpp"
@@ -316,6 +317,7 @@ bool try_arch_family_from_str(const std::string& arch_str, ArchFamily& out) {
     if (a == "flash_next_exl3")      { out = ArchFamily::FLASH_NEXT_EXL3;      return true; }
     if (a == "inkling2_loop")        { out = ArchFamily::INKLING2_LOOP;        return true; }
     if (a == "afmoe")                { out = ArchFamily::AFMOE;                return true; }
+    if (a == "minimax_m2")           { out = ArchFamily::MINIMAX_M2;           return true; }
     return false;
 }
 
@@ -327,6 +329,7 @@ std::string normalize_preset_name(const std::string& raw) {
     if (s == "flash-next" || s == "flash_next" || s == "flash-next-125b" || s == "qwen3.8-flash-next" || s == "agnes-pro" || s == "agnes-3.1-pro" || s == "agnes_pro") return "flash-next";
     if (s == "inkling2" || s == "inkling-2" || s == "inkling-2-mini" || s == "inkling2_loop") return "inkling2";
     if (s == "afmoe" || s == "neo-lite" || s == "neo_lite" || s == "trinity-large" || s == "trinity_large") return "afmoe";
+    if (s == "minimax_m2" || s == "minimax-m2" || s == "minimax-m2.7" || s == "minimax_m2_7" || s == "minimax") return "minimax-m2";
     return s;
 }
 
@@ -338,6 +341,7 @@ std::string family_from_arch(ArchFamily af) {
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash-next";
         case ArchFamily::INKLING2_LOOP:        return "inkling2";
         case ArchFamily::AFMOE:                return "afmoe";
+        case ArchFamily::MINIMAX_M2:           return "minimax-m2";
     }
     return "qwen4";
 }
@@ -349,6 +353,7 @@ std::string family_from_arch_str(const std::string& arch) {
     if (a.find("flash_next") != std::string::npos || a.find("flash-next") != std::string::npos || a.find("agnes_pro") != std::string::npos || a.find("agnes-3.1-pro") != std::string::npos) return "flash-next";
     if (a.find("inkling2") != std::string::npos) return "inkling2";
     if (a.find("afmoe") != std::string::npos || a.find("neo-lite") != std::string::npos || a.find("neo_lite") != std::string::npos || a.find("trinity") != std::string::npos) return "afmoe";
+    if (a.find("minimax") != std::string::npos) return "minimax-m2";
     return "qwen4";
 }
 
@@ -395,6 +400,8 @@ std::string quant_recipe_for_model(const std::string& family, bool has_ple, bool
         if (has_drafter) base += " + DSpark-3L";
     } else if (family == "afmoe") {
         base = "M5 Tiered EXL3/MXFP4 (.jane + .opme)";
+    } else if (family == "minimax-m2") {
+        base = "M5 2-Tier EXL3-MCG / MXFP4 (.jane + .opme)";
     } else {
         base = ".jane";
     }
@@ -535,6 +542,7 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
         if (family == "flash-next") return cold_kv_enabled ? 262144 : 32768;
         if (family == "inkling2") return 131072;
         if (family == "afmoe") return 65536;
+        if (family == "minimax-m2") return 32768;
         return 65536;
     }
     if (mem_preset == "1m") {
@@ -543,6 +551,7 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
         if (family == "flash-next") return cold_kv_enabled ? 1048576 : 262144;
         if (family == "inkling2") return 262144;
         if (family == "afmoe") return std::min((fallback_ctx > 0) ? fallback_ctx : 524288, 524288);
+        if (family == "minimax-m2") return std::min((fallback_ctx > 0) ? fallback_ctx : 131072, 131072);
         return 1048576;
     }
     if (mem_preset == "2m") {
@@ -551,6 +560,7 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
         if (family == "muse-glimmer") return 1048576;
         if (family == "inkling2") return 262144;
         if (family == "afmoe") return std::min((fallback_ctx > 0) ? fallback_ctx : 524288, 524288);
+        if (family == "minimax-m2") return std::min((fallback_ctx > 0) ? fallback_ctx : 131072, 131072);
         return 2097152;
     }
     // Default 32gb
@@ -559,6 +569,7 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
     if (family == "flash-next") return 131072;
     if (family == "inkling2") return 131072;
     if (family == "afmoe") return 131072;
+    if (family == "minimax-m2") return 32768;
     return (fallback_ctx > 0) ? fallback_ctx : 65536;
 }
 
@@ -675,10 +686,11 @@ std::vector<CatalogEntry> scan_models_catalog(
             }
             ce.active = (!active_canon.empty() && canonical_path_key(jp) == active_canon);
             ce.hf_repo_url = hf_repo_for_family(ce.family, fname);
-            ce.capabilities.supports_sam = (pm.shape.arch_family != ArchFamily::AFMOE);
-            ce.capabilities.supports_drafter = (pm.shape.arch_family != ArchFamily::AFMOE);
+            ce.capabilities.supports_sam = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
+            ce.capabilities.supports_drafter = (pm.shape.arch_family != ArchFamily::AFMOE && pm.shape.arch_family != ArchFamily::MINIMAX_M2);
             ce.capabilities.supports_k4v4 =
-                (pm.shape.arch_family != ArchFamily::INKLING2_LOOP && pm.shape.arch_family != ArchFamily::AFMOE);
+                (pm.shape.arch_family != ArchFamily::INKLING2_LOOP && pm.shape.arch_family != ArchFamily::AFMOE &&
+                 pm.shape.arch_family != ArchFamily::MINIMAX_M2);
             ce.capabilities.supports_thinking = (pm.shape.arch_family != ArchFamily::DENSE_HYBRID);
             ce.capabilities.max_ctx = ce.default_max_ctx;
             models.push_back(std::move(ce));
@@ -2001,6 +2013,9 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
 #endif
 #if !defined(PHYLOTIC_ENABLE_AFMOE) || PHYLOTIC_ENABLE_AFMOE
     (void)afmoe_runner_registered();
+#endif
+#if !defined(PHYLOTIC_ENABLE_MINIMAX_M2) || PHYLOTIC_ENABLE_MINIMAX_M2
+    (void)minimax_m2_runner_registered();
 #endif
 
     ServerConfig cfg = in_cfg;

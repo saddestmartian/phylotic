@@ -83,6 +83,7 @@ inline const char* kv_arch_family_name(ArchFamily arch) noexcept {
         case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
         case ArchFamily::INKLING2_LOOP:        return "inkling2_loop";
         case ArchFamily::AFMOE:                return "afmoe";
+        case ArchFamily::MINIMAX_M2:           return "minimax_m2";
     }
     return "unknown";
 }
@@ -170,6 +171,11 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
                 RequestedKvMode::Bf16,
             };
         case ArchFamily::AFMOE:
+            return {
+                RequestedKvMode::K8v8,
+                RequestedKvMode::Bf16,
+            };
+        case ArchFamily::MINIMAX_M2:
             return {
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Bf16,

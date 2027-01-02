@@ -827,6 +827,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "flash_next_exl3",
                 "inkling2_loop",
                 "afmoe",
+                "minimax_m2",
                 "dmtp",
                 "muse_dflash2",
                 "nemochonk_dflash2",
@@ -1642,6 +1643,77 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
                         self.assertIn(fl, help_fl, f"Step {step['id']} passed unknown flag {fl} to {Path(cmd[1]).name}")
                     checked_steps += 1
             self.assertEqual(checked_steps, 6)  # steps 1, 5, 6, 7a, 7b, 7c
+
+    def test_minimax_m2_autodetect_exl3_mcg_and_verify_opme(self) -> None:
+        """Auto-detect MiniMax-M2.7 EXL3 mcg, dry-run plan, and verify generated .jane + OPMEv001 v2 quant_kind=2."""
+        import gen_mini_minimax_m2_jane as gmm
+        import pack_minimax_m2_jane as pmm
+
+        self.assertEqual(pmm.self_test(), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck = root / "minimax_m27_mcg"
+            ck.mkdir()
+            (ck / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["MiniMaxM2ForCausalLM"],
+                        "model_type": "minimax_m2",
+                        "num_hidden_layers": 62,
+                        "hidden_size": 3072,
+                        "intermediate_size": 1536,
+                        "num_attention_heads": 48,
+                        "num_key_value_heads": 8,
+                        "head_dim": 128,
+                        "rotary_dim": 64,
+                        "num_local_experts": 256,
+                        "num_experts_per_tok": 8,
+                        "vocab_size": 200064,
+                        "quantization_config": {"quant_method": "exl3", "codebook": "mcg", "bits": 2.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _write_safetensors(
+                ck / "model-00001.safetensors",
+                {
+                    "model.layers.0.self_attn.q_proj.trellis": ("I16", [16, 16, 32], b"\x00" * (16 * 16 * 32 * 2)),
+                    "model.layers.0.self_attn.q_proj.mcg": ("I32", [], struct.pack("<I", 0xCBAC1FED)),
+                    "model.layers.0.self_attn.q_proj.suh": ("F16", [256], b"\x00" * 512),
+                    "model.layers.0.self_attn.q_proj.svh": ("F16", [256], b"\x00" * 512),
+                },
+            )
+            out_jane = root / "minimax_m27.jane"
+            rc, out, err = _run_cli(["convert", "--auto", str(ck), "--out", str(out_jane), "--dry-run", "--json"])
+            self.assertEqual(rc, 0, msg=err)
+            plan = json.loads(out)
+            self.assertEqual(plan["family"], "minimax_m2")
+            self.assertEqual(plan["packer"], "pack_minimax_m2_jane.py")
+            self.assertEqual(plan["source_format"], "exl3_mcg")
+
+            # Generate real mini MiniMax-M2 EXL3_MCG .jane + .opme and verify via convert_auto.verify_artifact
+            gen_dir = root / "mini_mm2"
+            res = gmm.generate_mini_minimax_m2(gen_dir, expert_format="exl3_mcg", bits_x2=4)
+            v_ok = ca.verify_artifact(Path(res["jane_path"]), expected_magic_group="jane")
+            self.assertTrue(v_ok["verified"])
+            self.assertEqual(v_ok["companion_opme"]["version"], 2)
+            self.assertEqual(v_ok["companion_opme"]["quant_kind"], 2)
+            self.assertEqual(v_ok["companion_opme"]["exl3_bits_x2"], 4)
+
+            # Reject unsafe path traversal in tiered_opme_file
+            bad_trav = root / "bad_mm2_trav.jane"
+            _write_mock_jane(
+                bad_trav,
+                metadata={
+                    "arch": "minimax_m2",
+                    "arch_family": "minimax_m2",
+                    "schema_version": 2,
+                    "tiered_opme_file": "../escape.opme",
+                },
+            )
+            with self.assertRaises(ca.VerificationError):
+                ca.verify_artifact(bad_trav, expected_magic_group="jane")
 
 
 if __name__ == "__main__":
